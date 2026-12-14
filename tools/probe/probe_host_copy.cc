@@ -94,7 +94,52 @@ int peer(const std::string& list) {
   return 0;
 }
 
+// Copy-only list alongside independent device writes on the compute list. The fill is a synthetic
+// overlap control, not a model of the MoE kernels. Include both fences in the concurrent time.
+int q4_experts() {
+  l0::Context ctx;
+  constexpr size_t block = 3 * 2048 * 512 * 34 / 64;   // Qwen4-35B-A3B: three INT4 g64 projections
+  constexpr size_t bytes = 60 * block;
+  l0::Mem host(ctx, l0::MemKind::Host, bytes), dev(ctx, l0::MemKind::Device, bytes);
+  l0::Mem scratch(ctx, l0::MemKind::Device, 256 * kMiB);
+  auto copy = l0::CmdList::immediate_copy(ctx);
+  auto compute = l0::CmdList::immediate_async(ctx);
+  auto* src = host.as<unsigned char>();
+  auto* dst = dev.as<unsigned char>();
+  for (size_t i = 0; i < bytes; ++i) src[i] = static_cast<unsigned char>(i * 13 + i / block);
+  const auto fill = [&] {
+    for (uint32_t i = 0; i < 8; ++i) compute.fill(scratch.ptr(), 0x12345678u + i, scratch.size());
+  };
+  const double work = median_ms([&] { fill(); compute.host_synchronize(); });
+  std::printf("device %s, compute fill %.4f ms\n", ctx.name().c_str(), work);
+  for (size_t n : {size_t(1), size_t(20), size_t(60)}) {
+    const auto upload = [&] {
+      for (size_t i = 0; i < n; ++i) {
+        const size_t j = i * block;
+        copy.copy(dst + j, src + j, 2 * block / 3);
+        copy.copy(dst + j + 2 * block / 3, src + j + 2 * block / 3, block / 3);
+      }
+    };
+    const double ms = median_ms([&] { upload(); copy.host_synchronize(); });
+    const double batch = median_ms([&] { copy.copy(dst, src, n * block); copy.host_synchronize(); });
+    const double both = median_ms([&] {
+      upload();
+      fill();
+      copy.host_synchronize();
+      compute.host_synchronize();
+    });
+    std::printf("%zu experts, %zu bytes, split %.4f ms %.3f GB/s, contiguous %.4f ms, concurrent %.4f ms, "
+                "hidden %.2f %%\n", n, n * block, ms, gbps(n * block, ms), batch, both,
+                100 * (ms + work - both) / std::min(ms, work));
+  }
+  std::vector<unsigned char> check(bytes);
+  copy.copy(check.data(), dst, bytes);
+  copy.host_synchronize();
+  return std::memcmp(check.data(), src, bytes) != 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string(argv[1]) == "--q4-experts") return q4_experts();
   double max_gb = 48;
   for (int i = 1; i < argc; ++i) {
     if (std::string(argv[i]) == "--max-gb" && i + 1 < argc) max_gb = std::atof(argv[++i]);

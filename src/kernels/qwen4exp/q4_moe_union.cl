@@ -180,10 +180,17 @@ inline void tile_dot_nr(const __global uint* restrict tile, const __global ushor
     for (uint r = 0; r < nr; ++r) gacc[r] = 0.f;
     #pragma unroll
     for (uint j = 0; j < 8; ++j) {
+#if Q4_VECTOR_UNPACK
+      const uchar4 bytes = as_uchar4(wv[j]);
+      const float4 lo = convert_float4(convert_int4(bytes & (uchar4)15) - 8);
+      const float4 hi = convert_float4(convert_int4(bytes >> 4) - 8);
+      const float8 f = (float8)(lo.x, hi.x, lo.y, hi.y, lo.z, hi.z, lo.w, hi.w);
+#else
       float f[8];
       const uint u = wv[j] ^ 0x88888888u;   // q4_moe.cl's dot8 decode: signext4(q ^ 8) == q - 8
       #pragma unroll
       for (uint k = 0; k < 8; ++k) f[k] = (float)(((int)(u << (28 - 4 * k))) >> 28);
+#endif
       // dot8's a += f x x as one fma: f is an integer of -8..7 and x a bf16 (8 significant bits), so the product is
       // exact in fp32 and fma(f, x, a) rounds the same sum as dot8's product then add - bitwise, at half the
       // instructions

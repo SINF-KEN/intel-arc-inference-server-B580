@@ -6,6 +6,8 @@ through `b70-serve` unless a row says otherwise. How the sets are built and time
 
 **Prefill** is the model reading your prompt, **decode** is the model writing its answer
 
+For the single-card Qwen4-35B-A3B offload experiments, see [Arc B580 placement and routing](qwen4-b580.md).
+
 Served decode since 1.6.1 is measured with BetterBench (below). The code / prose / tool-call tables further down
 (Qwen3.8-Flash-Next's MTP rows among them) and the served prefill tables come from the repository's own sets
 (`tools/bench/served_bench.py`) and llama-benchy and are not re-measured with BetterBench.

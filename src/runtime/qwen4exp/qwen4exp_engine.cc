@@ -52,6 +52,39 @@ struct Qwen4ExpEngine::Stage {
   // device holds (on tp a Shared Control cost ~0.6 ms a step in page migrations)
   void push() { imm.copy(buffers.control.ptr(), ctl, sizeof(Control)); }
   void pull() { imm.copy(ctl, buffers.control.ptr(), sizeof(Control)); }
+  // Diagnostic only. Snapshot the live table after the fence so partially refilled scratch and idle
+  // requests count only while their copies are visible. One u32 row count, then u16 ids with bit 15 = host.
+  const char* trace = std::getenv("B70_Q4_TRACE");
+  void trace_routes(const loader::Q4DevicePart& part, const model::Qwen4ExpDesc& d, uint32_t rows) {
+    if (!trace || !*trace || d.dense()) return;
+    std::vector<uint32_t> routes(buffers.routes.size() / 4);
+    imm.copy(routes.data(), buffers.routes.ptr(), buffers.routes.size());
+    std::vector<uint64_t> table;
+    if (part.expert_table) {
+      table.resize(part.expert_table->size() / 8);
+      imm.copy(table.data(), part.expert_table->ptr(), table.size() * 8);
+    }
+    std::vector<uint16_t> ids;
+    for (uint32_t l = 0; l < d.layers; ++l) {
+      const auto& layer = part.layer(l);
+      const uint64_t lo = layer.mirror ? reinterpret_cast<uint64_t>(layer.mirror->ptr()) : 0;
+      const uint64_t hi = layer.mirror ? lo + layer.mirror->size() : 0;
+      for (uint32_t r = 0; r < rows; ++r)
+        for (uint32_t k = 0; k < d.top_k; ++k) {
+          const uint32_t e = routes[buffers.route_off(l) / 4 + r * kRouteWords + kernels::qwen4exp::route::kIds + k];
+          if (e >= d.experts) throw std::runtime_error("invalid expert in B70_Q4_TRACE");
+          const uint64_t addr = table.empty() ? 0 : table[size_t(l) * 2 * d.experts + e];
+          ids.push_back(uint16_t(e | (addr >= lo && addr < hi ? 0x8000 : 0)));
+        }
+    }
+    static std::mutex trace_mu;
+    const std::lock_guard lock(trace_mu);
+    std::ofstream out(trace, std::ios::binary | std::ios::app);
+    out.write(reinterpret_cast<const char*>(&rows), sizeof(rows));
+    out.write(reinterpret_cast<const char*>(ids.data()), ids.size() * sizeof(uint16_t));
+    out.close();
+    if (!out) throw std::runtime_error("cannot write B70_Q4_TRACE");
+  }
   l0::Context& ctx;
   Qwen4ExpBuffers buffers;
   l0::Queue queue;
@@ -642,6 +675,7 @@ void Qwen4ExpEngine::submit(CapturedStep& list, bool wide) {
   ple_release();
   s.fence.wait();
   if (ple_err) std::rethrow_exception(ple_err);
+  s.trace_routes(model_.parts[0], model_.desc, uint32_t(n));
 }
 
 void Qwen4ExpEngine::set_token(uint32_t id) {
@@ -1663,6 +1697,7 @@ void Qwen4ExpEngine::verify_group(const std::vector<Run>& runs, uint32_t g,
     q().ple_ready->host_signal();
   }
   G.fence.wait();
+  G.trace_routes(model_.parts[0], model_.desc, G.ctl->n_active);
   restore();
   for (size_t i = 0; i < runs.size(); ++i) {
     const Run& r = runs[i];

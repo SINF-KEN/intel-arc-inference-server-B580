@@ -999,14 +999,38 @@ int run_decode(DecodeArgs a) {
       std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} ms/token, one decode replay per id), pos {:d}\n", run.size(),
                  ingest_ms, ingest_ms / double(run.size()), eng.pos());
     const uint32_t n = a.bench ? a.tg : a.n;
+    std::ofstream logits;
+    if (const char* path = std::getenv("B70_Q4_LOGITS"); path && *path) {
+      logits.exceptions(std::ios::failbit | std::ios::badbit);
+      logits.open(path, std::ios::binary | std::ios::noreplace);
+    }
+    const char* dump_routes = std::getenv("B70_DUMP_ROUTES");
+    const auto& rd = eng.model().desc;
+    std::vector<uint32_t> route_counts;
+    if (dump_routes && *dump_routes) route_counts.assign(size_t(rd.layers) * rd.experts, 0);
     FirstSteps steps;
     eng.generate(n, [&](uint32_t id) {
       steps.tick();
+      if (logits.is_open()) {
+        const auto row = eng.read_logits();
+        logits.write(reinterpret_cast<const char*>(row.data()), row.size() * sizeof(float));
+      }
+      if (!route_counts.empty()) {
+        const std::vector<uint32_t> r = eng.read_routes();
+        const size_t stride = r.size() / rd.layers;
+        for (uint32_t l = 0; l < rd.layers; ++l)
+          for (uint32_t k = 0; k < rd.top_k; ++k)
+            route_counts[size_t(l) * rd.experts + r[size_t(l) * stride + k]]++;
+      }
       if (a.bench) return;
       std::print("{:d}\n", id);
       std::fflush(stdout);
     });
     if (a.bench) steps.print();
+    if (!route_counts.empty()) {
+      FILE* rf = std::fopen(dump_routes, "wb");
+      if (rf) { std::fwrite(route_counts.data(), 4, route_counts.size(), rf); std::fclose(rf); }
+    }
     std::print(stderr, "generate: {:d} ids, {:.2f} t/s, {:.2f} ms/token ({:.1f}% of it inside the fence)\n", n,
                eng.last_tok_per_s(), n ? eng.last_gen_ms() / n : 0.0,
                eng.last_gen_ms() > 0.0 ? 100.0 * eng.last_fence_ms() / eng.last_gen_ms() : 0.0);
