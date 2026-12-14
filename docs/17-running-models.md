@@ -955,8 +955,9 @@ whole (no `--layers`):
   n-gram table under `--n-gram-location ram`). A miss costs its bytes at about 11.2 GB/s on top of the VRAM time.
 - Which experts are most routed comes from a routing profile made by `tools/oracle/offload_curve.py profile`. Our model
   repo ships it as `expert-profile.safetensors` inside the snapshot; for another export, put it beside the snapshot as
-  `<snapshot>-expert-profile.safetensors`. The engine looks inside first, and the startup line names the file it
-  read. Without one, experts are kept by id. Ours counts 42 routing traces of the export itself:
+  `<snapshot>-expert-profile.safetensors`, or point `B70_Q4_PROFILE_PATH` at an explicit file to override both for
+  whole-model MoE loads. The engine looks inside first (unless `B70_Q4_PROFILE_PATH` is set), and the startup line
+  names the file it read. Without one, experts are kept by id. Ours counts 42 routing traces of the export itself:
   the 36 tool-call conversations, an agentic transcript and 7.5 % prose (repository docs, a novel, the golden prose
   prompts). It gives a computed 81 % of expert reads served from VRAM on two cards at 32,768.
 - `--max-len auto` takes the longest of 65,536, 131,072 and 262,144 whose projected decode speed stays within 1 % of

@@ -275,7 +275,7 @@ std::unique_ptr<Q4PfRingState> make_pf_ring(l0::Context& ctx, const loader::Q4De
                                             const model::Qwen4ExpDesc& card);
 // the prefill scratch lent to the expert tier between prefills. The scratch (and the
 // read ahead's buffers) sits idle while a request decodes, so after each prefill the next-ranked missed experts of every
-// layer (the tier's rank: its order past the residents, layers in turn so the count stays even) are copied from their
+// layer (layers in turn by default, or by profile count across layers with B70_Q4_LEND) are copied from their
 // host mirrors into it on a copy-engine list, and as each batch of that copy lands - checked before each decode step,
 // never waited for - the table rows point at its copies (lend). Before the next prefill the rows are put back (reclaim,
 // after any copy still running): the prefill overwrites the scratch and reads those experts from host memory again.

@@ -1064,6 +1064,8 @@ struct ExpertTier {
   std::string source;                        // how the residents were chosen (printed at startup)
   std::vector<uint16_t> rank;                // [layer][i]: the fill's order (the profile's, ties to the lower id); empty
                                              // for a test placement (B70_Q4_RESIDENT)
+  std::vector<uint32_t> lend_counts;         // when set, rank the remaining experts across the device's layers
+  std::vector<uint32_t> lend_order(uint32_t first, uint32_t n, const std::vector<uint8_t>& placed) const;
   bool resident(uint32_t l, uint32_t e) const { return vram[size_t(l) * experts + e] != 0; }
   uint32_t n_vram(uint32_t l) const;
   bool all() const;                          // every expert resident: today's layout

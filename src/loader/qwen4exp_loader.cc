@@ -670,12 +670,16 @@ bool is_qwen4exp_checkpoint(const std::string& snapshot_dir) {
 
 std::vector<uint32_t> load_q4_profile(const std::string& snapshot_or_repo, const model::Qwen4ExpDesc& full,
                                       std::string* path_out) {
+  if (full.experts == 0) return {};
   std::string s = resolve_snapshot(snapshot_or_repo);
   while (!s.empty() && s.back() == '/') s.pop_back();
   struct stat st {};
   std::string path = s + "/expert-profile.safetensors";   // shipped in the model repo
   if (::stat(path.c_str(), &st) != 0) path = s + "-expert-profile.safetensors";
-  if (::stat(path.c_str(), &st) != 0) return {};
+  if (const char* v = std::getenv("B70_Q4_PROFILE_PATH"); v && *v)
+    path = v;
+  else if (::stat(path.c_str(), &st) != 0)
+    return {};
   if (path_out) *path_out = path;
   const MappedFile f(path);
   uint64_t hlen = 0;
@@ -689,7 +693,7 @@ std::vector<uint32_t> load_q4_profile(const std::string& snapshot_or_repo, const
     if (name != "counts") continue;
     const uint64_t n = uint64_t(full.layers) * full.experts;
     if (t.dtype != "U32" || t.shape.size() != 2 || t.shape[0] != full.layers || t.shape[1] != full.experts ||
-        t.end - t.begin != n * 4 || 8 + hlen + t.end > f.size())
+        t.end < t.begin || t.end - t.begin != n * 4 || t.end > f.size() - 8 - hlen)
       throw std::runtime_error(path + ": 'counts' is not u32 [" + std::to_string(full.layers) + "][" +
                                std::to_string(full.experts) + "] - a profile of another model");
     std::vector<uint32_t> c(n);

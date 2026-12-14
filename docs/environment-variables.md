@@ -49,6 +49,8 @@ value not listed is refused.
 
 | variable | model | default | what it does |
 |---|---|---|---|
+| `B70_Q4_PROFILE_PATH` | Qwen4 MoE and Flash-Next (whole model, `experts > 0`) | unset | read this routing profile instead of the snapshot sidecar (`expert-profile.safetensors` or `<snapshot>-expert-profile.safetensors`). A missing explicit path fails the load; ignored for dense models |
+| `B70_Q4_LEND` | Qwen4 MoE and Flash-Next | unset | `frequency` ranks spare slots across each device's layers by routing count when a profile is available (any other non-empty value is refused). The permanent allocation and decode-speed projection stay uniform. |
 | `B70_Q4_RESIDENT` | Qwen3.8-Flash-Next (any load) | unset | a test placement of the routed experts: `all`, `none`, `random:<f>:<seed>` or `adversarial` (the profile's most-routed experts in host memory). Unset, the planner fills VRAM from the routing profile. Placement never changes the output (tested byte for byte) |
 | `B70_Q4_LOAD_HASH` | Qwen3.8-Flash-Next, Qwen3.8 (any load) | unset | `1` prints one line of hashes of every loaded buffer (each card's weights read back; Flash-Next's host experts and PLE table) after the load, for comparing two loader versions byte for byte. Adds up to a minute |
 | `B70_CPU_EXPERTS_AVX2` | Qwen3.8-Flash-Next (host-RAM experts computed on the CPU) | unset | `1` uses the AVX2 kernel even on a CPU with AVX-512; the startup line then says `AVX2 (forced)`. The AVX-512 kernel has not yet been tested; if output looks wrong (garbage, wrong tokens), please report it and set `B70_CPU_EXPERTS_AVX2=1` to use the AVX2 kernel |

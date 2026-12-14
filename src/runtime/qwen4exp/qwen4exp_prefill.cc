@@ -10,6 +10,7 @@
 #include <tuple>
 #include <utility>
 #include <cstddef>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -2381,36 +2382,24 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
     cls = std::min<uint8_t>(cls, regions[r].far ? 3 : regions[r].tail ? 2 : regions[r].keep ? 1 : 0);
     return p;
   };
-  std::vector<uint32_t> next(n, 0);   // each layer's position in its rank
-  for (bool any = true; any;) {
-    any = false;
-    for (uint32_t i = 0; i < n; ++i) {
-      const uint16_t* rk = tier.rank.data() + size_t(part.first + i) * E;
-      while (next[i] < E && (tier.resident(part.first + i, rk[next[i]]) || placed_[size_t(i) * E + rk[next[i]]]))
-        ++next[i];
-      if (next[i] == E) continue;
-      const uint32_t e = rk[next[i]++];
-      const size_t a = size_t(i) * 2 * E + e, b = a + E;   // its gate||up and down rows
-      cls = 3;
-      void* pg = place(gu_[i]);
-      void* pd = pg ? place(dn_[i]) : nullptr;
-      if (!pd) {   // the scratch is full
-        any = false;
-        break;
-      }
-      copies.push_back({pg, reinterpret_cast<const void*>(orig[a]), gu_[i], cls, a});
-      copies.push_back({pd, reinterpret_cast<const void*>(orig[b]), dn_[i], cls, b});
-      placed_[size_t(i) * E + e] = 1;
-      for (uint32_t L = 4 - cls; L < 5; ++L) {   // the levels that hold this class
-        at[L][a] = reinterpret_cast<uint64_t>(pg);
-        at[L][b] = reinterpret_cast<uint64_t>(pd);
-      }
-      ++n_;
-      k_ += cls >= 1;
-      t_ += cls >= 2;
-      f_ += cls == 3;
-      any = true;
+  for (uint32_t j : tier.lend_order(part.first, n, placed_)) {
+    const uint32_t i = j / E, e = j % E;
+    const size_t a = size_t(i) * 2 * E + e, b = a + E;   // its gate||up and down rows
+    cls = 3;
+    void* pg = place(gu_[i]);
+    void* pd = pg ? place(dn_[i]) : nullptr;
+    if (!pd) break;
+    copies.push_back({pg, reinterpret_cast<const void*>(orig[a]), gu_[i], cls, a});
+    copies.push_back({pd, reinterpret_cast<const void*>(orig[b]), dn_[i], cls, b});
+    placed_[j] = 1;
+    for (uint32_t L = 4 - cls; L < 5; ++L) {   // the levels that hold this class
+      at[L][a] = reinterpret_cast<uint64_t>(pg);
+      at[L][b] = reinterpret_cast<uint64_t>(pd);
     }
+    ++n_;
+    k_ += cls >= 1;
+    t_ += cls >= 2;
+    f_ += cls == 3;
   }
 }
 void Q4LendState::append_batch() {
@@ -2455,30 +2444,17 @@ Q4LendState::Group Q4LendState::place(const std::vector<Region>& regions) {
     off += (bytes + 255) / 256 * 256;
     return p;
   };
-  std::vector<uint32_t> next(layers_, 0);   // each layer's position in its rank, layers in turn (the scratch's walk)
-  for (bool any = true; any;) {
-    any = false;
-    for (uint32_t i = 0; i < layers_; ++i) {
-      const uint16_t* rk = tier_->rank.data() + size_t(first_ + i) * E_;
-      while (next[i] < E_ && (tier_->resident(first_ + i, rk[next[i]]) || placed_[size_t(i) * E_ + rk[next[i]]]))
-        ++next[i];
-      if (next[i] == E_) continue;
-      const uint32_t e = rk[next[i]];
-      void* pg = place(gu_[i]);
-      void* pd = pg ? place(dn_[i]) : nullptr;
-      if (!pd) {   // the regions are full
-        any = false;
-        break;
-      }
-      const size_t a = size_t(i) * 2 * E_ + e, b = a + E_;
-      g.copies.push_back({pg, reinterpret_cast<const void*>(host_[a]), gu_[i], 0, a});
-      g.copies.push_back({pd, reinterpret_cast<const void*>(host_[b]), dn_[i], 0, b});
-      g.rows.push_back({a, reinterpret_cast<uint64_t>(pg)});
-      g.rows.push_back({b, reinterpret_cast<uint64_t>(pd)});
-      placed_[size_t(i) * E_ + e] = 1;
-      ++next[i];
-      any = true;
-    }
+  for (uint32_t j : tier_->lend_order(first_, layers_, placed_)) {
+    const uint32_t i = j / E_, e = j % E_;
+    void* pg = place(gu_[i]);
+    void* pd = pg ? place(dn_[i]) : nullptr;
+    if (!pd) break;
+    const size_t a = size_t(i) * 2 * E_ + e, b = a + E_;
+    g.copies.push_back({pg, reinterpret_cast<const void*>(host_[a]), gu_[i], 0, a});
+    g.copies.push_back({pd, reinterpret_cast<const void*>(host_[b]), dn_[i], 0, b});
+    g.rows.push_back({a, reinterpret_cast<uint64_t>(pg)});
+    g.rows.push_back({b, reinterpret_cast<uint64_t>(pd)});
+    placed_[j] = 1;
   }
   return g;
 }

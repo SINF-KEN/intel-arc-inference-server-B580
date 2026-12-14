@@ -158,10 +158,11 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
                             bool pf_int8 = false, const std::string& weights_cache = "",
                             const Q4LoadedModel* host_share = nullptr);
 
-// The routing profile (`<snapshot>/expert-profile.safetensors`, shipped in our model repo, else
-// `<snapshot>-expert-profile.safetensors` beside the checkpoint: offload_curve.py profile's
-// u32 counts [layers][experts], format "spec22-profile-1"): its counts, or empty when there is no such file; a file
-// of another shape or format is refused by name.
+// The routing profile (`B70_Q4_PROFILE_PATH` if set, else `<snapshot>/expert-profile.safetensors` shipped in our
+// model repo, else `<snapshot>-expert-profile.safetensors` beside the checkpoint: offload_curve.py profile's
+// u32 counts [layers][experts], format "spec22-profile-1"): its counts for MoE models (empty for dense models with
+// experts == 0 or when no default sidecar exists); a missing explicit path or a file of another shape or format is
+// refused by name.
 std::vector<uint32_t> load_q4_profile(const std::string& snapshot_or_repo, const model::Qwen4ExpDesc& full,
                                       std::string* path = nullptr);
 

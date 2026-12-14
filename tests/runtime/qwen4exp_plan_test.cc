@@ -92,6 +92,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -668,6 +669,68 @@ int main(int argc, char** argv) {
     }
     CHECK_EQ(w0 - pl[0].weights, pl[0].host_experts);
     CHECK_EQ(pl[0].host_experts, t.host_bytes(ours));
+    // A device's spare regions never borrow a different device's experts or repeat an earlier copy.
+    rq::ExpertTier spare;
+    spare.layers = 3;
+    spare.experts = 4;
+    spare.rank = {0, 1, 2, 3, 0, 2, 1, 3, 3, 2, 1, 0};
+    spare.vram = {1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1};
+    std::vector<uint8_t> placed(8);
+    placed[2] = 1;
+    CHECK(spare.lend_order(1, 2, placed) == std::vector<uint32_t>({1, 6, 3, 5, 4}));
+    spare.lend_counts = {99, 98, 97, 96, 12, 4, 7, 1, 2, 4, 5, 11};
+    CHECK(spare.lend_order(1, 2, placed) == std::vector<uint32_t>({6, 1, 5, 4, 3}));
+    // B70_Q4_LEND validation and frequency-ranked spare ordering on one card and tp.
+    {
+      struct EnvGuard {
+        const char* name;
+        std::string prev;
+        bool had = false;
+        explicit EnvGuard(const char* n) : name(n) {
+          if (const char* v = std::getenv(n)) {
+            had = true;
+            prev = v;
+          }
+        }
+        ~EnvGuard() {
+          if (had) ::setenv(name, prev.c_str(), 1);
+          else ::unsetenv(name);
+        }
+      } guard("B70_Q4_LEND");
+      ::setenv("B70_Q4_LEND", "bogus", 1);
+      throws_naming("B70_Q4_LEND expects frequency", [&] { rq::fill_tier(ours, b, &prof); });
+      throws_naming("B70_Q4_LEND expects frequency", [&] { rq::fill_tier(ours, b, nullptr); });
+      throws_naming("B70_Q4_LEND expects frequency", [&] { rq::fill_tier(ours, b, nullptr, "all"); });
+      ::setenv("B70_Q4_LEND", "frequency", 1);
+      const uint32_t spare_e = ours.experts - 1;
+      CHECK(!t.resident(3, spare_e));
+      std::vector<uint32_t> skewed(size_t(ours.layers) * ours.experts, 1);
+      for (uint32_t l = 0; l < ours.layers; ++l)
+        for (uint32_t e = 0; e < ours.experts; ++e)
+          if (t.resident(l, e)) skewed[size_t(l) * ours.experts + e] = 10;
+      skewed[size_t(3) * ours.experts + spare_e] = 5;
+      const rq::ExpertTier tf = rq::fill_tier(ours, b, &skewed);
+      CHECK(tf.vram == t.vram && tf.lend_counts == skewed);
+      const std::vector<uint8_t> none_placed(size_t(ours.layers) * ours.experts, 0);
+      const auto ord = tf.lend_order(0, ours.layers, none_placed);
+      CHECK(!ord.empty() && ord[0] == uint32_t(3) * ours.experts + spare_e);
+      const Q4Placement ptp = Q4Placement::tp2(ours, model::Q4TpEnds::Split);
+      const rq::ExpertBudget btp = rq::tp_expert_budget(ours, ptp, 65536, true, true, true, caps, kReserve);
+      for (uint32_t r = 0; r < 2; ++r) {
+        const rq::ExpertTier base_r = rq::tp_fill_tier(ours, btp, r, nullptr);
+        CHECK(!base_r.all() && !base_r.resident(3, spare_e) && base_r.lend_counts.empty());
+        std::vector<uint32_t> tp_skewed(size_t(ours.layers) * ours.experts, 1);
+        for (uint32_t l = 0; l < ours.layers; ++l)
+          for (uint32_t e = 0; e < ours.experts; ++e)
+            if (base_r.resident(l, e)) tp_skewed[size_t(l) * ours.experts + e] = 10;
+        tp_skewed[size_t(3) * ours.experts + spare_e] = 5;
+        const rq::ExpertTier tr = rq::tp_fill_tier(ours, btp, r, &tp_skewed);
+        CHECK(tr.vram == base_r.vram && tr.lend_counts == tp_skewed);
+        const auto tord = tr.lend_order(0, ours.layers, none_placed);
+        CHECK(!tord.empty() && tord[0] == uint32_t(3) * ours.experts + spare_e);
+      }
+      ::unsetenv("B70_Q4_LEND");
+    }
     const rq::ExpertTier byid = rq::fill_tier(ours, b, nullptr);
     CHECK(byid.resident(3, 0) && !byid.resident(3, ours.experts - 1) && byid.n_vram(3) == t.n_vram(3));
     CHECK(rq::fill_tier(ours, b, nullptr, "all").all() && rq::fill_tier(ours, b, nullptr, "none").host_bytes(ours) ==

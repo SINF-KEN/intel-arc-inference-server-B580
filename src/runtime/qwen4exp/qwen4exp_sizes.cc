@@ -8,6 +8,7 @@
 #include <format>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 
 #include "kernels/dflash_kernels.h"   // kTpVocabHalf
 #include "runtime/prefill/fp32_operands.h"
@@ -792,6 +793,30 @@ uint32_t ExpertTier::n_vram(uint32_t l) const {
   return n;
 }
 
+// Local indices into placed. Restart the round robin at the first layer for each request's regions.
+std::vector<uint32_t> ExpertTier::lend_order(uint32_t first, uint32_t n, const std::vector<uint8_t>& placed) const {
+  std::vector<uint32_t> order;
+  std::vector<uint32_t> next(n, 0);
+  for (bool any = true; any;) {
+    any = false;
+    for (uint32_t i = 0; i < n; ++i) {
+      while (next[i] < experts) {
+        const uint32_t e = rank[size_t(first + i) * experts + next[i]++];
+        const uint32_t j = i * experts + e;
+        if (resident(first + i, e) || placed[j]) continue;
+        order.push_back(j);
+        any = true;
+        break;
+      }
+    }
+  }
+  if (!lend_counts.empty()) {
+    const uint32_t* c = lend_counts.data() + size_t(first) * experts;
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return c[a] > c[b]; });
+  }
+  return order;
+}
+
 bool ExpertTier::all() const {
   return std::all_of(vram.begin(), vram.end(), [](uint8_t v) { return v != 0; });
 }
@@ -848,6 +873,10 @@ ExpertTier fill_tier(const model::Qwen4ExpDesc& d, const ExpertBudget& b, const 
   const auto take = [&](uint32_t l, const std::vector<uint32_t>& order, uint32_t n) {
     for (uint32_t i = 0; i < n; ++i) t.vram[size_t(l) * d.experts + order[i]] = 1;
   };
+  const char* lend_env = std::getenv("B70_Q4_LEND");
+  const bool lend_frequency = lend_env && *lend_env;
+  if (lend_frequency && std::string_view(lend_env) != "frequency")
+    throw std::invalid_argument("B70_Q4_LEND expects frequency");
   if (forced.empty()) {
     t.rank.reserve(size_t(d.layers) * d.experts);
     for (uint32_t l = 0; l < d.layers; ++l) {
@@ -857,6 +886,10 @@ ExpertTier fill_tier(const model::Qwen4ExpDesc& d, const ExpertBudget& b, const 
     }
     t.source = counts ? "the routing profile's most-routed experts, the same count a layer"
                       : "id order (no routing profile in or beside the snapshot)";
+    if (lend_frequency && counts) {
+      t.lend_counts = *counts;
+      t.source += ", spare slots by frequency across layers";
+    }
   } else if (forced == "all" || forced == "none") {
     std::fill(t.vram.begin(), t.vram.end(), uint8_t(forced == "all"));
   } else if (forced == "adversarial") {
