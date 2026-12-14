@@ -55,6 +55,8 @@ value not listed is refused.
 | `B70_Q4_LOAD_HASH` | Qwen3.8-Flash-Next, Qwen3.8 (any load) | unset | `1` prints one line of hashes of every loaded buffer (each card's weights read back; Flash-Next's host experts and PLE table) after the load, for comparing two loader versions byte for byte. Adds up to a minute |
 | `B70_CPU_EXPERTS_AVX2` | Qwen3.8-Flash-Next (host-RAM experts computed on the CPU) | unset | `1` uses the AVX2 kernel even on a CPU with AVX-512; the startup line then says `AVX2 (forced)`. The AVX-512 kernel has not yet been tested; if output looks wrong (garbage, wrong tokens), please report it and set `B70_CPU_EXPERTS_AVX2=1` to use the AVX2 kernel |
 | `B70_Q4_PROFILE` | Qwen3.8-Flash-Next (`b70-decode --bench`) | unset | `R`: after the bench, print each launch's mean device time over R profiled replays. For probes |
+| `B70_BF16_PCI_PCT` | Qwen3.8-27B (`b70-serve --stream-bf16 auto`) | `23` (AVX-512), `0` otherwise | percentage (`0`..`40`) of host-RAM budget pinned as `HostPci` buffers for concurrent async PCIe + GPU GEMV overlap |
+| `B70_BF16_PROFILE` | Qwen3.8-27B (`b70-serve --stream-bf16 auto`) | unset | `1` synchronizes and prints per-pass GPU/CPU/NVMe streaming breakdown on stderr; leave unset for timed runs |
 
 ## The scripts in `tools/`
 

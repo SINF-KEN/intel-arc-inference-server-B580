@@ -22,6 +22,7 @@
 #include "model/model_desc.h"
 #include "runtime/buffer_sizes.h"
 #include "runtime/memory_plan.h"
+#include "runtime/prefill/bf16_plan.h"
 #include "runtime/prefill/fp32_operands.h"
 
 namespace {
@@ -585,9 +586,54 @@ void check_chunk_cap() {
                   dr ? " + drafter" : "", L4, L2, pool.cap);
     }
 }
+
+void check_bf16_stream() {
+  using runtime::prefill::bf16_plan;
+  constexpr size_t gib = size_t(1) << 30;
+  const auto base = bf16_plan(0, 262144, 12 * gib, 28 * gib);
+  CHECK_EQ(base.max_len, 16384u);
+  CHECK_EQ(base.fixed + base.gpu_budget, 11 * gib);
+  CHECK_EQ(base.host_budget, 24 * gib + (512u << 20));
+  const auto ov = bf16_plan(0, 262144, 12 * gib, 28 * gib, false, true);
+  CHECK_EQ(ov.max_len, 16384u);
+  CHECK_EQ(ov.fixed + ov.gpu_budget, 11 * gib);
+  CHECK(ov.gpu_budget > base.gpu_budget);
+  const auto spec = bf16_plan(0, 262144, 12 * gib, 28 * gib, true);
+  CHECK_EQ(spec.max_len, 16384u);
+  CHECK(spec.fixed > base.fixed && spec.host_budget < base.host_budget);
+  const auto spec_ov = bf16_plan(0, 262144, 12 * gib, 28 * gib, true, true);
+  CHECK_EQ(spec_ov.max_len, 16384u);
+  CHECK(spec_ov.fixed > ov.fixed && spec_ov.gpu_budget > spec.gpu_budget);
+  const auto full = bf16_plan(262144, 262144, 32 * gib, 3 * gib);
+  CHECK_EQ(full.host_budget, 0u);
+  CHECK_EQ(full.fixed - base.fixed, size_t(262144 - 16384) * (65536 + 256));
+  const auto full_ov = bf16_plan(262144, 262144, 32 * gib, 3 * gib, false, true);
+  CHECK_EQ(full_ov.host_budget, 0u);
+  CHECK_EQ(full_ov.fixed - ov.fixed, size_t(262144 - 16384) * (65536 + 256));
+  // 32 GiB Arc Pro B70: default auto context (16384) and full trained context with MTP + overlap.
+  for (bool with_spec : {false, true}) {
+    for (bool overlap : {false, true}) {
+      const auto b70 = bf16_plan(0, 262144, 32 * gib, 28 * gib, with_spec, overlap);
+      CHECK_EQ(b70.max_len, 16384u);
+      CHECK_EQ(b70.fixed + b70.gpu_budget, 31 * gib);
+      CHECK(b70.gpu_budget > 20 * gib);
+    }
+  }
+  const auto b70_full_spec = bf16_plan(262144, 262144, 32 * gib, 28 * gib, true, true);
+  CHECK_EQ(b70_full_spec.max_len, 262144u);
+  CHECK_EQ(b70_full_spec.fixed + b70_full_spec.gpu_budget, 31 * gib);
+  bool refused = false;
+  try {
+    (void)bf16_plan(262144, 262144, 12 * gib, 28 * gib);
+  } catch (const std::runtime_error&) {
+    refused = true;
+  }
+  CHECK(refused);
+}
 }  // namespace
 
 int main() {
+  check_bf16_stream();
   check_chunk_cap();
   check_sizes_qwen38();
   check_spec6_line();

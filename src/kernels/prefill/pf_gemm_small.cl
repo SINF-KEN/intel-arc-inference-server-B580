@@ -27,6 +27,10 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_split_work_group_barrier : enable
+// TRANSB reads the original BF16 checkpoint's [N][K] rows, as pf_gemm_T1 does.
+#ifndef TRANSB
+#define TRANSB 0
+#endif
 #ifndef COL_SCALE
 #define COL_SCALE 0
 #endif
@@ -87,8 +91,13 @@ inline void prefetch(__global const ushort* A, int a_w, int a_h, int a_p, __glob
 #endif
 #pragma unroll
   for (int h = 0; h < NB / 2; ++h)
+#if TRANSB
+    intel_sub_group_2d_block_prefetch_16b_32r16x2c((__global void*)B, b_w, b_h, b_p,
+                                                   (int2)(k, nb + 32 * h));
+#else
     intel_sub_group_2d_block_prefetch_16b_32r16x2c((__global void*)B, b_w, b_h, b_p,
                                                    (int2)(nb + 32 * h, k));
+#endif
 }
 
 __attribute__((reqd_work_group_size(SG * SN, 1, 1)))
@@ -113,7 +122,11 @@ __kernel void pf_gemm_small(__global const ushort* restrict A, __global const us
   __global float* restrict C = C_base;
 #endif
   const int a_w = (int)(K * 2u), a_h = (int)M, a_p = (int)(lda * 2u);
+#if TRANSB
+  const int b_w = (int)(K * 2u), b_h = (int)N, b_p = (int)(ldb * 2u);
+#else
   const int b_w = (int)(N * 2u), b_h = (int)K, b_p = (int)(ldb * 2u);
+#endif
   const uint num_k_tiles = K / WG_K;
 
   float8 acc[NA][NB];
@@ -132,6 +145,16 @@ __kernel void pf_gemm_small(__global const ushort* restrict A, __global const us
 #endif
     ushort afrag[2 * R];
     read_a(A, a_w, a_h, a_p, (int)k0, (int)mb, afrag);
+#if TRANSB
+    uint bfrag[NB][16];
+#pragma unroll
+    for (int b = 0; b < NB; ++b)
+#pragma unroll
+      for (int ks = 0; ks < 2; ++ks)
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+            (__global void*)B, b_w, b_h, b_p, (int2)((int)(k0 / 2u) + 8 * ks, (int)nb + 16 * b),
+            bfrag[b] + 8 * ks);
+#else
     // B: 32 k x CN n, NB / 2 VNNI-transform messages (pf_gemm's).
     // bfrag[h][c*16 + j] = (B[k0+2j+1][nb+32h+16c+lane] << 16) | B[k0+2j][...].
     uint bfrag[NB / 2][32];
@@ -139,6 +162,7 @@ __kernel void pf_gemm_small(__global const ushort* restrict A, __global const us
     for (int h = 0; h < NB / 2; ++h)
       intel_sub_group_2d_block_read_transform_16b_32r16x2c(
           (__global void*)B, b_w, b_h, b_p, (int2)((int)(nb + 32u * (uint)h), (int)k0), bfrag[h]);
+#endif
     if (t + 2 < num_k_tiles)
       prefetch(A, a_w, a_h, a_p, B, b_w, b_h, b_p, (int)((t + 2) * WG_K), (int)mb, (int)nb);
 
@@ -150,8 +174,12 @@ __kernel void pf_gemm_small(__global const ushort* restrict A, __global const us
       for (int a = 0; a < NA; ++a) af[a] = as_short8(vload8(0, afrag + (uint)(ks * R + 8 * a)));
 #pragma unroll
       for (int b = 0; b < NB; ++b) {
+#if TRANSB
+        const int8 bv = as_int8(vload8(0, bfrag[b] + (uint)(8 * ks)));
+#else
         const int h = b >> 1, c = b & 1;
         const int8 bv = as_int8(vload8(0, bfrag[h] + (uint)(c * 16 + 8 * ks)));
+#endif
 #pragma unroll
         for (int a = 0; a < NA; ++a)
           acc[a][b] = intel_sub_group_bf16_bf16_matrix_mad_k16(af[a], bv, acc[a][b]);

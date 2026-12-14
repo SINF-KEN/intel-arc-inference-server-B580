@@ -205,8 +205,12 @@ __kernel void pf_silu_mul(__global const float* restrict partials,
   if (k1 > SILU_N) k1 = SILU_N;
 
   for (uint k = k0 + get_local_id(0); k < k1; k += WG_SILU) {
+#ifdef SILU_SEPARATE
+    const size_t gflat = k, uflat = k + SILU_N;
+#else
     const size_t gflat = (size_t)(k / 16) * 32 + (k % 16);
     const size_t uflat = gflat + 16;
+#endif
     float ga = 0.f, ua = 0.f;
     for (uint s = 0; s < SILU_S; ++s) {
       const size_t base = ((size_t)s * m_count + m) * SILU_FUSED_N;

@@ -25,6 +25,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "cli/bf16_serve.h"
 #include "cli/dflash_args.h"    // --spec dflash
 #include "cli/drafter_origin.h"
 #include "cli/dropped_models.h"
@@ -390,6 +391,13 @@ struct Flags {
                  "first load writes them; a later load of the same checkpoint and layout reads\n"
                  "them instead of repacking (tp 70 -> 42 s). Off without it; other models load without it.")]]
   std::string weights_cache;
+  [[=Help("auto|serial", "Stream the original BF16 Qwen3.8-27B from VRAM, RAM and SSD on one card.\n"
+                          "auto uses lossless 3-bit+escape BF16 compression, hybrid CPU AVX-512 + GPU XMX\n"
+                          "execution, async copy engine, O_DIRECT read-ahead, and lossless speculative\n"
+                          "decoding (official BF16 MTP + wide prompt lookup, --spec auto|mtp|off); serial\n"
+                          "waits for each uncompressed read. One text request, BF16 KV and output head.\n"
+                          "Automatic context up to 16384 tokens.")]]
+  Arg<std::string> stream_bf16;
   [[=Section("\n  Still being measured (they go when their numbers decide):\n"),
     =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
   std::string kv_cache;   // empty: runtime::default_kv_cache()
@@ -2639,6 +2647,63 @@ int run(int argc, char** argv) {
       if (g_loading != nullptr) g_loading->stop();
       g_loading = nullptr;
     }, g_d1);
+  }
+  if (f.stream_bf16.given) {
+    if (f.stream_bf16.value != "auto" && f.stream_bf16.value != "serial")
+      throw std::runtime_error("--stream-bf16 expects auto or serial");
+    const bool overlap = f.stream_bf16.value == "auto";
+    if (f.spec != "auto" && f.spec != "off" && f.spec != "mtp")
+      throw std::runtime_error("--stream-bf16 supports --spec auto, mtp, or off");
+    if (!overlap && f.spec == "mtp")
+      throw std::runtime_error("--stream-bf16 serial does not support --spec mtp; use --stream-bf16 auto or --spec off");
+    const runtime::KvCache bf16_kv =
+        f.kv_cache.empty() ? runtime::default_kv_cache() : cli::parse_kv_cache_arg(f.kv_cache);
+    if (max_num_seqs != 1 || (f.parallel != cli::Parallel::Auto && f.parallel != cli::Parallel::One) ||
+        f.draft_model.given || f.layers.given || f.prefill_chunk.given || f.session_lookup ||
+        !f.weights_cache.empty() || f.host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive ||
+        f.n_gram_location.given || f.ple_table.given ||
+        (have_pp_backend && f.prefill_backend.value != runtime::PrefillBackend::L0) || bf16_kv != runtime::KvCache::Bf16 ||
+        !f.prefix_cache_disk.empty() || f.prefix_split_last)
+      throw std::runtime_error("--stream-bf16 runs all 64 layers on one card, one request, --spec auto|mtp|off, "
+                               "--prefill-backend l0, --kv-cache bf16, in-memory prefix cache only, no external drafter");
+    const bool want_spec = overlap && f.spec != "off";
+    const uint32_t spec_k = have_spec_max
+                                ? std::min(f.spec_max.value, runtime::prefill::Bf16Engine::kMaxVerifyDrafts)
+                                : runtime::prefill::Bf16Engine::kDefaultMtpK;
+    const auto snap = loader::resolve_snapshot(path);
+    const auto len = cli::parse_max_len(f.max_len);
+    const auto trained = loader::trained_context(snap);
+    cli::check_before_load(len, trained, true);
+    TokAdapter tokenizer(snap + "tokenizer.json");
+    TemplateAdapter chat_template(snap);
+    (void)cli::hardware_gate();
+    l0::Context ctx(0);
+    const auto available = cli::host_memory().available;
+    const uint32_t cache = prefix_auto ? uint32_t(available >= 6 * cli::kGiB) : prefix_cache_gb;
+    if (cache && (size_t(cache) + 4) * cli::kGiB > available)
+      throw std::runtime_error("--prefix-cache-gb leaves less than 4 GiB for BF16 staging and the OS");
+    const auto plan = runtime::prefill::bf16_plan(len.value, trained, ctx.memory_bytes(),
+                                                  available - cache * cli::kGiB, want_spec, overlap);
+    std::print(stderr, "Qwen3.8-27B BF16: context {}, fixed device memory {:.3f} GB, body budget {:.3f} GB\n",
+               plan.max_len, plan.fixed / 1e9, plan.gpu_budget / 1e9);
+    runtime::prefill::Bf16Engine engine(ctx, snap, plan, overlap, want_spec);
+    cli::Bf16Adapter adapter(engine, tokenizer.vocab_used(), want_spec ? spec_k : 0);
+    const auto prefix_alloc = make_prefix_alloc(ctx, false, cache, options, false);
+    options.eos_ids = eos_ids(snap);
+    options.sampling_defaults = generation_defaults(snap, f);
+    options.chat_format = server::ChatFormat::for_model_type("qwen3_5");
+    options.parallel_desc = overlap ? (runtime::prefill::cpu_has_avx512_bf16()
+                                           ? "1 card, packed3 BF16 + AVX-512 hybrid"
+                                           : "1 card, packed3 BF16 hybrid")
+                                    : "1 card, streamed BF16";
+    if (want_spec) {
+      options.mtp_adaptive.fixed = true;  // always draft full K since verify(M<=8) costs ~0% extra!
+      options.spec_mtp_lookup = engine.has_mtp();
+      options.spec_lookup = !engine.has_mtp();
+    }
+    options.discard_generation = true;
+    server::Server server({tokenizer, chat_template, adapter}, options);
+    return listen_until_stopped(server, options);
   }
   // Inkling 2 Mini (model_type inkling2_loop) has its own flags' rules, its engine and its modes (one card,
   // replica) - dispatched before the Qwen family's.

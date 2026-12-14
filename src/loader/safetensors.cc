@@ -160,6 +160,15 @@ const uint8_t* SafetensorsSet::data(const TensorInfo& t) const {
   return files_[t.file].data() + data_start_[t.file] + t.begin;
 }
 
+void SafetensorsSet::drop_page_cache() const {
+  for (const MappedFile& f : files_) {
+    if (f.data() && f.size())
+      ::madvise(const_cast<uint8_t*>(f.data()), f.size(), MADV_DONTNEED);
+    if (f.fd() >= 0)
+      ::posix_fadvise(f.fd(), 0, 0, POSIX_FADV_DONTNEED);
+  }
+}
+
 std::vector<FileRange> SafetensorsSet::ranges(const std::vector<const TensorInfo*>& ts) const {
   std::vector<FileRange> r;
   for (const TensorInfo* t : ts) r.push_back({t->file, data_start_[t->file] + t->begin, data_start_[t->file] + t->end});

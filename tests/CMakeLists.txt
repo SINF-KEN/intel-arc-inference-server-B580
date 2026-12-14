@@ -52,6 +52,14 @@ b70_target_kernel_dir(context_test)
 add_dependencies(context_test kernel_noop kernel_pf_probe_chain)
 add_test(NAME context_test COMMAND context_test)
 
+add_executable(bf16_stream_test prefill/bf16_stream_test.cc)
+target_include_directories(bf16_stream_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(bf16_stream_test PRIVATE b70_prefill_host b70_l0)
+b70_target_kernel_dir(bf16_stream_test)
+add_dependencies(bf16_stream_test kernel_pf_gemm_T1 kernel_pf_gemm_small_T1 kernel_pf_silu_mul
+                 kernel_pf_silu_mul_separate kernel_pf_unpack_bf16_3bit)
+add_test(NAME bf16_stream_test COMMAND bf16_stream_test)
+
 # pf_gemm at every prefill shape against a host fp64 reference (bar 1, re-stated
 # 2026-10-27 as a cos / max-ulp bound: tests/prefill/pf_gemm_test.cc).
 add_executable(pf_gemm_test prefill/pf_gemm_test.cc)

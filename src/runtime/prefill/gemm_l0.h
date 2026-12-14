@@ -61,6 +61,12 @@ void gemm_q4(Context& cx, KernelCache& kc, const PfSmallTile& t, uint32_t layout
   pre(lda >= K && ldc >= (silu ? N / 2 : N))
   pre((lda * 2) % 16 == 0 && (size_t(ldc) * (silu ? 2 : 4)) % 16 == 0 && (N * 4) % 16 == 0);   // 16-byte pitches
 
+// A contiguous BF16 checkpoint matrix [N][K] into a slice of a fused
+// output. The caller has space for pad256(rows) rows on both sides.
+void gemm_bf16_rows(Context& cx, KernelCache& kc, uint32_t rows, uint32_t k, uint32_t n,
+                     const uint16_t* x, const uint16_t* w, float* out, uint32_t pitch)
+  pre(rows > 0 && k > 0 && n > 0 && k % 32 == 0 && n % 256 == 0 && pitch >= n && pitch % 4 == 0);
+
 // Launch pf_gemm (src/kernels/prefill/pf_gemm.cl) on cx's list for the LOGICAL problem `b`.
 // M is padded to 256 here; so is N when transB (the untransposed shapes, a 1024-column slab
 // and P·V's N = 256, are already multiples). The padded rows and columns are computed and

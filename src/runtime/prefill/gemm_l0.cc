@@ -78,6 +78,21 @@ void gemm_q4(Context& cx, KernelCache& kc, const PfSmallTile& t, uint32_t layout
              arg_val(lda), arg_val(ldc)});
 }
 
+void gemm_bf16_rows(Context& cx, KernelCache& kc, uint32_t rows, uint32_t k, uint32_t n,
+                     const uint16_t* x, const uint16_t* w, float* out, uint32_t pitch) {
+  if (rows <= 64) {
+    contract_assert(aligned64(x, 2, 0, 1) && aligned64(w, 2, 0, 1) && aligned64(out, 4, 0, 1));
+    static constexpr PfSmallTile tile{1, 2, 2};
+    const uint32_t padded = (rows + tile.rows() - 1) / tile.rows() * tile.rows();
+    cx.launch(kc("pf_gemm_small_T1", "pf_gemm_small"), n / tile.cols(), padded / tile.rows(), 1,
+              {PtrArg(x), PtrArg(w), PtrArg(out), arg_val(padded), arg_val(k), arg_val(n),
+               arg_val(k), arg_val(k), arg_val(pitch)});
+  } else {
+    const GemmBatch batch{rows, k, n, 1, k, k, pitch, 0, 0, 0};
+    gemm_l0(cx, kc, batch, x, w, out, true);
+  }
+}
+
 void gemm_l0(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A,
              const uint16_t* B, float* C, bool transB, bool raster, bool bf16_c, uint32_t small_max) {
   const uint32_t M = pad256(b.M);

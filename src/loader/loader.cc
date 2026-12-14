@@ -926,12 +926,12 @@ struct CheckpointConfig {
   uint32_t trained;
 };
 
-CheckpointConfig read_checkpoint_config(const std::string& snap) {
+const model::ModelDesc& read_model_config(const std::string& snap, common::json::Value& config) {
   std::ifstream cf(snap + "config.json");
   if (!cf) throw std::runtime_error("cannot read " + snap + "config.json");
   std::stringstream cs;
   cs << cf.rdbuf();
-  const common::json::Value config = common::json::parse(cs.str());
+  config = common::json::parse(cs.str());
   // the model is picked from the checkpoint - no flag. An unknown
   // architecture throws here, naming config.json's value.
   const common::json::Value* archs = config.find("architectures");
@@ -942,6 +942,12 @@ CheckpointConfig read_checkpoint_config(const std::string& snap) {
   // quantisation config is parsed.
   model::require_loadable(one);
   model::check_qwen38_config(one, config);
+  return one;
+}
+
+CheckpointConfig read_checkpoint_config(const std::string& snap) {
+  common::json::Value config;
+  const auto& one = read_model_config(snap, config);
   const QuantConfig qc = QuantConfig::parse(config);
   // the trained context bounds max_len; whether it fits on the card is the
   // memory plan's question (runtime/memory_plan.h), asked by the CLI once the weights'
@@ -1291,6 +1297,50 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
 }
 
 }  // namespace
+
+LoadedModel load_stream_base(l0::Context& ctx, const std::string& snap, const SafetensorsSet& set,
+                             uint32_t max_len, uint32_t chunk, bool skip_lm_head) {
+  common::json::Value config;
+  const auto& d = read_model_config(snap, config);
+  if (&d != &model::qwen38() || config.find("quantization_config"))
+    throw std::runtime_error("--stream-bf16 requires the original Qwen3.8-27B BF16 checkpoint");
+  const uint32_t trained = trained_context(config);
+  check_max_len(d, max_len, trained);
+  NameView view = build_view(set, false);
+  const auto emb = take(view, set, "embed_tokens.weight");
+  if (emb.dtype != "BF16" || emb.shape != std::vector<uint64_t>{Qwen35::kVocab, d.hidden})
+    throw std::runtime_error("expected BF16 Qwen3.8-27B embeddings");
+  Widen widen;
+  const model::SmallTensor norm{"norm.weight", d.hidden, "BF16", model::SmallBlock::Norms,
+                                 0, model::SmallBake::OnePlusWFp32};
+  std::vector<uint8_t> final(d.small_layout().final_norm_bytes);
+  bake_small(norm, small_src(view, set, norm.name, norm), final.data(), widen);
+  const auto rope = rope_table(max_len);
+  Uploader up(ctx);
+  LoadedModel m{{}, {}, l0::Mem(ctx, l0::MemKind::Host, size_t(chunk) * d.hidden * 2),
+                up.upload(final.data(), final.size()), up.upload(rope.data(), rope.size() * 4),
+                {}, max_len, trained, nullptr, &d, {}, nullptr};
+  Staging st;
+  st.bf_src.resize(size_t(d.hidden) * d.shape(model::LinearId::AB).N);
+  st.bf_tiled.resize(st.bf_src.size());
+  for (const auto& layer : d.layer_descs()) {
+    if (layer.kind == model::LayerKind::GDN) {
+      const auto& ab = d.linear(model::LinearId::AB);
+      m.linears.emplace(std::make_pair(layer.index, ab.id),
+                        load_linear(up, set, view, Qwen35::layer_prefix(layer.index), ab, st, m.report));
+    }
+    m.layer_small.push_back(load_small(up, set, view, d, layer, m.report, widen));
+  }
+  if (!skip_lm_head) {
+    const auto& lm = d.lm_head(model::WeightKind::Bf16);
+    st.bf_tiled.resize(size_t(lm.shape.K) * lm.shape.N);
+    m.linears.emplace(std::make_pair(kTopLevel, lm.id), load_linear(up, set, view, "", lm, st, m.report));
+  }
+  up.finish();
+  m.report.rope_bytes = rope.size() * 4;
+  m.report.small_bytes += final.size() + m.report.rope_bytes;
+  return m;
+}
 
 const model::ModelDesc& check_checkpoint(const std::string& snapshot_dir, uint32_t max_len, bool tp) {
   const auto [desc, quant, trained] = read_checkpoint_config(snapshot_dir);

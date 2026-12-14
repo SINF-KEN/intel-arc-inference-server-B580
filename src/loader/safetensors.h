@@ -82,6 +82,9 @@ class SafetensorsSet {
   // Tensor `t`'s first byte as an offset into its file (the header included), and that file's path.
   uint64_t file_offset(const TensorInfo& t) const { return data_start_[t.file] + t.begin; }
   std::string file_path(const TensorInfo& t) const { return dir_ + names_[t.file]; }
+  // Advise the kernel to drop page-cache pages faulted in through the shard mappings
+  // (e.g. after uploading lm_head / small tensors) so they do not force anonymous RAM into zram.
+  void drop_page_cache() const;
 
   // Parses one safetensors header (8-byte LE length + JSON). Exposed for tests.
   static std::vector<std::pair<std::string, TensorInfo>> parse_header(const uint8_t* p, size_t n);

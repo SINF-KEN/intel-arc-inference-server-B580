@@ -165,6 +165,12 @@ inline const DeviceWeight& prefill_ab(const LoadedModel& m, uint32_t layer) {
   return w.kind == model::WeightKind::Int4 ? m.ab_prefill.at(layer) : w;
 }
 
+// Only the small tensors, a||b and the BF16 head live on the card. embed is
+// host staging for the gathered rows. The stream supplies the remaining linears.
+class SafetensorsSet;
+LoadedModel load_stream_base(l0::Context& ctx, const std::string& snap, const SafetensorsSet& set,
+                             uint32_t max_len, uint32_t chunk, bool skip_lm_head = false);
+
 // Refuse bad configuration or missing model files before the CLI enumerates GPUs.
 const model::ModelDesc& check_checkpoint(const std::string& snapshot_dir, uint32_t max_len, bool tp);
 

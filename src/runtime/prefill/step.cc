@@ -13,6 +13,7 @@
 #include "model/qwen35.h"
 #include "runtime/buffer_sizes.h"
 #include "runtime/prefill/attn.h"
+#include "runtime/prefill/bf16_stream.h"
 #include "runtime/prefill/gdn.h"
 #include "runtime/prefill/gemm.h"
 #include "runtime/prefill/gemm_l0.h"
@@ -50,8 +51,13 @@ const void* at_const(const l0::Mem& m, size_t off) {
 // `resid`: the linear folds its sums into the residual in the GEMM's store (resid_in_gemm says when).
 // `quantised`: x's rows are the h8 walk's xq / xs already (the GDN head's pf_gated_head_had).
 void pf_linear(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedModel& m, uint32_t l, LinearId id,
-               const uint16_t* x, uint32_t M, PrefillBackend backend, Int8State* q, float* out = nullptr,
-               bool bf16_out = false, uint16_t* resid = nullptr, bool quantised = false, const float* xf = nullptr) {
+               const uint16_t* x, uint32_t M, PrefillBackend backend, Int8State* q, Bf16Stream* stream,
+               float* out = nullptr, bool bf16_out = false, uint16_t* resid = nullptr, bool quantised = false,
+               const float* xf = nullptr) {
+  if (stream) {
+    stream->linear(cx, kc, l, m.desc->linear(id), x, M, s.partials.as<float>());
+    return;
+  }
   const DeviceWeight& w = m.linears.at({l, id});
   if (backend == PrefillBackend::L0Int8) {
     linear_i8(cx, kc, s, *q, w, x, M, out, resid, bf16_out, quantised, xf);
@@ -177,7 +183,7 @@ void mixer_body(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMod
                 uint32_t C, const model::LayerDesc& L, const loader::SmallTensors& small, l0::Mem& kv_k_mem,
                 l0::Mem& kv_v_mem, const KvLayout& kv, PrefillBackend backend, Int8State* q, uint32_t& gdn,
                 uint32_t& fa, bool one_card, float* out = nullptr, uint16_t* resid = nullptr,
-                bool x_quantised = false) {
+                bool x_quantised = false, Bf16Stream* stream = nullptr, const GdnRecord* gdn_rec = nullptr) {
   // `x_quantised`: the input norm wrote qkv||z's / q||k||v's int8 rows (fp32_fused_operands()), x is read by a||b only
   const model::ModelDesc& d = *m.desc;
   const uint32_t l = L.index;
@@ -186,8 +192,9 @@ void mixer_body(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMod
       size_t(d.gdn_v_heads) * Qwen35::kGdnHeadDim * Qwen35::kGdnHeadDim * 4;
   const size_t conv_ring_stride = size_t(PersistentBuffers::kConvRing) * d.gdn_conv_dim() * 2;
   if (L.kind == model::LayerKind::GDN) {
-    const bool zb = qkvz_bf16(d, C);   // the partials as the bf16 words gdn_chunk's readers round them to
-    pf_linear(cx, kc, s, m, l, LinearId::QkvZ, s.x.as<uint16_t>(), C, backend, q, nullptr, zb, nullptr, x_quantised);
+    const bool zb = !stream && qkvz_bf16(d, C);   // the partials as the bf16 words gdn_chunk's readers round them to
+    pf_linear(cx, kc, s, m, l, LinearId::QkvZ, s.x.as<uint16_t>(), C, backend, q, stream, nullptr, zb, nullptr,
+              x_quantised);
     float* ab = s.ab_out.as<float>();
     // a||b: a bf16 GEMV, not a linear -- 128 columns is no DPAS shape. The bf16
     // weight: the checkpoint's own, or an int4 a||b's copy the loader
@@ -203,8 +210,16 @@ void mixer_body(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMod
                 {PtrArg(abw.mem.ptr()), PtrArg(s.x.ptr()), PtrArg(s.ab_out.ptr()), arg_val(C)});
     profile_wait(cx, Phase::kAbGdn);
     // each run's rows of the three row-major operands: qkv||z's partials, a||b's rows and y (v-heads x 128 wide)
-    const size_t zrow = size_t(m.linears.at({l, LinearId::QkvZ}).shape.N) * (zb ? 2 : 4);
+    const size_t zrow = size_t(d.shape(LinearId::QkvZ).N) * (zb ? 2 : 4);
     const size_t yrow = size_t(d.gdn_v_heads) * Qwen35::kGdnHeadDim;
+    if (gdn_rec) {
+      contract_assert(size_t(C) * zrow <= gdn_rec->qkvz_layer_bytes &&
+                      size_t(C) * ab_pitch * 4 <= gdn_rec->ab_layer_bytes);
+      cx.copy(static_cast<uint8_t*>(gdn_rec->qkvz) + size_t(gdn) * gdn_rec->qkvz_layer_bytes,
+              s.partials.ptr(), size_t(C) * zrow);
+      cx.copy(static_cast<uint8_t*>(gdn_rec->ab) + size_t(gdn) * gdn_rec->ab_layer_bytes,
+              ab, size_t(C) * ab_pitch * 4);
+    }
     // each run in calls of at most gdn_call_rows rows. l0-int8: the head writes out_proj's int8 rows (gdn_head_had)
     const uint32_t w = gdn_call_rows(d, one_card);
     const bool had = backend == PrefillBackend::L0Int8 && gdn_head_had(d);
@@ -219,11 +234,12 @@ void mixer_body(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMod
                   had ? at(q->xq(), (r.row0 + p) * yrow) : nullptr,
                   had ? q->xs().as<float>() + r.row0 + p : nullptr);
     ++gdn;
-    pf_linear(cx, kc, s, m, l, LinearId::OutProj, s.mixer_out.as<uint16_t>(), C, backend, q, out, false, resid, had);
+    pf_linear(cx, kc, s, m, l, LinearId::OutProj, s.mixer_out.as<uint16_t>(), C, backend, q, stream, out, false, resid, had);
     return;
   }
-  pf_linear(cx, kc, s, m, l, LinearId::Qkv, s.x.as<uint16_t>(), C, backend, q, nullptr, false, nullptr, x_quantised);
-  const size_t qrow = m.linears.at({l, LinearId::Qkv}).shape.N;    // q||k||v's partials, fp32
+  pf_linear(cx, kc, s, m, l, LinearId::Qkv, s.x.as<uint16_t>(), C, backend, q, stream, nullptr, false, nullptr,
+            x_quantised);
+  const size_t qrow = stream ? d.shape(LinearId::Qkv).N : m.linears.at({l, LinearId::Qkv}).shape.N;    // q||k||v's partials, fp32
   const size_t orow = size_t(d.fa_q_heads) * attn::kHeadDim;       // the gated output, bf16
   // l0-int8: the gate writes o_proj's int8 rows (gate_had)
   const bool had = gate_had(d, backend);
@@ -254,7 +270,7 @@ void mixer_body(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMod
     profile_wait(cx, Phase::kAttnGate);
   }
   ++fa;
-  pf_linear(cx, kc, s, m, l, LinearId::OProj, s.mixer_out.as<uint16_t>(), C, backend, q, out, false, resid, had);
+  pf_linear(cx, kc, s, m, l, LinearId::OProj, s.mixer_out.as<uint16_t>(), C, backend, q, stream, out, false, resid, had);
 }
 
 // The MLP half after its post-attention norm (`mixer_out` holds the normed rows), identical in both layer kinds:
@@ -272,13 +288,17 @@ void mixer_body(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMod
 // `quantised`: the norm was pf_res_norm_i8, gate||up's int8 rows are in q's xq / xs already.
 void mlp_body(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedModel& m, uint32_t l, uint32_t C,
               PrefillBackend backend, Int8State* q, float* out = nullptr, uint16_t* resid = nullptr,
-              bool quantised = false) {
+              bool quantised = false, Bf16Stream* stream = nullptr) {
   const model::ModelDesc& d = *m.desc;
   const void* const mlp_x = s.mixer_out.ptr();
   // fp32_down(): the SwiGLU's fp32 rows in Int8State, down's quantiser reads them (their row spans gate||up's
   // work-groups, so the rotation and quantisation cannot sit in its epilogue)
-  float* const hf = backend == PrefillBackend::L0Int8 && fp32_down() ? q->f32_rows() : nullptr;
-  if (backend == PrefillBackend::L0Int8)
+  float* const hf = !stream && backend == PrefillBackend::L0Int8 && fp32_down() ? q->f32_rows() : nullptr;
+  if (stream) {
+    stream->linear(cx, kc, l, d.linear(LinearId::GateUp), s.mixer_out.as<uint16_t>(), C, s.partials.as<float>());
+    cx.launch(kc("pf_silu_mul_separate", "pf_silu_mul"), (d.intermediate + 4095) / 4096, C, 1,
+              {PtrArg(s.partials.ptr()), PtrArg(s.x.ptr()), arg_val(C)});
+  } else if (backend == PrefillBackend::L0Int8)
     linear_i8_silu(cx, kc, s, *q, m.linears.at({l, LinearId::GateUp}),
                    static_cast<const uint16_t*>(mlp_x), C, s.x.as<uint16_t>(),
                    d.intermediate, quantised, hf);
@@ -286,14 +306,15 @@ void mlp_body(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedModel
     linear_l0_silu(cx, kc, s, m.linears.at({l, LinearId::GateUp}),
                    static_cast<const uint16_t*>(mlp_x), C, s.x.as<uint16_t>(),
                    d.intermediate);
-  pf_linear(cx, kc, s, m, l, LinearId::Down, s.x.as<uint16_t>(), C, backend, q, out, false, resid, false, hf);
+  pf_linear(cx, kc, s, m, l, LinearId::Down, s.x.as<uint16_t>(), C, backend, q, stream, out, false, resid, false, hf);
 }
 
 // Every layer of one chunk (step_pass's walk). GDN / FA state slices count from 0 in `gdn_state_mem` / `kv`.
 void walk_layers(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedModel& m,
                  std::span<const PassRun> pass, l0::Mem& gdn_state_mem,
                  l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem, l0::Mem& kv_v_mem, const KvLayout& kv,
-                 PrefillBackend backend, Int8State* q, uint32_t& gdn, uint32_t& fa) {
+                 PrefillBackend backend, Int8State* q, uint32_t& gdn, uint32_t& fa, Bf16Stream* stream,
+                 const GdnRecord* gdn_rec = nullptr) {
   const model::ModelDesc& d = *m.desc;
   // every run's state, ring and KV range (step.h, PrefillSlot; the buffers' own for a run without a slot).
   std::vector<WalkRun> runs;
@@ -334,7 +355,7 @@ void walk_layers(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMo
         resid_in_gemm(d, L.kind == model::LayerKind::GDN ? LinearId::OutProj : LinearId::OProj, mixer_b);
     mixer_body(cx, kc, s, m, runs, C, L, small, kv_k_mem, kv_v_mem, kv, mixer_b, q, gdn, fa,
                true, nullptr,
-               mix_fold ? s.resid.as<uint16_t>() : nullptr, in_q);
+               mix_fold ? s.resid.as<uint16_t>() : nullptr, in_q, stream, gdn_rec);
 
     // The MLP half (mlp_body has why its normed rows go to `mixer_out`). A short chunk's MLP on the bf16 walk
     // (step_tp_unit binds it the same way); on l0-int8 gate||up's int8 rows straight from the norm (its only reader).
@@ -347,7 +368,7 @@ void walk_layers(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMo
       pf_res_norm(cx, kc, s, mix_fold ? 0u : 1u, post_norm, s.partials.ptr(), s.resid.ptr(), s.mixer_out.ptr(),
                   C);   // stride hidden
     folded = l + 1 < d.layers && resid_in_gemm(d, LinearId::Down, mlp_b);
-    mlp_body(cx, kc, s, m, l, C, mlp_b, q, nullptr, folded ? s.resid.as<uint16_t>() : nullptr, quantised);
+    mlp_body(cx, kc, s, m, l, C, mlp_b, q, nullptr, folded ? s.resid.as<uint16_t>() : nullptr, quantised, stream);
   }
 }
 
@@ -355,7 +376,8 @@ void walk_layers(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMo
 
 void step_pass(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedModel& m, uint32_t max_len,
                std::span<const PassRun> runs, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem,
-               l0::Mem& kv_v_mem, const KvLayout& kv, PrefillBackend backend, Int8State* q) {
+               l0::Mem& kv_v_mem, const KvLayout& kv, PrefillBackend backend, Int8State* q,
+               Bf16Stream* stream, const GdnRecord* gdn_rec) {
   // The per-layer slice strides, re-derived from the descriptor here rather
   // than shared with buffers.cc -- capture.cc's arrangement, and for its
   // reason: a divergence is then a contract violation below, not a
@@ -393,14 +415,46 @@ void step_pass(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMode
   const uint32_t C = runs.back().row0 + runs.back().rows;
 
   // embed: ids -> resid, bf16 [C][hidden].
-  cx.launch(kc(kernels::pf_embed_gather_variant(s.desc().hidden), "pf_embed_gather"), 1, C, 1,
-            {PtrArg(s.ids.ptr()), PtrArg(m.embed.ptr()), PtrArg(s.resid.ptr()), arg_val(C)});
+  if (stream) stream->begin(cx, s, m.embed, C);
+  else
+    cx.launch(kc(kernels::pf_embed_gather_variant(s.desc().hidden), "pf_embed_gather"), 1, C, 1,
+              {PtrArg(s.ids.ptr()), PtrArg(m.embed.ptr()), PtrArg(s.resid.ptr()), arg_val(C)});
   inject_media_rows(cx, s.resid.ptr(), d.hidden, runs);
 
   uint32_t gdn = 0, fa = 0;
   walk_layers(cx, kc, s, m, runs, gdn_state_mem, conv_ring_mem, kv_k_mem, kv_v_mem, kv, backend, q,
-              gdn, fa);
+              gdn, fa, stream, gdn_rec);
+  if (stream) stream->finish(cx);
   contract_assert(gdn == d.gdn_layers && fa == d.fa_layers);   // the layer table's GDN and FA layers
+}
+
+void replay_gdn_layers(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedModel& m,
+                       uint32_t pos, uint32_t rows, const GdnRecord& rec,
+                       l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem) {
+  const model::ModelDesc& d = *m.desc;
+  const size_t gdn_state_stride =
+      size_t(d.gdn_v_heads) * Qwen35::kGdnHeadDim * Qwen35::kGdnHeadDim * 4;
+  const size_t conv_ring_stride = size_t(PersistentBuffers::kConvRing) * d.gdn_conv_dim() * 2;
+  const uint32_t w = gdn_call_rows(d, true);
+  const size_t zrow = size_t(d.shape(LinearId::QkvZ).N) * 4;
+  const size_t ab_pitch = ab_on_gemm(d) ? kernels::pf_route_slab_pitch(d.shape(LinearId::AB).N)
+                                        : d.shape(LinearId::AB).N;
+  const size_t yrow = size_t(d.gdn_v_heads) * Qwen35::kGdnHeadDim;
+  uint32_t gdn = 0;
+  for (const model::LayerDesc& L : d.layer_descs()) {
+    if (L.kind != model::LayerKind::GDN) continue;
+    const auto* qkvz = static_cast<const uint8_t*>(rec.qkvz) + size_t(gdn) * rec.qkvz_layer_bytes;
+    const auto* ab = reinterpret_cast<const float*>(
+        static_cast<const uint8_t*>(rec.ab) + size_t(gdn) * rec.ab_layer_bytes);
+    auto* st = reinterpret_cast<float*>(gdn_state_mem.as<uint8_t>() + size_t(gdn) * gdn_state_stride);
+    auto* ring = reinterpret_cast<uint16_t*>(conv_ring_mem.as<uint8_t>() + size_t(gdn) * conv_ring_stride);
+    for (uint32_t p = 0; p < rows; p += w)
+      gdn_chunk(cx, kc, s, pos + p, std::min(w, rows - p), qkvz + size_t(p) * zrow, ab + size_t(p) * ab_pitch,
+                st, ring, m.layer_small[L.index].gdn.ptr(), s.mixer_out.as<uint16_t>() + size_t(p) * yrow,
+                false, true, nullptr, nullptr, nullptr);
+    ++gdn;
+  }
+  contract_assert(gdn == d.gdn_layers);
 }
 
 void step_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedModel& m,
@@ -564,7 +618,7 @@ void step_head_norm(Context& cx, KernelCache& kc, PrefillScratch& s, const Loade
 }
 
 void step_head(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedModel& m, void* ctrl,
-               uint32_t last_row, const void* normed_row) {
+               uint32_t last_row, const void* normed_row, const void* lm_packed) {
   // (skipped when step_mtp_kv already wrote it.)
   if (!normed_row) step_head_norm(cx, kc, s, m, last_row, at(s.x, size_t(last_row) * s.desc().hidden * 2));
 
@@ -574,27 +628,33 @@ void step_head(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMode
   // [1][N] row `argmax_stage1` reads. **Not `dequant_to_bf16` + `gemm_bf16`**:
   // the lm_head's [5120][248320] bf16 expansion is 2.54 GB, seven times the
   // dequant scratch, for one row of output.
-  const DeviceWeight& lm = m.linears.at({loader::kTopLevel, LinearId::LmHead});
   const void* xrow = normed_row ? normed_row : at(s.x, size_t(last_row) * s.desc().hidden * 2);
-  if (lm.kind == model::WeightKind::Int4) {
-    cx.launch(kc(kernels::gemv_variant(1, lm.shape.K, lm.shape.N, lm.shape.S, lm.shape.layout),
-                 "gemv"),
-              lm.shape.N / 64, lm.shape.S, 1,
-              {PtrArg(lm.mem.ptr()),
-               PtrArg(lm.shape.layout == 0 ? lm.scales->ptr() : lm.mem.ptr()), PtrArg(xrow),
-               PtrArg(s.logits.ptr())});
-  } else if (lm.kind == model::WeightKind::Int8) {
-    // the int8 head, so the first generated token uses the same form as
-    // every later one.
-    cx.launch(kc(kernels::gemv_i8w_variant(1, lm.shape.K, lm.shape.N), "gemv_i8w"),
-              lm.shape.N / kernels::kGemvI8wCols, 1, 1,
-              {PtrArg(lm.mem.ptr()), PtrArg(lm.scales->ptr()), PtrArg(xrow),
-               PtrArg(s.logits.ptr())});
+  if (lm_packed) {
+    const uint32_t V = Qwen35::kVocab, H = m.desc->hidden;
+    cx.launch(kc("pf_unpack_bf16_3bit", "pf_gemv_bf16_3bit_m1"), (V + 7u) / 8u, 1, 1,
+              {PtrArg(lm_packed), PtrArg(xrow), PtrArg(s.logits.ptr()), arg_val(V), arg_val(H)});
   } else {
-    const kernels::GemvBf16Tiling t = kernels::gemv_bf16_tiling(lm.shape.N);
-    cx.launch(kc(kernels::gemv_bf16_variant(1, lm.shape.K, lm.shape.N, t), "gemv_bf16"),
-              lm.shape.N / t.cols, 1, 1,
-              {PtrArg(lm.mem.ptr()), PtrArg(xrow), PtrArg(s.logits.ptr())});
+    const DeviceWeight& lm = m.linears.at({loader::kTopLevel, LinearId::LmHead});
+    if (lm.kind == model::WeightKind::Int4) {
+      cx.launch(kc(kernels::gemv_variant(1, lm.shape.K, lm.shape.N, lm.shape.S, lm.shape.layout),
+                   "gemv"),
+                lm.shape.N / 64, lm.shape.S, 1,
+                {PtrArg(lm.mem.ptr()),
+                 PtrArg(lm.shape.layout == 0 ? lm.scales->ptr() : lm.mem.ptr()), PtrArg(xrow),
+                 PtrArg(s.logits.ptr())});
+    } else if (lm.kind == model::WeightKind::Int8) {
+      // the int8 head, so the first generated token uses the same form as
+      // every later one.
+      cx.launch(kc(kernels::gemv_i8w_variant(1, lm.shape.K, lm.shape.N), "gemv_i8w"),
+                lm.shape.N / kernels::kGemvI8wCols, 1, 1,
+                {PtrArg(lm.mem.ptr()), PtrArg(lm.scales->ptr()), PtrArg(xrow),
+                 PtrArg(s.logits.ptr())});
+    } else {
+      const kernels::GemvBf16Tiling t = kernels::gemv_bf16_tiling(lm.shape.N);
+      cx.launch(kc(kernels::gemv_bf16_variant(1, lm.shape.K, lm.shape.N, t), "gemv_bf16"),
+                lm.shape.N / t.cols, 1, 1,
+                {PtrArg(lm.mem.ptr()), PtrArg(xrow), PtrArg(s.logits.ptr())});
+    }
   }
   // The sampler, byte for byte decode's. `argmax_stage2` is the ONLY writer of
   // `pos` and `cur_token` and is therefore the last launch of the step: the

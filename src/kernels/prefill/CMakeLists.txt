@@ -90,6 +90,10 @@ add_ocloc_kernel(pf_norm_finish_quant_K5120_G20_F32_X SOURCE ${CMAKE_CURRENT_SOU
 add_ocloc_kernel(pf_norm_finish_quant_K5120_G20_F32_X_DUMP SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_norm_fused.cl
                  DEFINES K=5120 FOLD_G=20 NORM_QUANT=1 FWHT_FMA=1 NORM_F32=1 NORM_X=1 RQ_DUMP=1)
 add_ocloc_kernel(pf_silu_mul SOURCE ${PF_PREP_CL})
+add_ocloc_kernel(pf_silu_mul_separate SOURCE ${PF_PREP_CL} DEFINES SILU_SEPARATE=1)
+add_ocloc_kernel(pf_gemm_small_T1 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gemm_small.cl
+                 DEFINES NA=1 NB=2 SN=2 TRANSB=1)
+add_ocloc_kernel(pf_unpack_bf16_3bit SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_unpack_bf16_3bit.cl)
 add_ocloc_kernel(pf_embed_gather SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_embed.cl
                  DEFINES HIDDEN=5120 VOCAB=248320)
 add_ocloc_kernel(pf_gated_head SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gated_head.cl)
