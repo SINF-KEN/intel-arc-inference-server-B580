@@ -505,6 +505,7 @@ void Server::start_scheduler(bool restart) {
   so.queue_depth = opts_.queue_depth;
   so.eos_ids = opts_.eos_ids;
   so.prefill_rows = opts_.prefill_chunk;
+  so.reuse_prompt_kv = opts_.reuse_prompt_kv;
   if (b.spec_k() > 0) {   // --spec mtp (or DFlash): the serial loop's K rule, per request
     so.spec = opts_.mtp_adaptive;
     so.spec_fixed_k = opts_.mtp_auto ? 0 : b.spec_k();
@@ -602,9 +603,9 @@ bool Server::listen() {
     } else {
       ctx = std::to_string(e.max_len()) + " ids";
     }
-    std::string prefix = opts_.prefix_cache_bytes
-                             ? std::to_string(opts_.prefix_cache_bytes >> 30) + " GiB of system RAM"
-                             : std::string(impl_->batch ? "per card, one host store" : "off");
+    std::string prefix = impl_->batch ? "per card, one host store" : "off";
+    if (opts_.prefix_cache_bytes) prefix = std::to_string(opts_.prefix_cache_bytes >> 30) + " GiB of system RAM";
+    else if (opts_.reuse_prompt_kv) prefix = "on the card, in each slot's KV";
     if (disk_of(opts_))
       prefix += std::format(" + {:.0f} GB on disk ({})", opts_.prefix_disk.cap_bytes / 1e9, opts_.prefix_disk.dir);
     std::print(stderr, "b70-serve: ready on http://{}:{:d} - model {}{}{}; speculative decoding {}; context {};"
@@ -902,7 +903,7 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
   // as one cancelled in decode does.
   try {
     outcome.prefix = session.begin(outcome.prompt_ids, r.chat && opts_.prefix_split_last, /*defer_prompt_end=*/true,
-                                   gone, ip.media ? &ip.keys : nullptr);
+                                   gone, ip.media ? &ip.keys : nullptr, opts_.reuse_prompt_kv, max_tokens);
   } catch (const PrefixSession::Cancelled& c) {
     outcome.cancelled = true;
     outcome.finish_reason = "length";
@@ -1521,6 +1522,8 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
     return !ids.empty() && write_ids(ids);
   };
   // Thinking budget 0 on a model whose output opens in its reasoning: the close comes before the first id.
+  // Flush any deferred prompt-end prefix snapshot before ingesting the closing tokens so the cached state
+  // still matches the prompt end rather than post-close recurrent state.
   bool done = false;
   if (text.guard && text.guard->close_due_at_start() && max_tokens > 0 && !gone()) {
     // the deferred prompt-end snapshot is the state at the prompt's end: stored before the close moves the engine on
@@ -1538,8 +1541,9 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
   // the prefill left the first id pending. It goes through the text rules - and out to a streaming client -
   // before the first decode step or proposer iteration runs; that call returns it first and the loop consumes it as
   // before, so the engine, the prefix session and the penalty's seen ids get the same calls in the same order. An id
-  // that ends the request still runs that one call, as before: the session holds it.
+  // that ends the request still runs that call when the session keeps generated KV.
   std::optional<uint32_t> first;
+  const bool skip_last = opts_.reuse_prompt_kv || opts_.discard_generation;
   bool first_ends = false;
   if (max_tokens > 0 && !done && !gone()) {
     if (text.masked) deps_.engine.redraw_banned(*text.masked);
@@ -1548,6 +1552,8 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
       outcome.t_first_token = steady_seconds();
       emit(Delta{});   // the first id is out, whatever text it shows
       first_ends = take(*first);
+      // A prompt-only cache never reuses a generated row.
+      if (skip_last && (first_ends || forced_total + 1 == max_tokens)) done = true;
     }
   }
   // --metrics: the inter-token latency is per engine call that returns new ids (a speculative run's ids share one),
@@ -1561,6 +1567,13 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
     if (gone()) {   // the client hung up: stop here, the engine's state is every id fed so far
       outcome.cancelled = true;
       break;
+    }
+    if (skip_last && burst_at >= burst.size() && generated != 0 && generated + forced_total + 1 == max_tokens) {
+      if (text.masked) deps_.engine.redraw_banned(*text.masked);
+      if (const auto last = deps_.engine.pending_id(sampling)) {
+        take(*last);
+        break;
+      }
     }
     const uint32_t id = next_id();
     // a new call, unless it only returned the peeked first id again

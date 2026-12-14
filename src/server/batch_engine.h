@@ -95,6 +95,9 @@ struct BatchEngineIface {
     // The request's mask (SchedRequest::masked) where the engine redraws banned ids: the first generated id is redrawn
     // with it right after the prompt's last chunk (redraw_banned). Null: none.
     const Sampling* masked = nullptr;
+    // The request's generator (Job::rng): shared across prefill, replay and decode so seeded sampling advances
+    // one stream instead of repeating the first draw.
+    std::mt19937_64* rng = nullptr;
   };
   virtual void prefill(const std::vector<Chunk>& chunks) = 0;
   virtual bool pass_snaps() { return false; }
@@ -122,6 +125,8 @@ struct BatchEngineIface {
   // makes): the chunk boundaries are part of what a prefill computes, so a prompt cut between
   // ticks must be cut where the serial server's one call cuts it (bitwise per card, R1).
   virtual uint32_t prefill_cut(uint32_t /*slot*/, uint32_t /*pos*/, uint32_t /*remaining*/) { return 0; }
+  // A tighter limit while another row decodes, for engines without fixed chunk boundaries.
+  virtual uint32_t interleave_rows(uint32_t limit) { return limit; }
   // true when each slot is its own device (one card per slot), so a slot's prefill
   // runs while the scheduler keeps stepping the others. The scheduler then starts one chunk per
   // prefilling slot with prefill_begin (which returns at once - every prefilling slot at the
@@ -241,6 +246,10 @@ struct BatchEngineIface {
   virtual bool step_ready(uint32_t /*card*/) { return true; }
   virtual std::vector<std::vector<uint32_t>> step_spec_end(uint32_t /*card*/) {
     throw std::logic_error("BatchEngineIface::step_spec_end: this engine steps every slot at once");
+  }
+  // EngineIface::move_prompt_kv for one rewindable slot.
+  virtual void move_prompt_kv(uint32_t, uint32_t, uint32_t) {
+    throw std::logic_error("this engine cannot move a prompt within a slot");
   }
   virtual void truncate_to(uint32_t slot, uint32_t pos) {
     if (pos != this->pos(slot))

@@ -131,6 +131,61 @@ void same_as_alone(const char* what, const Spec& spec, const Out& got, uint32_t 
   CHECK_EQ(got.fin.completion_tokens, static_cast<uint32_t>(got.ids.size()));
 }
 
+void test_prompt_kv() {
+  struct Rewindable : MockBatchEngine {
+    using MockBatchEngine::MockBatchEngine;
+    void truncate_to(uint32_t i, uint32_t at) override {
+      Slot& s = slot.at(i);
+      CHECK(at <= s.p);
+      s.p = at;
+      s.pending = false;
+      s.state = 0;
+      for (uint32_t j = 0; j < at; ++j) s.state = StateMockEngine::mix(s.state, s.kv[j]);
+    }
+  } eng(2);
+  SchedulerOptions o = opts();
+  o.reuse_prompt_kv = true;
+  Scheduler scheduler(eng, o);
+  const auto serve = [&](const Spec& spec, uint32_t cached) {
+    Out out;
+    CHECK(scheduler.submit(make(spec, out, eng)) != nullptr);
+    drain(scheduler);
+    same_as_alone("resident prompt", spec, out);
+    CHECK_EQ(out.fin.cached_tokens, cached);
+    return out.fin.slot;
+  };
+  const Spec a{P(1, 13), 4, {}}, b{P(2, 8), 3, {}};
+  const int slot = serve(a, 0);
+  CHECK(serve(b, 0) != slot);
+  CHECK_EQ(serve(a, 12), slot);
+  CHECK_EQ(serve({P(1, 16), 5, seeded(7)}, 12), slot);   // never reuse a decode row
+  CHECK_EQ(serve({P(1, 10), 3, {}}, 9), slot);
+  Spec edit = a;
+  edit.prompt[5] = 77;
+  CHECK_EQ(serve(edit, 5), slot);
+  Spec bad = a;
+  bad.prompt[8] = eng.bad_id;
+  Out failed;
+  CHECK(scheduler.submit(make(bad, failed, eng)) != nullptr);
+  drain(scheduler);
+  CHECK_EQ(failed.fin.reason, Finish::Error);
+  serve(edit, 0);   // the failed write overwrote part of the old tail
+  serve({{1}, 2, {}}, 0);
+
+  // Both chats start with the same template. Keep the source review on its slot.
+  Spec review{P(3, 512), 16, {}}, title{P(4, 25), 8, {}};
+  std::copy_n(review.prompt.begin(), 3, title.prompt.begin());
+  const int home = serve(review, 0);
+  CHECK(serve(title, 0) != home);
+  eng.peek = true;
+  review.max_tokens = 1;
+  CHECK_EQ(serve(review, 511), home);
+  CHECK_EQ(eng.pos(home), 512u);   // the first id already ended the request
+  review.max_tokens = 8;
+  CHECK_EQ(serve(review, 511), home);
+  CHECK_EQ(eng.pos(home), 519u);   // the eighth id needed no ninth prediction
+}
+
 // B1 at the scheduler, streaming order, (per-request seeds).
 void test_batch_independence() {
   const std::vector<Spec> specs = {
@@ -2407,6 +2462,7 @@ void test_stall_budget() {
 }
 
 int main() {
+  test_prompt_kv();
   test_recompute_answers();
   test_batch_independence();
   test_per_row_stops();

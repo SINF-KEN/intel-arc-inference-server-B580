@@ -93,8 +93,7 @@ struct Options {
   // directory (server::SessionRecord). Null (the default): nothing is recorded.
   std::shared_ptr<SessionRecord> session_recorder;
   std::shared_ptr<SessionLookup> session_lookup;
-  // the prefix cache's byte budget (0 = off: reset() and a full prefill per
-  // request, exactly the server before it) and the pinned host allocator it draws from.
+  // The host prefix cache budget (0 disables snapshots) and its pinned allocator.
   size_t prefix_cache_bytes = 0;
   HostAlloc* prefix_alloc = nullptr;
   // The disk tier behind the prefix cache (prefix_disk.h): every entry also goes to a directory and survives eviction
@@ -103,6 +102,8 @@ struct Options {
   // Opt-in: chat requests feed the last prompt id by a decode replay so that the
   // prompt-end snapshot sits at len - 1 (PrefixSession::begin). Completions never do.
   bool prefix_split_last = false;
+  bool discard_generation = false;   // no generated state needed after the final id
+  bool reuse_prompt_kv = false;   // full attention, reuse prompt rows on the card, no host snapshots
   // a prefix cache hit never resumes from state decode wrote: a follow-up turn over an earlier answer restores the last
   // prompt-pass snapshot before it and the prompt pass computes the answer again (PrefixSession's recompute_answers)
   bool recompute_answers = false;

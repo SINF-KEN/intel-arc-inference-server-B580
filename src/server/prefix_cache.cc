@@ -805,20 +805,74 @@ double PrefixSession::store_deferred() {
 
 void PrefixSession::fail() {
   valid_ = false;
+  prompt_kv_ = {};
   if (!deferred_) return;
   deferred_.reset();
   cache_->release();
 }
 
+uint32_t common_prefill(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& previous) {
+  const size_t n = std::min(prompt.size(), previous.size());
+  if (n <= 1) return 0;
+  const auto match = std::mismatch(prompt.begin(), prompt.begin() + (n - 1), previous.begin());
+  return uint32_t(match.first - prompt.begin());
+}
+
+uint32_t PromptKv::match(const std::vector<uint32_t>& prompt) const {
+  return std::max(common_prefill(prompt, ids), common_prefill(prompt, saved));
+}
+
+uint32_t PromptKv::begin(const std::vector<uint32_t>& prompt, uint32_t max_len, uint32_t max_tokens,
+                         const std::function<void(uint32_t, uint32_t)>& move) {
+  const uint32_t here = common_prefill(prompt, ids);
+  const uint32_t back = common_prefill(prompt, saved);
+  if (back > here) {
+    saved.clear();
+    ids.clear();
+    move(rows, back);
+    return back;
+  }
+  // Bound every write, including the final decode step. Keep a saved prompt across
+  // retries of the side request only while they stay inside the protected span.
+  const size_t writes = prompt.size() + max_tokens;
+  if (writes > rows) saved.clear();
+  if (saved.empty() && ids.size() >= kLong && writes <= ids.size() / 2 && ids.size() + writes <= max_len) {
+    rows = uint32_t(writes);
+    move(rows, 0);
+    saved = std::move(ids);
+  }
+  ids.clear();
+  return here;
+}
+
 PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, bool split_last,
                                            bool defer_prompt_end, const std::function<bool()>& cancelled,
-                                           const std::vector<uint32_t>* keys) {
+                                           const std::vector<uint32_t>* keys, bool reuse_prompt_kv,
+                                           uint32_t max_tokens) {
   Report r;
   const std::vector<uint32_t>& key = keys ? *keys : prompt;
   if (!cache_) {
-    engine_.reset();
+    if (reuse_prompt_kv && valid_) {
+      valid_ = false;
+      r.restart = prompt_kv_.begin(key, engine_.max_len(), max_tokens,
+                                   [&](uint32_t rows, uint32_t at) { engine_.move_prompt_kv(rows, at); });
+    } else {
+      prompt_kv_ = {};
+      valid_ = false;
+    }
+    if (r.restart) {
+      r.kind = PrefixCache::Plan::Continue;
+      engine_.truncate_to(r.restart);
+    } else {
+      engine_.reset();
+    }
     const auto t0 = std::chrono::steady_clock::now();
-    engine_.prefill(prompt);
+    if (r.restart) engine_.prefill(std::vector<uint32_t>(prompt.begin() + r.restart, prompt.end()));
+    else engine_.prefill(prompt);
+    if (reuse_prompt_kv) {
+      prompt_kv_.ids = key;
+      valid_ = true;
+    }
     r.prefill_ms = ms_since(t0);
     return r;
   }

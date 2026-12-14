@@ -129,6 +129,72 @@ struct Pair {
   }
 };
 
+void test_rewind_without_snapshots() {
+  struct Rewindable : StateMockEngine {
+    void reset() override { truncate_to(0); }   // full attention leaves the unused tail intact
+    void move_prompt_kv(uint32_t rows, uint32_t at) override {
+      if (at) {
+        std::copy_n(kv.end() - rows, rows, kv.begin());
+        p = at;
+      } else {
+        std::copy_n(kv.begin(), rows, kv.end() - rows);
+      }
+    }
+    void truncate_to(uint32_t at) override {
+      CHECK(at <= p);
+      p = at;
+      state = 0;
+      for (uint32_t i = 0; i < p; ++i) state = mix(state, kv[i]);
+    }
+  } engine;
+  engine.words = {1, 2, 3};
+  server::PrefixSession session(engine, 0, nullptr);
+  const std::vector<uint32_t> ids{1, 2, 3, 4};
+  const auto serve = [&] { return session.begin(ids, false, false, {}, nullptr, true).restart; };
+  CHECK_EQ(serve(), 0u);
+  const uint64_t cold = engine.state;
+  engine.consume(5);
+  session.fed(5);
+  CHECK_EQ(serve(), 3u);
+  CHECK_EQ(engine.state, cold);
+  session.fail();
+  CHECK_EQ(serve(), 0u);
+  CHECK_EQ(session.begin(ids).restart, 0u);
+  CHECK_EQ(serve(), 0u);
+  bool threw = false;
+  try {
+    session.begin({1, 7, engine.bad_id}, false, false, {}, nullptr, true);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw);
+  CHECK_EQ(serve(), 0u);
+  CHECK_EQ(engine.state, cold);
+
+  // The title and its reply fit exactly in the free tail. A retry of the title must
+  // preserve the long prompt, including every row the reply wrote over.
+  const std::vector<uint32_t> review(1000, 7), title{8, 9, 10, 11};
+  const auto ask = [&](const std::vector<uint32_t>& prompt, uint32_t limit) {
+    return session.begin(prompt, false, false, {}, nullptr, true, limit).restart;
+  };
+  CHECK_EQ(ask(review, 8), 0u);
+  const uint64_t expected = engine.state;
+  CHECK_EQ(ask(title, 20), 0u);
+  for (uint32_t i = 0; i < 20; ++i) engine.consume(i);
+  CHECK_EQ(ask(title, 4), 3u);
+  CHECK_EQ(ask(review, 8), 999u);
+  CHECK_EQ(engine.state, expected);
+  CHECK_EQ(ask(title, 21), 0u);   // one row too many to park
+  CHECK_EQ(ask(review, 8), 0u);
+  CHECK_EQ(ask(title, 4), 0u);
+  CHECK_EQ(ask(title, 5), 3u);   // grows beyond the saved rows
+  CHECK_EQ(ask(review, 8), 0u);
+  CHECK_EQ(ask(title, 4), 0u);
+  session.fail();
+  CHECK_EQ(ask(review, 8), 0u);
+  CHECK_EQ(engine.state, expected);
+}
+
 void test_conversation() {
   Pair t;
   const std::string system = words("sys", 37);
@@ -487,6 +553,7 @@ void test_disk_restart(bool late_kv) {
 }  // namespace
 
 int main() {
+  test_rewind_without_snapshots();
   test_conversation();
   test_failure();
   test_hang_up_mid_prompt();

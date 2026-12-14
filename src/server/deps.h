@@ -280,6 +280,9 @@ struct EngineIface {
     return {step(s)};
   }
   virtual void truncate_to(uint32_t pos) { (void)pos; }
+  // Full attention only. Save the first rows at the end of the slot (restore_at == 0),
+  // or put them back and resume at restore_at, including the untouched rows in between.
+  virtual void move_prompt_kv(uint32_t /*rows*/, uint32_t /*restore_at*/) { unsupported<int>(); }
   // tool_choice's masked ids on a greedy request, decoded on the device path: before each step the server asks the
   // engine to redraw the pending id - what that step returns first - when it is one of `masked.banned`, from its own
   // logits row on the host with `masked` (top-k 1 over the masked row: the masked argmax). The server cuts a

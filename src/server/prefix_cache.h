@@ -223,8 +223,22 @@ class PrefixCache {
   double promoted_ms_ = 0;
 };
 
-// The request path with the cache on; with budget 0 it is today's server:
-// reset() and a full prefill.
+// The final prompt id goes through decode, whose rounding can differ from prefill.
+// Reuse only ids prefilled on the previous request and always regenerate the new logits.
+uint32_t common_prefill(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& previous);
+
+// A short side request can overwrite just the start of a long prompt. Keep those rows
+// in the slot's unused tail and the rest in place. Only completed prompts populate ids.
+struct PromptKv {
+  static constexpr uint32_t kLong = 256;
+  std::vector<uint32_t> ids, saved;
+  uint32_t rows = 0;
+
+  uint32_t match(const std::vector<uint32_t>& prompt) const;
+  uint32_t begin(const std::vector<uint32_t>& prompt, uint32_t max_len, uint32_t max_tokens,
+                 const std::function<void(uint32_t rows, uint32_t restore_at)>& move);
+};
+
 class PrefixSession {
  public:
   // `disk`: the disk tier's directory and cap (null: no disk tier). `recompute_answers`: a hit never resumes from state
@@ -265,7 +279,8 @@ class PrefixSession {
   // `keys` (a prompt with images, server/images.h): the ids the cache matches and stores in place of `prompt`'s, which
   // the engine prefills.
   Report begin(const std::vector<uint32_t>& prompt, bool split_last = false, bool defer_prompt_end = false,
-               const std::function<bool()>& cancelled = {}, const std::vector<uint32_t>* keys = nullptr);
+               const std::function<bool()>& cancelled = {}, const std::vector<uint32_t>* keys = nullptr,
+               bool reuse_prompt_kv = false, uint32_t max_tokens = UINT32_MAX);
   // The deferred prompt-end snapshot's state and KV (nothing without one). Returns the store time in ms.
   double store_deferred();
   void fed(uint32_t id);                 // every id step() returned: its KV is written
@@ -283,6 +298,7 @@ class PrefixSession {
   EngineIface& engine_;
   std::unique_ptr<PrefixCache> cache_;
   std::vector<uint32_t> resident_;
+  PromptKv prompt_kv_;
   bool valid_ = false;
   // decode wrote the resident session's last rows (an id fed, or --prefix-split-last's replay): a prompt that extends
   // it continues there (not with recompute_answers), the one hit that cannot promise a cold run's ids. Off the grid a
