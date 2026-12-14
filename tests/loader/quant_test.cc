@@ -170,6 +170,13 @@ int main() {
   CHECK_EQ(a.size(), b.size());
   for (size_t i = 0; i < a.size(); ++i) CHECK_EQ(a[i], b[i]);
 
+  // An upload with a short last slice must have the same tiles, including the scales.
+  std::vector<uint32_t> sliced(a.size());
+  common::repack_int4_layout1(w.qweight.data(), w.scales.data(), w.K, w.N, sliced.data(), 48);
+  common::repack_int4_layout1(w.qweight.data() + 48, w.scales.data() + 48, w.K, w.N,
+                              sliced.data() + 3 * (w.K / 64) * 136, 16);
+  CHECK(sliced == a);
+
   // cols_concat: two parts side by side == one repack of manually concatenated weights.
   common::Int4Gptq p1 = common::Int4Gptq::random(128, 32, 8);
   common::Int4Gptq p2 = common::Int4Gptq::random(128, 32, 9);

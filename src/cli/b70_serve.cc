@@ -34,6 +34,8 @@
 #include "cli/inkling2_serve.h"
 #include "cli/d1_serve.h"   // d1-Omni-2B: one pass a request, POST /v1/d1/slots
 #include "cli/stdout_to_stderr.h"
+#include "cli/qwen3_decode.h"
+#include "cli/qwen3_serve.h"
 #include "cli/stop_on_signal.h"   // SIGINT / SIGTERM: the stop on a thread, a second signal exits
 #include "cli/max_len.h"
 #include "cli/parallel_auto.h"
@@ -2641,6 +2643,58 @@ int run(int argc, char** argv) {
   // Inkling 2 Mini (model_type inkling2_loop) has its own flags' rules, its engine and its modes (one card,
   // replica) - dispatched before the Qwen family's.
   if (cli::inkling2::is_inkling2(path)) return serve_inkling(path, f, options);
+  if (cli::qwen3::is_qwen3(path)) {
+    const uint32_t q3_slots = have_max_num_seqs ? max_num_seqs : 1u;
+    if (q3_slots == 0 || q3_slots > runtime::qwen3::kMaxBatchM)
+      throw std::runtime_error("--max-num-seqs " + std::to_string(q3_slots) + ": Qwen3-8B supports 1.." +
+                               std::to_string(runtime::qwen3::kMaxBatchM) + " concurrent slots");
+    const runtime::KvCache q3_kv =
+        f.kv_cache.empty() ? runtime::default_kv_cache() : cli::parse_kv_cache_arg(f.kv_cache);
+    if ((f.parallel != cli::Parallel::Auto && f.parallel != cli::Parallel::One) ||
+        (f.spec != "auto" && f.spec != "off") ||
+        f.draft_model.given || f.layers.given || f.prefill_chunk.given || f.session_lookup ||
+        !f.weights_cache.empty() || f.host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive ||
+        f.n_gram_location.given || f.ple_table.given ||
+        (have_pp_backend && f.prefill_backend.value != runtime::PrefillBackend::L0) || q3_kv != runtime::KvCache::Bf16 ||
+        !f.prefix_cache_disk.empty() || f.prefix_split_last)
+      throw std::runtime_error("Qwen3-8B runs all 36 layers on one card with --spec off, --prefill-backend l0, "
+                               "--kv-cache bf16, in-slot prompt KV reuse, and no external drafter");
+    const std::string snap = loader::resolve_snapshot(path);
+    const model::Qwen3Desc pre = loader::qwen3_checkpoint_desc(snap, 0);
+    const loader::LmHeadForm lm_form =
+        pre.lm_head_kind == model::WeightKind::Int4 ? loader::LmHeadForm::Checkpoint : loader::LmHeadForm::Int8;
+    const model::WeightKind active_lm =
+        lm_form == loader::LmHeadForm::Int8 ? model::WeightKind::Int8 : pre.lm_head_kind;
+    const std::vector<uint32_t> eos = eos_ids(snap);
+    const server::Sampling defaults = generation_defaults(snap, f);
+    TokAdapter tokenizer(snap + "tokenizer.json");
+    TemplateAdapter chat_template(snap);
+    (void)cli::hardware_gate();
+    l0::Context ctx(0);
+    const cli::MaxLenArg max_len_arg = cli::parse_max_len(f.max_len);
+    const uint32_t max_len =
+        cli::qwen3::settle_max_len(pre, active_lm, ctx.memory_bytes(), max_len_arg, true, q3_slots);
+    loader::Qwen3LoadedModel model = [&] {
+      StdoutToStderr redirect;
+      return loader::load_qwen3(ctx, snap, max_len, lm_form, 0);
+    }();
+    runtime::qwen3::Qwen3Engine engine(ctx, std::move(model), max_len, q3_slots);
+    cli::qwen3::Qwen3EngineAdapter engine_adapter(engine, tokenizer.vocab_used());
+    cli::qwen3::Qwen3BatchAdapter batch_adapter(engine, tokenizer.vocab_used());
+    options.eos_ids = eos;
+    options.sampling_defaults = defaults;
+    options.chat_format = server::ChatFormat::for_model_type("qwen3");
+    options.reuse_prompt_kv = prefix_auto || prefix_cache_gb != 0;
+    options.queue_depth = 32;
+    options.parallel_desc = q3_slots > 1 ? ("1 card, " + std::to_string(q3_slots) + " batched slots") : "1 card";
+    server::Server server({tokenizer, chat_template, engine_adapter}, options, q3_slots > 1 ? &batch_adapter : nullptr);
+    std::print(stderr, "b70-serve: {} on http://{}:{:d}, max_len {:d}, slots {:d}, eos ", options.served_model.c_str(),
+               options.host.c_str(), options.port, max_len, q3_slots);
+    print_eos(eos);
+    std::print(stderr, ", Qwen3-8B ({} chat format), prefill chunk {:d}, flash attention, kv cache bf16\n",
+               options.chat_format.name(), runtime::qwen3::kPfC);
+    return listen_until_stopped(server, options);
+  }
   // the Qwen4 family's several requests: its own rule, before the Qwen family's.
   const bool is_q4 = cli::qwen4exp::is_qwen4exp(path);
   // --vision: the Qwen family's one tower (runtime/vision/vision_tower.h: Qwen3.8-27B, Qwen3.8-Flash-Next,

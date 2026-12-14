@@ -6275,6 +6275,13 @@ add_test(NAME inkling_vision_plan_test COMMAND inkling_vision_plan_test)
 set_tests_properties(inkling_vision_plan_test PROPERTIES LABELS vision)
 # ==== Inkling 2 Mini's vision tower ==== (end) ====
 
+# Qwen3-8B descriptor, memory plan, and kernel variant names (host only).
+add_executable(qwen3_test model/qwen3_test.cc)
+target_include_directories(qwen3_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(qwen3_test PRIVATE b70_qwen3_plan b70_qwen3_model)
+add_test(NAME qwen3_test COMMAND qwen3_test)
+set_tests_properties(qwen3_test PROPERTIES LABELS qwen3)
+
 # Host tests: the tests that pass on a machine with no GPU and no B70_DATA, from a build with B70_DEVICE_KERNELS=OFF
 # (no device binary exists there). They carry the `host` label, and the `host_tests` target builds what they run:
 #   cmake -S . -B build -DB70_DEVICE_KERNELS=OFF && cmake --build build --target host_tests && ctest --test-dir build -L host
@@ -6323,7 +6330,7 @@ set(B70_HOST_TESTS
   lookup_in_dflash_test lookup_server_test loop_guard_test memory_plan_test metrics_test minja_ext_test model_desc_test
   moe_ref_test mtp_lookup_server_test mtp_server_test no_truncation_test openai_test pcie_link_test pf_moe_ref_test
   pipeline_args_test pool_plan_test prefix_cache_size_test prefix_cache_test prefix_disk_test prefix_server_test
-  probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test qwen35_test qwen38_dspine_desc_test
+  probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test qwen3_test qwen35_test qwen38_dspine_desc_test
   qwen4_moe_dflash_desc_test qwen4exp_f32_judge_test qwen4exp_pf_ref_test qwen4exp_plan_test qwen4exp_ple_reader_test
   qwen4exp_ple_test qwen4exp_pool_names_test qwen4exp_ref_test qwen4exp_repack_test qwen4exp_snapshot_test qwen4exp_test
   qwen4exp_variant_names_test readme_cells_test ready_limits_server_test reconfigure_server_test replica_engine_test

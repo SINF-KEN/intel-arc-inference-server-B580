@@ -89,8 +89,11 @@
 #if !defined(INTERMEDIATE) || INTERMEDIATE == 17408
 #define SILU_N 17408
 #define SILU_FUSED_N 34816
+#elif INTERMEDIATE == 12288
+#define SILU_N 12288
+#define SILU_FUSED_N 24576
 #else
-#error "INTERMEDIATE: only 17408 (Qwen3.8) is built"
+#error "INTERMEDIATE: only 17408 (Qwen3.8) and 12288 (Qwen3-8B) are built"
 #endif
 #define SILU_CHUNK 4096   /* 5 work-groups cover 17408; the last does 1024 */
 

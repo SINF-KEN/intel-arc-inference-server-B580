@@ -769,3 +769,148 @@ tool call ends where the model ends its answer. An answer of fewer than 8 ids is
 is largely a repeat of itself (more than 30 % of its 16-token windows appeared earlier in it) is left out; the table
 says how many were. Each speed is decode only, the ids after the first over the time from the first id to the last,
 taken from the server's own record of each request. With `--concurrency N` it runs N clients, each walking the sets.
+
+## Qwen3-8B on Arc B580
+
+One 12 GiB B580, Goedel Prover V2 8B W4G64 with the int4 head, Level Zero, bf16 KV, 12,288 positions per
+slot. Release build with GCC 16.2.1, ocloc 26.44.40734 targeting `bmg-g21`. The control is `d69513d0`.
+These are individual measurements on the B580. The other tables use different cards and models.
+
+A local client warmed up the server, asked it to review `src/server/openai.cc`, retried the same question,
+changed the last question and sampled from the edited prompt. It then ran the repository's LRU coding prompt
+and repeated it with a presence penalty. Each answer had 16 tokens except the 128-token LRU answer.
+The sampled requests used temperature 0.6, top-k 20, top-p 0.95 and seed 42. Each run matched its control's
+208 output IDs exactly. Running the code and sampled review requests together also preserved all 144 IDs.
+
+| Time to first token, ms | One slot before | One slot after | Two slots before | Two slots after | Reused / prompt tokens |
+|---|---:|---:|---:|---:|---:|
+| Source review | 2105.75 | 2103.50 | 2110.23 | 2110.31 | 3 / 5815 |
+| Identical retry | 2103.59 | 14.39 | 2108.24 | 16.29 | 5814 / 5815 |
+| Edited question | 2105.07 | 64.69 | 2107.86 | 64.55 | 5803 / 5815 |
+| Seeded sample | 2103.13 | 37.84 | 2108.55 | 17.26 | 5814 / 5815 |
+| LRU code | 96.95 | 75.83 | 97.31 | 75.69 | 3 / 161 |
+| Presence penalty 0.5 | 96.88 | 12.01 | 97.47 | 12.05 | 160 / 161 |
+
+The table uses the server's `timings.prompt_ms` for sequential requests. The control reported no cached tokens.
+The one-slot retry took 2,327 ms end to end before and 239 ms after. The first sampled token included 23.4 ms
+in the sampler on the first run, which loads the candidate kernel lazily. Long fresh prompts still cost about
+2.1 seconds. LRU decode went from 88.3 to 88.1 tokens/s with one slot and from 87.6 to 86.9 with two.
+The engine still reads about 4.02 GB of weights per single-row decode step.
+
+| Process measurement | One slot before | One slot after | Two slots before | Two slots after |
+|---|---:|---:|---:|---:|
+| Six requests, total client wall time (s) | 11.130 | 4.834 | 11.171 | 4.852 |
+| Six requests, server CPU time (ms) | 11130 | 90 | 11190 | 130 |
+| Model load (s) | 3.4 | 2.5 | 3.3 | 2.5 |
+| Peak RSS including startup (KiB) | 5774996 | 740880 | 5774840 | 740780 |
+| RSS after six requests (KiB) | 191688 | 192652 | 192884 | 194168 |
+
+CPU is the sum of user and system time from Linux `/proc/PID/stat` at 10 ms resolution, excluding startup
+and warmup. The loader releases embedding pages as it goes, reads one layer ahead and stages the int4 output
+head in 8.5 MiB slices. Peak host RSS fell 87.2%. Resident host memory after serving rose by about 1 MiB.
+These figures exclude device memory. The bounded GPU waits trade some decode latency for CPU time.
+
+**Concurrent streaming.** On a fresh two-slot process, the client submitted the 5,815-token sampled review
+after the fourth content update of the LRU stream. With all other changes in place, switching from fixed
+512-row prefill chunks to feedback from completed chunks reduced the nearest-rank p95 of 127 content gaps
+from 232.1 to 120.0 ms. Both requests finished in 4.085 s versus 4.217 s. The review's first token took
+2,816 ms versus 2,801 ms. The stream text hash and the review's output IDs matched. With a decoder active
+the server starts at 256 rows and adjusts by 64 within 128–384 rows, aiming for 100 ms of prefill per turn.
+A user-specified smaller cap still applies. Without contention the engine keeps its 2,048-row chunks.
+
+**Bytes and launches.** The following counts are from buffer sizes, launch accounting and file sizes.
+
+- Eligible sampling reads 512 bytes per logits row instead of 607,744 bytes, a 99.916% reduction in that
+  GPU-to-host transfer. This excludes batch argmax, GPU weight reads and HTTP traffic. Penalties still use
+  the full logits row.
+- A reset skips 1,811,939,328 bytes of KV clears per slot at this context. Attention can only see positions
+  already written. Short prefill chunks of up to 384 rows use the shared direct int4 kernels, reducing launch
+  count from 2,990 to 398. Longer chunks keep the slab path.
+- The clean `b70-serve` kernel directory went from 421,569,612 to 295,446,672 bytes of compiler outputs.
+  SHA-256 matched all 4,722 existing native binaries. The new candidate binary adds 354,616 bytes. The savings
+  come from omitting intermediate SPIR-V files, which the runtime image already discarded. Model size is unchanged.
+
+The read buffer change applies to all loaders using `read_mapped`, and the AOT output change applies to every
+model. Qwen3-8B uses the same prompt walk for every head and slot count. It has no int8 KV, int8 prefill or
+two-card path. Its rewind relies on full attention with no recurrent or sliding state. Other engines retain their
+own snapshot boundaries and scheduling. The top-k and direct int4 kernels are shared with other model families.
+
+### Reproduce the comparison
+
+Follow the [Qwen3-8B build instructions](17-running-models.md#qwen3-8b). Run the same client from
+the same source tree for both binaries. Start each server fresh on loopback with `--max-len 12288` and
+`--max-num-seqs 1` or `2`. Set `PID` to the server's process ID and use the matching port with `--url`.
+Keep the model and slot count the same within each pair.
+
+```sh
+python3 tools/bench/qwen3_prefix.py --pid "$PID" > before.json
+# After starting the updated server, use its PID.
+python3 tools/bench/qwen3_prefix.py --pid "$PID" --reference before.json > after.json
+```
+
+Add `--concurrent` to the second command with two slots to compare simultaneous generation with sequential
+generation. For the streaming measurement run `--stream-pair` on a fresh two-slot process for each build,
+passing the first streaming JSON as `--reference` on the second. A reference mismatch fails the command.
+Using the updated binary with `--prefix-cache-gb 0` provides a cold correctness control only. It retains the
+new loader, kernels and waits.
+
+### Interrupted reviews on the B580
+
+Measured against `ce97e556` with Goedel Prover V2 8B W4G64 on one B580, bf16 KV, 12,288 positions
+per slot and the prefix cache enabled. Each column is one run against a fresh server after a four-token
+warmup. The client asked about request validation in `src/server/openai.cc` and its header, generated a title,
+returned to the review, requested an LRU implementation, then changed the review question and sampled with
+seed 42. A one-token classification and its retry finished the sequence. Each slot count reproduced all 122
+control output IDs. These are individual timings, including request processing on loopback.
+
+| First token (ms) | One slot before | One slot after | Two slots before | Two slots after |
+|---|---:|---:|---:|---:|
+| Initial review, 7,182 tokens | 2713.25 | 2516.94 | 2718.69 | 2519.30 |
+| Title | 34.75 | 35.08 | 34.84 | 35.06 |
+| Return after title | 2712.02 | 16.90 | 2720.53 | 17.99 |
+| LRU code | 78.92 | 75.96 | 75.75 | 75.85 |
+| Edited review after code | 2717.73 | 75.89 | 2720.13 | 75.05 |
+| Classification | 73.02 | 74.42 | 74.67 | 71.91 |
+| Classification retry | 15.21 | 15.04 | 20.02 | 18.18 |
+
+With one slot the title needed room for 25 input and eight output tokens. Copying 33 rows to unused space
+in that slot protected 7,181 reusable prompt rows. With two slots the title went to the idle slot. Previously
+a three-token template match had displaced the review in both cases. The return's first token came 160×
+and 151× faster respectively. The full 16-token return took 2951 → 241 ms and 2964 → 244 ms.
+
+| Total client wall time (s) | Before | With KV reuse, fused SiLU and one-token shortcut | Skip the final prediction on longer answers too |
+|---|---:|---:|---:|
+| Seven requests, one slot | 9.910 | 4.339 | 4.279 |
+| Seven requests, two slots | 9.946 | 4.371 | 4.294 |
+| Original six requests, two slots | 4.859 | 4.711 | 4.636 |
+
+The original workload above also matched all 208 IDs, plus 144 IDs checked against sequential generation
+during simultaneous coding and sampled review. The final change saved another 1.4% and 1.8% of the
+interrupted runs. It skips the prediction beyond the output limit when the server keeps only prompt KV.
+The sustained cost of reading model weights for each required decode step remains.
+
+For fresh prompts above 384 rows, Qwen3 now uses the shared gate/up GEMM's SiLU epilogue. A 2,048-row
+chunk avoids writing and reading 192 MiB of fp32 gate/up results per layer. The largest partial buffer
+falls from 192 to 48 MiB, plus a separate 128 KiB SiLU table. A slab chunk runs 2,954 launches after table
+initialization. Short direct int4 chunks retain their 398 launches. All Qwen3 heads and slot counts use
+this path. Qwen3.8 and Qwen4 already use fused SiLU for the corresponding slab work. Other models'
+snapshot, recurrent or paged state cannot use Qwen3's in-place prompt rewind unchanged.
+
+Use the same client and sources for both servers, as above. The interrupted run checks the return and
+edited prefix lengths as well as output IDs. The optional NumPy probe reads the checkpoint and the generated
+IDs on the CPU.
+
+```sh
+python3 tools/bench/qwen3_prefix.py --pid "$PID" --interrupted > before.json
+# Start the updated server and use its PID.
+python3 tools/bench/qwen3_prefix.py --pid "$PID" --interrupted --reference before.json > after.json
+python3 tools/probe/qwen3_bfp.py "$HOME/models/goedel-prover-v2-8b-w4g64" before.json
+```
+
+**Block floating point.** The probe reconstructs first-layer RMSNorm inputs to the query projection.
+It truncates to signed eight-bit mantissas with one exponent per 64 values. The eight signed bit-plane
+contributions reproduced the integer dot products exactly across 7,808 groups. A packed row would take
+4,160 bytes versus 8,192 in bf16. Relative L2 error was 2.90% on activations and 1.15% on the first query
+head, including applying the weight scales after each group dot product. This is a precision check on
+one head. It gives no device timing or model-level accuracy estimate. Production activation precision
+is unchanged.

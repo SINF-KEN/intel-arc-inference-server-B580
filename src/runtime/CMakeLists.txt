@@ -38,6 +38,9 @@ add_subdirectory(vision)
 # Kolibri-1's runtime (KolibriEngine, its capture and its planner) - its own directory.
 add_subdirectory(kolibri)
 
+# Qwen3-8B's runtime (Qwen3Engine, its capture, prefill, and planner) - its own directory.
+add_subdirectory(qwen3)
+
 # Qwen3.8-Flash-Next's planner (its engine is in this directory too) - its own directory.
 add_subdirectory(qwen4exp)
 

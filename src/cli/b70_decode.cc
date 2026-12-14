@@ -56,6 +56,7 @@
 #include "runtime/inkling2/inkling2_engine.h"
 #include "runtime/inkling2/inkling2_window.h"
 #include "runtime/inkling2/inkling2_tp_engine.h"
+#include "cli/qwen3_decode.h"
 #include "cli/qwen4exp_decode.h"
 #include "cli/max_len.h"
 #include "cli/pipeline_args.h"
@@ -1214,6 +1215,26 @@ int run(int argc, char** argv) {
                                   cli::d1::w8a8(f.prefill_backend.given, f.prefill_backend.value));
     return cli::d1::bench(path, prefill_lengths(f.prefill_length),
                           cli::d1::w8a8(f.prefill_backend.given, f.prefill_backend.value));
+  }
+  if (cli::qwen3::is_qwen3(path)) {
+    const std::string q3_spec = cli::parse_spec(f.spec.value);
+    const runtime::KvCache q3_kv =
+        f.kv_cache.empty() ? runtime::default_kv_cache() : cli::parse_kv_cache_arg(f.kv_cache);
+    if ((f.parallel != cli::Parallel::Auto && f.parallel != cli::Parallel::One) ||
+        (f.spec.given && q3_spec != "auto" && q3_spec != "off") ||
+        f.draft_model.given || f.spec_max.given || q3_kv != runtime::KvCache::Bf16 ||
+        (f.prefill_backend.given && f.prefill_backend.value != runtime::PrefillBackend::L0) || f.profile ||
+        f.steps.given || f.repeats.given || f.prefill_length.given || f.prefill_chunk.given)
+      throw std::runtime_error("Qwen3-8B b70-decode supports one card, --ids or --bench, --prefill-backend l0, "
+                               "--kv-cache bf16, and --spec off");
+    if (f.prefill && f.bench) throw std::runtime_error("--prefill belongs to --ids, not --bench");
+    if (f.n.given && f.bench) throw std::runtime_error("--n belongs to --ids, not --bench");
+    if ((f.depth.given || f.tg.given) && !f.bench)
+      throw std::runtime_error("--depth and --tg belong to --bench");
+    const uint32_t layers_lim = f.layers.given ? cli::flags::parse_u32("--layers", f.layers.value) : 0u;
+    if (f.layers.given && layers_lim == 0) throw std::runtime_error("--layers 0 would load no layer");
+    return cli::qwen3::run_decode(path, f.ids, cli::parse_max_len(f.max_len.value), f.n.value, f.prefill, f.bench,
+                                  f.depth.value, f.tg.value, layers_lim);
   }
   const std::string ids_path = f.ids;
   uint32_t n = f.n.value, depth = f.depth.value, tg = f.tg.value, steps = f.steps.value,

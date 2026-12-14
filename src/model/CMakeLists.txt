@@ -29,6 +29,10 @@ target_link_libraries(b70_dflash_model PUBLIC b70_model)
 add_library(b70_inkling2_model STATIC inkling2.cc)
 target_link_libraries(b70_inkling2_model PUBLIC b70_model)
 
+add_library(b70_qwen3_model STATIC qwen3.cc)
+target_include_directories(b70_qwen3_model PUBLIC ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(b70_qwen3_model PUBLIC b70_model)
+
 # Static reflection (P2996, common/json_reflect.h): Qwen3.8, Kolibri, Flash-Next and Inkling 2 Mini hold config.json to
 # their descriptors, the DFlash drafter reads its widths into its own.
 foreach(_t b70_model b70_kolibri_model b70_qwen4exp_model b70_inkling2_model b70_dflash_model)

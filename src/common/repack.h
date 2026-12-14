@@ -13,10 +13,10 @@ namespace common {
 // 128 u32 nibbles [k_octet j][lane l] = qweight word (g*8+j, n_tile*16+l),
 // then 16 f16 scales packed two per u32 (even lane in the low half).
 // Tiles are ordered g-inner, n_tile-outer, so one subgroup streams contiguous
-// memory along K.
+// memory along K. For a slice, advance both inputs to its first column and keep N as the source stride.
 inline void repack_int4_layout1(const uint32_t* qweight, const uint16_t* scales, uint32_t K,
-                                uint32_t N, uint32_t* out) {
-  const uint32_t G = K / 64, NT = N / 16;
+                                uint32_t N, uint32_t* out, uint32_t columns = 0) {
+  const uint32_t G = K / 64, NT = (columns ? columns : N) / 16;
   for (uint32_t nt = 0; nt < NT; ++nt)
     for (uint32_t g = 0; g < G; ++g) {
       uint32_t* tile = out + (size_t(nt) * G + g) * 136;

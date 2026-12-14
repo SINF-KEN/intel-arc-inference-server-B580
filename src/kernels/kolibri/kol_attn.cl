@@ -287,6 +287,9 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
 #ifdef KV_PAGED
                               , __global const uint* restrict pages
 #endif
+#ifdef Q3_BATCH_SLOTS
+                              , __global const uint* restrict slot_table, ulong kv_stride
+#endif
                               ) {
   const uint j = get_group_id(0);
   const uint blk = get_group_id(1);
@@ -294,12 +297,24 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
   const uint sgid = lid / SG;
   const uint lane = lid % SG;
 
+#ifdef Q3_BATCH_SLOTS
+  const uint bm = get_group_id(2);
+  if (bm >= ctrl[CTRL_NACT]) return;
+  const uint bslot = slot_table[bm * 2];
+  const uint pos = slot_table[bm * 2 + 1];
+  attn_q += (size_t)bm * Q_HEADS * HD;
+  kv_k += (size_t)bslot * (size_t)kv_stride;
+  kv_v += (size_t)bslot * (size_t)kv_stride;
+  attn_part += (size_t)bm * Q_HEADS * TGT * PART;
+  const uint n_act = 1;
+#else
 #ifndef BATCH_ROWS
   const uint pos = ctrl[CTRL_POS];
 #endif
   uint n_act = ctrl[CTRL_NACT];
   if (n_act > M) n_act = M;
   if (n_act == 0) return;
+#endif
 
 #ifdef BATCH_ROWS
   // The work-group's run: the z-th of the step's maximal runs of one request, rows [m0, m0 + nr); its rows' positions.
@@ -759,17 +774,32 @@ __kernel void kol_attn_reduce(__global const uint* restrict ctrl, __global const
 #ifdef BATCH_ROWS
                               , __global const uint* restrict rows
 #endif
+#ifdef Q3_BATCH_SLOTS
+                              , __global const uint* restrict slot_table
+#endif
                               ) {
   const uint h = get_group_id(0);
+#ifdef Q3_BATCH_SLOTS
+  const uint bm = get_group_id(1);
+  const uint m = 0;
+#else
   const uint m = get_group_id(1);
+#endif
   const uint d = get_local_id(0);
   __local float hmx[TGT], hsm[TGT];
+#ifdef Q3_BATCH_SLOTS
+  if (bm >= ctrl[CTRL_NACT]) return;
+  const uint pos = slot_table[bm * 2 + 1];
+  attn_part += (size_t)bm * Q_HEADS * TGT * PART;
+  attn_out += (size_t)bm * Q_HEADS * HD;
+#else
 #ifndef BATCH_ROWS
   const uint pos = ctrl[CTRL_POS];
 #endif
   uint n_act = ctrl[CTRL_NACT];
   if (n_act > M) n_act = M;
   if (m >= n_act) return;
+#endif
 #ifdef BATCH_ROWS
   // the row's position and its run's first (SLIDING: the run's blocks start at that row's window)
   const uint pm = rows[m * BROW_WORDS + BROW_POS], req = rows[m * BROW_WORDS + BROW_SLOT];

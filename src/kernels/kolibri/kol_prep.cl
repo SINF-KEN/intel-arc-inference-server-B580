@@ -305,6 +305,9 @@ __kernel void kol_attn_prep(__global const uint* restrict ctrl, __global const P
 #if SLIDING && (RING == 0 || (RING & (RING - 1)) != 0)
 #error "kol_attn_prep: the sliding ring is a power of two"
 #endif
+#ifndef ROPE
+#define ROPE SLIDING
+#endif
 #define HALF (HD / 2)
 inline float qkv_sum(__global const float* restrict p, uint m, size_t col) {
   float v = 0.0f;
@@ -315,13 +318,19 @@ __attribute__((reqd_work_group_size(HD, 1, 1)))
 __kernel void kol_attn_prep(__global const uint* restrict ctrl, __global const float* restrict partials,
                             __global const float* restrict qkn, __global const float* restrict rope,
                             __global float* restrict attn_q, __global ushort* restrict kv_k,
-                            __global ushort* restrict kv_v) {
+                            __global ushort* restrict kv_v
+#ifdef Q3_BATCH_SLOTS
+                            , __global const uint* restrict slot_table, ulong kv_pos_stride
+#endif
+                            ) {
   const uint wg = get_group_id(0);
   const uint m = get_group_id(1);
   const uint d = get_local_id(0);
   __local float xs[HD];
   __local float red[HD];
+#ifndef Q3_BATCH_SLOTS
   const uint pos = ctrl[CTRL_POS];
+#endif
   uint n_act = ctrl[CTRL_NACT];
   if (n_act > M) n_act = M;
   if (m >= n_act) return;   // uniform across the work-group
@@ -331,11 +340,17 @@ __kernel void kol_attn_prep(__global const uint* restrict ctrl, __global const f
   const size_t col = (size_t)(kind == 0 ? 0 : (kind == 1 ? Q_HEADS * HD : (Q_HEADS + KV_HEADS) * HD)) +
                      (size_t)h * HD + d;
   const float xb = rf(qkv_sum(partials, m, col));
+#ifdef Q3_BATCH_SLOTS
+  const uint bslot = slot_table[m * 2];
+  const uint p = slot_table[m * 2 + 1];
+  const size_t row = (size_t)bslot * (size_t)kv_pos_stride + (size_t)p;
+#else
   const uint p = pos + m;
 #if SLIDING
   const size_t row = (size_t)(p & (RING - 1));
 #else
   const size_t row = (size_t)p;
+#endif
 #endif
   if (kind == 2) {   // v: the linear's output, no norm, no rotation
     kv_v[(row * KV_HEADS + h) * HD + d] = rne_bf16(xb);
@@ -349,7 +364,7 @@ __kernel void kol_attn_prep(__global const uint* restrict ctrl, __global const f
   }
   const float rstd = 1.0f / sqrt(red[0] / (float)HD + KOL_EPS);
   const float y = bf16f(kol_norm_elem(xb, rstd, qkn[(kind == 0 ? 0 : HD) + d]));
-#if SLIDING
+#if ROPE
   xs[d] = y;
   barrier(CLK_LOCAL_MEM_FENCE);
   const __global float* restrict cs = rope + (size_t)p * 2 * HALF;

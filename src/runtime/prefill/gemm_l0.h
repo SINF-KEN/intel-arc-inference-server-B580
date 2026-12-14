@@ -15,9 +15,6 @@ inline constexpr uint32_t kPfGemmTile = 256;
 inline uint32_t pad256(uint32_t v) { return (v + kPfGemmTile - 1) / kPfGemmTile * kPfGemmTile; }
 // The most rows a GEMM runs as pf_gemm_small (pf_small_tile).
 inline constexpr uint32_t kPfSmallMaxRows = 1024;
-// The most rows an int4 linear runs as pf_gemm_q4 (pf_q4_tile) - plain, and with
-// gate||up's SiLU epilogue.
-inline constexpr uint32_t kPfQ4MaxRows = 384, kPfQ4SiluMaxRows = 320;
 
 // The pf_gemm_small tile (src/kernels/prefill/pf_gemm_small.cl) an untransposed,
 // unbatched GEMM of M rows binds - NA 8-row blocks x NB 16-column atoms a sub-group, SN sub-groups

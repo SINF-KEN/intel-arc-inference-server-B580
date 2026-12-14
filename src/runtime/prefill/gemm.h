@@ -7,6 +7,10 @@
 // runs it on the Level Zero list.
 namespace runtime::prefill {
 
+// The most rows an int4 linear runs as pf_gemm_q4 (pf_q4_tile) - plain, and with
+// gate||up's SiLU epilogue.
+inline constexpr uint32_t kPfQ4MaxRows = 384, kPfQ4SiluMaxRows = 320;
+
 // `lda`/`ldb`/`ldc` are ROW PITCHES in elements; `strideA`/`strideB`
 // /`strideC` are element strides between batch entries. A `strideB` of 0 is
 // legal and is how GQA shares one kv-head across its six q-heads.

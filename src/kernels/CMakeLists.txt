@@ -7987,6 +7987,128 @@ b70_variant(lfm3 ROLE audio_ln NAME lfm3_audio_ln_D768 BUILD_IF B70_LFM3
 b70_write_variant_table(lfm3 kernels::lfm3 kVariants B70_LFM3_KERNELS)
 # ==== LFM3 text model (d1-Omni-2B) one-pass prompt ==== (end) ====
 
+# ==== Qwen3-8B (model::qwen3_8b()) decode and prefill ============= (begin) ====
+option(B70_QWEN3 "build the Qwen3-8B decode and prefill variants" ON)
+if(B70_QWEN3)
+  add_gemv_variant(1 4096 6144 2 1)            # q||k||v int4 S2 L1
+  add_gemv_variant(1 4096 4096 4 1)            # o_proj int4 S4 L1
+  add_gemv_variant(1 4096 24576 2 1)           # gate||up int4 S2 L1
+  add_gemv_variant(1 12288 4096 8 1)           # down_proj int4 S8 L1
+  add_gemv_variant(1 4096 151936 1 1)          # lm_head int4 S1 L1
+  add_gemv_bf16_variant(1 4096 151936 64 1)    # lm_head bf16
+  add_gemv_i8w_variant(1 4096 151936)          # lm_head int8
+  add_prep_res_fold(1 4096 0 16)
+  add_prep_res_fold(1 4096 4 16)
+  add_prep_res_fold(1 4096 8 16)
+endif()
+b70_variant(qwen3 NAME gemv_M1_K4096_N6144_S2_L1 BUILD_IF B70_QWEN3)
+b70_variant(qwen3 NAME gemv_M1_K4096_N4096_S4_L1 BUILD_IF B70_QWEN3)
+b70_variant(qwen3 NAME gemv_M1_K4096_N24576_S2_L1 BUILD_IF B70_QWEN3)
+b70_variant(qwen3 NAME gemv_M1_K12288_N4096_S8_L1 BUILD_IF B70_QWEN3)
+b70_variant(qwen3 NAME gemv_M1_K4096_N151936_S1_L1 BUILD_IF B70_QWEN3)
+b70_variant(qwen3 NAME gemv_bf16_M1_K4096_N151936 BUILD_IF B70_QWEN3)
+b70_variant(qwen3 NAME gemv_i8w_M1_K4096_N151936 BUILD_IF B70_QWEN3)
+b70_variant(qwen3 NAME prep_res_fold_M1_K4096_SP0_G16 BUILD_IF B70_QWEN3)
+b70_variant(qwen3 NAME prep_res_fold_M1_K4096_SP4_G16 BUILD_IF B70_QWEN3)
+b70_variant(qwen3 NAME prep_res_fold_M1_K4096_SP8_G16 BUILD_IF B70_QWEN3)
+b70_variant(qwen3 ROLE embed 1 NAME q3_embed_gather_M1_D4096_V151936 BUILD_IF B70_QWEN3
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/embed_gather.cl
+            DEFINES ${CTRL_DEFINES} M=1 HIDDEN=4096 VOCAB=151936)
+set(Q3_ARGMAX_DEFINES ${CTRL_DEFINES} VOCAB=151936 VOCAB_USED=151936)
+b70_variant(qwen3 ROLE candidate NAME df_candidate_R1_N151936_U151669_K64 BUILD_IF B70_QWEN3
+            SOURCE ${DF_DIR}/df_candidate.cl DEFINES R=1 N=151936 USED=151669 C=64)
+b70_variant(qwen3 ROLE argmax1 1 NAME q3_argmax_stage1_M1_N151936_V151936 BUILD_IF B70_QWEN3
+            SOURCE ${ARGMAX_CL} DEFINES ${Q3_ARGMAX_DEFINES} M=1)
+b70_variant(qwen3 ROLE argmax2 NAME q3_argmax_stage2_N151936 BUILD_IF B70_QWEN3
+            SOURCE ${ARGMAX_CL} DEFINES ${Q3_ARGMAX_DEFINES})
+b70_variant(qwen3 ROLE norm 1 NAME q3_norm_M1_K4096_G16_W16 BUILD_IF B70_QWEN3
+            SOURCE ${KOL_CL}/kol_prep.cl DEFINES M=1 K=4096 NORM_G=16 NORM_WGS=16)
+b70_variant(qwen3 ROLE silu 1 2 NAME q3_silu_mul_M1_I12288_S2 BUILD_IF B70_QWEN3
+            SOURCE ${PREP_CL} DEFINES M=1 INTERMEDIATE=12288 SILU_S=2)
+b70_variant(qwen3 ROLE attn_prep 1 2 NAME q3_attn_prep_M1_N6144_S2_Q32KV8 BUILD_IF B70_QWEN3
+            SOURCE ${KOL_CL}/kol_prep.cl
+            DEFINES ${CTRL_DEFINES} M=1 QKV_N=6144 QKV_S=2 Q_HEADS=32 KV_HEADS=8 HD=128 SLIDING=0 ROPE=1 RING=0)
+b70_variant(qwen3 ROLE attn 1 ${ATTN_V2_TGT} NAME q3_attn_M1_T${ATTN_V2_TGT}_Q32KV8_F BUILD_IF B70_QWEN3
+            SOURCE ${KOL_CL}/kol_attn.cl
+            DEFINES ${CTRL_DEFINES} M=1 TGT=${ATTN_V2_TGT} Q_HEADS=32 KV_HEADS=8 WINDOW=0 RING=0)
+# Batched multi-sequence decode (M = 2, 4, 8): shares all weights across active slots; one Q3_BATCH_SLOTS attention binary serves all M.
+b70_variant(qwen3 ROLE attn_batch NAME q3_attn_batch_T${ATTN_V2_TGT}_Q32KV8_F BUILD_IF B70_QWEN3
+            SOURCE ${KOL_CL}/kol_attn.cl
+            DEFINES ${CTRL_DEFINES} M=1 TGT=${ATTN_V2_TGT} Q_HEADS=32 KV_HEADS=8 WINDOW=0 RING=0 Q3_BATCH_SLOTS=1)
+b70_variant(qwen3 ROLE attn_prep_batch 1 2 NAME q3_attn_prep_batch_M1_N6144_S2_Q32KV8 BUILD_IF B70_QWEN3
+            SOURCE ${KOL_CL}/kol_prep.cl
+            DEFINES ${CTRL_DEFINES} M=1 QKV_N=6144 QKV_S=2 Q_HEADS=32 KV_HEADS=8 HD=128 SLIDING=0 ROPE=1 RING=0 Q3_BATCH_SLOTS=1)
+foreach(BM 2 4 8)
+  if(B70_QWEN3)
+    add_gemv_variant(${BM} 4096 6144 2 1)
+    add_gemv_variant(${BM} 4096 4096 4 1)
+    add_gemv_variant(${BM} 4096 24576 2 1)
+    add_gemv_variant(${BM} 12288 4096 8 1)
+    add_gemv_variant(${BM} 4096 151936 1 1)
+    add_gemv_bf16_variant(${BM} 4096 151936 64 1)
+    add_gemv_i8w_variant(${BM} 4096 151936)
+    add_prep_res_fold(${BM} 4096 0 16)
+    add_prep_res_fold(${BM} 4096 4 16)
+    add_prep_res_fold(${BM} 4096 8 16)
+  endif()
+  b70_variant(qwen3 NAME gemv_M${BM}_K4096_N6144_S2_L1 BUILD_IF B70_QWEN3)
+  b70_variant(qwen3 NAME gemv_M${BM}_K4096_N4096_S4_L1 BUILD_IF B70_QWEN3)
+  b70_variant(qwen3 NAME gemv_M${BM}_K4096_N24576_S2_L1 BUILD_IF B70_QWEN3)
+  b70_variant(qwen3 NAME gemv_M${BM}_K12288_N4096_S8_L1 BUILD_IF B70_QWEN3)
+  b70_variant(qwen3 NAME gemv_M${BM}_K4096_N151936_S1_L1 BUILD_IF B70_QWEN3)
+  b70_variant(qwen3 NAME gemv_bf16_M${BM}_K4096_N151936 BUILD_IF B70_QWEN3)
+  b70_variant(qwen3 NAME gemv_i8w_M${BM}_K4096_N151936 BUILD_IF B70_QWEN3)
+  b70_variant(qwen3 NAME prep_res_fold_M${BM}_K4096_SP0_G16 BUILD_IF B70_QWEN3)
+  b70_variant(qwen3 NAME prep_res_fold_M${BM}_K4096_SP4_G16 BUILD_IF B70_QWEN3)
+  b70_variant(qwen3 NAME prep_res_fold_M${BM}_K4096_SP8_G16 BUILD_IF B70_QWEN3)
+  b70_variant(qwen3 ROLE embed ${BM} NAME q3_embed_gather_M${BM}_D4096_V151936 BUILD_IF B70_QWEN3
+              SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/embed_gather.cl
+              DEFINES ${CTRL_DEFINES} M=${BM} HIDDEN=4096 VOCAB=151936)
+  b70_variant(qwen3 ROLE argmax1 ${BM} NAME q3_argmax_stage1_M${BM}_N151936_V151936 BUILD_IF B70_QWEN3
+              SOURCE ${ARGMAX_CL} DEFINES ${Q3_ARGMAX_DEFINES} M=${BM})
+  b70_variant(qwen3 ROLE norm ${BM} NAME q3_norm_M${BM}_K4096_G16_W16 BUILD_IF B70_QWEN3
+              SOURCE ${KOL_CL}/kol_prep.cl DEFINES M=${BM} K=4096 NORM_G=16 NORM_WGS=16)
+  b70_variant(qwen3 ROLE silu ${BM} 2 NAME q3_silu_mul_M${BM}_I12288_S2 BUILD_IF B70_QWEN3
+              SOURCE ${PREP_CL} DEFINES M=${BM} INTERMEDIATE=12288 SILU_S=2)
+  b70_variant(qwen3 ROLE attn_prep_batch ${BM} 2 NAME q3_attn_prep_batch_M${BM}_N6144_S2_Q32KV8 BUILD_IF B70_QWEN3
+              SOURCE ${KOL_CL}/kol_prep.cl
+              DEFINES ${CTRL_DEFINES} M=${BM} QKV_N=6144 QKV_S=2 Q_HEADS=32 KV_HEADS=8 HD=128 SLIDING=0 ROPE=1 RING=0 Q3_BATCH_SLOTS=1)
+endforeach()
+b70_write_variant_table(qwen3 kernels::qwen3 kDecodeVariants B70_QWEN3_DECODE_KERNELS)
+
+set(Q3_PF_REUSE ${CMAKE_CURRENT_SOURCE_DIR}/prefill)
+b70_variant(qwen3_prefill ROLE embed NAME q3_pf_embed_gather_D4096_V151936 BUILD_IF B70_QWEN3
+            SOURCE ${Q3_PF_REUSE}/pf_embed.cl DEFINES HIDDEN=4096 VOCAB=151936)
+b70_variant(qwen3_prefill NAME pf_res_fold_K4096_SP0_G16 BUILD_IF B70_QWEN3
+            SOURCE ${Q3_PF_REUSE}/pf_prep.cl DEFINES K=4096 S_PREV=0 FOLD_G=16)
+b70_variant(qwen3_prefill NAME pf_res_fold_K4096_SP1_G16 BUILD_IF B70_QWEN3
+            SOURCE ${Q3_PF_REUSE}/pf_prep.cl DEFINES K=4096 S_PREV=1 FOLD_G=16)
+b70_variant(qwen3_prefill ROLE norm 2048 NAME q3_norm_M2048_K4096_G16_W16 BUILD_IF B70_QWEN3
+            SOURCE ${KOL_CL}/kol_prep.cl DEFINES M=2048 K=4096 NORM_G=16 NORM_WGS=16)
+b70_variant(qwen3_prefill ROLE silu NAME q3_pf_silu_mul_I12288 BUILD_IF B70_QWEN3
+            SOURCE ${Q3_PF_REUSE}/pf_prep.cl DEFINES INTERMEDIATE=12288)
+b70_variant(qwen3_prefill ROLE attn_prep 2048 1 NAME q3_attn_prep_M2048_N6144_S1_Q32KV8 BUILD_IF B70_QWEN3
+            SOURCE ${KOL_CL}/kol_prep.cl
+            DEFINES ${CTRL_DEFINES} M=2048 QKV_N=6144 QKV_S=1 Q_HEADS=32 KV_HEADS=8 HD=128 SLIDING=0 ROPE=1 RING=0)
+b70_variant(qwen3_prefill ROLE flash NAME q3_pf_flash_attn_Q32KV8_F BUILD_IF B70_QWEN3
+            SOURCE ${KOL_CL}/kol_pf_attn.cl
+            DEFINES KT=64 RPW=8 HPW=4 Q_HEADS=32 KV_HEADS=8 EXP2=0 EAGER=0 WINDOW=0 RING=0
+            OPTIONS -cl-intel-256-GRF-per-thread)
+foreach(row "4096 6144" "4096 4096" "4096 24576" "12288 4096")
+  separate_arguments(f UNIX_COMMAND "${row}")
+  list(GET f 0 K)
+  list(GET f 1 N)
+  b70_variant(qwen3_prefill ROLE dequant_slab ${K} ${N} NAME pf_dequant_slab_K${K}_N${N}_L1_BS BUILD_IF B70_QWEN3
+              SOURCE ${Q3_PF_REUSE}/pf_dequant_slab.cl DEFINES K=${K} N=${N} LAYOUT=1 BLOCK_STORE=1)
+endforeach()
+b70_variant(qwen3_prefill NAME pf_gemm_q4_A4_B1_S1_L1 BUILD_IF B70_QWEN3)
+b70_variant(qwen3_prefill NAME pf_gemm_q4_A8_B1_S2_L1 BUILD_IF B70_QWEN3)
+foreach(name pf_gemm_T0 pf_gemm_T0_SILU pf_gemm_small_A2_B2_S4_SILU pf_gemm_small_A4_B2_S4_SILU)
+  b70_variant(qwen3_prefill NAME ${name} BUILD_IF B70_QWEN3)
+endforeach()
+b70_write_variant_table(qwen3_prefill kernels::qwen3 kPrefillVariants B70_QWEN3_PREFILL_KERNELS)
+# ==== Qwen3-8B decode and prefill =================================== (end) ====
+
 # ==== Extra kernel forms ====
 # A folder kernels-extra/ at the tree's root (not part of this repository; a build without it skips this) adds forms
 # through its CMakeLists.txt: add_extra_form(<variant> SOURCE <file>) builds <variant>'s own command line (its defines

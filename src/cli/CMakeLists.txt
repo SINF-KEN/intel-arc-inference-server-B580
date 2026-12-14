@@ -63,6 +63,12 @@ if(TARGET b70-serve)
   target_link_libraries(b70-serve PRIVATE b70_inkling2_runtime)
 endif()
 
+# Qwen3-8B (Qwen3ForCausalLM, e.g. Goedel-Prover-V2-8B)
+target_link_libraries(b70-decode PRIVATE b70_qwen3_runtime)
+if(TARGET b70-serve)
+  target_link_libraries(b70-serve PRIVATE b70_qwen3_runtime)
+endif()
+
 # and image input (src/cli/vision_side.h, inkling_vision_side.h): the host preprocess (b70_vision) and the tower on
 # card 0.
 if(TARGET b70-serve)

@@ -112,11 +112,14 @@
 #if !defined(INTERMEDIATE) || INTERMEDIATE == 17408
 #define SILU_N 17408
 #define SILU_FUSED_N 34816
+#elif INTERMEDIATE == 12288   /* Qwen3-8B */
+#define SILU_N 12288
+#define SILU_FUSED_N 24576
 #elif INTERMEDIATE == 8704   /* Qwen3.8's MLP half on one card under tensor parallel */
 #define SILU_N 8704
 #define SILU_FUSED_N 17408
 #else
-#error "INTERMEDIATE: only 17408 (Qwen3.8) and 8704 (Qwen3.8 per TP card) are built"
+#error "INTERMEDIATE: only 17408 (Qwen3.8), 12288 (Qwen3-8B) and 8704 (Qwen3.8 per TP card) are built"
 #endif
 // One output a lane - 68 work-groups cover 17408 (34 at the TP card's 8704). 4096 (5 work-groups, 16 outputs
 // a lane) measured 11.8 us a launch on Qwen3.8 at M = 1; the per-element chain is unchanged, so every output keeps its

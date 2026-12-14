@@ -879,6 +879,38 @@ validation (golden sets, serving, prefix cache, speculative decoding) runs on `m
 | `--max-len auto`, one card, int8 head | 146,944 with MTP (the default; the context is sized for 4096-row prompt chunks); about 190k with `--spec off` (computed) | 262,144 on two cards | not served whole on one card; see below | 262,144 |
 | with `--kv-cache int8` | 262,144, with or without MTP | - | - | 524,288 |
 
+## Qwen3-8B
+
+For a Qwen3-8B (`Qwen3ForCausalLM`, e.g. Goedel Prover V2 8B) GPTQ W4A16-g64 checkpoint, use the directory
+containing `config.json` and the safetensors index. Use `--max-len auto` to fit the context to the card's
+VRAM and slot count. The default kernel target builds for Arc Pro B70 (`bmg-g31`); pass
+`-DB70_OCLOC_DEVICE=bmg-g21` when targeting an Arc B580 directly.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DB70_QWEN3=ON
+# Add -DB70_OCLOC_DEVICE=bmg-g21 on Intel Arc B580.
+cmake --build build --target b70-serve
+build/src/cli/b70-serve "$HOME/models/goedel-prover-v2-8b-w4g64" --host 127.0.0.1 --max-len auto --max-num-seqs 2
+```
+
+Qwen3-8B uses one card, bf16 KV and Level Zero prefill, with one to eight slots. The server compares prompt
+token IDs and replays at least the last prompt token to get fresh logits. Generated tokens are excluded.
+With multiple idle slots, a short shared chat header no longer wins over a free slot at the expense of a long prompt.
+
+For a short interruption such as generating a title, set a realistic `max_tokens`. A slot with a prompt of
+at least 256 tokens can keep it while serving a request whose prompt and output budget together are at most
+half its length and fit in the unused space. The engine copies just the rows at risk to the end of the same
+slot. A larger interruption can displace the saved prompt. This needs no extra KV allocation, pinned RAM or
+disk snapshots.
+
+A positive `--prefix-cache-gb` and the default `auto` both enable reuse. Pass `--prefix-cache-gb 0` to turn
+it off, including on shared servers where clients should not learn about prefix matches through timing or the
+cached token count.
+
+For the 151,669-token vocabulary, unpenalised sampling with top-k from 1 through 64 reads the best 64 IDs and
+logits back from the GPU. The host still applies the sampling filters and makes the seeded draw. Penalties,
+uncapped or larger top-k and other vocabulary sizes use the full row. See the [B580 measurements](benchmarks.md#qwen3-8b-on-arc-b580).
+
 ## Qwen3.8-Flash-Next
 
 Qwen's `Qwen3.8-Flash-Next` (`model_type qwen4_exp`) is a large MoE model:

@@ -46,3 +46,7 @@ target_link_libraries(b70_inkling2_loader PUBLIC b70_loader b70_inkling2_model b
 add_library(b70_lfm3_loader STATIC lfm3_loader.cc)
 target_include_directories(b70_lfm3_loader PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_lfm3_loader PUBLIC b70_loader b70_lfm3_model)
+
+add_library(b70_qwen3_loader STATIC qwen3_repack.cc qwen3_loader.cc)
+target_include_directories(b70_qwen3_loader PUBLIC ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(b70_qwen3_loader PUBLIC b70_loader b70_qwen3_model b70_l0)
