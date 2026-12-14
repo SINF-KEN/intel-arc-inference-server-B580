@@ -102,8 +102,7 @@ RUN --mount=type=cache,id=b70-ccache,target=/root/.cache/ccache \
         -DB70_OCLOC_DEVICE=${B70_OCLOC_DEVICE} \
         -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
     && cmake --build build -j"$(nproc)" \
-    && python3 tools/ocloc_cache.py --stats \
-    && find build/kernels -name '*.spv' -delete   # the SPIR-V is a build step; the engine loads only the .bin files
+    && python3 tools/ocloc_cache.py --stats
 
 # ---- Runtime -------------------------------------------------------------------------------------------------------
 FROM ${UBUNTU} AS runtime

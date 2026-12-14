@@ -27,6 +27,7 @@ int main() {
   std::remove((dir + "/model.safetensors.index.json").c_str());
   std::remove((dir + "/config.json").c_str());
   std::remove((dir + "/c.safetensors").c_str());
+  std::remove((dir + "/d.safetensors").c_str());
   std::remove((dir + "/trunc.safetensors").c_str());
   // GCC's warn_unused_result on system() is not silenced by a (void) cast,
   // so the result is checked instead (-Werror is live).
@@ -126,6 +127,27 @@ int main() {
     threw = std::string(e.what()).find("big") != std::string::npos;
   }
   CHECK(threw);
+
+  // read_mapped: unaligned multi-page range plus sub-page buffered range across multiple readers.
+  {
+    std::vector<uint8_t> dd(20480);
+    for (size_t i = 0; i < dd.size(); ++i) dd[i] = uint8_t((i * 31 + 7) & 0xFF);
+    write_st(dir + "/d.safetensors",
+             R"({"wide":{"dtype":"BF16","shape":[8242],"data_offsets":[18,16502]},)"
+             R"("tail":{"dtype":"BF16","shape":[250],"data_offsets":[17002,17502]}})", dd);
+    std::ofstream(dir + "/model.safetensors.index.json")
+        << R"({"weight_map":{"wide":"d.safetensors","tail":"d.safetensors"}})";
+    loader::SafetensorsSet mapped(snap);
+    const auto& wide = mapped.tensors().at("wide");
+    const auto& tail = mapped.tensors().at("tail");
+    const auto rs = mapped.ranges({&wide, &tail});
+    CHECK_EQ(mapped.read_mapped(rs, 2), size_t(16484 + 500));
+    CHECK(std::memcmp(mapped.data(wide), dd.data() + 18, 16484) == 0);
+    CHECK(std::memcmp(mapped.data(tail), dd.data() + 17002, 500) == 0);
+    mapped.release_mapped(rs);
+    CHECK(std::memcmp(mapped.data(wide), dd.data() + 18, 16484) == 0);
+    CHECK(std::memcmp(mapped.data(tail), dd.data() + 17002, 500) == 0);
+  }
 
   // Repo-id resolution failure names the path it tried.
   threw = false;

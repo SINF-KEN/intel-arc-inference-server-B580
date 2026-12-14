@@ -78,6 +78,11 @@ Measured by a contributor on their B60 with that setup: code at 266 t/s (128k, i
 with `l0-int8` (4k, int8), and 21.05 of 23.91 GiB of VRAM in use. The spreads, longer prompts and the rest are in
 [benchmarks.md](benchmarks.md#arc-pro-b60).
 
+## Arc B580
+
+The Intel Arc B580 (`0xE20B`, Battlemage G21) is recognized as an untested card. Because the default CMake
+kernel target is `bmg-g31`, build with `-DB70_OCLOC_DEVICE=bmg-g21` when targeting a B580 directly
+
 ## Memory bandwidth
 
 Bandwidth matters more than anything else here, because generating one token means reading every weight once

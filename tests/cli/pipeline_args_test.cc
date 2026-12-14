@@ -142,6 +142,18 @@ void check_hardware_rule() {
              "Intel Arc Pro B65 with an Intel Arc Pro B70: use one visible card"));
   CHECK_EQ(cli::card_line(b65, 0), "card 0: Intel Arc Pro B65 (0xE222), 20 Xe-cores, 160 EUs, 2400 MHz, 32.0 GB");
   CHECK_EQ(cli::card_line(b70(), 1), "card 1: Intel Arc Pro B70 (0xE223), 32 Xe-cores, 256 EUs, 2800 MHz, 32.5 GB");
+  l0::GpuInfo b580 = b65;
+  b580.device_id = 0xE20B;
+  b580.name = "Intel(R) Graphics [0xe20b]";
+  b580.max_clock_mhz = 2850;
+  b580.memory_bytes = 12884901888ull;
+  hw = cli::check_hardware({b580}, false);
+  CHECK(hw.cards == 1 && hw.card_bytes == 12884901888ull && hw.untested);
+  CHECK(says([&] { cli::check_hardware({b70(), b580}, false); },
+             "Intel Arc Pro B70 with an Intel Arc B580: use one visible card"));
+  CHECK(says([&] { cli::check_hardware({b580, b70()}, true); },
+             "Intel Arc B580 with an Intel Arc Pro B70: use one visible card"));
+  CHECK_EQ(cli::card_line(b580, 0), "card 0: Intel Arc B580 (0xE20B), 20 Xe-cores, 160 EUs, 2850 MHz, 12.9 GB");
   CHECK(says([] { cli::check_hardware({}, false); }, "no GPU"));
   hw = cli::check_hardware({b70(), b70(), b70()}, true);
   CHECK(hw.cards == 2u && hw.visible == 3u && hw.pairs.size() == 1);
@@ -163,7 +175,7 @@ void check_hardware_rule() {
              "Intel Arc Pro B70 with an Intel Arc Pro B60: use one visible card"));
   g.device_id = 0x56A0;
   CHECK(says([&] { cli::check_hardware({g}, false); },
-             "device id 0x56A0) is not a supported card: b70 supports the Intel Arc Pro B70, B65 and B60"));
+             "device id 0x56A0) is not a supported card: b70 supports the Intel Arc Pro B70, B65, B60 and Intel Arc B580"));
   g = b70();
   g.xe_cores = 20;
   CHECK_EQ(cli::check_hardware({g}, false).cards, 1u);

@@ -126,7 +126,7 @@ function(add_ocloc_kernel NAME)
     OUTPUT "${out}"
     COMMAND ${B70_OCLOC_COMMAND} compile
             -file "${src}" -device "${B70_OCLOC_DEVICE}"
-            -output "${NAME}" -output_no_suffix -out_dir "${B70_KERNEL_DIR}"
+            -o "${NAME}.bin" -out_dir "${B70_KERNEL_DIR}"
             -options "${opts}" ${internal}
     WORKING_DIRECTORY "${B70_TREE_ROOT}"
     DEPENDS "${K_SOURCE}" ${K_DEPENDS} "${B70_KERNEL_SRC_DIR}/bf16.h" "${B70_KERNEL_SRC_DIR}/tp_wire.h"

@@ -245,9 +245,11 @@ size_t SafetensorsSet::read_mapped(const std::vector<FileRange>& r, unsigned rea
   std::vector<std::thread> pool;
   for (unsigned i = 0; i < std::max(1u, readers); ++i)
     pool.emplace_back([&] {
-      std::vector<uint8_t> buf(kBlock);
+      // Direct reads land in the mapping. Normally only the partial end pages need a buffer.
+      std::vector<uint8_t> buf;
       for (size_t k; (k = next++) < blocks.size() && !short_read;) {
         const auto& [b, d] = blocks[k];
+        if (!d && b.end - b.begin > buf.size()) buf.resize(b.end - b.begin);
         uint8_t* dst = d ? const_cast<uint8_t*>(files_[b.file].data()) + b.begin : buf.data();
         const int fd = d ? direct[b.file] : files_[b.file].fd();
         for (uint64_t at = b.begin; at < b.end;) {
