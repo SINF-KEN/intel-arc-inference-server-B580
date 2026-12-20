@@ -456,7 +456,8 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   const uint32_t N = base + uint32_t(ids.size());
   const uint32_t last_end = hooked ? (N - 1) / kBlock * kBlock : 0;   // the prompt's last block end below N
   const auto chunk_rows = [&](uint32_t pos) {
-    const uint32_t c = prefill_chunk_rows(pos, N - pos, chunk, hooked, kBlock, /*wide_stride=*/true);
+    const uint32_t c = prefill_chunk_rows(pos, N - pos, chunk, hooked, kBlock, /*wide_stride=*/true, 0, true,
+                                          /*sub_blocks=*/true, sub_block_);
     return pos < last_end ? std::min(c, last_end - pos) : c;
   };
   struct Chunk {
@@ -465,6 +466,21 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   std::vector<Chunk> chunks;
   for (uint32_t pos = base; pos < N; pos += chunks.back().C) chunks.push_back({pos, chunk_rows(pos)});
   const uint32_t n = uint32_t(chunks.size());
+  // Per-chunk drafter tap start: rows needed by the earliest snapshot point at or after the chunk's end (or N).
+  const size_t tap_row = drafter_ ? drafter_->tap_layers().size() * size_t(d.hidden) * 2 : 0;
+  const uint32_t stage_cap = (drafter_ && tap_row > 0) ? df_staging_cap() : 0u;
+  std::vector<uint32_t> chunk_need_from(n, N);
+  if (drafter_) {
+    uint32_t ns = N;
+    const int64_t w = int64_t(drafter_->window());
+    for (uint32_t j = n; j-- > 0;) {
+      const uint32_t c_end = chunks[j].pos + chunks[j].C;
+      if (hooked && c_end < N && prefill_hook_point(c_end, N, kBlock, true, /*sub_blocks=*/true, sub_block_))
+        ns = c_end;
+      const int64_t need = std::max<int64_t>(int64_t(chunks[j].pos), int64_t(ns) - w);
+      chunk_need_from[j] = uint32_t(std::min<int64_t>(need, int64_t(c_end)));
+    }
+  }
   // a unit and its snapshot points: the chunk inside it whose start is the point (the unit's chunk count: its end), the
   // shadow it is copied into and the copies. A unit is a chunk, or (no injected rows) two consecutive chunks whose rows
   // fit the walk together - a prompt cut at a snapshot point below a chunk's width (a 4096-id prompt at the block end
@@ -481,6 +497,11 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   const auto grid_tail = [&](uint32_t j) { return j < n && j > 0 && chunks[j].pos == grid_at; };
   const auto joins = [&](uint32_t j) {
     if (j + 1 >= n || inj || chunks[j].C + chunks[j + 1].C > wrows) return false;
+    if (drafter_ && stage_cap > 0) {
+      const uint32_t t0 = (chunks[j].pos + chunks[j].C) - chunk_need_from[j];
+      const uint32_t t1 = (chunks[j + 1].pos + chunks[j + 1].C) - chunk_need_from[j + 1];
+      if (t0 + t1 > stage_cap) return false;
+    }
     return grid_tail(j + 1) ||
            (!grid_tail(j + 2) && std::min(chunks[j].C, chunks[j + 1].C) > prefill::kPfSmallMaxRows);
   };
@@ -496,10 +517,12 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   std::vector<std::vector<Snap>> snaps(nunit);
   for (uint32_t u = 0; hooked && u < nunit; ++u) {
     const uint32_t j0 = u0[u], m = unit_n(u), end = chunks[j0 + m - 1].pos + chunks[j0 + m - 1].C;
-    for (uint32_t h = 1; h < m; ++h)   // a chunk end at a block end or the grid point is a snapshot point
-      if (prefill_hook_point(chunks[j0 + h].pos, N, kBlock))
+    for (uint32_t h = 1; h < m; ++h)   // a chunk end at a block end, sub-block, or grid point is a snapshot point
+      if (prefill_hook_point(chunks[j0 + h].pos, N, kBlock, true, /*sub_blocks=*/true, sub_block_))
         snaps[u].push_back({chunks[j0 + h].pos, h, nullptr, {}});
-    if (end < N && prefill_hook_point(end, N, kBlock)) snaps[u].push_back({end, m, nullptr, {}});
+    if (end < N && prefill_hook_point(end, N, kBlock, true, /*sub_blocks=*/true, sub_block_))
+      snaps[u].push_back({end, m, nullptr, {}});
+    contract_assert(snaps[u].size() <= 2);
     for (uint32_t k = 0; k < snaps[u].size(); ++k) {   // unit u's at shadows 2 (u % 2) + k: never a pending hook's
       std::unique_ptr<l0::Mem>& b = P.shadow[2 * (u % 2) + k];
       if (!b) b = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, state_bytes());
@@ -508,21 +531,26 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     }
   }
   const size_t ring_at = state_snapshot_bytes(d, mtp());   // the drafter's ring in a shadow
-  // the drafter's taps: the call's last window() positions, each chunk's rows from the window on into the staging,
-  // projected into the ring once the device has finished the chunk - before its hook (save_state reads the ring)
-  const uint32_t ws = drafter_ ? uint32_t(std::max<int64_t>(int64_t(base),
-                                                           int64_t(base) + int64_t(ids.size()) - drafter_->window()))
-                               : 0;
-  const size_t tap_row = drafter_ ? drafter_->tap_layers().size() * size_t(d.hidden) * 2 : 0;
+  // Each unit finishes wait0(u) + project_unit(u) strictly before unit u + 1 runs, so each unit reuses
+  // df_staging_ from offset 0 with exact per-chunk tap ranges (joins() guarantees unit taps <= stage_cap).
   std::vector<Q4PfTaps> ctaps(n);
   if (drafter_)
-    for (uint32_t j = 0; j < n; ++j) {
-      const Chunk& c = chunks[j];
-      Q4PfTaps& t = ctaps[j];
-      t.r0 = ws > c.pos ? std::min(ws - c.pos, c.C) : 0;
-      if (t.r0 < c.C) t.dst = df_staging_->as<uint8_t>() + (size_t(c.pos) + t.r0 - ws) * tap_row;
-      t.stride = uint32_t(drafter_->tap_layers().size()) * d.hidden;
-      t.layers = &drafter_->tap_layers();
+    for (uint32_t u = 0; u < nunit; ++u) {
+      const uint32_t j0 = u0[u], m = unit_n(u);
+      size_t off = 0;
+      for (uint32_t h = 0; h < m; ++h) {
+        const uint32_t j = j0 + h;
+        const Chunk& c = chunks[j];
+        Q4PfTaps& t = ctaps[j];
+        t.r0 = chunk_need_from[j] - c.pos;
+        if (t.r0 < c.C) {
+          t.dst = df_staging_->as<uint8_t>() + off * tap_row;
+          off += c.C - t.r0;
+        }
+        t.stride = uint32_t(drafter_->tap_layers().size()) * d.hidden;
+        t.layers = &drafter_->tap_layers();
+      }
+      contract_assert(stage_cap == 0 || off <= stage_cap);
     }
   // chunk j's tapped rows into the drafter's ring: at prefill width in the finished chunk's scratch,
   // waited for there (the next chunk's walk reuses the scratch, a hook's snapshot reads the ring); else 8 rows a replay
@@ -655,9 +683,9 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
                  drafter_ ? &ctaps[j] : nullptr, D.media_at(k)};
         row0 += chunks[j].C;
       }
+      const size_t nctl = kPfDepth + 2 * (kMaxRunSnaps + 1) * (size_t(seqs()) + 1);
       if (!P.pass_ctl)
-        P.pass_ctl = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host,
-                                               (kPfDepth + 4 * (size_t(seqs()) + 1)) * sizeof(Control));
+        P.pass_ctl = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, nctl * sizeof(Control));
       Control* const pc = P.pass_ctl->as<Control>();   // the pass's: the first run's at the pass's rows
       *pc = *D.ctl_at(k0);
       pc->n_active = row0;
@@ -833,10 +861,17 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
       require(r.ids[k] < d.vocab, "id " + std::to_string(r.ids[k]) + " is outside the vocabulary (" +
                                       std::to_string(d.vocab) + " rows)");
     base[i] = stage_control()->pos;
-    require(r.snap == 0 || (r.snap > base[i] && r.snap < base[i] + r.n),
-            "request " + std::to_string(r.slot) + "'s snapshot point is not inside its run");
-    q().snap_at = 0;
-    q().snap_view = false;
+    const uint32_t ns = r.n_snaps > 0 ? r.n_snaps : (r.snap != 0 ? 1u : 0u);
+    require(ns <= kMaxRunSnaps, "request " + std::to_string(r.slot) + " has too many snapshot points");
+    uint32_t prev_s = base[i];
+    for (uint32_t s = 0; s < ns; ++s) {
+      const uint32_t sp = r.n_snaps > 0 ? r.snaps[s] : r.snap;
+      require(sp > prev_s && sp < base[i] + r.n,
+              "request " + std::to_string(r.slot) + "'s snapshot point is not inside its run");
+      prev_s = sp;
+    }
+    q().snap_count = 0;
+    q().snap_view_idx = UINT32_MAX;
     require(size_t(base[i]) + r.n <= max_len_, "pos " + std::to_string(base[i]) + " + " + std::to_string(r.n) +
                                                     " ids exceeds max_len " + std::to_string(max_len_));
     const PromptMedia* const pm = q().media.get();
@@ -858,16 +893,25 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   struct Part {
     uint32_t k, pos, rows, row0;
   };
+  std::vector<std::vector<uint32_t>> run_snaps(K);
+  for (uint32_t k = 0; k < K; ++k) {
+    if (runs[k].n_snaps > 0)
+      for (uint32_t s = 0; s < runs[k].n_snaps; ++s) run_snaps[k].push_back(runs[k].snaps[s]);
+    else if (runs[k].snap != 0)
+      run_snaps[k].push_back(runs[k].snap);
+  }
   std::vector<Part> parts;
   uint32_t fill = 0;
   for (uint32_t k = 0; k < K; ++k) {
     const uint32_t end = base[k] + runs[k].n;
-    for (uint32_t p = base[k]; p < end;) {
-      const uint32_t to = runs[k].snap > p ? runs[k].snap : end;
-      parts.push_back({k, p, to - p, fill});
-      fill += to - p;
-      p = to;
+    uint32_t p = base[k];
+    for (uint32_t sp : run_snaps[k]) {
+      parts.push_back({k, p, sp - p, fill});
+      fill += sp - p;
+      p = sp;
     }
+    parts.push_back({k, p, end - p, fill});
+    fill += end - p;
   }
   const uint32_t wrows = fill <= kPfC ? kPfC : fill <= kPfCWide ? std::min(cap, kPfCWide) : cap;
   prepare_prefill();
@@ -883,7 +927,7 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     D.ring->use_level(L->level_);
   }
   // the Controls (host, lazy): the pass's, then a part's and its head's a part (at most two parts a request)
-  const size_t nctl = kPfDepth + 4 * (size_t(seqs()) + 1);
+  const size_t nctl = kPfDepth + 2 * (kMaxRunSnaps + 1) * (size_t(seqs()) + 1);
   if (!P.pass_ctl) P.pass_ctl = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, nctl * sizeof(Control));
   const auto part_ctl = [&](uint32_t j) { return P.pass_ctl->as<Control>() + kPfDepth + 2 * j; };
   // --n-gram-location ssd: each part's n-gram rows at its rows of the pass's staging slot
@@ -902,7 +946,7 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     for (uint32_t k = 0; k < K; ++k) {
       const uint64_t end = uint64_t(base[k]) + runs[k].n;
       // a snapshot point's ring holds the window of the point
-      const uint64_t to = runs[k].snap ? runs[k].snap : end;
+      const uint64_t to = !run_snaps[k].empty() ? run_snaps[k].front() : end;
       df_from[k] = uint32_t(to > w ? std::max<uint64_t>(base[k], to - w) : base[k]);
       stage0[k] = at;
       at += uint32_t(end - df_from[k]);
@@ -983,22 +1027,29 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   // each snapshot point's state into its request's shadow before the run's second part of each layer (as prefill()'s
   // grid point between the two runs of its last pass)
   struct Snap {
-    uint32_t h;   // the second part
     uint8_t* sh;
-    std::vector<ShadowCopy> sc;
+    std::vector<std::vector<ShadowCopy>> by_layer;
   };
   std::vector<Snap> snaps;
+  std::vector<int32_t> part_snap(parts.size(), -1);
+  std::vector<uint32_t> snap_idx(K, 0);
   for (uint32_t j = 1; j < parts.size(); ++j)
     if (parts[j].k == parts[j - 1].k) {
-      use(runs[parts[j].k].slot);
-      if (!q().snap_sh) q().snap_sh = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, state_bytes());
-      snaps.push_back({j, q().snap_sh->as<uint8_t>(), shadow_copies(parts[j].pos)});
+      const uint32_t k = parts[j].k;
+      const uint32_t si = snap_idx[k]++;
+      use(runs[k].slot);
+      if (!q().snap_sh[si]) q().snap_sh[si] = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, state_bytes());
+      Snap sn{q().snap_sh[si]->as<uint8_t>(), std::vector<std::vector<ShadowCopy>>(d.layers + 1)};
+      for (const ShadowCopy& c : shadow_copies(parts[j].pos)) sn.by_layer[c.layer].push_back(c);
+      part_snap[j] = int32_t(snaps.size());
+      snaps.push_back(std::move(sn));
     }
   const auto before = [&](uint32_t h, uint32_t l, bool at_ple) {
-    for (const Snap& sn : snaps)
-      if (sn.h == h)
-        for (const ShadowCopy& c : sn.sc)
-          if (c.layer == l && c.ple == at_ple) D.cx.copy(sn.sh + c.at, c.dev, c.bytes);
+    const int32_t idx = h < part_snap.size() ? part_snap[h] : -1;
+    if (idx < 0 || l >= snaps[idx].by_layer.size()) return;
+    const Snap& sn = snaps[idx];
+    for (const ShadowCopy& c : sn.by_layer[l])
+      if (c.ple == at_ple) D.cx.copy(sn.sh + c.at, c.dev, c.bytes);
   };
   prefill_pass(D.cx, D.kc, D.s, model_, model_.parts[0], pc, pr, rs ? &ring : nullptr, wrows,
                snaps.empty() ? std::function<void(uint32_t, uint32_t, bool)>() : before);
@@ -1013,7 +1064,7 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   if (drafter_) {
     const size_t ring_at = state_snapshot_bytes(d, mtp());   // the drafter's ring in a shadow
     for (uint32_t k = 0; k < K; ++k) {
-      const uint32_t end = base[k] + runs[k].n, snap = runs[k].snap;
+      const uint32_t end = base[k] + runs[k].n;
       use(runs[k].slot);
       const auto df = df_use();
       const auto project = [&](uint32_t from, uint32_t to) {
@@ -1028,19 +1079,23 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
           fail("the drafter projection at " + std::to_string(from) + " did not finish within " +
                std::to_string(opt_.prefill_timeout_ms) + " ms");
       };
-      if (snap) {
-        project(df_from[k], snap);
-        flush_projection();
-        drafter_->save_ring(stage_imm(), q().snap_sh->as<uint8_t>() + ring_at);
-      }
       const uint64_t w = drafter_->window();
-      project(std::max({df_from[k], snap, end > w ? uint32_t(end - w) : 0u}), end);
+      uint32_t cur = df_from[k];
+      for (uint32_t si = 0; si < run_snaps[k].size(); ++si) {
+        const uint32_t sp = run_snaps[k][si];
+        project(std::max(cur, sp > w ? uint32_t(sp - w) : 0u), sp);
+        flush_projection();
+        drafter_->save_ring(stage_imm(), q().snap_sh[si]->as<uint8_t>() + ring_at);
+        cur = sp;
+      }
+      project(std::max({df_from[k], cur, end > w ? uint32_t(end - w) : 0u}), end);
     }
   }
   for (uint32_t k = 0; k < K; ++k)
-    if (runs[k].snap) {
+    if (!run_snaps[k].empty()) {
       use(runs[k].slot);
-      q().snap_at = runs[k].snap;
+      q().snap_count = uint32_t(run_snaps[k].size());
+      for (uint32_t si = 0; si < run_snaps[k].size(); ++si) q().snap_at[si] = run_snaps[k][si];
     }
   // where each run's last part is: its last row in the pass
   std::vector<uint32_t> last_at(K);

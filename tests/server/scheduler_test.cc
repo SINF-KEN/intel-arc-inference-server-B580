@@ -2011,6 +2011,162 @@ void test_pass_snap() {
               "by a follow-up, both served as alone\n");
 }
 
+void test_pass_sub_block_snaps() {
+  struct EnvGuard {
+    std::string prev;
+    bool had = false;
+    EnvGuard() {
+      if (const char* v = std::getenv("B70_PREFIX_SUB_BLOCK")) {
+        had = true;
+        prev = v;
+      }
+    }
+    ~EnvGuard() {
+      if (had) setenv("B70_PREFIX_SUB_BLOCK", prev.c_str(), 1);
+      else unsetenv("B70_PREFIX_SUB_BLOCK");
+    }
+  } guard;
+
+  // Invalid B70_PREFIX_SUB_BLOCK values are refused at startup (both directly and by Scheduler).
+  for (const char* bad : {"foo", "100", "64x"}) {
+    setenv("B70_PREFIX_SUB_BLOCK", bad, 1);
+    bool threw = false;
+    try {
+      (void)runtime::prefix_sub_block(2048);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
+    MockBatchEngine bad_eng(2, 4096);
+    bad_eng.blk = 2048;
+    bad_eng.grid = 64;
+    bool sched_threw = false;
+    try {
+      Scheduler bad_sched(bad_eng, opts());
+    } catch (const std::invalid_argument&) {
+      sched_threw = true;
+    }
+    CHECK(sched_threw);
+  }
+  // Sub-block cuts stay off unless the caller opts in (sub_blocks=true).
+  setenv("B70_PREFIX_SUB_BLOCK", "512", 1);
+  CHECK_EQ(runtime::prefill_chunk_rows(2048, 1726, 2048, true, 2048, true, 0, true, false), 1664u);
+  CHECK_EQ(runtime::prefill_chunk_rows(2048, 1726, 2048, true, 2048, true, 0, true, true), 512u);
+
+  // One pass captures all 4 mid-chunk snapshots (2560, 3072, 3584, 3712) in the final partial block [2048, 3774),
+  // and a follow-up matching 3600 ids restores from 3584 instead of 2048.
+  MockBatchEngine eng(4, 8192);
+  configure(eng);
+  eng.blk = 2048;
+  eng.cut = 2048;
+  eng.pass = 2048;
+  eng.grid = 64;
+  eng.snaps = true;
+  MallocAlloc alloc;
+  server::PrefixSlots cache(eng, 16 << 20, alloc);
+  Scheduler s(eng, opts(), &cache);
+  const std::vector<uint32_t> pa = P(229, 3774);
+  std::vector<uint32_t> pb(pa.begin(), pa.begin() + 3600);
+  for (uint32_t i = 0; i < 40; ++i) pb.push_back(8000 + i);
+  Out a, b;
+  CHECK(s.submit(make({pa, 8, {}}, a, eng)) != nullptr);
+  drain(s);
+  size_t calls = 0;
+  bool seen_all = false;
+  uint32_t saved_mask = 0;
+  for (const std::string& e : eng.events) {
+    if (e.rfind("prefill ", 0) == 0) {
+      ++calls;
+      if (e.find("@2560@3072@3584@3712") != std::string::npos) seen_all = true;
+    }
+    if (e.rfind("save_state ", 0) == 0) {
+      if (e.ends_with(" @2560")) saved_mask |= 1u;
+      if (e.ends_with(" @3072")) saved_mask |= 2u;
+      if (e.ends_with(" @3584")) saved_mask |= 4u;
+      if (e.ends_with(" @3712")) saved_mask |= 8u;
+    }
+  }
+  CHECK_EQ(calls, size_t(2));   // [0, 2048) + single merged tail pass [2048, 3774)
+  CHECK(seen_all);
+  CHECK_EQ(saved_mask, 0xFu);
+
+  eng.events.clear();
+  CHECK(s.submit(make({pb, 8, {}}, b, eng)) != nullptr);
+  drain(s);
+  bool restored_3584 = false;
+  for (const std::string& e : eng.events)
+    restored_3584 = restored_3584 || (e.rfind("load_state ", 0) == 0 && e.ends_with(" @3584"));
+  CHECK(restored_3584);
+  same_as_alone("pass sub-block snaps, A", {pa, 8, {}}, a, 8192);
+  same_as_alone("pass sub-block snaps, B", {pb, 8, {}}, b, 8192);
+  // Wide 4096-row cap with block=2048 cuts at last_block=2048 so sub-block snapshots are not skipped.
+  CHECK_EQ(runtime::prefill_chunk_rows(0, 3774, 4096, true, 2048, true, 0, true, true), 2048u);
+  {
+    MockBatchEngine eng(4, 8192);
+    configure(eng);
+    eng.blk = 2048;
+    eng.cut = 4096;
+    eng.pass = 4096;
+    eng.grid = 64;
+    eng.snaps = true;
+    MallocAlloc alloc;
+    server::PrefixSlots cache(eng, 16 << 20, alloc);
+    Scheduler s(eng, opts(), &cache);
+    Out w;
+    CHECK(s.submit(make({pa, 4, {}}, w, eng)) != nullptr);
+    drain(s);
+    bool seen_wide = false;
+    for (const std::string& e : eng.events)
+      if (e.find("@2560@3072@3584@3712") != std::string::npos) seen_wide = true;
+    CHECK(seen_wide);
+  }
+  // Aggregate df_staging_cap() bounds total packed rows across concurrent prefill runs in pack_pass().
+  {
+    MockBatchEngine eng(4, 8192);
+    configure(eng);
+    eng.blk = 2048;
+    eng.cut = 2048;
+    eng.pass = 2048;
+    eng.grid = 64;
+    eng.snaps = true;
+    eng.staging_cap = 1024;
+    Scheduler s(eng, opts());
+    Out x, y;
+    CHECK(s.submit(make({P(231, 900), 4, {}}, x, eng)) != nullptr);
+    CHECK(s.submit(make({P(232, 900), 4, {}}, y, eng)) != nullptr);
+    drain(s);
+    for (const auto& call : pass_calls(eng)) {
+      uint32_t sum = 0;
+      for (const auto& [sl, nrows] : call) sum += nrows;
+      CHECK(sum <= 1024u);
+    }
+    same_as_alone("df_staging_cap aggregate, X", {P(231, 900), 4, {}}, x, 8192);
+    same_as_alone("df_staging_cap aggregate, Y", {P(232, 900), 4, {}}, y, 8192);
+  }
+  // When df_window() < run length and there are no mid-run snaps, pack_pass() charges only df_window() staged rows.
+  {
+    unsetenv("B70_PREFIX_SUB_BLOCK");
+    MockBatchEngine eng(4, 8192);
+    configure(eng);
+    eng.blk = 2048;
+    eng.cut = 2048;
+    eng.pass = 4096;
+    eng.grid = 1;
+    eng.snaps = true;
+    eng.staging_cap = 1024;
+    eng.staging_win = 512;
+    Scheduler s(eng, opts());
+    Out x, y;
+    CHECK(s.submit(make({P(233, 2048), 4, {}}, x, eng)) != nullptr);
+    CHECK(s.submit(make({P(234, 2048), 4, {}}, y, eng)) != nullptr);
+    drain(s);
+    const auto calls = pass_calls(eng);
+    CHECK_EQ(calls.size(), size_t(1));   // both 2048-row runs stage only 512 rows each -> 1024 <= staging_cap
+    CHECK_EQ(calls[0].size(), size_t(2));
+  }
+  std::printf("pass sub-block snapshots: 4 mid-chunk shadows in one pass, wide cuts, aggregate df_staging_cap, restore at sub-block\n");
+}
+
 void test_pass_packing() {
   // one prefilling request: the same chunks as the engine without a pass
   for (const uint32_t pass : {0u, 2048u}) {
@@ -2506,6 +2662,7 @@ int main() {
   test_pass_packing();
   test_pass_burst_hold();
   test_pass_snap();
+  test_pass_sub_block_snaps();
   test_replica_busy_card(true);
   test_replica_pass();
   test_row_groups();

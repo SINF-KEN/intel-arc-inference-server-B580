@@ -320,6 +320,7 @@ class SlotsEngineT : public server::BatchEngineIface {
     // Pinned readback rows (EngineAdapter's): q [max_rows][V] (each row's drafts), p [kMaxRows][V] (one run's rows).
     host_ = std::make_unique<l0::Mem>(Traits::context(engine), l0::MemKind::Host,
                                       size_t(e_.max_rows() + E::kMaxRows) * V * 4);
+    sub_block_ = runtime::prefix_sub_block(E::kBlock, restore_grid());
   }
 
   // Tests and the record.
@@ -403,7 +404,8 @@ class SlotsEngineT : public server::BatchEngineIface {
   // it).
   uint32_t prefill_cut(uint32_t /*slot*/, uint32_t pos, uint32_t remaining) override {
     return runtime::prefill_chunk_rows(pos, remaining, Traits::prefill_cap(e_), hooked_, E::kBlock,
-                                       /*wide_stride=*/true, Traits::prefill_tail(e_), restore_grid() > 1);
+                                       /*wide_stride=*/true, Traits::prefill_tail(e_), restore_grid() > 1,
+                                       /*sub_blocks=*/kSnaps, sub_block_);
   }
   // An engine with prompt passes: a call's rows shared by the scheduler, at most its chunk cap a pass.
   // the engine copies a run's state at a point inside it during the pass (PrefillRunIn::snap)
@@ -414,6 +416,23 @@ class SlotsEngineT : public server::BatchEngineIface {
       on(slot);
       e_.snap_view(v);
     }
+  }
+  void snap_view_at(uint32_t slot, uint32_t at) override {
+    if constexpr (requires { e_.snap_view_at(0u); }) {
+      on(slot);
+      e_.snap_view_at(at);
+    } else if constexpr (kSnaps) {
+      on(slot);
+      e_.snap_view(at != 0);
+    }
+  }
+  uint32_t df_staging_cap() override {
+    if constexpr (requires { e_.df_staging_cap(); }) return e_.df_staging_cap();
+    return 0;
+  }
+  uint32_t df_window() override {
+    if constexpr (requires { e_.df_window(); }) return e_.df_window();
+    return 0;
   }
   uint32_t pass_rows() override {
     if constexpr (kPass) return Traits::pass_rows(e_);
@@ -444,7 +463,10 @@ class SlotsEngineT : public server::BatchEngineIface {
       for (const Chunk& c : chunks) {
         if (c.replay) continue;
         on(c.slot).prefill_begin();
-        if constexpr (kSnaps) runs.push_back({c.slot, c.ids, c.n, c.last, c.snap});
+        if constexpr (requires(typename E::PrefillRunIn r) { r.snaps; })
+          runs.push_back({c.slot, c.ids, c.n, c.last, c.snap, c.snaps, c.n_snaps});
+        else if constexpr (kSnaps)
+          runs.push_back({c.slot, c.ids, c.n, c.last, c.snap});
         else runs.push_back({c.slot, c.ids, c.n, c.last});
       }
       if (!runs.empty()) {
@@ -1096,6 +1118,7 @@ class SlotsEngineT : public server::BatchEngineIface {
   E& e_;
   uint32_t vocab_used_;
   bool hooked_;
+  uint32_t sub_block_ = 0;
   uint32_t mtp_active_max_;
   bool df_ = false;   // --spec dflash: the engine's drafter proposes
   bool df_built_;     // ... built so (set_spec switches df_)

@@ -143,6 +143,7 @@ Qwen4ExpEngine::Qwen4ExpEngine(l0::Context& ctx, loader::Q4LoadedModel model, ui
                                 std::to_string(max_seqs(1)) + " on one card");
   const bool spec = mtp || drafter_;
   const uint32_t spec_rows = mtp ? kWideRows : kDfRows;
+  sub_block_ = runtime::prefix_sub_block(kBlock);
   if (pooled(d)) {   // several requests: one KV page pool (the head's in it), one host pool for all
     kv_pool_ = std::make_unique<Qwen4ExpPool>(ctx, d, p, 0, max_len, mtp ? &d : nullptr);
     pool_.emplace(pool_pages(d, max_len), seqs, kv_pages(max_len));
@@ -995,10 +996,33 @@ size_t Qwen4ExpEngine::state_bytes() const {
 size_t Qwen4ExpEngine::kv_bytes(uint32_t n_pos) const { return kv_snapshot_bytes(model_.desc, 0, n_pos, mtp()); }
 
 void Qwen4ExpEngine::snap_view(bool on) {
-  if (on && q().snap_at == 0)
+  if (on && q().snap_count == 0)
     throw std::logic_error("runtime::qwen4exp::Qwen4ExpEngine::snap_view: the last pass took no snapshot inside a run");
-  q().snap_view = on;
+  q().snap_view_idx = on ? (q().snap_count - 1) : UINT32_MAX;
 }
+
+void Qwen4ExpEngine::snap_view_at(uint32_t at) {
+  if (at == 0) {
+    q().snap_view_idx = UINT32_MAX;
+    return;
+  }
+  for (uint32_t i = 0; i < q().snap_count; ++i)
+    if (q().snap_at[i] == at) {
+      q().snap_view_idx = i;
+      return;
+    }
+  throw std::logic_error("runtime::qwen4exp::Qwen4ExpEngine::snap_view_at: no snapshot at " + std::to_string(at));
+}
+
+uint32_t Qwen4ExpEngine::df_staging_cap() const {
+  if (!drafter_ || !df_staging_) return 0;
+  const size_t tap_row = drafter_->tap_layers().size() * size_t(model_.desc.hidden) * 2;
+  if (tap_row == 0) return 0;
+  const size_t rows = df_staging_->size() / tap_row;
+  return rows > 256 ? uint32_t(rows - 256) : 0u;
+}
+
+uint32_t Qwen4ExpEngine::df_window() const { return drafter_ ? uint32_t(drafter_->window()) : 0u; }
 
 void Qwen4ExpEngine::save_state(void* host) {
   const std::shared_lock running = snap_lock();   // not under another request's prefill
@@ -1008,9 +1032,10 @@ void Qwen4ExpEngine::save_state(void* host) {
   auto* h = static_cast<uint8_t*>(host);
   const uint32_t eos = model_.desc.ple_eos;
   // a hook beside the prefill's next chunks, or a pass's point inside a run (snap_view): the image copied there
-  const uint8_t* const shadow = pf_shadow_ ? pf_shadow_ : q().snap_view ? q().snap_sh->as<uint8_t>() : nullptr;
+  const bool sv = q().snap_view_idx != UINT32_MAX;
+  const uint8_t* const shadow = pf_shadow_ ? pf_shadow_ : sv ? q().snap_sh[q().snap_view_idx]->as<uint8_t>() : nullptr;
   if (shadow) {
-    const uint32_t at = pf_shadow_ ? pos() : q().snap_at;
+    const uint32_t at = pf_shadow_ ? pos() : q().snap_at[q().snap_view_idx];
     const uint8_t* sh = shadow;
     for (const SnapRun& r : state_runs(model_.desc, model_.placement, at, mtp())) {
       if (r.pad || r.zero) {

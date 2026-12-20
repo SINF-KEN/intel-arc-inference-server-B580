@@ -2622,5 +2622,20 @@ int main(int argc, char** argv) {
   std::printf("qwen4exp_plan_test OK: N at 32768 = %u on one card; the host PLE table "
               "%zu B (%.2f GB, bf16 scales) / %zu B (%.2f GB, f32); the full model refused without the expert tier\n",
               n_ours_1, b16, b16 / 1e9, f32, f32 / 1e9);
+  {
+    // Multi-snapshot TpPassRun splits one run at all ordered snapshot points inside a single pass.
+    std::array<rq::TpPassRun, 1> runs{};
+    runs[0].pos = 2048;
+    runs[0].n = 1726;
+    runs[0].snaps = {2560, 3072, 3584, 3712};
+    runs[0].n_snaps = 4;
+    const auto pp = rq::tp_pass_parts(runs, 2048, rq::kTpPfChunks);
+    if (pp.size() != 1 || pp[0].size() != 5 || pp[0][0].pos != 2048 || pp[0][0].rows != 512 ||
+        pp[0][1].pos != 2560 || pp[0][2].pos != 3072 || pp[0][3].pos != 3584 || pp[0][4].pos != 3712 ||
+        pp[0][4].rows != 62) {
+      std::fprintf(stderr, "FAIL: multi-snap tp_pass_parts split mismatch\n");
+      return 1;
+    }
+  }
   return 0;
 }

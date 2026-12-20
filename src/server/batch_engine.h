@@ -18,6 +18,7 @@
 // (SpecRow::propose, prompt lookup; lookup inside MTP, SpecRow::mtp_lookup) and
 // feeds --prefix-split-last's last prompt id through the decode replay (Chunk::replay).
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -98,10 +99,19 @@ struct BatchEngineIface {
     // The request's generator (Job::rng): shared across prefill, replay and decode so seeded sampling advances
     // one stream instead of repeating the first draw.
     std::mt19937_64* rng = nullptr;
+    // Ordered mid-chunk snapshot positions inside one pass (e.g. sub-block tail checkpoints + restore grid point).
+    static constexpr uint32_t kMaxSnaps = 4;
+    std::array<uint32_t, kMaxSnaps> snaps{};
+    uint32_t n_snaps = 0;
   };
   virtual void prefill(const std::vector<Chunk>& chunks) = 0;
   virtual bool pass_snaps() { return false; }
   virtual void snap_view(uint32_t /*slot*/, bool /*on*/) {}
+  virtual void snap_view_at(uint32_t slot, uint32_t at) { snap_view(slot, at != 0); }
+  // Max tapped rows the drafter staging buffer holds in one prefill call (0: no drafter / unbounded).
+  virtual uint32_t df_staging_cap() { return 0; }
+  // Drafter context window rows tapped per run end/snapshot (0: charge full run rows when df_staging_cap() > 0).
+  virtual uint32_t df_window() { return 0; }
   // An engine that runs one call's chunks as ONE prompt pass (runtime::Engine::prefill_runs: the linears once over
   // every chunk's rows): the rows a pass carries, and the passes one call runs. 0 (the default): no pass - the
   // scheduler's Interleave, one chunk of the oldest prefilling request a call. With a pass the scheduler shares a

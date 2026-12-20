@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/prefill_chunks.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -264,9 +265,14 @@ class Qwen4ExpEngine {
     uint32_t n = 0;
     bool last = false;
     uint32_t snap = 0;
+    std::array<uint32_t, kMaxRunSnaps> snaps{};
+    uint32_t n_snaps = 0;
   };
   void prefill_runs(std::span<const PrefillRunIn> runs);
   void snap_view(bool on);
+  void snap_view_at(uint32_t at);
+  uint32_t df_staging_cap() const;
+  uint32_t df_window() const;
   // The head of slot `slot`'s ending run of the last prefill_runs call: decode's final mixer, lm_head and the argmax
   // from its last row (pos = the prompt's end, the first id in cur_token, as after prefill()).
   void prefill_head(uint32_t slot);
@@ -619,9 +625,10 @@ class Qwen4ExpEngine {
     bool pending = false;   // its last list submitted and not yet waited for
     bool broken = false;
     uint32_t verify_k = kNoVerify, verify_pos = 0, last_verify_m = 0;
-    std::unique_ptr<l0::Mem> snap_sh;   // the state at snap_at of its last prefill_runs' run (PrefillRunIn::snap)
-    uint32_t snap_at = 0;
-    bool snap_view = false;
+    std::array<std::unique_ptr<l0::Mem>, kMaxRunSnaps> snap_sh;   // mid-run snapshots of the last prefill_runs call
+    std::array<uint32_t, kMaxRunSnaps> snap_at{};
+    uint32_t snap_count = 0;
+    uint32_t snap_view_idx = UINT32_MAX;
     uint32_t wide_x0 = 0;     // the 16-row list's row 0 id (the commit list's PLE ring reads wide_cur[0])
     bool rings = false;       // the last verify was a wide-form list: its commit runs the commit list
     uint32_t rows_at = kNoRows;   // its first row in the last verify_rows' list while its logits are read from there
@@ -784,6 +791,7 @@ class Qwen4ExpEngine {
   // it points into. The deleter is set where the state is made (b70_qwen4exp_prefill), so this header names no
   // prefill symbol. pf_bytes_: the prefill scratch and its own allocations, for memory_use().
   size_t pf_bytes_ = 0;
+  uint32_t sub_block_ = 0;
   std::unique_ptr<Qwen4ExpPrefillState, void (*)(Qwen4ExpPrefillState*)> pf_{nullptr, nullptr};
 };
 

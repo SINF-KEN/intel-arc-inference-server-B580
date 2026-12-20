@@ -559,6 +559,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     uint64_t snap_state = 0;   // the state at snap_at, copied by a chunk's snapshot point (Chunk::snap)
     uint32_t snap_at = 0;
     bool snap_view = false;
+    std::map<uint32_t, uint64_t> snap_states;
   };
   explicit MockBatchEngine(uint32_t n_slots = 4, uint32_t len = 1024) : maxlen(len) {
     slot.resize(n_slots);
@@ -675,17 +676,46 @@ struct MockBatchEngine : server::BatchEngineIface {
     uint32_t r = cut == 0 ? 0 : std::min(remaining, cut - at % cut);
     // `grid` > 1: also at the prompt's grid point (the engines' prefill_chunk_rows); `snaps`: the pass copies the state
     // at a chunk's snapshot point (Chunk::snap), save_state reads it under snap_view
-    if (const uint64_t g = runtime::prefill_grid_point(uint64_t(at) + remaining); grid > 1 && at < g)
+    const uint64_t end = uint64_t(at) + remaining;
+    if (const uint64_t g = runtime::prefill_grid_point(end); grid > 1 && at < g) {
       r = std::min<uint32_t>(r == 0 ? remaining : r, uint32_t(g - at));
+      if (snaps) {
+        if (const uint32_t sb = runtime::prefix_sub_block(blk, grid); sb != 0) {
+          const uint64_t last_block = (end / blk) * blk;
+          if (at < last_block) {
+            if (last_block < g) r = std::min<uint32_t>(r == 0 ? remaining : r, uint32_t(last_block - at));
+          } else {
+            const uint64_t sub_next = (uint64_t(at) / sb + 1) * sb;
+            if (sub_next < g) r = std::min<uint32_t>(r == 0 ? remaining : r, uint32_t(sub_next - at));
+          }
+        }
+      }
+    }
     return r;
   }
   uint32_t grid = 1;
   bool snaps = false;
   uint32_t restore_grid() override { return grid; }
+  uint32_t staging_cap = 0;
+  uint32_t staging_win = 0;
   bool pass_snaps() override { return snaps; }
+  uint32_t df_staging_cap() override { return staging_cap; }
+  uint32_t df_window() override { return staging_win; }
   void snap_view(uint32_t i, bool on) override {
     if (on && slot.at(i).snap_at == 0) throw std::logic_error("mock: no snapshot point in the slot's last chunk");
     slot.at(i).snap_view = on;
+  }
+  void snap_view_at(uint32_t i, uint32_t at) override {
+    Slot& s = slot.at(i);
+    if (at == 0) {
+      s.snap_view = false;
+      return;
+    }
+    const auto it = s.snap_states.find(at);
+    if (it == s.snap_states.end()) throw std::logic_error("mock: no snapshot at " + std::to_string(at));
+    s.snap_at = at;
+    s.snap_state = it->second;
+    s.snap_view = true;
   }
   bool overlaps_prefill() override { return overlap; }
   // the pass form (runtime::Engine::prefill_runs): a call's chunks are one pass of `pass` rows (0: no pass).
@@ -871,17 +901,28 @@ struct MockBatchEngine : server::BatchEngineIface {
       if (s.p + c.n > slot_max_len(c.slot)) throw std::runtime_error("mock: past the slot's max_len");
       e += " " + std::to_string(c.slot) + ":" + std::to_string(c.n);
       run_of(c.slot).clear();
-      if (c.snap != 0 && (!snaps || c.snap <= s.p || c.snap >= s.p + c.n))
-        throw std::logic_error("mock: a snapshot point outside the chunk");
-      if (c.snap != 0) e += "@" + std::to_string(c.snap);
+      std::vector<uint32_t> chunk_snaps;
+      if (c.n_snaps > 0) {
+        for (uint32_t si = 0; si < c.n_snaps; ++si) chunk_snaps.push_back(c.snaps[si]);
+      } else if (c.snap != 0) {
+        chunk_snaps.push_back(c.snap);
+      }
+      for (uint32_t sp : chunk_snaps) {
+        if (!snaps || sp <= s.p || sp >= s.p + c.n)
+          throw std::logic_error("mock: a snapshot point outside the chunk");
+        e += "@" + std::to_string(sp);
+      }
       s.snap_at = 0;
+      s.snap_states.clear();
       const uint32_t end = s.p + c.n, from = end > window ? std::max(s.p, end - window) : s.p;
       for (uint32_t k = 0; k < c.n; ++k) {
         if (c.ids[k] == bad_id) throw std::runtime_error("mock: id out of vocabulary");
-        if (s.p == c.snap) {
-          s.snap_state = s.state;
-          s.snap_at = s.p;
-        }
+        for (uint32_t sp : chunk_snaps)
+          if (s.p == sp) {
+            s.snap_state = s.state;
+            s.snap_at = s.p;
+            s.snap_states[s.p] = s.state;
+          }
         consume(s, c.ids[k]);
         if (s.p - 1 >= from) project(s, s.p - 1);
       }

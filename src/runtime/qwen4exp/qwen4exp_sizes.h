@@ -1155,7 +1155,9 @@ inline constexpr uint32_t kTpPfChunks = 4;
 // pass falls short of `cap` by less than kGdnChunk rows a run it hands on (the scheduler leaves that room). Empty: the
 // runs do not fit `passes` passes.
 struct TpPassRun {
-  uint32_t pos, n, snap;
+  uint32_t pos, n, snap = 0;
+  std::array<uint32_t, 4> snaps{};
+  uint32_t n_snaps = 0;
 };
 struct TpPassPart {
   uint32_t k, pos, rows, row0;   // its run, its first position, its rows, its first row in the pass
@@ -1167,8 +1169,18 @@ inline std::vector<std::vector<TpPassPart>> tp_pass_parts(std::span<const TpPass
   for (uint32_t k = 0; k < runs.size(); ++k)
     for (uint32_t pos = runs[k].pos, end = runs[k].pos + runs[k].n; pos < end;) {
       uint32_t to = std::min(end, pos + (cap - fill));
-      if (runs[k].snap > pos && runs[k].snap < to)
-        to = runs[k].snap;
+      uint32_t next_snap = 0;
+      if (runs[k].n_snaps > 0) {
+        for (uint32_t s = 0; s < runs[k].n_snaps; ++s)
+          if (runs[k].snaps[s] > pos && runs[k].snaps[s] < to) {
+            next_snap = runs[k].snaps[s];
+            break;
+          }
+      } else if (runs[k].snap > pos && runs[k].snap < to) {
+        next_snap = runs[k].snap;
+      }
+      if (next_snap != 0)
+        to = next_snap;
       else if (to < end)
         to = to / kGdnChunk * kGdnChunk;
       if (to <= pos) {   // no grid point inside the pass's room: the run leads the next pass

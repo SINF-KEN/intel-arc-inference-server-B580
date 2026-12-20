@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/prefill_chunks.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -301,11 +302,16 @@ class Qwen4ExpTpEngine {
     uint32_t n = 0;
     bool last = false;
     uint32_t snap = 0;
+    std::array<uint32_t, kMaxRunSnaps> snaps{};
+    uint32_t n_snaps = 0;
   };
   // `pass_cap` (a call the stall budget cut, BatchEngineIface::set_pass_cap): every pass holds at most that many rows
   // (one run: prefill() in chunks of that many), so a short call keeps two passes in flight.
   void prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_cap = 0);
   void snap_view(bool on);
+  void snap_view_at(uint32_t at);
+  uint32_t df_staging_cap() const;
+  uint32_t df_window() const;
   // The head of slot `slot`'s ending run of the last prefill_runs: both cards' heads on its last row, merged into its
   // Controls (pos = the prompt's end, the first id pending), as after prefill().
   void prefill_head(uint32_t slot);
@@ -491,9 +497,10 @@ class Qwen4ExpTpEngine {
     MtpBinding mtp_bind;
     std::unique_ptr<l0::SyncEvent> draft_ev;
     uint32_t verify_k = kNoVerify, verify_pos = 0, last_verify_m = 0;
-    std::unique_ptr<l0::Mem> snap_sh;   // the state at snap_at of its last prefill_runs' run (PrefillRunIn::snap)
-    uint32_t snap_at = 0;
-    bool snap_view = false;
+    std::array<std::unique_ptr<l0::Mem>, kMaxRunSnaps> snap_sh;   // mid-run snapshots of the last prefill_runs call
+    std::array<uint32_t, kMaxRunSnaps> snap_at{};
+    uint32_t snap_count = 0;
+    uint32_t snap_view_idx = UINT32_MAX;
     uint32_t rows_at = kNoRows;   // its first row in the last verify_rows' lists while its logits are read from there
     uint32_t rows_g = 0;          // ... of its group's row cards (kAllRows: the 32-row list's)
     bool rings = false;       // the last verify was a wide-form list: its commit runs the commit list
@@ -625,6 +632,7 @@ class Qwen4ExpTpEngine {
   std::function<void(bool wait)> pf_lend_;
   // set by prepare_prefill - the lent experts back as the load left them (reset_to_load)
   std::function<void()> pf_unlend_;
+  uint32_t sub_block_ = 0;
   std::unique_ptr<Q4TpPrefillState, void (*)(Q4TpPrefillState*)> pf_{nullptr, nullptr};
 };
 

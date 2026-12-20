@@ -78,6 +78,7 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
     }
   if (pooled(d)) pool_.emplace(pool_pages(d, max_len), seqs, kv_pages(max_len));
   // several requests: a drafter session each (on card 0, beside its layers), its verify lists' taps its own
+  sub_block_ = runtime::prefix_sub_block(kBlock);
   if (drafter_ && seqs > 1) drafter_->add_turn_sessions(d0, seqs);
   // each request built in turn as the selected one (request 0 selected last)
   for (seq_ = 0; seq_ < seqs; ++seq_) {
@@ -899,9 +900,10 @@ void Qwen4ExpTpEngine::save_state(void* host) {
   auto* h = static_cast<uint8_t*>(host);
   const uint32_t eos = model_.desc.ple_eos;
   // a hook beside the prefill's next chunks, or a pass's point inside a run (snap_view): the image copied there
-  if (pf_shadow_ || q().snap_view) {
-    const uint8_t* sh = pf_shadow_ ? pf_shadow_ : q().snap_sh->as<uint8_t>();
-    const uint32_t at = pf_shadow_ ? pos() : q().snap_at;
+  const bool sv = q().snap_view_idx != UINT32_MAX;
+  if (pf_shadow_ || sv) {
+    const uint8_t* sh = pf_shadow_ ? pf_shadow_ : q().snap_sh[q().snap_view_idx]->as<uint8_t>();
+    const uint32_t at = pf_shadow_ ? pos() : q().snap_at[q().snap_view_idx];
     for (const SnapRun& r : state_runs(model_.desc, model::Q4Placement::one(model_.desc), at, mtp())) {
       if (r.pad || r.zero) {
         std::memset(h, 0, r.bytes);
@@ -933,10 +935,33 @@ void Qwen4ExpTpEngine::save_state(void* host) {
 }
 
 void Qwen4ExpTpEngine::snap_view(bool on) {
-  if (on && q().snap_at == 0)
+  if (on && q().snap_count == 0)
     throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine::snap_view: the last pass took no snapshot inside a run");
-  q().snap_view = on;
+  q().snap_view_idx = on ? (q().snap_count - 1) : UINT32_MAX;
 }
+
+void Qwen4ExpTpEngine::snap_view_at(uint32_t at) {
+  if (at == 0) {
+    q().snap_view_idx = UINT32_MAX;
+    return;
+  }
+  for (uint32_t i = 0; i < q().snap_count; ++i)
+    if (q().snap_at[i] == at) {
+      q().snap_view_idx = i;
+      return;
+    }
+  throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine::snap_view_at: no snapshot at " + std::to_string(at));
+}
+
+uint32_t Qwen4ExpTpEngine::df_staging_cap() const {
+  if (!drafter_ || !df_staging_) return 0;
+  const size_t tap_row = drafter_->tap_layers().size() * size_t(model_.desc.hidden) * 2;
+  if (tap_row == 0) return 0;
+  const size_t rows = df_staging_->size() / tap_row;
+  return rows > 256 ? uint32_t(rows - 256) : 0u;
+}
+
+uint32_t Qwen4ExpTpEngine::df_window() const { return drafter_ ? uint32_t(drafter_->window()) : 0u; }
 
 void Qwen4ExpTpEngine::load_state(const void* host, uint32_t p) {
   const std::lock_guard running(run_mu_);   // not beside another request's prompt (its hooks re-enter here)
