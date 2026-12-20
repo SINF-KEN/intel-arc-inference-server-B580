@@ -588,6 +588,9 @@ void Qwen4ExpTpEngine::submit(CapturedStep* l0p, CapturedStep* l1p, bool wide) {
     if (std::memcmp(got.data(), q().ple->staged_ids(0), got.size() * 8) != 0) ++ple_mismatched_;
   }
   merge_heads();
+  if (pf_decode_route_)
+    for (uint32_t r = 0; r < 2; ++r)
+      pf_decode_route_(r, q().cards[r]->imm, q().cards[r]->buffers, ple_rows, 0u);
 }
 
 void Qwen4ExpTpEngine::execute_pair(l0::CmdList& l0, l0::CmdList& l1) {
@@ -2027,6 +2030,9 @@ void Qwen4ExpTpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
       bad = "card " + std::to_string(r) + "'s verify over several requests did not finish within " +
             std::to_string(opt_.timeout_ms) + " ms";
   for (uint32_t r = 0; r < 2 && bad.empty(); ++r) bad = crossing_error(*gr.cards[r], r, "verify over several requests");
+  if (bad.empty() && pf_decode_route_)
+    for (uint32_t r = 0; r < 2; ++r)
+      pf_decode_route_(r, gr.cards[r]->imm, gr.cards[r]->buffers, all, cut);
   restore();
   if (!bad.empty()) {
     for (const Run& x : runs) {

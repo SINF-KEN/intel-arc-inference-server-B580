@@ -677,6 +677,7 @@ void Qwen4ExpEngine::submit(CapturedStep& list, bool wide) {
   s.fence.wait();
   if (ple_err) std::rethrow_exception(ple_err);
   s.trace_routes(model_.parts[0], model_.desc, uint32_t(n));
+  if (pf_decode_route_) pf_decode_route_(s.imm, s.buffers, uint32_t(n), 0u);
 }
 
 void Qwen4ExpEngine::set_token(uint32_t id) {
@@ -1699,14 +1700,16 @@ void Qwen4ExpEngine::verify_group(const std::vector<Run>& runs, uint32_t g,
     q().ple_ready->host_reset();
     q().ple->begin(st().ctl->pos, st().ctl->cur_token, st().ctl->n_active);
   }
+  std::shared_lock<std::shared_mutex> running;
   try {
     if (pf_lend_ && pf_lend_(false, false)) {
       const std::unique_lock alone(run_mu_);
       pf_lend_(true, false);
     }
-    const std::shared_lock running(run_mu_);
+    running = std::shared_lock(run_mu_);
     G.queue.execute(*w.list, &G.fence);
   } catch (...) {
+    running = {};
     restore();
     throw;
   }
@@ -1723,6 +1726,8 @@ void Qwen4ExpEngine::verify_group(const std::vector<Run>& runs, uint32_t g,
   }
   G.fence.wait();
   G.trace_routes(model_.parts[0], model_.desc, G.ctl->n_active);
+  if (pf_decode_route_) pf_decode_route_(G.imm, G.buffers, G.ctl->n_active, G.ctl->cut_rows);
+  running = {};
   restore();
   for (size_t i = 0; i < runs.size(); ++i) {
     const Run& r = runs[i];

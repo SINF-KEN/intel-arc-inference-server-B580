@@ -630,6 +630,7 @@ class Qwen4ExpTpEngine {
   // prefill scratch once that copy has finished (Q4LendState::lend; with `wait` after waiting for it); submit() calls
   // it before each step.
   std::function<void(bool wait)> pf_lend_;
+  std::function<void(uint32_t card, l0::CmdList&, const Qwen4ExpBuffers&, uint32_t, uint32_t)> pf_decode_route_;
   // set by prepare_prefill - the lent experts back as the load left them (reset_to_load)
   std::function<void()> pf_unlend_;
   uint32_t sub_block_ = 0;

@@ -6,6 +6,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <utility>
@@ -321,6 +322,16 @@ struct Q4LendState {
   // before a prefill: `staged` it may use the read ahead (else the kept regions' experts stay); `walk` its rows (up to
   // kPfC the tails' and far tails' experts stay, up to kPfCWide the far tails'); true when the table's rows changed
   bool reclaim(bool staged, uint32_t walk = kPfC);
+  // Update decayed routing heat from the last prefill pass, swap cold permanent VRAM experts with hotter
+  // same-layer host experts in-place (bounded by max_swaps), and retarget reclaimed scratch slots globally
+  // when B70_Q4_DYNAMIC_LEND=1. Returns true if level_ or table rows changed.
+  bool dynamic_on() const { return dynamic_; }
+  bool sample_decode_step(uint32_t rows);
+  void observe_decode(std::span<const uint32_t> counts, uint32_t rows);
+  bool retarget_routes(const Qwen4ExpPrefillScratch& s, const model::Qwen4ExpDesc& d,
+                       uint32_t wrows, uint32_t nrows, uint32_t max_swaps);
+  bool retarget(std::span<const uint32_t> counts, uint32_t sample_rows = 1, uint32_t max_swaps = 0);
+  void reset_to_load();
   const std::vector<uint64_t>& rows() const;   // the rows the table holds now
   // Several requests: an idle request's own buffers lent too - add_request places the next-ranked missed experts past
   // every expert already placed (the scratch's, earlier requests') into `regions` and returns the group;
@@ -393,6 +404,29 @@ struct Q4LendState {
   Group place(const std::vector<Region>& regions);   // the next-ranked experts no region holds yet, into `regions`
   void set_rows(const Group& g, bool in);              // g's rows in every level: at its copies, or at home
   std::vector<uint8_t> placed_;   // [layer][expert]: copied into some region (the scratch's or a group's)
+  std::vector<uint8_t> pinned_;   // [layer][expert]: held by a KV segment or idle-request group (never swapped)
+  std::vector<uint8_t> perm_;     // [layer][expert]: currently resident in a permanent VRAM slot
+  std::vector<uint8_t> eligible_; // [layer][expert]: currently in host RAM (eligible for swap or lending)
+  std::vector<float> dyn_score_;     // [layer][expert]: decayed L2 routing rate (%) + startup prior
+  std::mutex dec_mu_;                // guards dec_step_, dec_counts_, and dec_rows_ across concurrent decode threads
+  uint32_t dec_step_ = 0;            // single-row decode sampling stride counter
+  std::vector<uint32_t> dec_counts_; // [layer][expert]: accumulated decode-step routing hits since last retarget
+  uint32_t dec_rows_ = 0;            // decode rows sampled into dec_counts_
+  struct SwapPair {
+    float gain;
+    uint32_t vc, hh;
+  };
+  bool shared_mirror(uint32_t layer) const;
+  void execute_swaps(const std::vector<SwapPair>& swaps, size_t nswap);
+  std::array<std::unique_ptr<l0::Mem>, 2> swap_stage_;   // double-buffered lazy pinned host staging for BCS swaps
+  const loader::Q4DevicePart* part_ = nullptr;
+  std::vector<uint8_t> orig_perm_;
+  std::vector<uint32_t> slot_;   // load-time owner of each expert's current physical slot
+  std::vector<float> orig_dyn_score_;
+  std::vector<Copy> orig_copies_;
+  bool shared_warned_ = false;
+  bool dynamic_ = false;
+  bool dynamic_lru_ = false;
   const ExpertTier* tier_ = nullptr;
   uint32_t first_ = 0, layers_ = 0, E_ = 0;
   std::vector<size_t> gu_, dn_;   // [layer of the part]: its blocks' bytes (an int3 layer's are smaller)
