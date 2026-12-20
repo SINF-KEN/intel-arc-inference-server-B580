@@ -9,11 +9,6 @@ namespace {
 
 using json = nlohmann::json;
 
-const std::string kThink = "<think>";
-const std::string kThinkEnd = "</think>";
-const std::string kCall = "<tool_call>";
-const std::string kCallEnd = "</tool_call>";
-
 bool is_ws(char c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; }
 
 size_t rtrim_end(const std::string& s) {
@@ -34,7 +29,14 @@ bool prefix_of(const std::string& s, size_t at, const std::string& tag) {
 
 }  // namespace
 
-KolibriOutputStream::KolibriOutputStream(json tools) : tools_(std::move(tools)), seed_(new_call_seed()) {}
+KolibriOutputStream::KolibriOutputStream(json tools, std::string think_open, std::string think_close,
+                                         std::string call_open, std::string call_close)
+    : tools_(std::move(tools)),
+      think_open_(std::move(think_open)),
+      think_close_(std::move(think_close)),
+      call_open_(std::move(call_open)),
+      call_close_(std::move(call_close)),
+      seed_(new_call_seed()) {}
 
 void KolibriOutputStream::emit(std::vector<Delta>& out, Delta::Kind kind, std::string text) {
   if (text.empty()) return;
@@ -78,12 +80,12 @@ void KolibriOutputStream::run(std::vector<Delta>& out, bool final) {
           state_ = State::Body;
           continue;
         }
-        if (starts_at(buf_, i, kThink)) {
-          buf_.erase(0, i + kThink.size());
+        if (starts_at(buf_, i, think_open_)) {
+          buf_.erase(0, i + think_open_.size());
           state_ = State::ReasoningStart;
           continue;
         }
-        if (!final && prefix_of(buf_, i, kThink)) return;
+        if (!final && prefix_of(buf_, i, think_open_)) return;
         state_ = State::Body;
         continue;
       }
@@ -97,13 +99,13 @@ void KolibriOutputStream::run(std::vector<Delta>& out, bool final) {
         state_ = State::Reasoning;
         continue;
       case State::Reasoning: {
-        const size_t i = buf_.find(kThinkEnd);
+        const size_t i = buf_.find(think_close_);
         if (i != std::string::npos) {
           const std::string part = buf_.substr(0, i);
           const size_t e = rtrim_end(part);
           if (e > 0) emit(out, Delta::Reasoning, held_ + part.substr(0, e));
           held_.clear();
-          buf_.erase(0, i + kThinkEnd.size());
+          buf_.erase(0, i + think_close_.size());
           state_ = State::Body;
           skip_ws_ = true;
           continue;
@@ -115,7 +117,7 @@ void KolibriOutputStream::run(std::vector<Delta>& out, bool final) {
           buf_.clear();
           return;
         }
-        const size_t keep = tag_prefix_suffix(buf_, kThinkEnd);
+        const size_t keep = tag_prefix_suffix(buf_, think_close_);
         const std::string safe = buf_.substr(0, buf_.size() - keep);
         buf_.erase(0, safe.size());
         const size_t e = rtrim_end(safe);
@@ -128,11 +130,11 @@ void KolibriOutputStream::run(std::vector<Delta>& out, bool final) {
         return;
       }
       case State::Body: {
-        const size_t i = parse_calls_ ? buf_.find(kCall) : std::string::npos;
+        const size_t i = (parse_calls_ && !call_open_.empty()) ? buf_.find(call_open_) : std::string::npos;
         if (i != std::string::npos) {
           // The whitespace before the call stays held: dropped if the call parses, content if not.
           content(out, buf_.substr(0, i));
-          buf_.erase(0, i + kCall.size());
+          buf_.erase(0, i + call_open_.size());
           state_ = State::Call;
           continue;
         }
@@ -143,16 +145,16 @@ void KolibriOutputStream::run(std::vector<Delta>& out, bool final) {
           held_.clear();
           return;
         }
-        const size_t keep = parse_calls_ ? tag_prefix_suffix(buf_, kCall) : 0;
+        const size_t keep = (parse_calls_ && !call_open_.empty()) ? tag_prefix_suffix(buf_, call_open_) : 0;
         content(out, buf_.substr(0, buf_.size() - keep));
         buf_.erase(0, buf_.size() - keep);
         return;
       }
       case State::Call: {
-        const size_t j = buf_.find(kCallEnd);
+        const size_t j = !call_close_.empty() ? buf_.find(call_close_) : std::string::npos;
         if (j != std::string::npos) {
           const std::string body = buf_.substr(0, j);
-          buf_.erase(0, j + kCallEnd.size());
+          buf_.erase(0, j + call_close_.size());
           ToolCall c;
           if (parse_json_call(body, tools_, c)) {
             held_.clear();
@@ -164,7 +166,7 @@ void KolibriOutputStream::run(std::vector<Delta>& out, bool final) {
             out.push_back(std::move(d));
             skip_ws_ = true;
           } else {
-            content(out, kCall + body + kCallEnd);   // not a call: verbatim, with its tags
+            content(out, call_open_ + body + call_close_);   // not a call: verbatim, with its tags
           }
           state_ = State::Body;
           continue;

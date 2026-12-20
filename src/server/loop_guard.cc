@@ -29,6 +29,10 @@ GuardTags guard_tags(const ChatFormat& format, const std::string& prompt) {
     case ChatFormat::Kind::Qwen:
       t.starts_thinking = ends_with(prompt, "<think>\n");
       break;
+    case ChatFormat::Kind::Mistral5:
+      t.sections = {{GuardSection::Think, "[THINK]", "[/THINK]"}};
+      t.close_text = "[/THINK]";
+      return t;
     case ChatFormat::Kind::Kolibri:   // the model opens its own <think>
       break;
   }

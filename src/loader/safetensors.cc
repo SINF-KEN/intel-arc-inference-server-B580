@@ -87,6 +87,7 @@ SafetensorsSet::SafetensorsSet(const std::string& snapshot_dir, bool single_file
                                std::optional<std::function_ref<bool(const std::string&)>> skip)
     : dir_(snapshot_dir) {
   std::ifstream ixf(snapshot_dir + "model.safetensors.index.json");
+  if (!ixf) ixf.open(snapshot_dir + "consolidated.safetensors.index.json");
   if (!ixf && single_file_ok && std::ifstream(snapshot_dir + "model.safetensors")) {
     // One file, its header the manifest: the same bounds check as an indexed shard's.
     const std::string fname = "model.safetensors";

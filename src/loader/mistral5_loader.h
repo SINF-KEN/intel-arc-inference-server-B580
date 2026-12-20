@@ -1,0 +1,210 @@
+#pragma once
+#include <cstdint>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "cpu/expert_mxfp4.h"
+#include "l0/context.h"
+#include "l0/memory.h"
+#include "loader/safetensors.h"
+#include "model/mistral5.h"
+
+namespace loader {
+
+// True when `snapshot_dir` contains a Mistral 5 (NemoChonk) params.json
+// with `hybrid_layer_pattern`, `gdp`, and `wide_residual`.
+bool is_mistral5_checkpoint(const std::string& snapshot_dir);
+
+model::Mistral5Desc mistral5_checkpoint_desc(const std::string& snapshot_dir, uint32_t blocks_limit = 0);
+
+// A quantized dense linear on device (INT8 tiled or INT4 g64 tiled).
+struct M5Linear {
+  uint32_t K = 0, N = 0;
+  model::M5DenseWeights kind = model::M5DenseWeights::Int8;
+  l0::Mem weight;   // INT8: [N/16][K/16][256B]; INT4: [N/16][K/64][544B]
+  l0::Mem scales;   // INT8: fp32 [N]; INT4: empty (scales inline)
+};
+
+// Small BF16 row-major linear on device (e.g. gate, w_decay_beta, indexer projections).
+struct M5Bf16Linear {
+  uint32_t K = 0, N = 0;
+  l0::Mem weight;   // bf16 [N][K]
+};
+
+struct M5WideConn {
+  l0::Mem read_logit;   // fp32 [3]
+  l0::Mem write_logit;  // fp32 [3]
+  l0::Mem ret_logit;    // fp32 [3]
+};
+
+struct M5GdpWeights {
+  M5Linear wqkv_gate;         // [3072 -> 18432] (q=3072 | k=9216 | v=4608 | gate=1536)
+  M5Linear wo;                // [1536 -> 3072]
+  M5Bf16Linear w_decay_beta;  // [3072 -> 96] (decay=24 | beta=72)
+  l0::Mem conv_w;             // bf16 [16896][4] (q_conv | k_conv | v_conv)
+  l0::Mem A_log;              // fp32 [24]
+  l0::Mem dt_bias;            // fp32 [24]
+  l0::Mem o_norm_w;           // bf16 [1536]
+};
+
+struct M5DsaWeights {
+  M5Linear wqkv;              // [3072 -> 4608] (q=4096 | k=256 | v=256)
+  M5Linear wo;                // [4096 -> 3072]
+  // Lightning indexer
+  l0::Mem idx_q_norm_w;       // bf16 [3072]
+  l0::Mem idx_q_norm_b;       // bf16 [3072]
+  M5Bf16Linear idx_wq_b;      // [3072 -> 512]
+  M5Bf16Linear idx_wk;        // [3072 -> 128]
+  M5Bf16Linear idx_wproj;     // [3072 -> 4]
+  l0::Mem idx_k_norm_w;       // bf16 [128]
+  l0::Mem idx_k_norm_b;       // bf16 [128]
+};
+
+struct M5DenseFfnWeights {
+  M5Linear w1;                // [3072 -> 12288]
+  M5Linear w2;                // [12288 -> 3072]
+};
+
+struct M5MoeWeights {
+  l0::Mem shortcut_read_logit;  // fp32 [3]
+  l0::Mem shortcut_norm_w;      // bf16 [3072]
+  M5Linear gate_i8;
+  M5Bf16Linear gate;            // [3072 -> 512]
+  l0::Mem router_biases;        // fp32 [512]
+  M5Linear down_proj;           // [3072 -> 768]
+  l0::Mem latent_norm_w;        // bf16 [768]
+  M5Linear up_proj;             // [768 -> 3072]
+  M5Linear shared_w1;           // [3072 -> 4096]
+  M5Linear shared_w2;           // [4096 -> 3072]
+  // VRAM residency map for this MoE layer: int32 [512], >= 0 = slot in layer's VRAM pool, -1 = host/NVMe
+  l0::Mem vram_slot_map;
+  std::vector<int32_t> host_vram_slot_map;
+  // VRAM pool for hot experts of this layer: [vram_experts_per_layer][3,342,336 B]
+  l0::Mem vram_pool;
+};
+
+struct M5BlockWeights {
+  model::M5BlockSpec spec;
+  M5WideConn attn_conn;
+  l0::Mem attn_norm_w;        // bf16 [3072]
+  M5GdpWeights gdp;
+  M5DsaWeights dsa;
+
+  M5WideConn ffn_conn;
+  l0::Mem ffn_norm_w;         // bf16 [3072]
+  M5DenseFfnWeights dense;
+  M5MoeWeights moe;
+};
+
+// On-disk location of one native MXFP4 expert (zero extra disk copy!).
+struct M5DiskExpert {
+  int fd = -1;
+  uint64_t w1_q_off = 0;
+  uint64_t w1_s_off = 0;
+  uint64_t w2_q_off = 0;
+  uint64_t w2_s_off = 0;
+};
+
+// A probationary queue for first touches and a protected queue for reused
+// experts. Only promoted and preloaded experts have transposed w2.
+class M5HostExpertStore {
+ public:
+  M5HostExpertStore() = default;
+  ~M5HostExpertStore();
+  M5HostExpertStore(M5HostExpertStore&& o) noexcept;
+  M5HostExpertStore& operator=(M5HostExpertStore&& o) noexcept;
+  M5HostExpertStore(const M5HostExpertStore&) = delete;
+  M5HostExpertStore& operator=(const M5HostExpertStore&) = delete;
+
+  void init(uint32_t moe_layers, uint32_t num_experts, uint32_t latent, uint32_t inter, size_t w1_q_bytes,
+            size_t w1_s_bytes, size_t w2_q_bytes, size_t w2_s_bytes, uint32_t ram_slots,
+            std::vector<std::string> shard_paths);
+
+  void register_disk(uint32_t moe_layer, uint32_t exp_id, uint32_t file_idx,
+                     uint64_t w1_q_off, uint64_t w1_s_off, uint64_t w2_q_off, uint64_t w2_s_off);
+
+  // Pre-populates one RAM slot during model load (transposing w2 into K-outer sparse layout).
+  void preload_ram(uint32_t moe_layer, uint32_t exp_id, const uint8_t* w1_q, const uint8_t* w1_s,
+                   const uint8_t* w2_q, const uint8_t* w2_s);
+
+  // Input rows carry checkpoint expert IDs. Resolve each distinct ID once and
+  // evaluate all its rows while loading the cold part of the batch.
+  double evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows, float clamp, std::vector<float>& scratch,
+                  cpu::Pool& pool, cpu::Isa isa);
+  void reset_stats() { ram_hits_ = nvme_misses_ = 0; }
+
+  uint64_t ram_hits() const { return ram_hits_; }
+  uint64_t nvme_misses() const { return nvme_misses_; }
+  uint32_t ram_capacity() const { return ram_slots_; }
+  uint32_t ram_used() const { return uint32_t(cache_map_.size()); }
+
+ private:
+  uint64_t key_of(uint32_t ml, uint32_t e) const { return (uint64_t(ml) << 32) | e; }
+  uint8_t* slot_ptr(uint32_t slot) { return slab_ + size_t(slot) * exp_bytes_; }
+  cpu::Mxfp4ExpertView make_view(uint32_t slot, float weight) const;
+  void read_from_disk(const M5DiskExpert& d, uint8_t* dst) const;
+
+  uint32_t moe_layers_ = 0, num_experts_ = 0, latent_ = 0, inter_ = 0;
+  size_t w1_q_bytes_ = 0, w1_s_bytes_ = 0, w2_q_bytes_ = 0, w2_s_bytes_ = 0, exp_bytes_ = 0;
+  uint32_t ram_slots_ = 0;
+  uint8_t* slab_ = nullptr;
+  std::vector<int> fds_;
+  std::vector<M5DiskExpert> disk_;   // [moe_layers * num_experts]
+
+  std::vector<uint32_t> free_slots_;
+  std::vector<bool> warm_;
+  std::list<std::pair<uint64_t, uint32_t>> probation_;
+  std::list<std::pair<uint64_t, uint32_t>> lru_;
+  std::unordered_map<uint64_t, std::list<std::pair<uint64_t, uint32_t>>::iterator> cache_map_;
+  uint64_t ram_hits_ = 0;
+  uint64_t nvme_misses_ = 0;
+};
+
+// Lazy embedding table reader backed by safetensors shard pread() + small LRU cache
+// (saves 1.61 GB of host RAM for ~480 extra warm MoE experts!).
+class M5EmbedReader {
+ public:
+  M5EmbedReader() = default;
+  ~M5EmbedReader();
+  M5EmbedReader(M5EmbedReader&& o) noexcept;
+  M5EmbedReader& operator=(M5EmbedReader&& o) noexcept;
+  M5EmbedReader(const M5EmbedReader&) = delete;
+  M5EmbedReader& operator=(const M5EmbedReader&) = delete;
+
+  void init(const std::string& shard_path, uint64_t base_offset, uint32_t vocab, uint32_t dim);
+  void read_row(uint32_t token_id, uint16_t* dst_bf16);
+
+ private:
+  int fd_ = -1;
+  uint64_t base_off_ = 0;
+  uint32_t vocab_ = 0, dim_ = 0;
+  std::unordered_map<uint32_t, std::vector<uint16_t>> cache_;
+};
+
+struct Mistral5LoadedModel {
+  model::Mistral5Desc desc;
+  model::Mistral5Plan plan;
+  std::vector<M5BlockWeights> blocks;
+
+  l0::Mem final_read_logit;   // fp32 [3]
+  l0::Mem final_norm_w;       // bf16 [3072]
+  M5Linear lm_head;
+  M5Linear mtp_linear;
+  l0::Mem mtp_norm_e, mtp_norm_h, mtp_norm;
+  M5BlockWeights draft;
+  M5HostExpertStore draft_experts;
+
+  M5EmbedReader embed;
+  M5HostExpertStore host_experts;
+};
+
+Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_dir, uint32_t max_len,
+                                  model::M5DenseWeights dense_weights = model::M5DenseWeights::Int8,
+                                  size_t host_ram_budget = 0, uint32_t blocks_limit = 0,
+                                  const std::string& profile_path = "", model::M5Options options = {});
+
+}  // namespace loader

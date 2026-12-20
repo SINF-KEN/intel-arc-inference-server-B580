@@ -54,6 +54,7 @@ const char* ChatFormat::name() const {
     case Kind::Kolibri: return "kolibri1";
     case Kind::Inkling: return "inkling2";
     case Kind::Qwen4: return "qwen4";
+    case Kind::Mistral5: return "mistral5";
     default: return "qwen";
   }
 }
@@ -112,6 +113,14 @@ json request_template_kwargs(const ChatFormat& format, const json& kwargs, const
     if (!out.contains("reasoning_effort")) out["reasoning_effort"] = reasoning_effort;
     return out;
   }
+  if (format.kind == ChatFormat::Kind::Mistral5) {
+    json out = kwargs.is_object() ? kwargs : json::object();
+    if (!out.contains("reasoning_effort") || out.at("reasoning_effort").is_null()) {
+      if (!reasoning_effort.is_null() && reasoning_effort.is_string()) out["reasoning_effort"] = reasoning_effort;
+      else if (!thinking) out["reasoning_effort"] = "none";
+    }
+    return out;
+  }
   return kwargs;
 }
 
@@ -137,6 +146,12 @@ ToolOpener::ToolOpener(const ChatFormat& format, const std::string& prompt, cons
       // thinking off: the prompt opened a text block, closed empty before the call
       state_ = ends_with(prompt, kInklingAnswer) ? State::Due : State::Open;
       if (state_ == State::Due) prefix_ = think_close_;
+      return;
+    case ChatFormat::Kind::Mistral5:
+      think_open_ = "[THINK]";
+      think_close_ = "[/THINK]";
+      call_ = "[TOOL_CALLS]";
+      state_ = State::Open;
       return;
     case ChatFormat::Kind::Kolibri:
       think_open_ = "<think>";
@@ -204,6 +219,8 @@ std::unique_ptr<OutputParser> make_output_parser(const ChatFormat& format, const
   std::unique_ptr<OutputParser> parser;
   // Kolibri: the model opens its reasoning itself; the parser reads it from the output.
   if (format.kind == ChatFormat::Kind::Kolibri) parser = std::make_unique<KolibriOutputStream>(tools);
+  else if (format.kind == ChatFormat::Kind::Mistral5)
+    parser = std::make_unique<KolibriOutputStream>(tools, "[THINK]", "[/THINK]", "", "");
   // Inkling: the model opens its blocks, unless thinking off opened the text block in the prompt.
   else if (format.kind == ChatFormat::Kind::Inkling)
     parser = std::make_unique<Inkling2OutputStream>(tools, ends_with(prompt, kInklingAnswer));
@@ -224,6 +241,7 @@ float default_presence_penalty(const ChatFormat& format, bool thinking) {
       return thinking ? 0.0f : 1.5f;
     case ChatFormat::Kind::Kolibri:
     case ChatFormat::Kind::Inkling:
+    case ChatFormat::Kind::Mistral5:
       break;
   }
   return 0.5f;

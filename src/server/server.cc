@@ -1153,11 +1153,11 @@ std::unique_ptr<grammar::Constraint> Server::make_constraint(const Request& r, c
     spec.calls = kind == ChatFormat::Kind::Kolibri ? CallSyntax::HermesJson : CallSyntax::QwenXml;
     spec.calls_allowed = r.tools.is_array() && !r.tools.empty() && r.tool_choice != Request::ToolChoice::None;
     spec.starts_thinking = guard_tags(opts_.chat_format, prompt).starts_thinking;
-    spec.opens_thinking = kind == ChatFormat::Kind::Kolibri;
-    spec.markers.think_open = one("<think>");
-    spec.markers.think_close = one("</think>");
-    spec.markers.call_open = one("<tool_call>");
-    spec.markers.call_close = one("</tool_call>");
+    spec.opens_thinking = kind == ChatFormat::Kind::Kolibri || kind == ChatFormat::Kind::Mistral5;
+    spec.markers.think_open = one(kind == ChatFormat::Kind::Mistral5 ? "[THINK]" : "<think>");
+    spec.markers.think_close = one(kind == ChatFormat::Kind::Mistral5 ? "[/THINK]" : "</think>");
+    spec.markers.call_open = one(kind == ChatFormat::Kind::Mistral5 ? "[TOOL_CALLS]" : "<tool_call>");
+    spec.markers.call_close = kind == ChatFormat::Kind::Mistral5 ? std::nullopt : one("</tool_call>");
     if ((spec.starts_thinking || spec.opens_thinking) && !spec.markers.think_close)
       throw BadRequest("structured output: the model's close of its reasoning is not one token");
   } else {

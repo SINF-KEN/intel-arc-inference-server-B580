@@ -45,7 +45,7 @@
 namespace server {
 
 struct ChatFormat {
-  enum class Kind { Qwen, Kolibri, Inkling, Qwen4 };
+  enum class Kind { Qwen, Kolibri, Inkling, Qwen4, Mistral5 };
   Kind kind = Kind::Qwen;
 
   // config.json's model_type -> the format; anything but "kolibri1", "inkling2_loop" and Qwen4's reads as Qwen.
@@ -53,11 +53,12 @@ struct ChatFormat {
   static ChatFormat kolibri() { return ChatFormat{Kind::Kolibri}; }
   static ChatFormat inkling() { return ChatFormat{Kind::Inkling}; }
   static ChatFormat qwen4() { return ChatFormat{Kind::Qwen4}; }
+  static ChatFormat mistral5() { return ChatFormat{Kind::Mistral5}; }
   const char* name() const;
   // The request's chat_template_kwargs reach the template beside enable_thinking.
-  bool template_kwargs() const { return kind == Kind::Kolibri || kind == Kind::Inkling; }
-  // The template reads every message's content as a string (Kolibri-1).
-  bool string_content() const { return kind == Kind::Kolibri; }
+  bool template_kwargs() const { return kind == Kind::Kolibri || kind == Kind::Inkling || kind == Kind::Mistral5; }
+  // The template reads every message's content as a string (Kolibri-1, Mistral 5).
+  bool string_content() const { return kind == Kind::Kolibri || kind == Kind::Mistral5; }
 };
 
 // The messages as this format's template reads them: with string_content(), a content that is a

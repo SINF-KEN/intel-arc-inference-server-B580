@@ -42,3 +42,8 @@ endforeach()
 # --- LFM3 (d1-Omni-2B's text model) ------------------------------------------------
 add_library(b70_lfm3_model STATIC lfm3.cc)
 target_include_directories(b70_lfm3_model PUBLIC ${CMAKE_SOURCE_DIR}/src)
+
+# --- Mistral 5 (NemoChonk) ---------------------------------------------------------
+add_library(b70_mistral5_model STATIC mistral5.cc)
+target_include_directories(b70_mistral5_model PUBLIC ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(b70_mistral5_model PUBLIC b70_common)

@@ -37,6 +37,8 @@
 #include "cli/stdout_to_stderr.h"
 #include "cli/qwen3_decode.h"
 #include "cli/qwen3_serve.h"
+#include "cli/mistral5_decode.h"
+#include "cli/mistral5_serve.h"
 #include "cli/stop_on_signal.h"   // SIGINT / SIGTERM: the stop on a thread, a second signal exits
 #include "cli/max_len.h"
 #include "cli/parallel_auto.h"
@@ -241,6 +243,12 @@ using cli::flags::Help;
 using cli::flags::Hidden;
 using cli::flags::Section;
 struct Flags {
+  [[=Help("", "Mistral 5: quantize the output projection to INT4 g64 (changes logits).")]]
+  bool m5_int4_head = false;
+  [[=Help("", "Mistral 5: quantize the router to INT8 (can change expert choices).")]]
+  bool m5_int8_gate = false;
+  [[=Help("N", "Mistral 5: pin N expert workers, physical cores first (0 leaves scheduling to the OS).")]]
+  uint32_t m5_cpu_threads = 0;
   [[=Help("S", "speculative decoding: auto, off, mtp, dflash. auto: the model's MTP head\n"
                "(Qwen3.8, Qwen3.8-Flash-Next); Qwen3.8's DFlash 2 drafter instead when it\n"
                "is in the HF cache and a card serves at most 4 requests; Qwen3.8-Flash-Next's on\n"
@@ -2708,6 +2716,55 @@ int run(int argc, char** argv) {
   // Inkling 2 Mini (model_type inkling2_loop) has its own flags' rules, its engine and its modes (one card,
   // replica) - dispatched before the Qwen family's.
   if (cli::inkling2::is_inkling2(path)) return serve_inkling(path, f, options);
+  if (cli::mistral5::is_mistral5(path)) {
+    const std::string snap = loader::resolve_snapshot(path, "params.json");
+    TokAdapter tokenizer(snap + "tekken.json");
+    cli::mistral5::Mistral5TemplateAdapter chat_template;
+    (void)cli::hardware_gate();
+    l0::Context ctx(0);
+    const cli::MaxLenArg max_len_arg = cli::parse_max_len(f.max_len);
+    const uint32_t max_len = max_len_arg.is_auto ? 8192u : max_len_arg.value;
+    // On <=16 GB cards (e.g. Arc B580 12 GB), int4 dense weights free 1.56 GB VRAM for ~476 extra hot experts.
+    const model::M5DenseWeights dw =
+        ctx.memory_bytes() <= (16ULL << 30) ? model::M5DenseWeights::Int4 : model::M5DenseWeights::Int8;
+    const std::string prof_path = std::filesystem::exists(snap + "m5_profile.bin") ? (snap + "m5_profile.bin") : "";
+    const auto desc = loader::mistral5_checkpoint_desc(snap);
+    const bool auto_mtp = f.spec == "auto" && desc.mtp_layers == 1 && desc.mtp_depth == 3 &&
+                          desc.mtp_is_moe && desc.mtp_shortcut_moe;
+    auto opt = cli::mistral5::options(auto_mtp ? "mtp" : f.spec, have_spec_max ? spec_max : 3, pp_asked,
+                                     f.prefill_backend.value == runtime::PrefillBackend::L0Int8,
+                                     f.m5_int8_gate, f.m5_int4_head, f.m5_cpu_threads);
+    const uint32_t cache_gb = prefix_auto ? 1u : prefix_cache_gb;
+    opt.prefix_bytes = size_t(cache_gb) << 30;
+    if (auto_mtp && !model::plan_mistral5(desc, max_len, ctx.memory_bytes(), 1500ULL << 20,
+                                           cli::host_memory().available, dw, opt).fits)
+      opt.drafts = 0;
+    options.mtp_auto = false;
+    options.prefix_split_last = f.prefix_split_last;
+    options.prefix_disk.model += std::format(" mistral5:{}:{}:{}:{}:{}", model::m5_dense_weights_name(dw),
+                                             opt.int4_head, opt.int8_gate, opt.cpu_threads, opt.drafts);
+    loader::Mistral5LoadedModel model = [&] {
+      StdoutToStderr redirect;
+      return loader::load_mistral5(ctx, snap, max_len, dw, 0, 0, prof_path, opt);
+    }();
+    runtime::mistral5::Mistral5Engine engine(ctx, std::move(model), max_len);
+    auto prefix_alloc = make_prefix_alloc(ctx, false, cache_gb, options, false);
+    cli::mistral5::Mistral5EngineAdapter engine_adapter(engine, tokenizer.vocab_used());
+    options.eos_ids = {2u};
+    server::Sampling defaults;
+    defaults.greedy = false;
+    defaults.temperature = 0.7f;
+    defaults.top_p = 0.95f;
+    options.sampling_defaults = defaults;
+    options.chat_format = server::ChatFormat::mistral5();
+    options.queue_depth = 16;
+    options.parallel_desc = "1 card + CPU AVX-512 hybrid";
+    server::Server server({tokenizer, chat_template, engine_adapter}, options);
+    std::print(stderr, "b70-serve: {} on http://{}:{:d}, max_len {:d}, eos [2], Mistral 5 ({}, dense={})\n",
+               options.served_model.c_str(), options.host.c_str(), options.port, max_len, options.chat_format.name(),
+               model::m5_dense_weights_name(dw));
+    return listen_until_stopped(server, options);
+  }
   if (cli::qwen3::is_qwen3(path)) {
     const uint32_t q3_slots = have_max_num_seqs ? max_num_seqs : 1u;
     if (q3_slots == 0 || q3_slots > runtime::qwen3::kMaxBatchM)

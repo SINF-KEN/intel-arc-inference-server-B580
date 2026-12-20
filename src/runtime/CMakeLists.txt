@@ -41,6 +41,9 @@ add_subdirectory(kolibri)
 # Qwen3-8B's runtime (Qwen3Engine, its capture, prefill, and planner) - its own directory.
 add_subdirectory(qwen3)
 
+# Mistral 5 (NemoChonk) runtime (Mistral5Engine, hybrid GPU + AVX-512 MoE).
+add_subdirectory(mistral5)
+
 # Qwen3.8-Flash-Next's planner (its engine is in this directory too) - its own directory.
 add_subdirectory(qwen4exp)
 

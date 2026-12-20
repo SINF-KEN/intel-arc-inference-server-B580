@@ -1,0 +1,736 @@
+#include "loader/mistral5_loader.h"
+
+#include <fcntl.h>
+#include <sys/sysinfo.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <format>
+#include <fstream>
+#include <numeric>
+#include <print>
+#include <stdexcept>
+#include <thread>
+
+#include "common/bf16.h"
+#include "common/parallel_for.h"
+#include "l0/cmdlist.h"
+#include "loader/lm_head_int8.h"
+#include "loader/snapshot.h"
+
+namespace loader {
+namespace {
+
+void pread_all(int fd, void* dst, size_t n, uint64_t off) {
+  auto* p = static_cast<uint8_t*>(dst);
+  size_t done = 0;
+  while (done < n) {
+    ssize_t r = ::pread(fd, p + done, n - done, off_t(off + done));
+    if (r <= 0) throw std::runtime_error("pread failed on safetensors shard");
+    done += size_t(r);
+  }
+}
+
+uint16_t f32_to_f16(float f) {
+  uint32_t x = 0;
+  std::memcpy(&x, &f, 4);
+  const uint32_t sign = (x >> 16) & 0x8000u;
+  int32_t exp = int32_t((x >> 23) & 0xFFu) - 127 + 15;
+  uint32_t mant = x & 0x7FFFFFu;
+  if (exp <= 0) {
+    if (exp < -10) return uint16_t(sign);
+    mant = (mant | 0x800000u) >> (1 - exp);
+    return uint16_t(sign | ((mant + 0x1000u) >> 13));
+  }
+  if (exp >= 31) return uint16_t(sign | 0x7C00u);
+  return uint16_t(sign | (uint32_t(exp) << 10) | ((mant + 0x1000u) >> 13));
+}
+
+l0::Mem make_dev_upload(l0::Context& ctx, l0::CmdList& cl, const void* src, size_t bytes) {
+  l0::Mem m(ctx, l0::MemKind::Device, bytes, 256);
+  cl.copy(m.ptr(), src, bytes);
+  return m;
+}
+
+// Quantize BF16 [N][K] into n-major INT8 tiled [N/16][K/16][16k][16n] + fp32 scales[N].
+void upload_linear_int8(l0::Context& ctx, l0::CmdList& cl, const uint16_t* bf16_w, uint32_t K, uint32_t N,
+                        M5Linear& out) {
+  out.K = K;
+  out.N = N;
+  out.kind = model::M5DenseWeights::Int8;
+
+  const size_t q_bytes = size_t(K) * N;
+  std::vector<int8_t> q_tiled(q_bytes);
+  std::vector<float> scales(N);
+  const uint32_t k16 = K / 16;
+
+  common::parallel_for(N / 16, 0, [&](size_t nt) {
+    std::vector<int8_t> row_q(K);
+    for (uint32_t lane = 0; lane < 16; ++lane) {
+      const uint32_t n = nt * 16 + lane;
+      scales[n] = quantise_row_int8(bf16_w + size_t(n) * K, K, row_q.data());
+      for (uint32_t kb = 0; kb < k16; ++kb) {
+        int8_t* dst = q_tiled.data() + (size_t(nt) * k16 + kb) * 256 + lane;
+        for (uint32_t j = 0; j < 16; ++j) {
+          dst[j * 16] = row_q[kb * 16 + j];
+        }
+      }
+    }
+  });
+
+  l0::Mem w = make_dev_upload(ctx, cl, q_tiled.data(), q_bytes);
+  l0::Mem s = make_dev_upload(ctx, cl, scales.data(), size_t(N) * sizeof(float));
+  out.weight.swap(w);
+  out.scales.swap(s);
+}
+
+// Quantize BF16 [N][K] into symmetric INT4 g64 tiled [N/16][K/64][136 u32].
+void upload_linear_int4(l0::Context& ctx, l0::CmdList& cl, const uint16_t* bf16_w, uint32_t K, uint32_t N,
+                        M5Linear& out) {
+  out.K = K;
+  out.N = N;
+  out.kind = model::M5DenseWeights::Int4;
+
+  const uint32_t ng = K / 64;
+  const size_t n_tiles = N / 16;
+  const size_t total_u32 = n_tiles * ng * 136;
+  std::vector<uint32_t> packed(total_u32, 0);
+
+  common::parallel_for(n_tiles, 0, [&](size_t nt) {
+    for (uint32_t g = 0; g < ng; ++g) {
+      uint32_t* blk = packed.data() + (size_t(nt) * ng + g) * 136;
+      auto* sc_f16 = reinterpret_cast<uint16_t*>(blk + 128);
+      for (uint32_t lane = 0; lane < 16; ++lane) {
+        const uint32_t n = nt * 16 + lane;
+        const uint16_t* row = bf16_w + size_t(n) * K + size_t(g) * 64;
+        float amax = 0.0f;
+        float vals[64];
+        for (uint32_t i = 0; i < 64; ++i) {
+          vals[i] = common::bf16_to_f32(row[i]);
+          amax = std::max(amax, std::fabs(vals[i]));
+        }
+        const float sc = amax > 0.0f ? (amax / 7.0f) : 0.0f;
+        const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+        sc_f16[lane] = f32_to_f16(sc);
+        for (uint32_t w8 = 0; w8 < 8; ++w8) {
+          uint32_t word = 0;
+          for (uint32_t j = 0; j < 8; ++j) {
+            int q = int(std::nearbyint(vals[w8 * 8 + j] * inv));
+            q = std::clamp(q, -8, 7);
+            word |= uint32_t(q + 8) << (j * 4);
+          }
+          blk[w8 * 16 + lane] = word;
+        }
+      }
+    }
+  });
+
+  l0::Mem w = make_dev_upload(ctx, cl, packed.data(), total_u32 * sizeof(uint32_t));
+  out.weight.swap(w);
+}
+
+void upload_linear(l0::Context& ctx, l0::CmdList& cl, const uint16_t* bf16_w, uint32_t K, uint32_t N,
+                   model::M5DenseWeights kind, M5Linear& out) {
+  if (kind == model::M5DenseWeights::Int4) upload_linear_int4(ctx, cl, bf16_w, K, N, out);
+  else upload_linear_int8(ctx, cl, bf16_w, K, N, out);
+}
+
+void upload_bf16_linear(l0::Context& ctx, l0::CmdList& cl, const uint16_t* bf16_w, uint32_t K, uint32_t N,
+                        M5Bf16Linear& out) {
+  out.K = K;
+  out.N = N;
+  l0::Mem w = make_dev_upload(ctx, cl, bf16_w, size_t(K) * N * sizeof(uint16_t));
+  out.weight.swap(w);
+}
+
+const TensorInfo* req_tensor(const SafetensorsSet& set, const std::string& name) {
+  auto it = set.tensors().find(name);
+  if (it == set.tensors().end()) throw std::runtime_error("mistral5 checkpoint missing tensor: " + name);
+  return &it->second;
+}
+
+void upload_bf16_vec(l0::Context& ctx, l0::CmdList& cl, const SafetensorsSet& set, const std::string& name,
+                     l0::Mem& dst) {
+  const TensorInfo& t = *req_tensor(set, name);
+  const size_t nb = set.bytes(t);
+  std::vector<uint8_t> buf(nb);
+  set.read_bytes(t, 0, nb, buf.data());
+  l0::Mem m = make_dev_upload(ctx, cl, buf.data(), nb);
+  dst.swap(m);
+}
+
+void upload_as_f32_vec(l0::Context& ctx, l0::CmdList& cl, const SafetensorsSet& set, const std::string& name,
+                       l0::Mem& dst) {
+  const TensorInfo& t = *req_tensor(set, name);
+  const size_t nb = set.bytes(t);
+  std::vector<uint8_t> raw(nb);
+  set.read_bytes(t, 0, nb, raw.data());
+  std::vector<float> f32;
+  if (t.dtype == "F32") {
+    f32.resize(nb / 4);
+    std::memcpy(f32.data(), raw.data(), nb);
+  } else if (t.dtype == "BF16") {
+    const size_t n = nb / 2;
+    f32.resize(n);
+    const auto* u16 = reinterpret_cast<const uint16_t*>(raw.data());
+    for (size_t i = 0; i < n; ++i) f32[i] = common::bf16_to_f32(u16[i]);
+  } else {
+    throw std::runtime_error("unexpected dtype " + t.dtype + " for " + name);
+  }
+  l0::Mem m = make_dev_upload(ctx, cl, f32.data(), f32.size() * sizeof(float));
+  dst.swap(m);
+}
+
+std::vector<uint16_t> read_bf16_concat(const SafetensorsSet& set, const std::vector<std::string>& names) {
+  size_t total_u16 = 0;
+  for (const auto& n : names) total_u16 += set.bytes(*req_tensor(set, n)) / 2;
+  std::vector<uint16_t> buf(total_u16);
+  size_t off = 0;
+  for (const auto& n : names) {
+    const TensorInfo& t = *req_tensor(set, n);
+    const size_t nb = set.bytes(t);
+    set.read_bytes(t, 0, nb, buf.data() + off);
+    off += nb / 2;
+  }
+  return buf;
+}
+
+void load_wide_conn(l0::Context& ctx, l0::CmdList& cl, const SafetensorsSet& set, const std::string& prefix,
+                    M5WideConn& c) {
+  upload_as_f32_vec(ctx, cl, set, prefix + ".reader.read_logit", c.read_logit);
+  upload_as_f32_vec(ctx, cl, set, prefix + ".writer.write_logit", c.write_logit);
+  upload_as_f32_vec(ctx, cl, set, prefix + ".writer.discount.retention_logit", c.ret_logit);
+}
+
+size_t detect_safe_host_ram_budget() {
+  struct sysinfo si{};
+  if (::sysinfo(&si) != 0) return 16ULL << 30;
+  const size_t total = size_t(si.totalram) * size_t(si.mem_unit);
+  // Leave ~6.5 GiB for OS, Level Zero driver, and Linux page cache for cold NVMe misses.
+  const size_t reserve = 6500ULL << 20;
+  return total > reserve ? (total - reserve) : (4ULL << 30);
+}
+
+}  // namespace
+
+bool is_mistral5_checkpoint(const std::string& snapshot_dir) {
+  try {
+    const common::json::Value p = read_json(snapshot_dir + "params.json");
+    if (!p.is_object()) return false;
+    return p.find("hybrid_layer_pattern") != nullptr && p.find("gdp") != nullptr && p.find("residual") != nullptr;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+model::Mistral5Desc mistral5_checkpoint_desc(const std::string& snapshot_dir, uint32_t blocks_limit) {
+  const common::json::Value p = read_json(snapshot_dir + "params.json");
+  return model::parse_mistral5_params(p, blocks_limit);
+}
+
+// --- M5HostExpertStore ---
+
+M5HostExpertStore::~M5HostExpertStore() {
+  if (slab_) std::free(slab_);
+  for (int fd : fds_) {
+    if (fd >= 0) ::close(fd);
+  }
+}
+
+M5HostExpertStore::M5HostExpertStore(M5HostExpertStore&& o) noexcept
+    : moe_layers_(o.moe_layers_),
+      num_experts_(o.num_experts_),
+      latent_(o.latent_),
+      inter_(o.inter_),
+      w1_q_bytes_(o.w1_q_bytes_),
+      w1_s_bytes_(o.w1_s_bytes_),
+      w2_q_bytes_(o.w2_q_bytes_),
+      w2_s_bytes_(o.w2_s_bytes_),
+      exp_bytes_(o.exp_bytes_),
+      ram_slots_(o.ram_slots_),
+      slab_(o.slab_),
+      fds_(std::move(o.fds_)),
+      disk_(std::move(o.disk_)),
+      free_slots_(std::move(o.free_slots_)),
+      warm_(std::move(o.warm_)),
+      probation_(std::move(o.probation_)),
+      lru_(std::move(o.lru_)),
+      cache_map_(std::move(o.cache_map_)),
+      ram_hits_(o.ram_hits_),
+      nvme_misses_(o.nvme_misses_) {
+  o.slab_ = nullptr;
+}
+
+M5HostExpertStore& M5HostExpertStore::operator=(M5HostExpertStore&& o) noexcept {
+  if (this == &o) return *this;
+  this->~M5HostExpertStore();
+  new (this) M5HostExpertStore(std::move(o));
+  return *this;
+}
+
+void M5HostExpertStore::init(uint32_t moe_layers, uint32_t num_experts, uint32_t latent, uint32_t inter,
+                             size_t w1_q_bytes, size_t w1_s_bytes, size_t w2_q_bytes, size_t w2_s_bytes,
+                             uint32_t ram_slots, std::vector<std::string> shard_paths) {
+  moe_layers_ = moe_layers;
+  num_experts_ = num_experts;
+  latent_ = latent;
+  inter_ = inter;
+  w1_q_bytes_ = w1_q_bytes;
+  w1_s_bytes_ = w1_s_bytes;
+  w2_q_bytes_ = w2_q_bytes;
+  w2_s_bytes_ = w2_s_bytes;
+  exp_bytes_ = w1_q_bytes + w1_s_bytes + w2_q_bytes + w2_s_bytes;
+  ram_slots_ = std::max<uint32_t>(ram_slots, 40u);
+  warm_.resize(ram_slots_);
+
+  const size_t slab_bytes = ((size_t(ram_slots_) * exp_bytes_ + 63u) & ~size_t(63u));
+  slab_ = static_cast<uint8_t*>(std::aligned_alloc(64, slab_bytes));
+  if (!slab_) throw std::runtime_error("failed to allocate host RAM slab for MXFP4 experts");
+
+  free_slots_.resize(ram_slots_);
+  for (uint32_t i = 0; i < ram_slots_; ++i) free_slots_[i] = ram_slots_ - 1 - i;
+
+  disk_.resize(size_t(moe_layers) * num_experts);
+  fds_.reserve(shard_paths.size());
+  for (const auto& sp : shard_paths) {
+    int fd = ::open(sp.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("cannot open shard for Tier-3 NVMe backing: " + sp);
+    fds_.push_back(fd);
+  }
+}
+
+void M5HostExpertStore::register_disk(uint32_t moe_layer, uint32_t exp_id, uint32_t file_idx,
+                                      uint64_t w1_q_off, uint64_t w1_s_off, uint64_t w2_q_off, uint64_t w2_s_off) {
+  M5DiskExpert& d = disk_[size_t(moe_layer) * num_experts_ + exp_id];
+  d.fd = fds_[file_idx];
+  d.w1_q_off = w1_q_off;
+  d.w1_s_off = w1_s_off;
+  d.w2_q_off = w2_q_off;
+  d.w2_s_off = w2_s_off;
+}
+
+void M5HostExpertStore::preload_ram(uint32_t moe_layer, uint32_t exp_id, const uint8_t* w1_q, const uint8_t* w1_s,
+                                    const uint8_t* w2_q, const uint8_t* w2_s) {
+  if (free_slots_.empty()) return;
+  const uint32_t slot = free_slots_.back();
+  free_slots_.pop_back();
+  uint8_t* dst = slot_ptr(slot);
+  std::memcpy(dst, w1_q, w1_q_bytes_);
+  std::memcpy(dst + w1_q_bytes_, w1_s, w1_s_bytes_);
+  cpu::transpose_w2_mxfp4(w2_q, w2_s, dst + w1_q_bytes_ + w1_s_bytes_,
+                          dst + w1_q_bytes_ + w1_s_bytes_ + w2_q_bytes_, latent_, inter_);
+  const uint64_t k = key_of(moe_layer, exp_id);
+  warm_[slot] = true;
+  lru_.emplace_front(k, slot);
+  cache_map_[k] = lru_.begin();
+}
+
+cpu::Mxfp4ExpertView M5HostExpertStore::make_view(uint32_t slot, float weight) const {
+  const uint8_t* base = slab_ + size_t(slot) * exp_bytes_;
+  cpu::Mxfp4ExpertView v;
+  v.w1_q = base;
+  v.w1_s = base + w1_q_bytes_;
+  v.w2_q = base + w1_q_bytes_ + w1_s_bytes_;
+  v.w2_s = base + w1_q_bytes_ + w1_s_bytes_ + w2_q_bytes_;
+  v.route_weight = weight;
+  v.w2_transposed = warm_[slot];
+  return v;
+}
+
+void M5HostExpertStore::read_from_disk(const M5DiskExpert& d, uint8_t* dst) const {
+  const size_t w1 = w1_q_bytes_ + w1_s_bytes_;
+  if (d.w1_q_off + w1_q_bytes_ == d.w1_s_off && d.w1_s_off + w1_s_bytes_ == d.w2_q_off &&
+      d.w2_q_off + w2_q_bytes_ == d.w2_s_off) {
+    pread_all(d.fd, dst, exp_bytes_, d.w1_q_off);
+  } else {
+    pread_all(d.fd, dst, w1_q_bytes_, d.w1_q_off);
+    pread_all(d.fd, dst + w1_q_bytes_, w1_s_bytes_, d.w1_s_off);
+    pread_all(d.fd, dst + w1, w2_q_bytes_, d.w2_q_off);
+    pread_all(d.fd, dst + w1 + w2_q_bytes_, w2_s_bytes_, d.w2_s_off);
+  }
+}
+
+double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows, float clamp,
+                                   std::vector<float>& scratch, cpu::Pool& pool, cpu::Isa isa) {
+  // Pin the whole working set before eviction. A miss at the start of a
+  // chunk must never overwrite a later row's hit.
+  std::vector<int32_t> index(num_experts_, -1);
+  std::vector<uint32_t> cold;
+  std::vector<cpu::Mxfp4ExpertView> views;
+  for (const auto& row : rows) {
+    for (uint32_t j = 0; j < row.count; ++j) {
+      const auto id = row.index[j];
+      if (index[id] != -1) continue;
+      auto it = cache_map_.find(key_of(layer, id));
+      if (it == cache_map_.end()) {
+        index[id] = -2;
+        cold.push_back(id);
+        continue;
+      }
+      const uint32_t slot = it->second->second;
+      if (!warm_[slot]) {
+        auto* q = slot_ptr(slot) + w1_q_bytes_ + w1_s_bytes_;
+        std::vector<uint8_t> tmp(q, q + w2_q_bytes_ + w2_s_bytes_);
+        cpu::transpose_w2_mxfp4(tmp.data(), tmp.data() + w2_q_bytes_, q, q + w2_q_bytes_, latent_, inter_);
+        warm_[slot] = true;
+        lru_.splice(lru_.begin(), probation_, it->second);
+      } else lru_.splice(lru_.begin(), lru_, it->second);
+      index[id] = int32_t(views.size());
+      views.push_back(make_view(slot, 1));
+      ++ram_hits_;
+    }
+  }
+  const uint32_t ready = views.size();
+  std::vector<uint32_t> slots;
+  for (auto id : cold) {
+    uint32_t slot;
+    if (!free_slots_.empty()) {
+      slot = free_slots_.back();
+      free_slots_.pop_back();
+    } else {
+      // Keep at most a quarter of the slab for one-off reads. Only evict
+      // entries older than this batch from either queue.
+      const bool evict_cold = !probation_.empty() &&
+                              (probation_.size() + slots.size() >= ram_slots_ / 4 || lru_.size() == ready);
+      auto& queue = evict_cold ? probation_ : lru_;
+      slot = queue.back().second;
+      cache_map_.erase(queue.back().first);
+      queue.pop_back();
+    }
+    warm_[slot] = false;
+    slots.push_back(slot);
+    index[id] = int32_t(views.size());
+    views.push_back(make_view(slot, 1));
+  }
+  for (auto& row : rows)
+    for (uint32_t j = 0; j < row.count; ++j) row.index[j] = index[row.index[j]];
+  auto fetch = [&](uint32_t i) {
+    const auto& d = disk_[size_t(layer) * num_experts_ + cold[i - ready]];
+    read_from_disk(d, slot_ptr(slots[i - ready]));
+  };
+  double ms;
+  try {
+    ms = cpu::mxfp4_rows(rows, views, ready, fetch, latent_, inter_, clamp, scratch, pool, isa);
+  } catch (...) {
+    free_slots_.insert(free_slots_.end(), slots.begin(), slots.end());
+    throw;
+  }
+  for (uint32_t i = 0; i < cold.size(); ++i) {
+    const auto key = key_of(layer, cold[i]);
+    probation_.emplace_front(key, slots[i]);
+    cache_map_[key] = probation_.begin();
+  }
+  nvme_misses_ += cold.size();
+  return ms;
+}
+
+// --- M5EmbedReader ---
+
+M5EmbedReader::~M5EmbedReader() {
+  if (fd_ >= 0) ::close(fd_);
+}
+
+M5EmbedReader::M5EmbedReader(M5EmbedReader&& o) noexcept
+    : fd_(o.fd_), base_off_(o.base_off_), vocab_(o.vocab_), dim_(o.dim_), cache_(std::move(o.cache_)) {
+  o.fd_ = -1;
+}
+
+M5EmbedReader& M5EmbedReader::operator=(M5EmbedReader&& o) noexcept {
+  if (this == &o) return *this;
+  this->~M5EmbedReader();
+  new (this) M5EmbedReader(std::move(o));
+  return *this;
+}
+
+void M5EmbedReader::init(const std::string& shard_path, uint64_t base_offset, uint32_t vocab, uint32_t dim) {
+  fd_ = ::open(shard_path.c_str(), O_RDONLY);
+  if (fd_ < 0) throw std::runtime_error("cannot open shard for tok_embeddings: " + shard_path);
+  base_off_ = base_offset;
+  vocab_ = vocab;
+  dim_ = dim;
+}
+
+void M5EmbedReader::read_row(uint32_t token_id, uint16_t* dst_bf16) {
+  if (token_id >= vocab_) throw std::out_of_range("token_id out of range in M5EmbedReader");
+  auto it = cache_.find(token_id);
+  if (it != cache_.end()) {
+    std::memcpy(dst_bf16, it->second.data(), size_t(dim_) * sizeof(uint16_t));
+    return;
+  }
+  std::vector<uint16_t> row(dim_);
+  const size_t row_bytes = size_t(dim_) * sizeof(uint16_t);
+  pread_all(fd_, row.data(), row_bytes, base_off_ + uint64_t(token_id) * row_bytes);
+  std::memcpy(dst_bf16, row.data(), row_bytes);
+  if (cache_.size() < 4096) cache_.emplace(token_id, std::move(row));
+}
+
+// --- Main loader ---
+
+Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_dir, uint32_t max_len,
+                                  model::M5DenseWeights dense_weights, size_t host_ram_budget,
+                                  uint32_t blocks_limit, const std::string& profile_path, model::M5Options options) {
+  const auto t0 = std::chrono::steady_clock::now();
+  Mistral5LoadedModel out;
+  out.desc = mistral5_checkpoint_desc(snapshot_dir, blocks_limit);
+  if (host_ram_budget == 0) host_ram_budget = detect_safe_host_ram_budget();
+
+  // Optional frequency profile: [moe_layers * num_experts] uint32_t counts, ranking
+  // experts per layer so the hottest land in VRAM and the next hottest in Host RAM.
+  std::vector<uint32_t> profile_counts;
+  if (!profile_path.empty()) {
+    std::ifstream pf(profile_path, std::ios::binary);
+    if (pf) {
+      profile_counts.resize(out.desc.total_routed_experts());
+      pf.read(reinterpret_cast<char*>(profile_counts.data()),
+              std::streamsize(profile_counts.size() * sizeof(uint32_t)));
+      if (!pf) profile_counts.clear();
+      else std::print(stderr, "mistral5: using frequency profile {}\n", profile_path);
+    }
+  }
+
+  const size_t reserve = 1500ULL << 20;   // 1.5 GB VRAM reserve
+  out.plan = model::plan_mistral5(out.desc, max_len, ctx.memory_bytes(), reserve, host_ram_budget, dense_weights, options);
+  if (out.plan.ram_draft + options.prefix_bytes > host_ram_budget)
+    throw std::runtime_error("Mistral 5 prefix cache and draft experts exceed the host RAM budget");
+  if (!out.plan.fits) {
+    throw std::runtime_error(std::format(
+        "Mistral 5 does not fit on this card (fixed {:.2f} GB > budget {:.2f} GB; try --dense-weights int4 or smaller --max-len)",
+        out.plan.vram_fixed / 1e9, out.plan.vram_budget / 1e9));
+  }
+
+  std::print(stderr,
+             "mistral5: {} blocks ({} GDP, {} DSA, {} MoE, {} dense), dense={}, max_len={}\n"
+             "  VRAM plan: fixed {:.2f} GB + {} hot experts ({}/layer, {:.2f} GB) / {:.2f} GB budget\n"
+             "  Host RAM:  {} warm experts ({}/layer, {:.2f} GB) + {} NVMe-backed cold experts\n",
+             out.desc.blocks.size(), out.desc.gdp_layers, out.desc.dsa_layers, out.desc.moe_layers,
+             out.desc.dense_layers, model::m5_dense_weights_name(dense_weights), max_len,
+             out.plan.vram_fixed / 1e9, out.plan.vram_experts_total, out.plan.vram_experts_per_layer,
+             out.plan.vram_experts / 1e9, out.plan.vram_budget / 1e9, out.plan.ram_experts_total,
+             out.plan.ram_experts_per_layer, out.plan.ram_experts / 1e9, out.plan.nvme_experts_total);
+
+  std::print(stderr, "  prompt chunk {}, backend {}, output {}, gate {}, MTP {} ({} MiB RAM)\n",
+             options.chunk, options.dpas ? "l0-int8" : "l0", options.int4_head ? "int4" : "int8",
+             options.int8_gate ? "int8" : "bf16", options.drafts, out.plan.ram_draft >> 20);
+  l0::CmdList cl = l0::CmdList::immediate(ctx);
+
+  const auto skip_fn = [&](const std::string& name) {
+    return name.starts_with("vision_encoder.") || name.starts_with("patch_merger.") ||
+           name.starts_with("pre_mm_projector") || name.starts_with("vision_language_") ||
+           (!options.drafts && name.starts_with("mtp_")) || name.ends_with(".qscale_weight");
+  };
+  SafetensorsSet set(snapshot_dir, std::function_ref<bool(const std::string&)>(skip_fn));
+
+  // Lazy embedding reader (saves 1.61 GB RAM for ~480 extra warm experts)
+  {
+    const TensorInfo& emb = *req_tensor(set, "tok_embeddings.weight");
+    out.embed.init(set.file_path(emb), set.file_offset(emb), out.desc.vocab, out.desc.dim);
+  }
+
+  // Final wide residual readout + final norm + lm_head
+  upload_as_f32_vec(ctx, cl, set, "wide_residual_readout.read_logit", out.final_read_logit);
+  upload_bf16_vec(ctx, cl, set, "norm.weight", out.final_norm_w);
+  {
+    const TensorInfo& lm = *req_tensor(set, "output.weight");
+    const size_t nb = set.bytes(lm);
+    std::vector<uint16_t> lm_bf16(nb / 2);
+    set.read_bytes(lm, 0, nb, lm_bf16.data());
+    upload_linear(ctx, cl, lm_bf16.data(), out.desc.dim, out.desc.vocab,
+                  options.int4_head ? model::M5DenseWeights::Int4 : model::M5DenseWeights::Int8, out.lm_head);
+  }
+  set.drop_page_cache();
+
+  if (options.drafts) {
+    auto linear = read_bf16_concat(set, {"mtp_linear.weight"});
+    upload_linear_int8(ctx, cl, linear.data(), 2 * out.desc.dim, out.desc.dim, out.mtp_linear);
+    upload_bf16_vec(ctx, cl, set, "mtp_norm_e.weight", out.mtp_norm_e);
+    upload_bf16_vec(ctx, cl, set, "mtp_norm_h.weight", out.mtp_norm_h);
+    upload_bf16_vec(ctx, cl, set, "mtp_norm.weight", out.mtp_norm);
+    out.draft_experts.init(1, out.desc.num_experts, out.desc.expert_latent, out.desc.expert_inter,
+                           out.desc.mxfp4_w1_q_bytes(), out.desc.mxfp4_w1_s_bytes(), out.desc.mxfp4_w2_q_bytes(),
+                           out.desc.mxfp4_w2_s_bytes(), out.desc.num_experts, {});
+    out.draft.spec.mixer = model::M5MixerKind::Dsa;
+    out.draft.spec.dsa_idx = out.desc.dsa_layers;
+    out.draft.spec.ffn = model::M5FfnKind::Moe;
+  }
+  if (out.desc.moe_layers > 0) {
+    std::vector<std::string> shard_paths;
+    shard_paths.reserve(set.file_names().size());
+    for (const auto& fn : set.file_names()) shard_paths.push_back(snapshot_dir + fn);
+    out.host_experts.init(out.desc.moe_layers, out.desc.num_experts, out.desc.expert_latent, out.desc.expert_inter,
+                          out.desc.mxfp4_w1_q_bytes(), out.desc.mxfp4_w1_s_bytes(), out.desc.mxfp4_w2_q_bytes(),
+                          out.desc.mxfp4_w2_s_bytes(), out.plan.ram_experts_total, std::move(shard_paths));
+  }
+
+  const size_t exp_bytes = out.desc.mxfp4_expert_bytes();
+  const size_t w1_q_b = out.desc.mxfp4_w1_q_bytes();
+  const size_t w1_s_b = out.desc.mxfp4_w1_s_bytes();
+  const size_t w2_q_b = out.desc.mxfp4_w2_q_bytes();
+  const size_t w2_s_b = out.desc.mxfp4_w2_s_bytes();
+  std::vector<uint8_t> exp_stage(exp_bytes);
+
+  out.blocks.resize(out.desc.blocks.size());
+  for (size_t bi = 0; bi < out.blocks.size() + (options.drafts != 0); ++bi) {
+    const bool draft = bi == out.blocks.size();
+    M5BlockWeights& bw = draft ? out.draft : out.blocks[bi];
+    if (!draft) bw.spec = out.desc.blocks[bi];
+    const auto& spec = bw.spec;
+    const std::string mp = draft ? "mtp_layers.0." : "layers." + std::to_string(spec.mixer_sublayer) + ".";
+    if (draft) {
+      // The draft block has a single residual. Select stream zero and add updates with unit gain.
+      const float read[] = {100.0f, -100.0f, -100.0f};
+      const float write[] = {0.0f, 0.0f, 0.0f};
+      const float retain[] = {100.0f, 100.0f, 100.0f};
+      auto r = make_dev_upload(ctx, cl, read, sizeof(read));
+      auto w = make_dev_upload(ctx, cl, write, sizeof(write));
+      auto t = make_dev_upload(ctx, cl, retain, sizeof(retain));
+      bw.attn_conn.read_logit.swap(r);
+      bw.attn_conn.write_logit.swap(w);
+      bw.attn_conn.ret_logit.swap(t);
+    } else load_wide_conn(ctx, cl, set, mp + "attention_connection", bw.attn_conn);
+    upload_bf16_vec(ctx, cl, set, mp + "attention_norm.weight", bw.attn_norm_w);
+
+    if (spec.mixer == model::M5MixerKind::Gdp) {
+      auto qkvg = read_bf16_concat(set, {mp + "attention.wq.weight", mp + "attention.wk.weight",
+                                         mp + "attention.wv.weight", mp + "attention.wo_gate.weight"});
+      upload_linear(ctx, cl, qkvg.data(), out.desc.dim, out.desc.gdp_qkvg_dim(), dense_weights, bw.gdp.wqkv_gate);
+
+      auto wo = read_bf16_concat(set, {mp + "attention.wo.weight"});
+      upload_linear(ctx, cl, wo.data(), out.desc.gdp_out_dim(), out.desc.dim, dense_weights, bw.gdp.wo);
+
+      auto db = read_bf16_concat(set, {mp + "attention.w_decay.weight", mp + "attention.w_beta.weight"});
+      upload_bf16_linear(ctx, cl, db.data(), out.desc.dim, out.desc.gdp_decay_beta_dim(), bw.gdp.w_decay_beta);
+
+      auto conv = read_bf16_concat(set, {mp + "attention.q_conv1d.weight", mp + "attention.k_conv1d.weight",
+                                         mp + "attention.v_conv1d.weight"});
+      l0::Mem cm = make_dev_upload(ctx, cl, conv.data(), conv.size() * 2);
+      bw.gdp.conv_w.swap(cm);
+
+      upload_as_f32_vec(ctx, cl, set, mp + "attention.decay.A_log", bw.gdp.A_log);
+      upload_as_f32_vec(ctx, cl, set, mp + "attention.decay.dt_bias", bw.gdp.dt_bias);
+      upload_bf16_vec(ctx, cl, set, mp + "attention.o_norm.weight", bw.gdp.o_norm_w);
+    } else {
+      auto qkv = read_bf16_concat(set, {mp + "attention.wq.weight", mp + "attention.wk.weight",
+                                        mp + "attention.wv.weight"});
+      upload_linear(ctx, cl, qkv.data(), out.desc.dim, out.desc.dsa_qkv_dim(), dense_weights, bw.dsa.wqkv);
+
+      auto wo = read_bf16_concat(set, {mp + "attention.wo.weight"});
+      upload_linear(ctx, cl, wo.data(), out.desc.dsa_q_dim(), out.desc.dim, dense_weights, bw.dsa.wo);
+
+      upload_bf16_vec(ctx, cl, set, mp + "attention.indexer.q_input_norm.weight", bw.dsa.idx_q_norm_w);
+      upload_bf16_vec(ctx, cl, set, mp + "attention.indexer.q_input_norm.bias", bw.dsa.idx_q_norm_b);
+      auto wqb = read_bf16_concat(set, {mp + "attention.indexer.wq_b.weight"});
+      upload_bf16_linear(ctx, cl, wqb.data(), out.desc.dim, out.desc.idx_heads * out.desc.idx_dim, bw.dsa.idx_wq_b);
+      auto wk = read_bf16_concat(set, {mp + "attention.indexer.wk.weight"});
+      upload_bf16_linear(ctx, cl, wk.data(), out.desc.dim, out.desc.idx_dim, bw.dsa.idx_wk);
+      auto wp = read_bf16_concat(set, {mp + "attention.indexer.weights_proj.weight"});
+      upload_bf16_linear(ctx, cl, wp.data(), out.desc.dim, out.desc.idx_heads, bw.dsa.idx_wproj);
+      upload_bf16_vec(ctx, cl, set, mp + "attention.indexer.k_norm.weight", bw.dsa.idx_k_norm_w);
+      upload_bf16_vec(ctx, cl, set, mp + "attention.indexer.k_norm.bias", bw.dsa.idx_k_norm_b);
+    }
+
+    if (spec.ffn == model::M5FfnKind::Dense) {
+      const std::string fp = "layers." + std::to_string(spec.ffn_sublayer) + ".";
+      load_wide_conn(ctx, cl, set, fp + "ffn_connection", bw.ffn_conn);
+      upload_bf16_vec(ctx, cl, set, fp + "ffn_norm.weight", bw.ffn_norm_w);
+      auto w1 = read_bf16_concat(set, {fp + "ffn.ffn.w1.weight"});
+      upload_linear(ctx, cl, w1.data(), out.desc.dim, out.desc.hidden_dim, dense_weights, bw.dense.w1);
+      auto w2 = read_bf16_concat(set, {fp + "ffn.ffn.w2.weight"});
+      upload_linear(ctx, cl, w2.data(), out.desc.hidden_dim, out.desc.dim, dense_weights, bw.dense.w2);
+    } else if (spec.ffn == model::M5FfnKind::Moe) {
+      if (!draft) load_wide_conn(ctx, cl, set, mp + "ffn_connection", bw.ffn_conn);
+      upload_bf16_vec(ctx, cl, set, mp + "ffn_norm.weight", bw.ffn_norm_w);
+
+      if (!draft) upload_as_f32_vec(ctx, cl, set, mp + "shortcut_moe_reader.read_logit", bw.moe.shortcut_read_logit);
+      upload_bf16_vec(ctx, cl, set, mp + "shortcut_moe_pre_norm.weight", bw.moe.shortcut_norm_w);
+
+      auto gate = read_bf16_concat(set, {mp + "gate.weight"});
+      if (options.int8_gate)
+        upload_linear_int8(ctx, cl, gate.data(), out.desc.dim, out.desc.num_experts, bw.moe.gate_i8);
+      else upload_bf16_linear(ctx, cl, gate.data(), out.desc.dim, out.desc.num_experts, bw.moe.gate);
+      upload_as_f32_vec(ctx, cl, set, mp + "router_biases", bw.moe.router_biases);
+
+      auto dp = read_bf16_concat(set, {mp + "routed_expert_down_proj.weight"});
+      upload_linear(ctx, cl, dp.data(), out.desc.dim, out.desc.expert_latent, dense_weights, bw.moe.down_proj);
+      upload_bf16_vec(ctx, cl, set, mp + "routed_expert_norm.weight", bw.moe.latent_norm_w);
+      auto up = read_bf16_concat(set, {mp + "routed_expert_up_proj.weight"});
+      upload_linear(ctx, cl, up.data(), out.desc.expert_latent, out.desc.dim, dense_weights, bw.moe.up_proj);
+
+      const uint32_t sh_inter = out.desc.expert_inter * out.desc.num_shared;
+      auto sw1 = read_bf16_concat(set, {mp + "shared_experts.w1.weight"});
+      upload_linear(ctx, cl, sw1.data(), out.desc.dim, sh_inter, dense_weights, bw.moe.shared_w1);
+      auto sw2 = read_bf16_concat(set, {mp + "shared_experts.w2.weight"});
+      upload_linear(ctx, cl, sw2.data(), sh_inter, out.desc.dim, dense_weights, bw.moe.shared_w2);
+
+      // Populate Tier 1 (VRAM) + Tier 2 (Host RAM) + Tier 3 (NVMe disk offsets)
+      const uint32_t n_vram = draft ? 0 : out.plan.vram_experts_per_layer;
+      const uint32_t n_ram = draft ? out.desc.num_experts : out.plan.ram_experts_per_layer;
+      bw.moe.host_vram_slot_map.assign(out.desc.num_experts, -1);
+      if (n_vram > 0) {
+        l0::Mem vp(ctx, l0::MemKind::Device, size_t(n_vram) * exp_bytes, 256);
+        bw.moe.vram_pool.swap(vp);
+      }
+
+      // Rank experts by frequency profile if available (hottest -> VRAM, next -> Host RAM, coldest -> NVMe)
+      std::vector<uint32_t> order(out.desc.num_experts);
+      std::iota(order.begin(), order.end(), 0);
+      if (!draft && !profile_counts.empty()) {
+        const uint32_t* cnt = profile_counts.data() + size_t(spec.moe_idx) * out.desc.num_experts;
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return cnt[a] > cnt[b]; });
+      }
+      // Assign tier per expert id: 0 = VRAM, 1 = RAM, 2 = NVMe
+      std::vector<int32_t> vram_slot_of(out.desc.num_experts, -1);
+      std::vector<uint8_t> preload_ram_flag(out.desc.num_experts, 0);
+      for (uint32_t rank = 0; rank < out.desc.num_experts; ++rank) {
+        const uint32_t eid = order[rank];
+        if (rank < n_vram) vram_slot_of[eid] = int32_t(rank);
+        else if (rank < n_vram + n_ram) preload_ram_flag[eid] = 1;
+      }
+
+      std::vector<uint8_t> vram_swiz(exp_bytes);
+      for (uint32_t e = 0; e < out.desc.num_experts; ++e) {
+        const std::string ep = mp + "experts." + std::to_string(e) + ".";
+        const TensorInfo& t_w1q = *req_tensor(set, ep + "w1.weight");
+        const TensorInfo& t_w1s = *req_tensor(set, ep + "w1.weight_scale");
+        const TensorInfo& t_w2q = *req_tensor(set, ep + "w2.weight");
+        const TensorInfo& t_w2s = *req_tensor(set, ep + "w2.weight_scale");
+
+        if (!draft) out.host_experts.register_disk(spec.moe_idx, e, t_w1q.file, set.file_offset(t_w1q),
+                                       set.file_offset(t_w1s), set.file_offset(t_w2q), set.file_offset(t_w2s));
+
+        if (vram_slot_of[e] >= 0) {
+          set.read_bytes(t_w1q, 0, w1_q_b, exp_stage.data());
+          set.read_bytes(t_w1s, 0, w1_s_b, exp_stage.data() + w1_q_b);
+          set.read_bytes(t_w2q, 0, w2_q_b, exp_stage.data() + w1_q_b + w1_s_b);
+          set.read_bytes(t_w2s, 0, w2_s_b, exp_stage.data() + w1_q_b + w1_s_b + w2_q_b);
+          cpu::swizzle_vram_mxfp4_expert(exp_stage.data(), vram_swiz.data(), out.desc.expert_latent,
+                                         out.desc.expert_inter);
+          cl.copy(static_cast<uint8_t*>(bw.moe.vram_pool.ptr()) + size_t(vram_slot_of[e]) * exp_bytes,
+                  vram_swiz.data(), exp_bytes);
+          bw.moe.host_vram_slot_map[e] = vram_slot_of[e];
+        } else if (preload_ram_flag[e]) {
+          set.read_bytes(t_w1q, 0, w1_q_b, exp_stage.data());
+          set.read_bytes(t_w1s, 0, w1_s_b, exp_stage.data() + w1_q_b);
+          set.read_bytes(t_w2q, 0, w2_q_b, exp_stage.data() + w1_q_b + w1_s_b);
+          set.read_bytes(t_w2s, 0, w2_s_b, exp_stage.data() + w1_q_b + w1_s_b + w2_q_b);
+          (draft ? out.draft_experts : out.host_experts).preload_ram(spec.moe_idx, e, exp_stage.data(), exp_stage.data() + w1_q_b,
+                                       exp_stage.data() + w1_q_b + w1_s_b,
+                                       exp_stage.data() + w1_q_b + w1_s_b + w2_q_b);
+        }
+      }
+      l0::Mem sm = make_dev_upload(ctx, cl, bw.moe.host_vram_slot_map.data(), out.desc.num_experts * sizeof(int32_t));
+      bw.moe.vram_slot_map.swap(sm);
+    }
+
+    set.drop_page_cache();
+  }
+
+  const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::print(stderr, "mistral5: loaded in {:.1f} s\n", load_s);
+  return out;
+}
+
+}  // namespace loader

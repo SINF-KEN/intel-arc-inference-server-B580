@@ -772,6 +772,31 @@ is largely a repeat of itself (more than 30 % of its 16-token windows appeared e
 says how many were. Each speed is decode only, the ids after the first over the time from the first id to the last,
 taken from the server's own record of each request. With `--concurrency N` it runs N clients, each walking the sets.
 
+## Mistral 5 Nano on Arc B580
+
+One Arc B580 and a Ryzen 5 7600, 8,192 positions, INT4 dense weights, a local routing profile and
+32-row chunks. The [Mistral 5 checkpoint check](mistral5.md#check-a-checkpoint) used a 45-token Python prompt
+and 24 greedy decode steps. The serial prompt ran before the chunked prompt and plain decoding ran before
+speculation, warming the expert cache. These individual measurements include that ordering effect.
+
+| Prompt backend, router, output head | Chunked prompt (tok/s) | Plain decode (tok/s) | Three drafts (tok/s) | Drafts accepted | Restore (ms) |
+|---|---:|---:|---:|---:|---:|
+| l0, BF16, INT8 | 119.19 | 31.94 | 45.00 | 15 of 26 | 2.26 |
+| l0-int8, INT8, INT4 | 125.06 | 32.95 | 57.20 | 16 of 23 | 2.25 |
+
+For both configurations the speculative run matched all 24 IDs and the final logits of its own plain run.
+The optional formats can change the target's predictions. They freed space for 89 GPU experts per layer,
+up from 84. The default prompt pass also matched the serial prompt logits.
+
+A separate chat request to the default server used a 2,196-token room inventory, temperature 0.7, top-k 32,
+seed 123 and a 10-token limit. The first token took 20.95 s (105 input tokens/s). Repeating the request
+reused all 2,196 prompt tokens and produced the same output. Restore took 2.2 ms with the KV still on the
+card and the first token arrived after 3.3 ms. A follow-up reused 2,206 of 2,215 tokens and took 171 ms to
+the first token.
+
+The single-card Mistral 5 path is the only engine here that combines these recurrent blocks, shortcut routing
+and native MXFP4 expert layout. The other models use different kernels.
+
 ## Qwen3-8B on Arc B580
 
 One 12 GiB B580, Goedel Prover V2 8B W4G64 with the int4 head, Level Zero, bf16 KV, 12,288 positions per

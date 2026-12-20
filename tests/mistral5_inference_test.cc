@@ -1,0 +1,103 @@
+// End-to-end prompt, snapshot and speculative equivalence on one checkpoint load.
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <print>
+#include <stdexcept>
+
+#include "loader/snapshot.h"
+#include "runtime/mistral5/mistral5_engine.h"
+#include "tokenizer/tokenizer.h"
+
+namespace {
+using Clock = std::chrono::steady_clock;
+double elapsed(Clock::time_point t) {
+  return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+}
+
+void check(bool valid, const char* message) {
+  if (!valid) throw std::runtime_error(message);
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  const auto* data = std::getenv("B70_DATA");
+  const auto path = argc > 1 ? std::string(argv[1]) : std::string(data ? data : ".") + "/NemoChonk-Nano-95B-A7B-Preview";
+  if (!std::filesystem::exists(path + "/params.json")) return 77;
+  const auto snap = loader::resolve_snapshot(path, "params.json");
+  tok::Tokenizer tokenizer(snap + "tekken.json");
+  auto ids = tokenizer.encode("<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"none\"}[/MODEL_SETTINGS]"
+                              "[INST]Write a concise Python implementation of quicksort and explain its time complexity."
+                              " Include an example of a list with repeated values and show the sorted result.[/INST]",
+                              false, true);
+  l0::Context ctx(0);
+  model::M5Options opt;
+  opt.drafts = 3;
+  opt.dpas = argc > 2 && std::string(argv[2]) == "l0-int8";
+  opt.int8_gate = opt.int4_head = opt.dpas;
+  opt.prefix_bytes = 1ULL << 30;
+  constexpr uint32_t len = 8192;
+  auto model = loader::load_mistral5(ctx, snap, len, model::M5DenseWeights::Int4, 0, 0, snap + "m5_profile.bin", opt);
+  runtime::mistral5::Mistral5Engine eng(ctx, std::move(model), len);
+  std::vector<float> logits(eng.vocab()), restored(eng.vocab());
+  auto start = Clock::now();
+  for (auto id : ids) eng.step(id);
+  const double serial = elapsed(start);
+  eng.read_logits_into(logits.data());
+  const auto next = eng.pending();
+  eng.reset();
+  start = Clock::now();
+  uint32_t hook = 0;
+  eng.ingest(ids, [&](uint32_t pos, bool) { hook = pos; });
+  const double batch = elapsed(start);
+  eng.read_logits_into(restored.data());
+  check(hook == ids.size() && eng.pos() == ids.size(), "wrong prompt boundary");
+  check(std::all_of(restored.begin(), restored.end(), [](float v) { return std::isfinite(v); }), "non-finite logits");
+  std::print(stderr, "prompt {} rows, serial {:.1f} ms, chunked {:.1f} ms ({:.2f} tok/s), first {} vs {}\n",
+             ids.size(), serial, batch, 1000 * ids.size() / batch, next, eng.pending());
+  if (!opt.dpas) check(logits == restored, "chunking changed prompt logits");
+  else check(eng.pending() == next, "XMX changed the first greedy ID on this prompt");
+
+  l0::Mem state(ctx, l0::MemKind::Host, eng.state_bytes());
+  l0::Mem kv(ctx, l0::MemKind::Host, eng.kv_bytes(ids.size()));
+  l0::Mem head(ctx, l0::MemKind::Host, eng.head_bytes());
+  eng.save_state(state.ptr());
+  eng.save_kv(0, ids.size(), kv.ptr());
+  eng.save_head(head.ptr());
+  constexpr uint32_t count = 24;
+  eng.reset_stats();
+  start = Clock::now();
+  std::vector<uint32_t> plain;
+  for (uint32_t i = 0; i < count; ++i) {
+    plain.push_back(eng.pending());
+    eng.step(plain.back());
+  }
+  const double decode = elapsed(start);
+  eng.read_logits_into(logits.data());
+  eng.reset();
+  start = Clock::now();
+  eng.load_state(state.ptr(), ids.size());
+  eng.load_kv(0, ids.size(), kv.ptr());
+  eng.load_head(head.ptr());
+  const double restore = elapsed(start);
+  std::vector<float> cached(eng.vocab());
+  eng.read_logits_into(cached.data());
+  check(cached == restored && eng.pending() == plain.front(), "whole prompt restore changed the head");
+  eng.reset_stats();
+  start = Clock::now();
+  std::vector<uint32_t> burst;
+  while (burst.size() < count) {
+    auto part = eng.step_many(std::min<size_t>(3, count - burst.size() - 1));
+    burst.insert(burst.end(), part.begin(), part.end());
+  }
+  const double spec = elapsed(start);
+  const auto st = eng.stats();
+  std::print(stderr, "restore {:.2f} ms, plain {:.2f} tok/s, MTP {:.2f} tok/s, accepted {}/{}\n",
+             restore, count * 1000 / decode, count * 1000 / spec, st.accepted, st.drafted);
+  check(plain == burst && eng.pos() == ids.size() + count, "speculative IDs or position differ");
+  eng.read_logits_into(restored.data());
+  check(logits == restored, "speculative suffix changed target logits");
+  std::print("PASS mistral5 inference: {}\n", tokenizer.decode(plain, false));
+}

@@ -8109,6 +8109,15 @@ endforeach()
 b70_write_variant_table(qwen3_prefill kernels::qwen3 kPrefillVariants B70_QWEN3_PREFILL_KERNELS)
 # ==== Qwen3-8B decode and prefill =================================== (end) ====
 
+# ==== Mistral 5 (NemoChonk) ====================================================
+set(M5_CL ${CMAKE_CURRENT_SOURCE_DIR}/mistral5)
+add_ocloc_kernel(m5_wide_res SOURCE ${M5_CL}/m5_wide_res.cl)
+add_ocloc_kernel(m5_gdp SOURCE ${M5_CL}/m5_gdp.cl OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(m5_dsa SOURCE ${M5_CL}/m5_dsa.cl OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(m5_moe SOURCE ${M5_CL}/m5_moe.cl)
+add_ocloc_kernel(m5_linear SOURCE ${M5_CL}/m5_linear.cl)
+# ==== Mistral 5 (NemoChonk) ========================================= (end) ====
+
 # ==== Extra kernel forms ====
 # A folder kernels-extra/ at the tree's root (not part of this repository; a build without it skips this) adds forms
 # through its CMakeLists.txt: add_extra_form(<variant> SOURCE <file>) builds <variant>'s own command line (its defines

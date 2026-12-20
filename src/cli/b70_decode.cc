@@ -58,6 +58,7 @@
 #include "runtime/inkling2/inkling2_tp_engine.h"
 #include "cli/qwen3_decode.h"
 #include "cli/qwen4exp_decode.h"
+#include "cli/mistral5_decode.h"
 #include "cli/max_len.h"
 #include "cli/pipeline_args.h"
 #include "cli/prefill_chunk.h"
@@ -112,6 +113,12 @@ using cli::flags::Help;
 using cli::flags::Hidden;
 using cli::flags::Section;
 struct Flags {
+  [[=Help("", "Mistral 5: quantize the output projection to INT4 g64 (changes logits).")]]
+  bool m5_int4_head = false;
+  [[=Help("", "Mistral 5: quantize the router to INT8 (can change expert choices).")]]
+  bool m5_int8_gate = false;
+  [[=Help("N", "Mistral 5: pin N expert workers, physical cores first (0 leaves scheduling to the OS).")]]
+  uint32_t m5_cpu_threads = 0;
   [[=Help("", "print Inkling's memory plan from checkpoint headers (both cards' with --parallel tp)")]] bool plan = false;
   [[=Help("<file>", "whitespace-separated token ids")]] std::string ids;
   [[=Help("<N>", "ids to generate, greedily; t/s on stderr")]] Arg<uint32_t> n;
@@ -195,6 +202,8 @@ struct Flags {
   [[=Section("\nstill being measured (they go when their numbers decide):\n"),
     =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
   std::string kv_cache;   // empty: runtime::default_kv_cache()
+  [[=Help("int8|int4", "Mistral 5 non-expert dense weights form (int8 default; int4 leaves more VRAM for hot experts).", "int8")]]
+  std::string dense_weights;
   [[=Help("",
           "--prefill-length / --prefill: bf16, or int8 - every prompt linear, the context (it\n"
           "turns on --kv-cache int8) and the attention scores: 40-47 % faster prompts than bf16\n"
@@ -1187,6 +1196,27 @@ int run(int argc, char** argv) {
   // release tarball, the one beside this executable - resolved once here, so a missing one fails at startup.
   (void)kernels::kernel_dir();
   const bool inkling = cli::inkling2::is_inkling2(path);
+  const bool mistral5 = cli::mistral5::is_mistral5(path);
+  if (mistral5) {
+    model::M5DenseWeights dw = model::M5DenseWeights::Int8;
+    if (!f.dense_weights.empty()) {
+      if (f.dense_weights == "int4") dw = model::M5DenseWeights::Int4;
+      else if (f.dense_weights == "int8") dw = model::M5DenseWeights::Int8;
+      else throw std::runtime_error("--dense-weights must be int8 or int4");
+    }
+    const uint32_t blocks_lim = f.layers.given ? cli::flags::parse_u32("--layers", f.layers.value) : 0u;
+    const auto opt = cli::mistral5::options(f.spec.value, f.spec_max.given ? f.spec_max.value : 3,
+                                            cli::prefill_chunk_asked(f.prefill_chunk),
+                                            f.prefill_backend.value == runtime::PrefillBackend::L0Int8,
+                                            f.m5_int8_gate, f.m5_int4_head, f.m5_cpu_threads);
+    if (f.plan) {
+      return cli::mistral5::run_plan(path, cli::parse_max_len(f.max_len.given ? f.max_len.value : "auto"),
+                                     dw, blocks_lim, opt);
+    }
+    return cli::mistral5::run_decode(path, f.ids, cli::parse_max_len(f.max_len.given ? f.max_len.value : "auto"),
+                                     f.n.value, f.bench, f.depth.given ? f.depth.value : 0u,
+                                     f.tg.given ? f.tg.value : 0u, dw, blocks_lim, opt);
+  }
   if (f.plan) {
     if (!inkling) throw std::runtime_error("--plan requires an Inkling 2 Mini checkpoint");
     return cli::inkling2::plan(path, cli::parse_max_len(f.max_len.given ? f.max_len.value : "auto"),

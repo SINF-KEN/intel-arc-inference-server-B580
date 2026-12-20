@@ -50,3 +50,7 @@ target_link_libraries(b70_lfm3_loader PUBLIC b70_loader b70_lfm3_model)
 add_library(b70_qwen3_loader STATIC qwen3_repack.cc qwen3_loader.cc)
 target_include_directories(b70_qwen3_loader PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_qwen3_loader PUBLIC b70_loader b70_qwen3_model b70_l0)
+
+add_library(b70_mistral5_loader STATIC mistral5_loader.cc)
+target_include_directories(b70_mistral5_loader PUBLIC ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(b70_mistral5_loader PUBLIC b70_loader b70_mistral5_model b70_cpu b70_l0)

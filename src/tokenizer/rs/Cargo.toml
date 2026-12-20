@@ -8,10 +8,13 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
-# = the reference venv's `tokenizers` Python package version (0.22.2, measured
-# 2026-09-06). Default features keep `onig` - the regex engine the Python
+# Default features keep `onig` - the regex engine the Python
 # wheels use - so the pre-tokenizer runs the same code path as the dumps.
-tokenizers = "=0.22.2"
+tokenizers = "=0.23.2"
+base64 = "=0.13.1"
+onig = "=6.5.3"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
 
 [profile.release]
 lto = "thin"

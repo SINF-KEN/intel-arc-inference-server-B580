@@ -48,7 +48,9 @@ namespace server {
 
 class KolibriOutputStream : public OutputParser {
  public:
-  explicit KolibriOutputStream(nlohmann::json tools);
+  explicit KolibriOutputStream(nlohmann::json tools, std::string think_open = "<think>",
+                               std::string think_close = "</think>", std::string call_open = "<tool_call>",
+                               std::string call_close = "</tool_call>");
   std::vector<Delta> push(const std::string& piece) override;
   std::vector<Delta> finish() override;
 
@@ -60,6 +62,10 @@ class KolibriOutputStream : public OutputParser {
 
   State state_ = State::Start;
   nlohmann::json tools_;
+  std::string think_open_;
+  std::string think_close_;
+  std::string call_open_;
+  std::string call_close_;
   std::string buf_;
   std::string held_;          // Reasoning / Body: trailing whitespace not yet emitted
   bool skip_ws_ = false;      // Body: drop whitespace until the next non-whitespace byte

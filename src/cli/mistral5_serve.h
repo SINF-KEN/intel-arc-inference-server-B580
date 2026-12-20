@@ -1,0 +1,206 @@
+#pragma once
+#include <algorithm>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "runtime/mistral5/mistral5_engine.h"
+#include "server/deps.h"
+#include "server/spec_accept.h"
+
+namespace cli::mistral5 {
+
+// Mistral 5 (NemoChonk) Tekken v15 chat prompt renderer.
+struct Mistral5TemplateAdapter : server::TemplateIface {
+  std::string render(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools,
+                     bool enable_thinking) override {
+    return render_with_kwargs(messages, tools, enable_thinking, nlohmann::json::object());
+  }
+
+  std::string render_with_kwargs(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools,
+                                 bool enable_thinking, const nlohmann::json& kwargs) override {
+    std::string effort = enable_thinking ? "low" : "none";
+    if (kwargs.is_object() && kwargs.contains("reasoning_effort") && kwargs.at("reasoning_effort").is_string()) {
+      effort = kwargs.at("reasoning_effort").get<std::string>();
+    }
+
+    std::string out = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"" + effort + "\"}[/MODEL_SETTINGS]";
+    if (tools.is_array() && !tools.empty()) {
+      out += "[AVAILABLE_TOOLS]" + tools.dump() + "[/AVAILABLE_TOOLS]";
+    }
+
+    auto text_of = [](const nlohmann::ordered_json& m) -> std::string {
+      if (!m.contains("content") || m.at("content").is_null()) return "";
+      const auto& c = m.at("content");
+      if (c.is_string()) return c.get<std::string>();
+      if (c.is_array()) {
+        std::string s;
+        for (const auto& part : c) {
+          if (part.is_object() && part.contains("text") && part.at("text").is_string()) {
+            if (!s.empty()) s += "\n";
+            s += part.at("text").get<std::string>();
+          }
+        }
+        return s;
+      }
+      return c.dump();
+    };
+
+    if (messages.is_array()) {
+      for (const auto& m : messages) {
+        if (!m.is_object()) continue;
+        const std::string role = m.value("role", std::string());
+        const std::string content = text_of(m);
+        if (role == "system" || role == "developer") {
+          out += "[SYSTEM_PROMPT]" + content + "[/SYSTEM_PROMPT]";
+        } else if (role == "user") {
+          out += "[INST]" + content + "[/INST]";
+        } else if (role == "assistant") {
+          if (m.contains("reasoning_content") && m.at("reasoning_content").is_string()) {
+            const std::string rc = m.at("reasoning_content").get<std::string>();
+            if (!rc.empty()) out += "[THINK]" + rc + "[/THINK]";
+          }
+          out += content;
+          if (m.contains("tool_calls") && m.at("tool_calls").is_array()) {
+            for (const auto& tc : m.at("tool_calls")) {
+              if (!tc.is_object() || !tc.contains("function")) continue;
+              const auto& fn = tc.at("function");
+              const std::string name = fn.value("name", std::string());
+              std::string args = "{}";
+              if (fn.contains("arguments")) {
+                args = fn.at("arguments").is_string() ? fn.at("arguments").get<std::string>() : fn.at("arguments").dump();
+              }
+              out += "[TOOL_CALLS]" + name + "[ARGS]" + args;
+            }
+          }
+          out += "</s>";
+        } else if (role == "tool") {
+          out += "[TOOL_RESULTS]" + content + "[/TOOL_RESULTS]";
+        }
+      }
+    }
+    return out;
+  }
+};
+
+struct Mistral5EngineAdapter : server::EngineIface {
+  Mistral5EngineAdapter(runtime::mistral5::Mistral5Engine& engine, uint32_t vocab_used)
+      : eng(engine), vocab_used_(vocab_used) {}
+
+  void reset() override {
+    eng.reset();
+    first_settled_ = false;
+    seeded_ = false;
+  }
+
+  void prefill(const std::vector<uint32_t>& ids) override {
+    if (!ids.empty()) eng.ingest(ids, hook_);
+    first_settled_ = false;
+    seeded_ = false;
+  }
+
+  void ingest(const std::vector<uint32_t>& ids) override {
+    if (ids.empty()) return;
+    eng.ingest(ids);
+    first_settled_ = false;
+  }
+
+  std::optional<uint32_t> pending_id(const server::Sampling& s) override {
+    settle_first(s);
+    return pending_;
+  }
+
+  uint32_t step(const server::Sampling& s) override {
+    settle_first(s);
+    const uint32_t out = pending_;
+    eng.step(out);
+    if (s.greedy && !s.penalised() && eng.pending() < vocab_used_) {
+      pending_ = eng.pending();
+    } else {
+      const uint32_t row_pos = eng.pos() ? eng.pos() - 1 : 0u;
+      pending_ = sample_current(s, {key_, row_pos}, {&out, 1});
+    }
+    return out;
+  }
+
+  uint32_t block() override { return eng.kBlock; }
+  size_t state_bytes() override { return eng.state_bytes(); }
+  size_t kv_bytes(uint32_t n) override { return eng.kv_bytes(n); }
+  size_t head_bytes() override { return eng.head_bytes(); }
+  void set_block_hook(BlockHook hook) override { hook_ = std::move(hook); }
+  void save_state(void* p) override { eng.save_state(p); }
+  void load_state(const void* p, uint32_t pos) override {
+    eng.load_state(p, pos);
+    first_settled_ = seeded_ = false;
+  }
+  void save_kv(uint32_t begin, uint32_t end, void* p) override { eng.save_kv(begin, end, p); }
+  void load_kv(uint32_t begin, uint32_t end, const void* p) override { eng.load_kv(begin, end, p); }
+  void save_head(void* p) override { eng.save_head(p); }
+  void load_head(const void* p) override {
+    eng.load_head(p);
+    first_settled_ = seeded_ = false;
+  }
+
+  uint32_t mtp_k() override { return eng.max_drafts(); }
+  uint32_t drafted(uint32_t) override { return drafted_; }
+  std::vector<uint32_t> step_many(const server::Sampling& s, uint32_t k) override {
+    settle_first(s);
+    drafted_ = 0;
+    if (!k || s.grammar) return {step(s)};
+    const uint32_t start = eng.pos();
+    runtime::mistral5::Mistral5Engine::Sample sample;
+    if (!s.greedy || s.penalised() || s.banning() || vocab_used_ != eng.vocab())
+      sample = [&](std::span<const uint32_t> tail) {
+        return sample_current(s, {key_, start + uint32_t(tail.size()) - 1}, tail);
+      };
+    auto ids = eng.step_many(k, pending_, sample);
+    drafted_ = eng.drafted();
+    pending_ = eng.pending();
+    return ids;
+  }
+  void truncate_to(uint32_t pos) override {
+    eng.truncate_to(pos);
+    pending_ = eng.pending();
+  }
+
+  uint32_t max_len() override { return eng.max_len(); }
+  uint32_t pos() override { return eng.pos(); }
+
+ private:
+  uint32_t sample_current(const server::Sampling& s, server::Noise n, std::span<const uint32_t> tail = {}) {
+    host_logits_.resize(eng.vocab());
+    eng.read_logits_into(host_logits_.data());
+    return server::draw(server::filter_probs(host_logits_.data(), vocab_used_, s, tail), n);
+  }
+
+  void settle_first(const server::Sampling& s) {
+    if (first_settled_) return;
+    first_settled_ = true;
+    if (!seeded_) {
+      seeded_ = true;
+      key_ = server::noise_key(s);
+    }
+    if (s.greedy && !s.penalised() && eng.pending() < vocab_used_) {
+      pending_ = eng.pending();
+    } else {
+      const uint32_t row_pos = eng.pos() ? eng.pos() - 1 : 0u;
+      pending_ = sample_current(s, {key_, row_pos});
+    }
+  }
+
+  runtime::mistral5::Mistral5Engine& eng;
+  BlockHook hook_;
+  uint32_t drafted_ = 0;
+  uint32_t vocab_used_ = 0;
+  std::vector<float> host_logits_;
+  uint64_t key_ = 0;
+  bool first_settled_ = false;
+  bool seeded_ = false;
+  uint32_t pending_ = 0;
+};
+
+}  // namespace cli::mistral5

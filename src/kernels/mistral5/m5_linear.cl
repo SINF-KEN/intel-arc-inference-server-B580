@@ -1,0 +1,272 @@
+// Mistral 5 tiled W8A16 / W4A16 projections, BF16 linears and greedy selection.
+#pragma OPENCL FP_CONTRACT OFF
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+
+#include "bf16.h"
+
+#define SG 16
+
+// A subgroup owns 16 output columns. For a small projection the four
+// subgroups split K, always at the same boundaries, including M=1.
+// Each weight is shared by up to four rows without changing FMA order.
+inline float4 load_x(__global const ushort* x, uint k, uint K, uint rows) {
+  return (float4)(bf16f(x[k]), rows > 1 ? bf16f(x[K + k]) : 0.0f,
+                  rows > 2 ? bf16f(x[2 * K + k]) : 0.0f, rows > 3 ? bf16f(x[3 * K + k]) : 0.0f);
+}
+
+inline float4 broadcast_x(float4 v, uint j) {
+  return (float4)(sub_group_broadcast(v.s0, j), sub_group_broadcast(v.s1, j),
+                  sub_group_broadcast(v.s2, j), sub_group_broadcast(v.s3, j));
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__kernel void m5_linear(__global const uchar* w, __global const float* scales,
+                        __global const ushort* x, __global float* out, uint K, uint N,
+                        uint rows, uint int4_w, uint split) {
+  const uint sg = get_local_id(0) >> 4;
+  const uint lane = get_local_id(0) & 15;
+  const uint nt = split ? get_group_id(0) : get_group_id(0) * 4 + sg;
+  const uint n = nt * 16 + lane;
+  const uint row = get_group_id(1) * 4;
+  x += row * K;
+  rows = min(4u, rows - row);
+  const uint groups = K / (int4_w ? 64 : 16);
+  const uint first = split ? sg * (groups / 4) : 0;
+  const uint end = split && sg != 3 ? first + groups / 4 : groups;
+  float4 acc = 0.0f;
+  if (rows == 1 && int4_w) {
+    for (uint g = first; g < end; ++g) {
+      __global const uint* blk = (__global const uint*)w + (nt * groups + g) * 136;
+      float sum = 0;
+#pragma unroll
+      for (uint t = 0; t < 4; ++t) {
+        const float v = bf16f(x[g * 64 + t * 16 + lane]);
+#pragma unroll
+        for (uint i = 0; i < 2; ++i) {
+          const uint q = blk[(t * 2 + i) * 16 + lane];
+#pragma unroll
+          for (uint j = 0; j < 8; ++j) {
+            const float a = (float)((int)((q >> (4 * j)) & 15) - 8);
+            sum = fma(a, sub_group_broadcast(v, 8 * i + j), sum);
+          }
+        }
+      }
+      acc.s0 = fma(sum, vload_half(lane, (__global const half*)(blk + 128)), acc.s0);
+    }
+  } else if (rows == 1) {
+    for (uint g = first; g < end; ++g) {
+      const char16 q = as_char16(intel_sub_group_block_read_uc16(w + (nt * groups + g) * 256));
+      const float v = bf16f(x[g * 16 + lane]);
+#pragma unroll
+      for (uint j = 0; j < 16; ++j) acc.s0 = fma((float)q[j], sub_group_broadcast(v, j), acc.s0);
+    }
+  } else if (int4_w) {
+    for (uint g = first; g < end; ++g) {
+      __global const uint* blk = (__global const uint*)w + (nt * groups + g) * 136;
+      float4 sum = 0.0f;
+      for (uint t = 0; t < 4; ++t) {
+        const float4 v = load_x(x, g * 64 + t * 16 + lane, K, rows);
+#pragma unroll
+        for (uint i = 0; i < 2; ++i) {
+          const uint q = blk[(t * 2 + i) * 16 + lane];
+#pragma unroll
+          for (uint j = 0; j < 8; ++j) {
+            const float a = (float)((int)((q >> (4 * j)) & 15) - 8);
+            sum = fma((float4)a, broadcast_x(v, 8 * i + j), sum);
+          }
+        }
+      }
+      const float sc = vload_half(lane, (__global const half*)(blk + 128));
+      acc = fma(sum, (float4)sc, acc);
+    }
+  } else {
+    for (uint g = first; g < end; ++g) {
+      const char16 q = as_char16(intel_sub_group_block_read_uc16(w + (nt * groups + g) * 256));
+      const float4 v = load_x(x, g * 16 + lane, K, rows);
+#pragma unroll
+      for (uint j = 0; j < 16; ++j) acc = fma((float4)((float)q[j]), broadcast_x(v, j), acc);
+    }
+  }
+  __local float4 sm[4][16];
+  if (split) {
+    sm[sg][lane] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg != 0) return;
+    acc = sm[0][lane] + sm[1][lane] + sm[2][lane] + sm[3][lane];
+  }
+  if (!int4_w) acc *= scales[n];
+  for (uint i = 0; i < rows; ++i) out[(row + i) * N + n] = acc[i];
+}
+
+// Opt-in prompt pass. The integer weights are exact BF16 operands. DPAS
+// groups products differently from the serial FMAs, so verification never
+// switches to this kernel based on the number of drafts.
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__kernel void m5_dpas(__global const uchar* w, __global const float* scales,
+                      __global const ushort* x, __global float* out, uint K, uint N,
+                      uint rows, uint int4_w) {
+  const uint lane = get_local_id(0) & 15;
+  const uint nt = get_group_id(0) * 4 + get_local_id(0) / 16;
+  const uint n = nt * 16 + lane;
+  const uint row = get_group_id(1) * 8;
+  float8 acc = 0.0f;
+  for (uint g = 0; g < K / 64; ++g) {
+    __global const uint* blk = (__global const uint*)w + (nt * (K / 64) + g) * 136;
+    float8 sum = 0.0f;
+    for (uint t = 0; t < 4; ++t) {
+      short8 a;
+      int8 b;
+#pragma unroll
+      for (uint i = 0; i < 8; ++i)
+        a[i] = x[min(row + i, rows - 1) * K + g * 64 + t * 16 + lane];
+      if (int4_w) {
+#pragma unroll
+        for (uint j = 0; j < 2; ++j) {
+          uint q = blk[(t * 2 + j) * 16 + lane];
+#pragma unroll
+          for (uint i = 0; i < 4; ++i) {
+            float lo = (float)((int)(q & 15) - 8);
+            float hi = (float)((int)((q >> 4) & 15) - 8);
+            b[j * 4 + i] = (as_uint(lo) >> 16) | (as_uint(hi) & 0xffff0000u);
+            q >>= 8;
+          }
+        }
+      } else {
+        const char16 q = as_char16(intel_sub_group_block_read_uc16(w + (nt * (K / 16) + g * 4 + t) * 256));
+#pragma unroll
+        for (uint i = 0; i < 8; ++i)
+          b[i] = (as_uint((float)q[2 * i]) >> 16) | (as_uint((float)q[2 * i + 1]) & 0xffff0000u);
+      }
+      sum = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, sum);
+    }
+    const float sc = int4_w ? vload_half(lane, (__global const half*)(blk + 128)) : 1.0f;
+    acc = fma(sum, (float8)sc, acc);
+  }
+  if (!int4_w) acc *= scales[n];
+  for (uint i = 0; i < min(8u, rows - row); ++i) out[(row + i) * N + n] = acc[i];
+}
+
+// Row-major BF16 GEMV: w [N][K] bf16, x [K] bf16 -> out [N] fp32.
+// Grid: (ceil(N / 4), 1, 1), WG: (64, 1, 1) — 4 subgroups, 1 output row per subgroup.
+// Uses coalesced 4-way unrolled loads (64 bf16 per iteration when K % 64 == 0).
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__kernel void m5_gemv_bf16(__global const ushort* restrict w,
+                           __global const ushort* restrict x,
+                           __global float* restrict out,
+                           uint K,
+                           uint N) {
+  x += get_group_id(1) * K;
+  out += get_group_id(1) * N;
+  const uint sgid = get_local_id(0) >> 4;
+  const uint lane = get_local_id(0) & 15;
+  const uint n = get_group_id(0) * 4 + sgid;
+  if (n >= N) return;
+
+  __global const ushort* row = w + (size_t)n * K;
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  uint k = lane;
+  for (; k + 48 < K; k += 64) {
+    acc0 = fma(bf16f(row[k]), bf16f(x[k]), acc0);
+    acc1 = fma(bf16f(row[k + 16]), bf16f(x[k + 16]), acc1);
+    acc2 = fma(bf16f(row[k + 32]), bf16f(x[k + 32]), acc2);
+    acc3 = fma(bf16f(row[k + 48]), bf16f(x[k + 48]), acc3);
+  }
+  float acc = (acc0 + acc1) + (acc2 + acc3);
+  for (; k < K; k += 16) {
+    acc = fma(bf16f(row[k]), bf16f(x[k]), acc);
+  }
+  acc = sub_group_reduce_add(acc);
+  if (lane == 0) out[n] = acc;
+}
+
+// 2-stage deterministic argmax over V floats (ties to smaller index).
+// Stage 1: Grid = (256, 1, 1), WG = (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void m5_argmax_s1(__global const float* restrict logits,
+                           __global uint* restrict part_ids,
+                           __global float* restrict part_vals,
+                           uint V) {
+  logits += get_group_id(1) * V;
+  part_ids += get_group_id(1) * 256;
+  part_vals += get_group_id(1) * 256;
+  const uint gid = get_group_id(0);
+  const uint lid = get_local_id(0);
+  const uint sgid = lid >> 4;
+  const uint lane = lid & 15;
+
+  float bv = -INFINITY;
+  uint bi = V;
+  for (uint i = gid * 256 + lid; i < V; i += 256 * 256) {
+    const float v = logits[i];
+    if (v > bv || (v == bv && i < bi)) {
+      bv = v;
+      bi = i;
+    }
+  }
+  for (uint st = 8; st > 0; st >>= 1) {
+    const float ov = intel_sub_group_shuffle_xor(bv, st);
+    const uint oi = intel_sub_group_shuffle_xor(bi, st);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+  }
+  __local float sm_v[16];
+  __local uint sm_i[16];
+  if (lane == 0) { sm_v[sgid] = bv; sm_i[sgid] = bi; }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  if (sgid == 0) {
+    bv = sm_v[lane];
+    bi = sm_i[lane];
+    for (uint st = 8; st > 0; st >>= 1) {
+      const float ov = intel_sub_group_shuffle_xor(bv, st);
+      const uint oi = intel_sub_group_shuffle_xor(bi, st);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) {
+      part_ids[gid] = bi;
+      part_vals[gid] = bv;
+    }
+  }
+}
+
+// Stage 2: Grid = (1, 1, 1), WG = (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void m5_argmax_s2(__global const uint* restrict part_ids,
+                           __global const float* restrict part_vals,
+                           __global uint* restrict out_id) {
+  part_ids += get_group_id(1) * 256;
+  part_vals += get_group_id(1) * 256;
+  out_id += get_group_id(1);
+  const uint lid = get_local_id(0);
+  const uint sgid = lid >> 4;
+  const uint lane = lid & 15;
+
+  float bv = part_vals[lid];
+  uint bi = part_ids[lid];
+  for (uint st = 8; st > 0; st >>= 1) {
+    const float ov = intel_sub_group_shuffle_xor(bv, st);
+    const uint oi = intel_sub_group_shuffle_xor(bi, st);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+  }
+  __local float sm_v[16];
+  __local uint sm_i[16];
+  if (lane == 0) { sm_v[sgid] = bv; sm_i[sgid] = bi; }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  if (sgid == 0) {
+    bv = sm_v[lane];
+    bi = sm_i[lane];
+    for (uint st = 8; st > 0; st >>= 1) {
+      const float ov = intel_sub_group_shuffle_xor(bv, st);
+      const uint oi = intel_sub_group_shuffle_xor(bi, st);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) out_id[0] = bi;
+  }
+}
