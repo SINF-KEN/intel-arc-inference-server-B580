@@ -417,6 +417,13 @@ class SlotsEngineT : public server::BatchEngineIface {
       e_.snap_view(v);
     }
   }
+  bool layer_sliced() override {
+    if constexpr (requires { e_.layer_sliced(); }) return e_.layer_sliced();
+    return false;
+  }
+  void set_prefill_yield(std::function<bool()> fn) override {
+    if constexpr (requires { e_.set_prefill_yield(std::move(fn)); }) e_.set_prefill_yield(std::move(fn));
+  }
   void snap_view_at(uint32_t slot, uint32_t at) override {
     if constexpr (requires { e_.snap_view_at(0u); }) {
       on(slot);

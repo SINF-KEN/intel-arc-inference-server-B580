@@ -235,6 +235,7 @@ class Job {
   Finish fin;
   std::unique_ptr<AdaptiveK> policy;   // this request's K (speculative engines)
   bool split = false;        // split_last honoured (a cache is present)
+  bool pending_force = false;   // force_due() triggered during a prefill yield: replay once prefill finishes
   // prompt lookup: the row's proposer over the slot's matcher, this iteration's K,
   // the drafts it proposed, whether the pending id went into the matcher, and the ids kept
   // (for lookup_history).

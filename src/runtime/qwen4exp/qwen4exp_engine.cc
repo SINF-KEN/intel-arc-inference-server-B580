@@ -119,6 +119,7 @@ Qwen4ExpEngine::Qwen4ExpEngine(l0::Context& ctx, loader::Q4LoadedModel model, ui
   const model::Qwen4ExpDesc& d = model_.desc;
   const model::Q4Placement& p = model_.placement;
   model::validate(p, d);
+  layer_slice_ = prefill_layer_slice();
   top_variant_ = TopLogits::variant(d.vocab, d.vocab_used);
   if (model_.max_len != max_len)
     throw std::runtime_error("runtime::qwen4exp::Qwen4ExpEngine: the model was loaded with max_len " +

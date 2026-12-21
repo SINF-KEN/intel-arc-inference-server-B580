@@ -705,6 +705,14 @@ struct MockBatchEngine : server::BatchEngineIface {
     if (on && slot.at(i).snap_at == 0) throw std::logic_error("mock: no snapshot point in the slot's last chunk");
     slot.at(i).snap_view = on;
   }
+  bool sliced = false;
+  uint32_t yield_slices = 0;   // number of mid-prefill yield callbacks invoked inside prefill()
+  uint32_t yields_run = 0;
+  bool in_yield = false;
+  uint32_t yield_borrows = 0, yield_give_backs = 0;
+  std::function<bool()> pf_yield;
+  bool layer_sliced() override { return sliced; }
+  void set_prefill_yield(std::function<bool()> fn) override { pf_yield = std::move(fn); }
   void snap_view_at(uint32_t i, uint32_t at) override {
     Slot& s = slot.at(i);
     if (at == 0) {
@@ -794,6 +802,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     return p;
   }
   bool borrow_pages(uint32_t) override {
+    if (in_yield) ++yield_borrows;
     if (borrowed == segments) return false;
     for (uint32_t p = kv_pool_pages(); p < kv_pool_pages() + seg; ++p) grown.insert(p);
     ++borrowed;
@@ -801,6 +810,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     return true;
   }
   bool give_back_pages(uint32_t) override {
+    if (in_yield) ++yield_give_backs;
     if (borrowed == 0) return false;
     const uint32_t top = kv_pool_pages();
     for (uint32_t p = top - seg; p < top; ++p)
@@ -934,7 +944,27 @@ struct MockBatchEngine : server::BatchEngineIface {
         if (sample_first && c.sampling != nullptr && !c.sampling->greedy && s.cur != eos) s.cur = first_draw(*c.sampling);
       }
     }
-    clock += prefill_fixed + total / prefill_rate;
+    if (sliced && yield_slices > 0 && !(chunks.size() == 1 && chunks[0].replay)) {
+      const double slice_dt = (prefill_fixed + total / prefill_rate) / double(yield_slices + 1);
+      bool more = true;
+      for (uint32_t y = 0; y < yield_slices; ++y) {
+        clock += slice_dt;
+        if (more && pf_yield) {
+          ++yields_run;
+          in_yield = true;
+          try {
+            more = pf_yield();
+          } catch (...) {
+            in_yield = false;
+            throw;
+          }
+          in_yield = false;
+        }
+      }
+      clock += slice_dt;
+    } else {
+      clock += prefill_fixed + total / prefill_rate;
+    }
     events.push_back(e);
     if (any_failed) throw server::SlotsFailed(errors, {});
   }

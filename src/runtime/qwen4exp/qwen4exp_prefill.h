@@ -501,7 +501,8 @@ void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefi
                    const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t pos, uint32_t C,
                    const l0::Mem* injected, const Qwen4ExpMtpPrefill* mtp, const Control* ctl,
                    const uint32_t* ids, const Q4PfRing* ring = nullptr, const Q4PfTaps* taps = nullptr,
-                   const void* ple_stage = nullptr, uint32_t rows = 0, const Q4PfMedia* media = nullptr);
+                   const void* ple_stage = nullptr, uint32_t rows = 0, const Q4PfMedia* media = nullptr,
+                   uint32_t yield_every = 0, const std::function<void()>& on_yield = {});
 
 // One request's piece of a pass (prefill_pass): C rows at its position pos, rows [row0, row0 + C) of the pass.
 struct Q4PfRun {
@@ -530,7 +531,8 @@ struct Q4PfRun {
 void prefill_pass(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s, const loader::Q4LoadedModel& m,
                   const loader::Q4DevicePart& part, const Control* ctl, std::span<const Q4PfRun> runs,
                   const Q4PfRing* ring = nullptr, uint32_t rows = 0,
-                  const std::function<void(uint32_t h, uint32_t l, bool ple)>& before = {});
+                  const std::function<void(uint32_t h, uint32_t l, bool ple)>& before = {},
+                  uint32_t yield_every = 0, const std::function<void()>& on_yield = {});
 
 // B70_MOE_COUNTS=<file>: the MoE blocks' expert row counts this call's walks recorded (card 0's, one card's), appended
 // to <file>; call once the call's lists have drained. Nothing without the variable.
@@ -588,7 +590,8 @@ struct Q4TpChunk {
 // (the prefix cache's snapshot at a block end inside the set).
 void prefill_pair_tp(const loader::Q4LoadedModel& m, const std::array<std::array<Q4TpChunk, 2>, kTpPfChunks>& chunks,
                      const uint32_t* pos, const uint32_t* C, uint32_t n,
-                     std::optional<std::function_ref<void(uint32_t h, uint32_t r, uint32_t u, bool ple)>> before = {});
+                     std::optional<std::function_ref<void(uint32_t h, uint32_t r, uint32_t u, bool ple)>> before = {},
+                     uint32_t yield_every = 0, const std::function<void()>& on_yield = {});
 // A chunk of C rows whose gated residuals can be split by rows (Q4TpChunk::rsplit): at least 1024 rows. Card 0's rows
 // are whole 256-row tiles (tp_rows_cut: the up-mix GEMM pads its M, card 0's padding would write card 1's x rows);
 // card 1's may be ragged (a prefix-cache walk's last chunk ends at the prompt), its padding past C in the chunk's x.

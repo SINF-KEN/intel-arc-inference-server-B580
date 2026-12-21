@@ -3,6 +3,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <stdexcept>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -1408,5 +1410,17 @@ PfChunkChoice tp_chunk_choice(const model::Qwen4ExpDesc& d, uint32_t max_len,
                               std::function_ref<bool(const ExpertBudget&)> host_fits,
                               const std::vector<uint32_t>* counts, uint32_t widest = kPfCMax,
                               std::optional<std::function_ref<size_t(uint32_t rows)>> slab_bytes = {});
+
+// Optional layer-sliced prefill stride (B70_PREFILL_LAYER_SLICE, default 0 = off).
+// Parsed once at engine load: 0 (or empty/unset) disables slicing; 1..255 yields to decode every N layers.
+inline uint32_t prefill_layer_slice() {
+  const char* v = std::getenv("B70_PREFILL_LAYER_SLICE");
+  if (!v || !*v) return 0;
+  char* endp = nullptr;
+  const unsigned long x = std::strtoul(v, &endp, 10);
+  if (endp == v || *endp != '\0' || x >= 256)
+    throw std::invalid_argument("B70_PREFILL_LAYER_SLICE must be an integer in 0..255, got '" + std::string(v) + "'");
+  return uint32_t(x);
+}
 
 }  // namespace runtime::qwen4exp

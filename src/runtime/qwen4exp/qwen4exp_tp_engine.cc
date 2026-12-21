@@ -42,6 +42,7 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
   const model::Qwen4ExpDesc& d = model_.desc;
   if (!model_.placement.tp || model_.parts.size() != 2)
     throw std::invalid_argument("runtime::qwen4exp::Qwen4ExpTpEngine: the model was not loaded at the tp placement");
+  layer_slice_ = prefill_layer_slice();
   for (uint32_t c = 0; c < 2; ++c) {
     const model::Qwen4ExpDesc half = model::q4_tp_card(d, c);
     top_variant_[c] = TopLogits::variant(half.vocab, half.vocab_used);

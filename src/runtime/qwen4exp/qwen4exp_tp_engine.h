@@ -309,6 +309,8 @@ class Qwen4ExpTpEngine {
   // (one run: prefill() in chunks of that many), so a short call keeps two passes in flight.
   void prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_cap = 0);
   void snap_view(bool on);
+  bool layer_sliced() const;
+  void set_prefill_yield(std::function<bool()> fn) { pf_yield_ = std::move(fn); }
   void snap_view_at(uint32_t at);
   uint32_t df_staging_cap() const;
   uint32_t df_window() const;
@@ -630,6 +632,9 @@ class Qwen4ExpTpEngine {
   // prefill scratch once that copy has finished (Q4LendState::lend; with `wait` after waiting for it); submit() calls
   // it before each step.
   std::function<void(bool wait)> pf_lend_;
+  std::function<bool()> pf_yield_;
+  uint32_t layer_slice_ = 0;
+  bool in_prefill_yield_ = false;
   std::function<void(uint32_t card, l0::CmdList&, const Qwen4ExpBuffers&, uint32_t, uint32_t)> pf_decode_route_;
   // set by prepare_prefill - the lent experts back as the load left them (reset_to_load)
   std::function<void()> pf_unlend_;

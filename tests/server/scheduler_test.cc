@@ -2617,6 +2617,153 @@ void test_stall_budget() {
               "64-grid; the decoding request waits at most the budget a step once the cost is known; ids as alone\n");
 }
 
+void test_layer_sliced_prefill() {
+  // 1. layer_sliced() bypasses rows_beside chunk-shrinking in pack_pass(), runs decode_round() mid-prefill,
+  //    and bounds decode inter-token gaps.
+  {
+    MockBatchEngine eng(2, 8192);
+    configure(eng);
+    eng.cut = 2048;
+    eng.pass = 2048;
+    eng.sliced = true;
+    eng.yield_slices = 4;
+    eng.step_cost = 0.01;
+    eng.prefill_rate = 10000;
+    eng.prefill_fixed = 0.02;
+    SchedulerOptions o = opts();
+    o.clock = [&eng] { return eng.clock; };
+    o.stall_ms = 50;
+    Scheduler s(eng, o);
+    Out a, b;
+    CHECK(s.submit(make({P(311, 1000), 12, {}}, a, eng)) != nullptr);
+    while (a.ids.empty()) s.tick();
+    const size_t before = pass_calls(eng).size();
+    CHECK(s.submit(make({P(312, 2048), 4, {}}, b, eng)) != nullptr);
+    drain(s);
+    const auto calls = pass_calls(eng);
+    CHECK_EQ(calls.size(), before + 1);
+    CHECK_EQ(calls[before][0].second, 2048u);
+    CHECK(eng.yields_run > 0);
+    for (size_t i = 1; i < a.t.size(); ++i) CHECK(a.t[i] - a.t[i - 1] < 0.08);
+    same_as_alone("layer-sliced, A decoding", {P(311, 1000), 12, {}}, a, 8192);
+    same_as_alone("layer-sliced, B injected", {P(312, 2048), 4, {}}, b, 8192);
+  }
+  // 2. Early stop: when the only decoding slot finishes on the 1st yield slice, later slices skip yielding.
+  {
+    MockBatchEngine eng(2, 8192);
+    configure(eng);
+    eng.cut = 2048;
+    eng.pass = 2048;
+    eng.sliced = true;
+    eng.yield_slices = 4;
+    eng.step_cost = 0.01;
+    eng.prefill_rate = 10000;
+    eng.prefill_fixed = 0.02;
+    SchedulerOptions o = opts();
+    o.clock = [&eng] { return eng.clock; };
+    Scheduler s(eng, o);
+    Out a, b;
+    CHECK(s.submit(make({P(313, 256), 2, {}}, a, eng)) != nullptr);
+    while (a.ids.size() < 1) s.tick();
+    CHECK(s.submit(make({P(314, 2048), 4, {}}, b, eng)) != nullptr);
+    drain(s);
+    CHECK_EQ(eng.yields_run, 1u);
+    same_as_alone("layer-sliced early stop, A", {P(313, 256), 2, {}}, a, 8192);
+    same_as_alone("layer-sliced early stop, B", {P(314, 2048), 4, {}}, b, 8192);
+  }
+  // 3. Elastic KV pool: a decoding slot needing a new borrowed segment during in_prefill_yield defers cleanly
+  //    (zero borrows or give_backs during yield, never pauses or ends early) and borrows once prefill ends.
+  {
+    MockBatchEngine eng(2, 1024);
+    configure(eng);
+    eng.blk = 4;
+    eng.pool = 3;
+    eng.seg = 2;
+    eng.segments = 2;
+    eng.cut = 64;
+    eng.pass = 64;
+    eng.sliced = true;
+    eng.yield_slices = 2;
+    Scheduler s(eng, opts());
+    Out a, b;
+    CHECK(s.submit(make({P(315, 7), 6, {}}, a, eng)) != nullptr);
+    while (a.ids.size() < 1) s.tick();
+    CHECK(s.submit(make({P(316, 4), 2, {}}, b, eng)) != nullptr);
+    drain(s);
+    CHECK_EQ(eng.yield_borrows, 0u);
+    CHECK_EQ(eng.yield_give_backs, 0u);
+    CHECK_EQ(a.fin.reason, Finish::Length);
+    CHECK_EQ(a.ids.size(), size_t(6));
+    CHECK_EQ(b.fin.reason, Finish::Length);
+    CHECK(eng.borrows >= 1u);
+    same_as_alone("layer-sliced pool defer, A", {P(315, 7), 6, {}}, a, 1024);
+    same_as_alone("layer-sliced pool defer, B", {P(316, 4), 2, {}}, b, 1024);
+  }
+  // 4. Forced tokens triggered during a prefill yield are not skipped: slot pauses further yield steps and
+  //    replays its forced sequence right after prefill finishes.
+  {
+    MockBatchEngine eng(2, 8192);
+    configure(eng);
+    eng.cut = 2048;
+    eng.pass = 2048;
+    eng.sliced = true;
+    eng.yield_slices = 4;
+    Scheduler s(eng, opts());
+    Out a, b;
+    bool fired = false;
+    bool took = false;
+    SchedRequest ra = make({P(317, 128), 6, {}}, a, eng);
+    ra.force_due = [&] { return a.ids.size() >= 2 && !fired; };
+    ra.take_forced = [&](uint32_t) -> std::vector<uint32_t> {
+      fired = true;
+      took = true;
+      return {1001, 1002};
+    };
+    CHECK(s.submit(std::move(ra)) != nullptr);
+    while (a.ids.size() < 1) s.tick();
+    CHECK(s.submit(make({P(318, 2048), 2, {}}, b, eng)) != nullptr);
+    drain(s);
+    CHECK(took);
+    CHECK_EQ(eng.yields_run, 1u);   // slot A hit pending_force on slice 1 -> no more yield steps
+    CHECK(a.ids.size() == 6);
+    CHECK_EQ(a.ids[2], 1001u);
+    CHECK_EQ(a.ids[3], 1002u);
+  }
+  // 5. A slot cancelled while a prefill is yielding stops immediately on the next yield instead of stepping.
+  {
+    MockBatchEngine eng(2, 8192);
+    configure(eng);
+    eng.cut = 2048;
+    eng.pass = 2048;
+    eng.sliced = true;
+    eng.yield_slices = 4;
+    Scheduler s(eng, opts());
+    Out a, b;
+    std::shared_ptr<server::Job> ja;
+    SchedRequest ra = make({P(319, 128), 20, {}}, a, eng);
+    ra.force_due = [&] { return a.ids.size() == 2; };
+    ra.take_forced = [](uint32_t) -> std::vector<uint32_t> {
+      CHECK(false);   // cancellation supersedes the deferred force
+      return {};
+    };
+    auto orig_tok = ra.on_token;
+    ra.on_token = [&, orig_tok](uint32_t id) {
+      const bool ok = orig_tok(id);
+      if (a.ids.size() == 2 && ja) s.cancel(ja);
+      return ok;
+    };
+    ja = s.submit(std::move(ra));
+    CHECK(ja != nullptr);
+    while (a.ids.size() < 1) s.tick();
+    CHECK(s.submit(make({P(320, 2048), 2, {}}, b, eng)) != nullptr);
+    drain(s);
+    CHECK_EQ(a.fin.reason, Finish::Cancelled);
+    CHECK_EQ(a.ids.size(), size_t(2));   // cancelled after 2nd token, did not keep stepping through yields
+    CHECK_EQ(eng.yields_run, 1u);
+  }
+  std::printf("layer-sliced prefill: full pass width kept, mid-prefill decode yields, early clear, pool borrow deferred, pending force & cancel safe\n");
+}
+
 int main() {
   test_prompt_kv();
   test_recompute_answers();
@@ -2667,6 +2814,7 @@ int main() {
   test_replica_pass();
   test_row_groups();
   test_stall_budget();
+  test_layer_sliced_prefill();
   std::printf("scheduler_test: all cases passed\n");
   return 0;
 }

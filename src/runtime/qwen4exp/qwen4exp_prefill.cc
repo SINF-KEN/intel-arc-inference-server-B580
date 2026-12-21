@@ -95,7 +95,11 @@ class Walk {
 
   void run() {
     begin();
-    for (uint32_t l = part_.first; l < part_.end; ++l) layer(l);
+    for (uint32_t l = part_.first; l < part_.end; ++l) {
+      layer(l);
+      if (yield_every_ && on_yield_ && l + 1 < part_.end && (l - part_.first + 1) % yield_every_ == 0)
+        on_yield_();
+    }
     end();
   }
 
@@ -105,6 +109,10 @@ class Walk {
     runs_ = runs;
     before_ = before;
     split_ = false;
+  }
+  void set_yield(uint32_t every, const std::function<void()>& fn) {
+    yield_every_ = every;
+    on_yield_ = fn;
   }
   // `fn` once (a chunk), or once a run (a pass) with the run's state, rows and first row selected - each run's after
   // prefill_pass's `before` for run h, layer `l` (the head's pass: the layers' count) and `ple` (the PLE prologue)
@@ -1805,6 +1813,8 @@ class Walk {
   // residual rows and inject weights from the pass's row 0)
   std::span<const Q4PfRun> runs_;
   std::function<void(uint32_t, uint32_t, bool)> before_;   // prefill_pass's `before`, or empty
+  uint32_t yield_every_ = 0;
+  std::function<void()> on_yield_;
   uint32_t ro_ = 0;
   const void* moe_route_ = nullptr;
   int pending_layer_ = -1;          // the layer whose output the next combine of a MoE's y materialises
@@ -1874,10 +1884,12 @@ void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefi
                    const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t pos, uint32_t C,
                    const l0::Mem* injected, const Qwen4ExpMtpPrefill* mtp, const Control* ctl,
                    const uint32_t* ids, const Q4PfRing* ring, const Q4PfTaps* taps, const void* ple_stage,
-                   uint32_t rows, const Q4PfMedia* media) {
-  Walk(cx, kc, s, m, part, b, pos, C, injected, mtp, ctl, ids, nullptr, ring, taps, ple_stage, false, rows,
-       media)
-      .run();
+                   uint32_t rows, const Q4PfMedia* media, uint32_t yield_every,
+                   const std::function<void()>& on_yield) {
+  Walk w(cx, kc, s, m, part, b, pos, C, injected, mtp, ctl, ids, nullptr, ring, taps, ple_stage, false, rows,
+         media);
+  if (yield_every && on_yield) w.set_yield(yield_every, on_yield);
+  w.run();
 }
 
 namespace {
@@ -1896,7 +1908,8 @@ void check_runs(std::span<const Q4PfRun> runs) {
 
 void prefill_pass(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s, const loader::Q4LoadedModel& m,
                   const loader::Q4DevicePart& part, const Control* ctl, std::span<const Q4PfRun> runs, const Q4PfRing* ring,
-                  uint32_t rows, const std::function<void(uint32_t h, uint32_t l, bool ple)>& before) {
+                  uint32_t rows, const std::function<void(uint32_t h, uint32_t l, bool ple)>& before,
+                  uint32_t yield_every, const std::function<void()>& on_yield) {
   require(!runs.empty() && part.first == 0 && part.end == m.desc.layers && !m.placement.tp,
           "a pass is one device's walk over every layer, of at least one run");
   check_runs(runs);
@@ -1905,6 +1918,7 @@ void prefill_pass(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefil
   Walk w(cx, kc, s, m, part, *runs[0].b, runs[0].pos, total, nullptr, runs[0].mtp, ctl, runs[0].ids, nullptr,
          ring, nullptr, runs[0].ple_stage, false, rows, runs[0].media);
   w.set_runs(runs, before);
+  if (yield_every && on_yield) w.set_yield(yield_every, on_yield);
   w.run();
 }
 
@@ -1994,7 +2008,8 @@ void prepare_hc_slabs(l0::Context& ctx, prefill::Context& cx, prefill::KernelCac
 
 void prefill_pair_tp(const loader::Q4LoadedModel& m, const std::array<std::array<Q4TpChunk, 2>, kTpPfChunks>& chunks,
                      const uint32_t* pos, const uint32_t* C, uint32_t n,
-                     std::optional<std::function_ref<void(uint32_t h, uint32_t r, uint32_t u, bool ple)>> before) {
+                     std::optional<std::function_ref<void(uint32_t h, uint32_t r, uint32_t u, bool ple)>> before,
+                     uint32_t yield_every, const std::function<void()>& on_yield) {
   if (n == 0 || n > kTpPfChunks)
     throw std::runtime_error("runtime::qwen4exp::prefill_pair_tp: " + std::to_string(n) + " chunks");
   std::array<std::array<std::optional<Walk>, 2>, kTpPfChunks> w;
@@ -2075,8 +2090,11 @@ void prefill_pair_tp(const loader::Q4LoadedModel& m, const std::array<std::array
         }
       }
   } else {
-    for (uint32_t u = 0; u < units; ++u)
+    for (uint32_t u = 0; u < units; ++u) {
       for (uint32_t h = 0; h < n; ++h) unit(h, u);
+      if (yield_every && on_yield && (u & 1u) == 1u && u + 1 < units && ((u / 2) + 1) % yield_every == 0)
+        on_yield();
+    }
   }
   for (uint32_t h = 0; h < n; ++h)
     for (uint32_t r = 0; r < 2; ++r) {

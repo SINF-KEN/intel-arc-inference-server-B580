@@ -107,6 +107,8 @@ struct BatchEngineIface {
   virtual void prefill(const std::vector<Chunk>& chunks) = 0;
   virtual bool pass_snaps() { return false; }
   virtual void snap_view(uint32_t /*slot*/, bool /*on*/) {}
+  virtual bool layer_sliced() { return false; }
+  virtual void set_prefill_yield(std::function<bool()> /*fn*/) {}
   virtual void snap_view_at(uint32_t slot, uint32_t at) { snap_view(slot, at != 0); }
   // Max tapped rows the drafter staging buffer holds in one prefill call (0: no drafter / unbounded).
   virtual uint32_t df_staging_cap() { return 0; }
