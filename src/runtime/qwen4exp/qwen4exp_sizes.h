@@ -286,6 +286,10 @@ struct GdnScratchSizes {
   size_t total() const { return xb + seed + g + beta + A + A2 + w + u + o; }
 };
 GdnScratchSizes gdn_scratch_sizes(uint32_t C);
+// Right-sized GDN scratch for a device descriptor and chunk row cap: uses the descriptor's own head / conv counts,
+// caps rows at gdn_call_rows(d.gdn_v_heads) (the maximum rows gdn_rows() passes to one gdn_chunk_q4() call), and
+// omits the unused A matrix (pf_gdn_intra builds T and A2 directly).
+GdnScratchSizes gdn_scratch_sizes(const model::Qwen4ExpDesc& d, uint32_t rows);
 // The grouped GEMMs' padded tile count of a C-row chunk (q4_pf_moe.cl's header has the bound): 1200 at C = 2048.
 uint32_t pf_tiles(const model::Qwen4ExpDesc& d, uint32_t C);
 // The multi-work-group sort's work-item bound (MI = kernels::pf_moe::kItemM rows an item) -

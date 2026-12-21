@@ -194,6 +194,24 @@ GdnScratchSizes gdn_scratch_sizes(uint32_t C) {
   return s;
 }
 
+GdnScratchSizes gdn_scratch_sizes(const model::Qwen4ExpDesc& d, uint32_t rows) {
+  GdnScratchSizes s;
+  if (d.gdn_v_heads == 0 || rows == 0) return s;
+  const uint32_t C = std::min(rows, gdn_call_rows(d.gdn_v_heads));
+  const size_t nch = (C + kGdnChunk - 1) / kGdnChunk;
+  const size_t v_heads = d.gdn_v_heads, hd = d.gdn_head, conv_dim = d.conv_rows();
+  s.xb = size_t(C) * conv_dim * 2;
+  s.seed = size_t(3) * conv_dim * 2;
+  s.g = size_t(C) * v_heads * 4;
+  s.beta = size_t(C) * v_heads * 4;
+  s.A = 0;   // pf_gdn_intra writes A2 directly; A is never read
+  s.A2 = nch * v_heads * kGdnChunk * kGdnChunk * 4;
+  s.w = size_t(C) * v_heads * hd * 2;
+  s.u = s.w;
+  s.o = size_t(C) * v_heads * hd * 4;
+  return s;
+}
+
 uint32_t pf_tiles(const model::Qwen4ExpDesc& d, uint32_t C) {
   return (C * d.top_k + d.experts * (kPfTm - 1)) / kPfTm + (C + kPfTm - 1) / kPfTm;
 }
@@ -256,7 +274,7 @@ PrefillSizes prefill_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len, uint3
   s.o = size_t(d.q_heads) * C * d.head_dim * 4;
   s.attn_out = C * d.q_n() * 2;
   s.ab = C * kernels::pf_route_slab_pitch(model::Qwen4ExpDesc::kAbPaddedN) * 4;   // the GEMM's rows, pitch 256
-  s.gdn = gdn_scratch_sizes(rows).total();
+  s.gdn = line(gdn_scratch_sizes(d, rows).total());
   s.logits = C * kernels::pf_route_slab_pitch(d.router_n()) * 4;                  // ... and the router's, pitch 768
   s.routes = size_t(d.layers) * C * kRouteWords * 4;
   s.hdr = size_t(kPfHdrWords) * 4;

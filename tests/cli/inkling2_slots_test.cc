@@ -71,6 +71,8 @@ struct MockInk {
   uint32_t cur = 0;
   std::vector<uint32_t> row_ids, row_pred;
   uint64_t row_steps = 0, lone_verifies = 0;
+  bool rows_built_on = true;
+  bool rows_built() const { return rows_built_on; }
   // the request whose lone verify the step scratch holds: the engine commits a lone verify from that scratch (the
   // convolution rows, the drafter's taps), which any other request's verify or row step rewrites
   uint32_t scratch = UINT32_MAX;
@@ -490,6 +492,26 @@ int main() {
     }
     std::printf("S11: a masked request's banned ids replaced by the row's next best - first id, lone rounds, row "
                 "steps - the others' ids unchanged\n");
+  }
+  // Multi-slot pass prefill without row verify lists: row_budget() is 0, and step_batch / step_spec fall back to
+  // per-slot stepping with the exact same greedy ids as lone runs.
+  {
+    MockInk m(ctx, 4);
+    m.rows_built_on = false;
+    cli::SlotsEngineT<MockInk> e(m, D::vocab_used, 7, false, false, kRows, true);
+    CHECK_EQ(e.row_budget(3), 0u);
+    for (uint32_t s = 0; s < 3; ++s) {
+      const auto p = prompt(s, 40 + 7 * s);
+      e.prefill({{s, p.data(), uint32_t(p.size()), true}});
+    }
+    const auto got = decode(e, {0, 1, 2}, 10);
+    for (uint32_t s = 0; s < 3; ++s) {
+      const size_t k = std::min(got[s].size(), alone[s].size());
+      CHECK(k > 10 && std::equal(got[s].begin(), got[s].begin() + k, alone[s].begin()));
+    }
+    CHECK_EQ(m.row_steps, uint64_t(0));
+    CHECK(e.lone_steps() > 0);
+    std::printf("no-rows fallback: three slots step through their own adapters with greedy parity\n");
   }
   std::printf("inkling2_slots_test OK\n");
   return 0;

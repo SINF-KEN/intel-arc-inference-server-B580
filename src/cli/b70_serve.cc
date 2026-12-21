@@ -1433,7 +1433,7 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
   const bool want_rows = per > 1 && a.dflash.on && runtime::qwen4exp::rows_drafter(e0.model().desc);
   if (want_rows)
     for (auto& e : engines) e->build_rows();
-  const bool rows = want_rows && e0.rows_built();
+  const bool rows = per > 1 && (!a.dflash.on || (want_rows && e0.rows_built()));
   const uint32_t draft_k = a.dflash.on ? std::min(a.dflash.max_k, e0.max_draft()) : a.mtp_k;
   const uint32_t chunk = runtime::qwen4exp::kTpPfChunks * e0.model().pf_rows;
   std::vector<std::unique_ptr<Slots>> slots;
@@ -1493,7 +1493,9 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
                engines[g]->read_host_experts());
   options.parallel_desc = "replica-tp - " + std::to_string(pairs) + " pairs of cards, each tp, " + std::to_string(per) +
                           " request" + (per > 1 ? "s" : "") + " a pair" +
-                          (rows ? " (a step of a pair's requests one batched draft and one verify over their rows)"
+                          (rows ? (e0.rows_built()
+                                       ? " (a step of a pair's requests one batched draft and one verify over their rows)"
+                                       : " (their prompt pieces one pass, decode a slot at a time)")
                                 : std::string());
   server::Server server({tokenizer, chat_template, first}, options, &requests);
   std::print(stderr, "b70-serve: {} on http://{}:{:d}, max_len {:d}, eos ", options.served_model.c_str(),
@@ -1616,20 +1618,26 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     const VisionHeld vision_held = attach_vision(options, engine.context(0), a.snapshot_dir, vision);
     using Q4TpAdapter = cli::pp::PipelineEngineAdapterT<runtime::qwen4exp::Qwen4ExpTpEngine>;
     if (engine.seqs() > 1 && drafter && cq::Q4Drafter::rows_drafter(engine)) engine.build_rows();
-    if (engine.seqs() > 1 && engine.rows_built()) {
-      // beside the drafter: the scheduler over cli::SlotsEngineT - a lone request on its own verify lists, a step of
-      // several one batched draft and one verify a card over every request's rows
+    if (engine.seqs() > 1 && (!a.dflash.on || engine.rows_built())) {
+      // the scheduler over cli::SlotsEngineT: multi-slot pass prefill with mid-pass grid snapshots; when row verify
+      // lists are built, a step of several requests is one batched draft and one verify over all their rows, else each
+      // slot steps through its own adapter
       cq::chat_options(options, eos, files->model_type);
       const std::unique_ptr<PinnedAlloc> prefix_alloc =
           make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
       using Q4TpSlots = cli::SlotsEngineT<runtime::qwen4exp::Qwen4ExpTpEngine>;
-      Q4TpSlots slots(engine, tokenizer.vocab_used(), std::min(a.dflash.max_k, engine.max_draft()), /*lookup=*/false,
-                      options.prefix_cache_bytes != 0, runtime::qwen4exp::Qwen4ExpTpEngine::kMaxRows, true);
-      if (!options.mtp_adaptive.fixed && slots_cut(a.snapshot_dir)) slots.set_draft_calib(dflash_seed(a.snapshot_dir));
+      const uint32_t draft_k = a.dflash.on ? std::min(a.dflash.max_k, engine.max_draft()) : a.mtp_k;
+      Q4TpSlots slots(engine, tokenizer.vocab_used(), draft_k, /*lookup=*/false, options.prefix_cache_bytes != 0,
+                      runtime::qwen4exp::Qwen4ExpTpEngine::kMaxRows, a.dflash.on);
+      if (a.dflash.on && !options.mtp_adaptive.fixed && slots_cut(a.snapshot_dir))
+        slots.set_draft_calib(dflash_seed(a.snapshot_dir));
+      q4_mtp_lookup(options, slots.adapter(0).mtp_lookup(), a.mtp_k);
       std::optional<server::LiveCost> live;   // the round costs: the table, not timed
-      fixed_round_costs(live, slots.adapter(0), options, options.mtp_adaptive.cost,
-                        server::RowCost{.dflash = true, .v16 = 3.8});
-      slots.set_live_costs(&*live);
+      if (a.mtp_k > 0 || a.dflash.on) {
+        q4_round_costs(fixed_costs, live, slots.adapter(0), options, server::MtpCost::qwen4_35b_tp(),
+                       server::RowCost{.dflash = a.dflash.on, .v16 = 3.8});
+        slots.set_live_costs(&*live);
+      }
       cli::InPlace in = g_in_place;
       host_experts_switch(in, engine.cpu_experts(), da.host_experts);
       in.set_proposer = [&slots](uint32_t k, bool on) { slots.set_spec(on ? k : 0); };
@@ -1637,18 +1645,24 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       std::print(stderr, "experts: the host-memory experts read once on both cards in {:.0f} ms\n",
                  engine.read_host_experts());
       options.parallel_desc = "tp - every layer split over 2 cards, " + std::to_string(engine.seqs()) +
-                              " requests on one KV page pool a card (a step of several requests is one batched draft "
-                              "and one verify over all their rows)";
+                              " requests on one KV page pool a card (" +
+                              (engine.rows_built() ? "a step of several requests is one batched draft and one verify "
+                                                     "over all their rows"
+                                                   : "their prompt pieces one pass, decode a slot at a time") +
+                              ")";
       server::Server server({tokenizer, chat_template, slots.adapter(0)}, options, &slots);
       std::print(stderr, "b70-serve: {} on http://{}:{:d}, max_len {:d}, eos ", options.served_model.c_str(),
                  options.host.c_str(), options.port, s.max_len);
       print_eos(eos);
       std::print(stderr, ", {} ({} chat format), --parallel tp: {:d} requests in flight on {} of {:d} "
-                 "positions a card, prefill backend {} (chunk {:d}, a group at a time), dflash {} (a drafter session "
-                 "a request; a step of two K <= {}, of more K <= {}), lm_head {}, kv cache {}\n",
+                 "positions a card, prefill backend {} (chunk {:d}, one pass for every request's piece), {}, "
+                 "lm_head {}, kv cache {}\n",
                  cq::model_name(a.snapshot_dir), options.chat_format.name(), engine.seqs(), q4_pool_text(engine),
                  runtime::kKvPage, da.pf_int8() ? "l0-int8" : "l0", engine.model().pf_rows,
-                 std::min(a.dflash.max_k, engine.max_draft()), engine.rows_max_k(2), engine.rows_max_k(3),
+                 a.dflash.on ? "dflash " + std::to_string(draft_k) + " (a drafter session a request; a step of two K <= " +
+                                   std::to_string(engine.rows_max_k(2)) + ", of more K <= " +
+                                   std::to_string(engine.rows_max_k(3)) + ")"
+                             : "mtp " + std::to_string(a.mtp_k),
                  loader::lm_head_form_name(da.lm_head), da.kv8 ? "int8" : "bf16");
       return listen_until_stopped(server, options);
     }
@@ -1798,7 +1812,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     // pieces one pass - else a request a thread (the requests taking turns on their card)
     if (per > 1)
       for (runtime::qwen4exp::Qwen4ExpEngine* e : engines) e->build_rows();
-    const bool rows = per > 1 && engine.rows_built() && engine1.rows_built();
+    const bool rows = per > 1 && (!a.dflash.on || (engine.rows_built() && engine1.rows_built()));
     using Q4Slots = cli::SlotsEngineT<runtime::qwen4exp::Qwen4ExpEngine>;
     std::vector<std::unique_ptr<Q4Slots>> slots;
     std::vector<std::unique_ptr<Q4Adapter>> adapters;
@@ -1848,9 +1862,11 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
                engine.read_host_experts(), engine1.read_host_experts());
     options.parallel_desc = "replica - the model on each of 2 cards, " + std::to_string(per) + " request" +
                             (per > 1 ? "s on its KV page pool" : "") + " a card" +
-                            (rows ? std::string(" (a step of a card's requests ") +
-                                        (a.dflash.on ? "one batched draft and " : "") +
-                                        "one verify over their rows, their prompt pieces one pass)"
+                            (rows ? (engine.rows_built()
+                                         ? std::string(" (a step of a card's requests ") +
+                                               (a.dflash.on ? "one batched draft and " : "") +
+                                               "one verify over their rows, their prompt pieces one pass)"
+                                         : std::string(" (their prompt pieces one pass, decode a slot at a time)"))
                                   : std::string());
     server::Server server({tokenizer, chat_template, first}, options, &requests);
     std::print(stderr, "b70-serve: {} on http://{}:{:d}, max_len {:d}, eos ", options.served_model.c_str(),
@@ -1869,10 +1885,10 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     return listen_until_stopped(server, options);
   }
   if (engine.seqs() > 1) engine.build_rows();
-  if (engine.seqs() > 1 && engine.rows_built()) {
-    // one card: the scheduler over cli::SlotsEngineT - a lone request on its own verify lists, a step of several in one
-    // verify list over every request's rows (beside the drafter: their blocks in one batched draft first), several
-    // requests' prompt pieces in one pass
+  if (engine.seqs() > 1 && (!a.dflash.on || engine.rows_built())) {
+    // one card: the scheduler over cli::SlotsEngineT - several requests' prompt pieces in one pass with mid-pass
+    // grid snapshots; when row verify lists are built, a step of several is one verify over all their rows, else each
+    // slot steps through its own adapter
     cq::chat_options(options, eos, files->model_type);
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
         make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/false);
@@ -1894,8 +1910,10 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     options.reconfigure = cli::reconfigure<Flags>(std::move(in), options);
     std::print(stderr, "experts: the host-memory experts read once in {:.0f} ms\n", engine.read_host_experts());
     options.parallel_desc = "1 - one card, " + std::to_string(engine.seqs()) + " requests on one KV page pool" +
-                            " (a step of several requests is " + (a.dflash.on ? "one batched draft and " : "") +
-                            "one verify over all their rows, their prompt pieces one pass)";
+                            (engine.rows_built() ? std::string(" (a step of several requests is ") +
+                                                       (a.dflash.on ? "one batched draft and " : "") +
+                                                       "one verify over all their rows, their prompt pieces one pass)"
+                                                 : std::string(" (their prompt pieces one pass, decode a slot at a time)"));
     server::Server server({tokenizer, chat_template, slots.adapter(0)}, options, &slots);
     std::print(stderr, "b70-serve: {} on http://{}:{:d}, max_len {:d}, eos ", options.served_model.c_str(),
                options.host.c_str(), options.port, s.max_len);

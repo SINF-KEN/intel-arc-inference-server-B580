@@ -877,7 +877,18 @@ int main(int argc, char** argv) {
     CHECK_EQ(rq::pf_items(i18, 2048), uint32_t(856));   // (20480 + 512 x 63) / 64 + 32
     CHECK_EQ(p32.items, size_t(856) * 16);
     CHECK_EQ(p32.lists, size_t(4) * 2048 * rq::kListRow * 4);   // --layers 18: QSA layers 3, 7, 11, 15
-    CHECK(p32.total() > size_t(0.8e9) && p128.total() < size_t(2.2e9));
+    CHECK_EQ(p32.gdn, rq::gdn_scratch_sizes(i18, rq::kPfC).total());
+    CHECK_EQ(rq::gdn_scratch_sizes(i18, rq::kPfC).A, size_t(0));
+    CHECK(p32.gdn < rq::gdn_scratch_sizes(rq::kPfC).total());
+    // Right-sized GDN scratch caps rows at gdn_call_rows() and drops unused A across 1-card and tp shapes.
+    const Qwen4ExpDesc ours_tp = model::q4_tp_card(ours, 0);
+    CHECK_EQ(rq::gdn_scratch_sizes(ours, rq::kPfC).total(), rq::gdn_scratch_sizes(ours, rq::kPfCWide).total());
+    CHECK(rq::gdn_scratch_sizes(ours_tp, rq::kPfC).total() < rq::gdn_scratch_sizes(rq::kPfC).total());
+    CHECK(rq::gdn_scratch_sizes(ours_tp, rq::kPfCShort).total() < rq::gdn_scratch_sizes(ours_tp, rq::kPfC).total());
+    // Keep the original bounds on the rest of the plan after removing the unused GDN rows.
+    const size_t saved = rq::gdn_scratch_sizes(rq::kPfC).total() - p32.gdn;
+    CHECK(p32.total() > size_t(0.6e9) && p32.total() + saved > size_t(0.8e9));
+    CHECK(p128.total() + saved < size_t(2.2e9));
     // the plan with prefill (32768): the prefill scratch is planned; the N that fit
     const std::vector<rq::DevicePlan> pp = rq::plan(i18, Q4Placement::one(i18), 32768, true, false, false, true);
     CHECK_EQ(pp[0].prefill_scratch, p32.total() + rq::pf_ring_bytes(i18, 0));   // + the read ahead's rows (the buffers
@@ -2771,7 +2782,7 @@ int main(int argc, char** argv) {
       constexpr size_t kB580Reserve = 1000000000ull;
       std::vector<uint32_t> narrow_skew(size_t(q35.layers) * q35.experts, 1u);
       for (uint32_t l = 0; l < q35.layers; ++l) {
-        const uint32_t hot = (l & 1u) ? 140u : 80u;
+        const uint32_t hot = (l & 1u) ? 160u : 100u;
         for (uint32_t e = 0; e < q35.experts; ++e)
           narrow_skew[size_t(l) * q35.experts + e] = e < hot ? (2000u - e * 10u) : 5u;
       }

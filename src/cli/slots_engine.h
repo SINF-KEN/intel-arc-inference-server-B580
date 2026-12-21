@@ -318,8 +318,10 @@ class SlotsEngineT : public server::BatchEngineIface {
     masked_.resize(e_.slots());
     constexpr size_t V = Traits::V;
     // Pinned readback rows (EngineAdapter's): q [max_rows][V] (each row's drafts), p [kMaxRows][V] (one run's rows).
-    host_ = std::make_unique<l0::Mem>(Traits::context(engine), l0::MemKind::Host,
-                                      size_t(e_.max_rows() + E::kMaxRows) * V * 4);
+    // Only batched verify_rows() uses these; sequential per-slot stepping leaves them unallocated.
+    if (has_rows(e_))
+      host_ = std::make_unique<l0::Mem>(Traits::context(engine), l0::MemKind::Host,
+                                        size_t(e_.max_rows() + E::kMaxRows) * V * 4);
     sub_block_ = runtime::prefix_sub_block(E::kBlock, restore_grid());
   }
 
@@ -522,12 +524,22 @@ class SlotsEngineT : public server::BatchEngineIface {
     return on(slot).pending_id(sampling);
   }
 
+  static bool has_rows(E& e) {
+    if constexpr (requires { e.rows_built(); }) return e.rows_built();
+    return true;
+  }
+
   std::vector<uint32_t> step_batch(const std::vector<Row>& rows) override {
-    if (rows.size() == 1) {
-      ++lone_steps_;
-      const uint32_t id = on(rows[0].slot).step(*rows[0].sampling);
-      redraw_lone(rows[0].slot);
-      return {id};
+    if (rows.size() == 1 || !has_rows(e_)) {
+      std::vector<uint32_t> ids;
+      ids.reserve(rows.size());
+      for (const Row& r : rows) {
+        ++lone_steps_;
+        const uint32_t id = on(r.slot).step(*r.sampling);
+        redraw_lone(r.slot);
+        ids.push_back(id);
+      }
+      return ids;
     }
     std::vector<SpecRow> spec;
     for (const Row& r : rows) spec.push_back({r.slot, r.sampling, r.rng, 0, nullptr});
@@ -545,7 +557,7 @@ class SlotsEngineT : public server::BatchEngineIface {
   bool mtp_lookup() override { return !df_ && adapters_[0]->mtp_lookup(); }
   bool chooses_drafts() override { return !df_ && adapters_[0]->chooses_drafts(); }
   uint32_t row_budget(uint32_t active) override {
-    if (active <= 1) return 0;   // the slot's own verify lists
+    if (active <= 1 || !has_rows(e_)) return 0;   // the slot's own verify lists
     return active > mtp_active_max_ ? active : step_rows(active);
   }
   double row_cost(const std::vector<uint32_t>& slots, const std::vector<uint32_t>& ks) override {
@@ -589,11 +601,16 @@ class SlotsEngineT : public server::BatchEngineIface {
     return 0;
   }
   std::vector<std::vector<uint32_t>> step_spec(const std::vector<SpecRow>& rows) override {
-    if (rows.size() == 1) {
-      ++lone_steps_;
-      std::vector<uint32_t> run = lone_spec(rows[0]);
-      redraw_lone(rows[0].slot);
-      return {run};
+    if (rows.size() == 1 || !has_rows(e_)) {
+      std::vector<std::vector<uint32_t>> out;
+      out.reserve(rows.size());
+      for (const SpecRow& r : rows) {
+        ++lone_steps_;
+        std::vector<uint32_t> run = lone_spec(r);
+        redraw_lone(r.slot);
+        out.push_back(std::move(run));
+      }
+      return out;
     }
     return batched(rows);
   }

@@ -1057,7 +1057,7 @@ class Walk {
   // the GDN chain over the chunk's (a run's) rows of qkv||z (bf16 words: `zb`) and a||b, its gated head into attn_out,
   // in calls of at most gdn_call_rows rows; `had`: the head's rows rotated and quantised into the int8 walk's xq / xs
   void gdn_rows(uint32_t l, const loader::Q4Layer& L, bool zb, bool had) {
-    const GdnScratchSizes g = gdn_scratch_sizes(SR_);
+    const GdnScratchSizes g = gdn_scratch_sizes(c_, SR_);
     const uint32_t w = gdn_call_rows(c_.gdn_v_heads);
     const size_t qkvz_row = size_t(pf_ld(c_.qkvz_n())) * (zb ? 2 : 4), ab_row = size_t(kq::kPfAbPitch) * 4,
                  y_row = size_t(c_.gdn_z_n()) * 2;
@@ -1081,7 +1081,7 @@ class Walk {
     gb.seed = carve(g.seed);
     gb.g = carve(g.g);
     gb.beta = carve(g.beta);
-    gb.A = carve(g.A);
+    gb.A = nullptr;
     gb.A2 = carve(g.A2);
     gb.w = carve(g.w);
     gb.u = carve(g.u);
