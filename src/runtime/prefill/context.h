@@ -80,12 +80,10 @@ class Context {
   }
   void launch(l0::Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz,
               std::initializer_list<KernelArg> args, l0::Event* signal = nullptr) {
-    launch(k.handle(), gx, gy, gz, args, signal);
+    launch(k, gx, gy, gz, std::span<const KernelArg>(args.begin(), args.size()), signal);
   }
   void launch(l0::Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz, std::span<const KernelArg> args,
-              l0::Event* signal = nullptr) {
-    launch(k.handle(), gx, gy, gz, args, signal);
-  }
+              l0::Event* signal = nullptr);
 
   ze_context_handle_t ze_context() const;
   ze_device_handle_t ze_device() const;
@@ -133,6 +131,8 @@ class Context {
   bool phase_waits() const;
 
  private:
+  void launch_impl(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz,
+                   std::span<const KernelArg> args, l0::Event* signal, l0::Kernel* owner);
   struct Impl;
   Impl* p_ = nullptr;
 };

@@ -1,5 +1,6 @@
 #include "l0/fence.h"
 #include "l0/error.h"
+#include "l0/spin_wait.h"
 
 namespace l0 {
 Fence::Fence(Queue& q) {
@@ -11,7 +12,13 @@ Fence::~Fence() {
   if (f_) zeFenceDestroy(f_);
 }
 bool Fence::wait_for(uint64_t timeout_ns) {
-  const ze_result_t r = zeFenceHostSynchronize(f_, timeout_ns);
+  const ze_result_t r =
+      spin_sync_enabled() && timeout_ns > 0
+          ? spin_then_block(
+                ZE_RESULT_NOT_READY, timeout_ns, kSpinSyncPauseNs, kSpinSyncLimitNs,
+                [this] { return zeFenceQueryStatus(f_); },
+                [this](uint64_t rem) { return zeFenceHostSynchronize(f_, rem); })
+          : zeFenceHostSynchronize(f_, timeout_ns);
   if (r == ZE_RESULT_NOT_READY) return false;
   ZE_CHECK(r);
   ZE_CHECK(zeFenceReset(f_));
@@ -19,7 +26,14 @@ bool Fence::wait_for(uint64_t timeout_ns) {
 }
 
 void Fence::wait() {
-  ZE_CHECK(zeFenceHostSynchronize(f_, UINT64_MAX));
+  const ze_result_t r =
+      spin_sync_enabled()
+          ? spin_then_block(
+                ZE_RESULT_NOT_READY, UINT64_MAX, kSpinSyncPauseNs, kSpinSyncLimitNs,
+                [this] { return zeFenceQueryStatus(f_); },
+                [this](uint64_t rem) { return zeFenceHostSynchronize(f_, rem); })
+          : zeFenceHostSynchronize(f_, UINT64_MAX);
+  ZE_CHECK(r);
   ZE_CHECK(zeFenceReset(f_));
 }
 }  // namespace l0

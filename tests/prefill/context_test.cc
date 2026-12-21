@@ -79,12 +79,40 @@ int main() {
 
   l0::Module mod(ctx, kernels::path("noop"));
   l0::Kernel k = mod.kernel("noop");
+  CHECK(!k.reqd_group_set());
   l0::Mem out(ctx, l0::MemKind::Shared, 64);
   out.as<uint32_t>()[0] = 0;
   void* out_ptr = out.ptr();
   cx.launch(k, 1, 1, 1, {{&out_ptr, sizeof out_ptr}});
   cx.wait();
+  CHECK(k.reqd_group_set());
   CHECK_EQ(out.as<uint32_t>()[0], 42u);
+  CHECK_EQ(cx.launches(), size_t{1});
+
+  // Explicit group_size() invalidates the cached reqd_work_group_size flag, and a newly created
+  // kernel object starts uncached even if the driver reuses a freed handle address.
+  k.group_size(16, 1, 1);
+  CHECK(!k.reqd_group_set());
+  {
+    l0::Kernel k_tmp = mod.kernel("noop");
+    CHECK(!k_tmp.reqd_group_set());
+    cx.launch(k_tmp, 1, 1, 1, {{&out_ptr, sizeof out_ptr}});
+    cx.wait();
+    CHECK(k_tmp.reqd_group_set());
+  }
+  {
+    l0::Kernel k_fresh = mod.kernel("noop");
+    CHECK(!k_fresh.reqd_group_set());
+    out.as<uint32_t>()[0] = 0;
+    cx.launch(k_fresh, 1, 1, 1, {{&out_ptr, sizeof out_ptr}});
+    cx.wait();
+    CHECK(k_fresh.reqd_group_set());
+    CHECK_EQ(out.as<uint32_t>()[0], 42u);
+  }
+  cx.reset_launches();
+  cx.launch(k, 1, 1, 1, {{&out_ptr, sizeof out_ptr}});
+  cx.wait();
+  CHECK(k.reqd_group_set());
   CHECK_EQ(cx.launches(), size_t{1});
 
   // --- the module/kernel cache ----------------------------------------------

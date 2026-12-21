@@ -2,6 +2,7 @@
 #include "l0/cmdlist.h"
 #include "l0/error.h"
 #include "l0/fence.h"
+#include "l0/spin_wait.h"
 
 namespace l0 {
 Queue::Queue(Context& ctx, uint32_t ordinal) : ctx_(&ctx) {
@@ -24,5 +25,14 @@ void Queue::execute(uint32_t count, ze_command_list_handle_t* lists, Fence* fenc
   ZE_CHECK(zeCommandQueueExecuteCommandLists(q_, count, lists, fence ? fence->handle() : nullptr));
   ++submissions_;
 }
-void Queue::synchronize() { ZE_CHECK(zeCommandQueueSynchronize(q_, UINT64_MAX)); }
+void Queue::synchronize() {
+  const ze_result_t r =
+      spin_sync_enabled()
+          ? spin_then_block(
+                ZE_RESULT_NOT_READY, UINT64_MAX, kSpinSyncPauseNs, kSpinSyncLimitNs,
+                [this] { return zeCommandQueueSynchronize(q_, 0); },
+                [this](uint64_t rem) { return zeCommandQueueSynchronize(q_, rem); })
+          : zeCommandQueueSynchronize(q_, UINT64_MAX);
+  ZE_CHECK(r);
+}
 }  // namespace l0

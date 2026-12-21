@@ -4,6 +4,7 @@
 #include "l0/error.h"
 #include "l0/event.h"
 #include "l0/kernel.h"
+#include "l0/spin_wait.h"
 
 namespace l0 {
 CmdList CmdList::immediate(Context& ctx, uint32_t ordinal) {
@@ -106,9 +107,24 @@ void CmdList::close() {
   if (grouped_ && pending_) barrier();
   ZE_CHECK(zeCommandListClose(l_));
 }
-void CmdList::host_synchronize() { ZE_CHECK(zeCommandListHostSynchronize(l_, UINT64_MAX)); }
+void CmdList::host_synchronize() {
+  const ze_result_t r =
+      spin_sync_enabled()
+          ? spin_then_block(
+                ZE_RESULT_NOT_READY, UINT64_MAX, kSpinSyncPauseNs, kSpinSyncLimitNs,
+                [this] { return zeCommandListHostSynchronize(l_, 0); },
+                [this](uint64_t rem) { return zeCommandListHostSynchronize(l_, rem); })
+          : zeCommandListHostSynchronize(l_, UINT64_MAX);
+  ZE_CHECK(r);
+}
 bool CmdList::host_synchronize(uint64_t timeout_ns) {
-  const ze_result_t r = zeCommandListHostSynchronize(l_, timeout_ns);
+  const ze_result_t r =
+      spin_sync_enabled() && timeout_ns > 0
+          ? spin_then_block(
+                ZE_RESULT_NOT_READY, timeout_ns, kSpinSyncPauseNs, kSpinSyncLimitNs,
+                [this] { return zeCommandListHostSynchronize(l_, 0); },
+                [this](uint64_t rem) { return zeCommandListHostSynchronize(l_, rem); })
+          : zeCommandListHostSynchronize(l_, timeout_ns);
   if (r == ZE_RESULT_NOT_READY) return false;
   ZE_CHECK(r);
   return true;

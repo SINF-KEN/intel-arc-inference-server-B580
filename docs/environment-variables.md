@@ -44,6 +44,7 @@ The page has four parts:
 | `B70_PREFILL_LAYER_SLICE` | `b70-serve`, Qwen4 single-card and `tp` prompt passes | `0` (off) | integer `0..255` validated at engine load (empty is the same as unset; any other value is refused): when `0 < N < layers` and another request is actively decoding, drains the prefill list every `N` layers and yields to run `decode_round()` while keeping full pass width in `pack_pass()` |
 | `B70_PREFIX_SUB_BLOCK` | `b70-serve`, Qwen4 prompt passes with `--prefix-cache` | `0` (off) | sub-block snapshot stride inside the final partial prefix-cache block (e.g. `512` captures up to 4 mid-pass shadows inside one 2048-row block); empty is the same as unset, must be `0` or a positive multiple of `64` (any other value is refused); takes effect where it strictly divides the model's prefix block size |
 | `B70_CHECK_SPILL` | every `l0::Kernel` creation | unset | `warn` logs any kernel whose `zeKernelGetProperties().spillMemSize` is non-zero; `error` destroys the handle and throws; property-query errors propagate; empty is the same as unset, any other value is refused |
+| `B70_L0_SPIN_SYNC` | Level Zero host waits (`Fence`, `SyncEvent`, `SyncEventPool`, `CmdList`, `Queue`, `prefill::Context`) | `0` (off) | `1` polls in user space (`_mm_pause()` for 200 µs, then `std::this_thread::yield()` up to 20 ms) before falling back to blocking Level Zero host synchronization; empty is the same as unset, any other value than `0` or `1` is refused |
 
 ## Switches for experiments: single models
 

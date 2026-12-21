@@ -3,6 +3,10 @@
 # `b70_cli_reject` block at the bottom, which has no source file of its own: it
 # drives the shipped `b70-decode` binary and asserts its exit code.
 
+add_executable(spin_wait_test l0/spin_wait_test.cc)
+target_include_directories(spin_wait_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+add_test(NAME spin_wait_test COMMAND spin_wait_test)
+
 add_executable(copy_test l0/copy_test.cc)
 target_include_directories(copy_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(copy_test PRIVATE b70_l0)
@@ -6409,7 +6413,7 @@ endif()
 list(APPEND B70_HOST_TESTS fp32_operands_plan_test tp_plan_test_fp32_operands qwen4exp_plan_test_fp32_operands
      qwen4exp_plan_test_fp32_ops_none tp_plan_test_fp32_ops_none memory_plan_test_fp32_ops_none)
 list(APPEND B70_HOST_TESTS cli_reject_serve_vision_text_image_token cli_reject_serve_vision_text_mrope)
-list(APPEND B70_HOST_TESTS flash_split_rule_test)
+list(APPEND B70_HOST_TESTS flash_split_rule_test spin_wait_test)
 list(APPEND B70_HOST_TESTS audio_decode_test hostile_audio_test log_mel_test)
 set(host_targets)
 foreach(t IN LISTS B70_HOST_TESTS)

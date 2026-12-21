@@ -2240,7 +2240,7 @@ std::unique_ptr<prefill::Int8State> prepare_pf_int8(l0::Context& ctx, prefill::C
 }
 
 Q4PfRingState::Q4PfRingState(l0::Context& c, const loader::Q4DevicePart& part, const model::Qwen4ExpDesc& card)
-    : ctx(c) {
+    : ctx(c), imm_(l0::CmdList::immediate(c)) {
   const uint32_t n = part.end - part.first;
   E = card.experts;
   for (uint32_t l = part.first; l < part.end; ++l) {
@@ -2248,8 +2248,7 @@ Q4PfRingState::Q4PfRingState(l0::Context& c, const loader::Q4DevicePart& part, c
     dn.push_back(loader::q4_down_block_bytes(card, l));
   }
   std::vector<uint64_t> t(size_t(n) * 2 * E);
-  l0::CmdList imm = l0::CmdList::immediate(ctx);
-  imm.copy(t.data(), part.layers[0].expert_row, t.size() * 8);   // the table is one allocation, layer-major
+  imm_.copy(t.data(), part.layers[0].expert_row, t.size() * 8);   // the table is one allocation, layer-major
   mirror.assign(n, nullptr);
   mirror_bytes.assign(n, 0);
   for (uint32_t i = 0; i < n; ++i) {
@@ -2265,7 +2264,7 @@ Q4PfRingState::Q4PfRingState(l0::Context& c, const loader::Q4DevicePart& part, c
     for (auto& b : stage) b = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, buffer);
   for (uint32_t L = 0; L < kLendLevels; ++L) plan(L, t);   // no lend yet: every level the load's table
   rows = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, t.size() * 8);
-  imm.copy(rows->ptr(), rows_at[0].data(), t.size() * 8);
+  imm_.copy(rows->ptr(), rows_at[0].data(), t.size() * 8);
   ev = std::make_unique<l0::SyncEventPool>(ctx, std::vector<const l0::Context*>{&ctx}, 2 * n);
   const std::vector<l0::CopyEngine> ce = ctx.copy_engines();
   ze_command_queue_desc_t qd{};
@@ -2310,7 +2309,7 @@ void Q4PfRingState::plan_levels(const std::array<std::vector<uint64_t>, kLendLev
 }
 void Q4PfRingState::use_level(uint32_t lv) {
   if (lv == level) return;
-  l0::CmdList::immediate(ctx).copy(rows->ptr(), rows_at[lv].data(), rows_at[lv].size() * 8);
+  imm_.copy(rows->ptr(), rows_at[lv].data(), rows_at[lv].size() * 8);
   level = lv;
 }
 Q4PfRingState::~Q4PfRingState() {
@@ -2353,13 +2352,12 @@ std::unique_ptr<Q4PfRingState> make_pf_ring(l0::Context& ctx, const loader::Q4De
 Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const model::Qwen4ExpDesc& card,
                          const ExpertTier& tier, const std::vector<Region>& regions, ze_command_list_handle_t l,
                          const std::vector<std::vector<std::pair<void*, size_t>>>& segments, uint32_t borrowed)
-    : ctx(c), list(l) {
+    : ctx(c), list(l), table_imm_(l0::CmdList::immediate(c)) {
   const uint32_t n = part.end - part.first, E = card.experts;
   table = part.layers[0].expert_row;
   std::vector<uint64_t>& orig = at[0];
   orig.resize(size_t(n) * 2 * E);
-  l0::CmdList imm = l0::CmdList::immediate(ctx);
-  imm.copy(orig.data(), table, orig.size() * 8);
+  table_imm_.copy(orig.data(), table, orig.size() * 8);
   ev = std::make_unique<l0::SyncEventPool>(ctx, std::vector<const l0::Context*>{&ctx}, 2);
   for (auto& t : at) t = orig;
   cur_ = orig;
@@ -2523,7 +2521,7 @@ void Q4LendState::write_table() {
   for (const Group& g : reqs_)
     if (g.lent)
       for (const auto& [i, v] : g.rows) cur_[i] = v;
-  l0::CmdList::immediate(ctx).copy(table, cur_.data(), cur_.size() * 8);
+  table_imm_.copy(table, cur_.data(), cur_.size() * 8);
 }
 Q4LendState::Group Q4LendState::place(const std::vector<Region>& regions) {
   Group g;

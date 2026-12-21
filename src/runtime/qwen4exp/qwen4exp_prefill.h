@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/memory.h"
 #include "l0/sync_event.h"
@@ -263,6 +264,7 @@ struct Q4PfRingState {
   std::deque<Q4PfRingPiece> defer;   // the deferred pieces not yet on the crossing list (Q4PfRing::defer)
   ze_command_list_handle_t list = nullptr;
   l0::Context& ctx;
+  l0::CmdList imm_;                   // persistent synchronous immediate list for staged row table uploads
   std::vector<const void*> mirror;    // each layer's mirror (null: none)
   std::vector<size_t> mirror_bytes;
   std::vector<size_t> gu, dn;         // each layer's gate||up and down block bytes (an int3 layer's are smaller)
@@ -470,6 +472,7 @@ struct Q4LendState {
   uint32_t first_ = 0, layers_ = 0, E_ = 0;
   std::vector<size_t> gu_, dn_;   // [layer of the part]: its blocks' bytes (an int3 layer's are smaller)
   std::vector<uint64_t> cur_;     // the table as written: at[level_], a fill's landed copies, the lent groups' rows
+  l0::CmdList table_imm_;         // persistent synchronous immediate list for expert table uploads
   void write_table();
 };
 // After a lend state's rows moved in every level (Q4LendState::replan): the read ahead plans its copies again.
