@@ -15,12 +15,9 @@
 namespace cpu {
 namespace {
 
-constexpr uint32_t kTile = 136;                  // u32 a (n-tile, k-group): 128 of nibbles, 8 of f16 scales
-constexpr uint32_t kGu = kQ4Hidden / 64;         // 40 k-groups of gate||up
-constexpr uint32_t kUpKs = 4;                    // q4_moe.cl's gate||up K slices (src/kernels/CMakeLists.txt UP_KS)
-constexpr uint32_t kDnTiles = kQ4Hidden / 16;    // 160 down n-tiles
-// The down's K slices at an expert width (DN_KS): 2 at the whole 640 (10 k-groups), 1 at a tp card's half 320 (5).
-inline uint32_t dn_ks(uint32_t inter) { return inter == kQ4Inter ? 2 : 1; }
+constexpr uint32_t kTile = 136;   // u32 a (n-tile, k-group): 128 of nibbles, 8 of f16 scales
+constexpr uint32_t kMaxUpKs = 4;  // max in-work-group gate||up K slices (UP_KS)
+constexpr uint32_t kMaxDnKs = 2;  // max in-work-group down K slices (DN_KS)
 
 inline float rf(float f) { return common::bf16_to_f32(common::f32_to_bf16(f)); }
 
@@ -132,41 +129,41 @@ inline void tile(const uint32_t* t, uint32_t ng, const float* x, size_t ld, floa
 }
 
 // gate||up unit p (intermediate columns [16 p, 16 p + 16)): work-group blk = p / 2 of q4_moe_gate_up, its gate tile
-// 4 blk + 2 (p % 2) and the up tile after it; the four K slices, then (s0 + s2) + (s1 + s3).
+// 4 blk + 2 (p % 2) and the up tile after it; the up_ks K slices merged by the kernels' pairwise tree.
 template <int R, bool W>
-void gate_up_unit(const uint32_t* gu, uint32_t p, const float* x, uint16_t* h, uint32_t inter) {
-  const uint32_t gt = (p / 2) * 4 + 2 * (p % 2);
-  float s[2][kUpKs][R * 16];
+void gate_up_unit(const uint32_t* gu, uint32_t p, const float* x, uint16_t* h, const Q4Shape& sh) {
+  const uint32_t ng = sh.hidden / 64, ks = sh.up_ks, gt = (p / 2) * 4 + 2 * (p % 2);
+  float s[2][kMaxUpKs][R * 16];
   for (uint32_t u = 0; u < 2; ++u)
-    for (uint32_t q = 0; q < kUpKs; ++q) {
-      const uint32_t g0 = q * (kGu / kUpKs);
-      tile<R, W>(gu + (size_t(gt + u) * kGu + g0) * kTile, kGu / kUpKs, x + size_t(g0) * 64, kQ4Hidden, s[u][q]);
+    for (uint32_t q = 0; q < ks; ++q) {
+      const uint32_t g0 = q * (ng / ks);
+      tile<R, W>(gu + (size_t(gt + u) * ng + g0) * kTile, ng / ks, x + size_t(g0) * 64, sh.hidden, s[u][q]);
     }
   for (int r = 0; r < R; ++r)
     for (uint32_t l = 0; l < 16; ++l) {
       float v[2];
       for (uint32_t u = 0; u < 2; ++u) {
-        float a[kUpKs];
-        for (uint32_t q = 0; q < kUpKs; ++q) a[q] = s[u][q][r * 16 + l];
-        for (uint32_t st = kUpKs / 2; st > 0; st >>= 1)
+        float a[kMaxUpKs]{};
+        for (uint32_t q = 0; q < ks; ++q) a[q] = s[u][q][r * 16 + l];
+        for (uint32_t st = ks / 2; st > 0; st >>= 1)
           for (uint32_t q = 0; q < st; ++q) a[q] += a[q + st];
         v[u] = a[0];
       }
-      h[size_t(r) * inter + p * 16 + l] = silu_up(v[0], v[1]);
+      h[size_t(r) * sh.inter + p * 16 + l] = silu_up(v[0], v[1]);
     }
 }
-// down n-tile nt: the K slices, s0 + s1 (one slice at a tp card's half: s0).
+// down n-tile nt: the dn_ks K slices merged by the kernels' pairwise tree.
 template <int R, bool W>
-void down_unit(const uint32_t* dn, uint32_t nt, const float* h, float* const* out, uint32_t inter) {
-  const uint32_t ng = inter / 64, ks = dn_ks(inter);
-  float s[2][R * 16];
+void down_unit(const uint32_t* dn, uint32_t nt, const float* h, float* const* out, const Q4Shape& sh) {
+  const uint32_t ng = sh.inter / 64, ks = sh.dn_ks;
+  float s[kMaxDnKs][R * 16];
   for (uint32_t q = 0; q < ks; ++q) {
     const uint32_t g0 = q * (ng / ks);
-    tile<R, W>(dn + (size_t(nt) * ng + g0) * kTile, ng / ks, h + size_t(g0) * 64, inter, s[q]);
+    tile<R, W>(dn + (size_t(nt) * ng + g0) * kTile, ng / ks, h + size_t(g0) * 64, sh.inter, s[q]);
   }
   for (int r = 0; r < R; ++r)
     for (uint32_t l = 0; l < 16; ++l) {
-      float a[2];
+      float a[kMaxDnKs]{};
       for (uint32_t q = 0; q < ks; ++q) a[q] = s[q][r * 16 + l];
       for (uint32_t st = ks / 2; st > 0; st >>= 1)
         for (uint32_t q = 0; q < st; ++q) a[q] += a[q + st];
@@ -180,39 +177,42 @@ void down_unit(const uint32_t* dn, uint32_t nt, const float* h, float* const* ou
 constexpr uint32_t kChunk = 4;   // down n-tiles a unit
 struct Phase {
   const Q4Job* jobs;
-  uint32_t count = 0, inter = kQ4Inter;
-  uint16_t* h;   // bf16 [count][kMaxRows][inter]: phase 1 writes it, phase 2 reads it
+  uint32_t count = 0;
+  Q4Shape sh;
+  uint16_t* h;   // bf16 [count][kMaxRows][sh.inter]: phase 1 writes it, phase 2 reads it
   bool down = false;
   alignas(64) std::atomic<uint32_t> next{0};
 };
 template <bool W, int R>
 void unit(const Phase& ph, const Q4Job& j, uint16_t* h, uint32_t u, const float* mine) {
   if (!ph.down) {
-    gate_up_unit<R, W>(j.gu, u, mine, h, ph.inter);
+    gate_up_unit<R, W>(j.gu, u, mine, h, ph.sh);
   } else {
-    for (uint32_t t = u * kChunk; t < std::min(u * kChunk + kChunk, kDnTiles); ++t)
-      down_unit<R, W>(j.dn, t, mine, j.out, ph.inter);
+    const uint32_t dn_tiles = ph.sh.hidden / 16;
+    for (uint32_t t = u * kChunk; t < std::min(u * kChunk + kChunk, dn_tiles); ++t)
+      down_unit<R, W>(j.dn, t, mine, j.out, ph.sh);
   }
 }
 template <bool W>
 void run_phase(void* p, unsigned, unsigned) {
   Phase& ph = *static_cast<Phase*>(p);
   thread_local std::vector<float> mine;
-  const uint32_t per = ph.down ? (kDnTiles + kChunk - 1) / kChunk : ph.inter / 16;   // 16 columns a gate||up unit
+  const uint32_t dn_tiles = ph.sh.hidden / 16;
+  const uint32_t per = ph.down ? (dn_tiles + kChunk - 1) / kChunk : ph.sh.inter / 16;   // 16 columns a gate||up unit
   uint32_t have = ~0u;
   for (uint32_t g; (g = ph.next.fetch_add(1, std::memory_order_relaxed)) < ph.count * per;) {
     const uint32_t e = g / per, u = g % per;
     const Q4Job& j = ph.jobs[e];
-    uint16_t* h = ph.h + size_t(e) * kMaxRows * ph.inter;
+    uint16_t* h = ph.h + size_t(e) * kMaxRows * ph.sh.inter;
     if (e != have) {
       have = e;
       if (!ph.down) {
-        mine.resize(size_t(j.n) * kQ4Hidden);
+        mine.resize(size_t(j.n) * ph.sh.hidden);
         for (uint32_t r = 0; r < j.n; ++r)
-          for (uint32_t k = 0; k < kQ4Hidden; ++k) mine[size_t(r) * kQ4Hidden + k] = common::bf16_to_f32(j.x[r][k]);
+          for (uint32_t k = 0; k < ph.sh.hidden; ++k) mine[size_t(r) * ph.sh.hidden + k] = common::bf16_to_f32(j.x[r][k]);
       } else {
-        mine.resize(size_t(j.n) * ph.inter);
-        for (size_t i = 0; i < size_t(j.n) * ph.inter; ++i) mine[i] = common::bf16_to_f32(h[i]);
+        mine.resize(size_t(j.n) * ph.sh.inter);
+        for (size_t i = 0; i < size_t(j.n) * ph.sh.inter; ++i) mine[i] = common::bf16_to_f32(h[i]);
       }
     }
     switch (j.n) {
@@ -230,24 +230,28 @@ void run_phase(void* p, unsigned, unsigned) {
 
 }  // namespace
 
-void q4_experts(const Q4Job* jobs, uint32_t count, Pool* pool, Isa isa, uint32_t inter) {
+void q4_experts(const Q4Job* jobs, uint32_t count, Pool* pool, Isa isa, const Q4Shape& sh) {
   // TODO(gcc17): GCC 16.2 drops a lone contract_assert in a loop body; recheck and go back to the plain form
   contract_assert(std::all_of(jobs, jobs + count,
                               [](const Q4Job& j) { return j.n >= 1 && j.n <= kMaxRows; }));
+  if (sh.hidden == 0 || sh.hidden % 64 != 0 || sh.inter == 0 || sh.inter % 64 != 0 || sh.up_ks == 0 ||
+      sh.up_ks > kMaxUpKs || (sh.up_ks & (sh.up_ks - 1)) != 0 || (sh.hidden / 64) % sh.up_ks != 0 || sh.dn_ks == 0 ||
+      sh.dn_ks > kMaxDnKs || (sh.dn_ks & (sh.dn_ks - 1)) != 0 || (sh.inter / 64) % sh.dn_ks != 0)
+    throw std::invalid_argument("q4_experts: unsupported Q4Shape");
   if (isa == Isa::Avx512 && !cpu_has_avx512()) throw std::runtime_error("q4_experts: this CPU has no AVX-512");
   if (count == 0) return;
   thread_local std::vector<uint16_t> h;
-  h.resize(size_t(count) * kMaxRows * inter);
+  h.resize(size_t(count) * kMaxRows * sh.inter);
   const auto fn = isa == Isa::Avx512 ? run_phase<true> : run_phase<false>;
   Phase p1;
   p1.jobs = jobs;
   p1.count = count;
-  p1.inter = inter;
+  p1.sh = sh;
   p1.h = h.data();
   Phase p2;
   p2.jobs = jobs;
   p2.count = count;
-  p2.inter = inter;
+  p2.sh = sh;
   p2.h = h.data();
   p2.down = true;
   if (pool) {
@@ -259,8 +263,12 @@ void q4_experts(const Q4Job* jobs, uint32_t count, Pool* pool, Isa isa, uint32_t
   }
 }
 
+void q4_experts(const Q4Job* jobs, uint32_t count, Pool* pool, Isa isa, uint32_t inter) {
+  q4_experts(jobs, count, pool, isa, Q4Shape{kQ4Hidden, inter, 4, inter == kQ4Inter ? 2u : 1u});
+}
+
 void q4_expert(const uint32_t* gu, const uint32_t* dn, const uint16_t* const* x, uint32_t n, float* const* out,
-               Pool* pool, Isa isa, uint32_t inter) {
+               Pool* pool, Isa isa, const Q4Shape& sh) {
   Q4Job j;
   j.gu = gu;
   j.dn = dn;
@@ -269,7 +277,12 @@ void q4_expert(const uint32_t* gu, const uint32_t* dn, const uint16_t* const* x,
     j.x[r] = x[r];
     j.out[r] = out[r];
   }
-  q4_experts(&j, 1, pool, isa, inter);
+  q4_experts(&j, 1, pool, isa, sh);
+}
+
+void q4_expert(const uint32_t* gu, const uint32_t* dn, const uint16_t* const* x, uint32_t n, float* const* out,
+               Pool* pool, Isa isa, uint32_t inter) {
+  q4_expert(gu, dn, x, n, out, pool, isa, Q4Shape{kQ4Hidden, inter, 4, inter == kQ4Inter ? 2u : 1u});
 }
 
 }  // namespace cpu

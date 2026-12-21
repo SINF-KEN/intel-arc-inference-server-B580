@@ -42,42 +42,48 @@ int main(int argc, char** argv) {
   int fails = 0;
   std::vector<cpu::Isa> isas{cpu::Isa::Avx2};
   if (cpu::cpu_has_avx512()) isas.push_back(cpu::Isa::Avx512);
-  // inter 640 (one card, DN_KS 2) and 320 (a tp card's half, DN_KS 1)
-  for (const uint32_t inter : {kI, cpu::kQ4TpInter}) {
-    const uint32_t dks = inter == kI ? 2 : 1;
-    const std::vector<uint32_t> gu = random_block(kH, 2 * inter, rng), dn = random_block(inter, kH, rng);
+  // Flash-Next (2560 x 640 / 320, UP_KS 4, DN_KS 2 / 1) and Qwen4-35B-A3B (2048 x 512 / 256, UP_KS 2 / 4, DN_KS 1)
+  const cpu::Q4Shape shapes[] = {
+      {kH, kI, 4, 2},
+      {kH, cpu::kQ4TpInter, 4, 1},
+      {2048, 512, 2, 1},
+      {2048, 256, 4, 1},
+  };
+  for (const cpu::Q4Shape& sh : shapes) {
+    const uint32_t H = sh.hidden, inter = sh.inter;
+    const std::vector<uint32_t> gu = random_block(H, 2 * inter, rng), dn = random_block(inter, H, rng);
     // the twin: each row alone, q4_moe_gate_up's h then q4_moe_down's fp32 sum per column
-    std::vector<std::vector<float>> want(8, std::vector<float>(kH));
+    std::vector<std::vector<float>> want(8, std::vector<float>(H));
     for (uint32_t r = 0; r < 8; ++r) {
       std::vector<uint16_t> h(inter);
       for (uint32_t i = 0; i < inter; ++i)
-        h[i] = q4ref::silu_up(q4ref::split_dot(gu.data(), kH, moe_ref::gate_col(i), x[r].data(), 4),
-                              q4ref::split_dot(gu.data(), kH, moe_ref::up_col(i), x[r].data(), 4));
-      for (uint32_t n = 0; n < kH; ++n) want[r][n] = q4ref::split_dot(dn.data(), inter, n, h.data(), dks);
+        h[i] = q4ref::silu_up(q4ref::split_dot(gu.data(), H, moe_ref::gate_col(i), x[r].data(), sh.up_ks),
+                              q4ref::split_dot(gu.data(), H, moe_ref::up_col(i), x[r].data(), sh.up_ks));
+      for (uint32_t n = 0; n < H; ++n) want[r][n] = q4ref::split_dot(dn.data(), inter, n, h.data(), sh.dn_ks);
     }
     for (cpu::Isa isa : isas) {
       for (unsigned threads : {1u, 4u}) {
         cpu::Pool pool(threads);
         for (uint32_t n = 1; n <= 8; ++n) {
-          std::vector<std::vector<float>> got(n, std::vector<float>(kH));
+          std::vector<std::vector<float>> got(n, std::vector<float>(H));
           const uint16_t* xp[8];
           float* op[8];
           for (uint32_t r = 0; r < n; ++r) {
             xp[r] = x[8 - n + r].data();   // a different row set each n
             op[r] = got[r].data();
           }
-          cpu::q4_expert(gu.data(), dn.data(), xp, n, op, &pool, isa, inter);
+          cpu::q4_expert(gu.data(), dn.data(), xp, n, op, &pool, isa, sh);
           uint32_t diff = 0;
           for (uint32_t r = 0; r < n; ++r)
-            diff += uint32_t(std::memcmp(got[r].data(), want[8 - n + r].data(), kH * 4) != 0);
-          std::printf("inter %u %s threads %u rows %u: %s\n", inter, cpu::isa_name(isa), threads, n,
+            diff += uint32_t(std::memcmp(got[r].data(), want[8 - n + r].data(), H * 4) != 0);
+          std::printf("H %u inter %u %s threads %u rows %u: %s\n", H, inter, cpu::isa_name(isa), threads, n,
                       diff ? "DIFFERS" : "bitwise");
           fails += diff != 0;
         }
         // q4_experts: two experts in one pool run a phase (rows 0..n-1 and 8-n..7, each with a row of the other's
         // count), each bitwise its twin
         for (uint32_t n = 1; n <= 8; ++n) {
-          std::vector<std::vector<float>> got(2 * n, std::vector<float>(kH));
+          std::vector<std::vector<float>> got(2 * n, std::vector<float>(H));
           cpu::Q4Job jobs[2];
           for (uint32_t b = 0; b < 2; ++b) {
             jobs[b].gu = gu.data();
@@ -88,13 +94,13 @@ int main(int argc, char** argv) {
               jobs[b].out[r] = got[b * n + r].data();
             }
           }
-          cpu::q4_experts(jobs, 2, &pool, isa, inter);
+          cpu::q4_experts(jobs, 2, &pool, isa, sh);
           uint32_t diff = 0;
           for (uint32_t b = 0; b < 2; ++b)
             for (uint32_t r = 0; r < n; ++r)
-              diff += uint32_t(std::memcmp(got[b * n + r].data(), want[b ? 8 - n + r : r].data(), kH * 4) != 0);
-          std::printf("inter %u %s threads %u rows %u, two experts at once: %s\n", inter, cpu::isa_name(isa), threads,
-                      n, diff ? "DIFFERS" : "bitwise");
+              diff += uint32_t(std::memcmp(got[b * n + r].data(), want[b ? 8 - n + r : r].data(), H * 4) != 0);
+          std::printf("H %u inter %u %s threads %u rows %u, two experts at once: %s\n", H, inter, cpu::isa_name(isa),
+                      threads, n, diff ? "DIFFERS" : "bitwise");
           fails += diff != 0;
         }
       }

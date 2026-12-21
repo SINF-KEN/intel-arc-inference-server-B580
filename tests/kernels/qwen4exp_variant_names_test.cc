@@ -107,6 +107,16 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
   if (!d.dense())   // the lists over several requests' verifies (Qwen4ExpEngine::verify_rows): 16 rows, and 8 for two
     for (unsigned M : {kq::kDfRows, kq::kWideRows})   // requests at 4 rows beside the drafter
       for (bool table : {false, true}) b.insert(kq::rows_moe_variant(M, table, sh));
+  if (!d.dense()) {   // the CPU route's hand-off route and MoE binaries (host-RAM experts on one card and tp)
+    for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) {
+      b.insert(kq::route_variant(M, sh, true));
+      b.insert(kq::moe_variant(M, false, true, M > 1 || kq::moe_union_one_row(sh), true, sh));
+    }
+    for (unsigned M : {5u, 6u, 7u, 8u, kq::kWideRows}) {
+      b.insert(kq::route_variant(M, sh, true));
+      b.insert(kq::wide_moe_variant(M, true, true, sh));
+    }
+  }
   if (!d.dense())   // the GDN step over their runs: 4 rows each, or beside the drafter one or two at 8
     for (unsigned M : {kq::kMtpVerifyRows, kq::kDfRows})
       for (unsigned n : {2u, 3u}) b.insert(kq::gdn_defer_runs_variant(M, n, sh));

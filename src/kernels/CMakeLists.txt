@@ -5337,6 +5337,9 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
       endif()
       q4_set_kernel(q4_route_M${MM}_E${E}_T${K}_N${_rn}_L${_lanes} SOURCE ${Q4_CL}/q4_moe.cl
                     DEFINES M=${MM} ROUTE_E=${E} ROUTE_K=${K} ROUTE_WG=${_lanes} ROUTE_LN=${_rn} ${_epl} ${_sched})
+      q4_set_kernel(q4_route_M${MM}_E${E}_T${K}_N${_rn}_L${_lanes}_HO SOURCE ${Q4_CL}/q4_moe.cl
+                    DEFINES M=${MM} ROUTE_E=${E} ROUTE_K=${K} ROUTE_WG=${_lanes} ROUTE_LN=${_rn} ${_epl}
+                            ROUTE_HANDOFF=1 ROUTE_HID=${HIDDEN} ${_sched})
       if(MM LESS_EQUAL 4)   # the MTP head's bf16 shared expert: a draft step, or one over 2..4 requests (one row each)
         q4_set_kernel(q4_moe_M${MM}_${_moe}_SHB SOURCE ${Q4_CL}/q4_moe.cl DEFINES M=${MM} ${_md} SHARED_BF16=1)
       endif()
@@ -5346,6 +5349,8 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
         q4_set_kernel(q4_moe_M1_${_moe}_SH4_U SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES M=1 ${_md} SHARED_BF16=0 U_DPAS=1)
         q4_set_kernel(q4_moe_M1_${_moe}_SH4_TBL_U SOURCE ${Q4_CL}/q4_moe_union.cl
                       DEFINES M=1 ${_md} SHARED_BF16=0 Q4_EXPERT_TABLE=1 U_DPAS=1)
+        q4_set_kernel(q4_moe_M1_${_moe}_SH4_TBL_U_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
+                      DEFINES M=1 ${_md} SHARED_BF16=0 Q4_EXPERT_TABLE=1 CPU_ROUTE=1 U_DPAS=1)
         q4_set_test_kernel(q4_moe_M1_${_moe}_SH4 SOURCE ${Q4_CL}/q4_moe.cl DEFINES M=1 ${_md} SHARED_BF16=0)
         q4_set_test_kernel(q4_moe_M1_${_moe}_SH4_TBL SOURCE ${Q4_CL}/q4_moe.cl
                            DEFINES M=1 ${_md} SHARED_BF16=0 Q4_EXPERT_TABLE=1)
@@ -5375,6 +5380,8 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
                       DEFINES M=${MM} ${_md} SHARED_BF16=0 UNION_PLAN=1 ${_ug})
         q4_set_kernel(q4_moe_M${MM}_${_moe}_SH4_TBL_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl
                       DEFINES M=${MM} ${_md} SHARED_BF16=0 Q4_EXPERT_TABLE=1 UNION_PLAN=1 ${_ug})
+        q4_set_kernel(q4_moe_M${MM}_${_moe}_SH4_TBL_U_PL_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
+                      DEFINES M=${MM} ${_md} SHARED_BF16=0 Q4_EXPERT_TABLE=1 UNION_PLAN=1 CPU_ROUTE=1 ${_ug})
         # the finish with the next gated residual's combine and norm (HC_TAIL: q4_hc_tail.h)
         q4_set_kernel(q4_moe_M${MM}_${_moe}_SH4_U_PL_HCT SOURCE ${Q4_CL}/q4_moe_union.cl
                       DEFINES M=${MM} ${_md} ${CTRL_DEFINES} SHARED_BF16=0 UNION_PLAN=1 HC_TAIL=1)
@@ -5398,6 +5405,8 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
                       DEFINES M=${MM} ${_md} SHARED_BF16=0 ${_ud4})
         q4_set_kernel(q4_moe_M${MM}_${_moe}_SH4_TBL_U SOURCE ${Q4_CL}/q4_moe_union.cl
                       DEFINES M=${MM} ${_md} SHARED_BF16=0 Q4_EXPERT_TABLE=1 ${_ud4})
+        q4_set_kernel(q4_moe_M${MM}_${_moe}_SH4_TBL_U_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
+                      DEFINES M=${MM} ${_md} SHARED_BF16=0 Q4_EXPERT_TABLE=1 CPU_ROUTE=1 ${_ud4})
       endif()
     endif()
     # the PLE gather by the table's scale dtype (+ the host-staged rows, --n-gram-location ssd); the block at one row,

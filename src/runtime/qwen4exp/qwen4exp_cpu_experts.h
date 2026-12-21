@@ -71,7 +71,7 @@ class CpuExperts {
   CpuExperts(const CpuExperts&) = delete("runs its own threads; pass it by reference");
   CpuExperts& operator=(const CpuExperts&) = delete("runs its own threads; pass it by reference");
   static bool has_host_experts(const loader::Q4LoadedModel& m);
-  // the widths its kernels are built for (Qwen3.8-Flash-Next's: 512 experts, top 10, hidden 2560, inter 640); other
+  // the widths its kernels are built for (Flash-Next: 512/10/2560/640; Qwen4-35B-A3B: 256/8/2048/512); other
   // models read their host-memory experts over PCIe
   static bool built_for(const model::Qwen4ExpDesc& d);
 
@@ -134,9 +134,11 @@ class CpuExperts {
   // The kernel's instruction set: AVX-512 where the CPU has it, unless B70_CPU_EXPERTS_AVX2=1 (same bits by design).
   bool avx2_forced_ = false;
   cpu::Isa isa_ = cpu::Isa::Avx2;
-  // The experts' width on a card (cpu::kQ4Inter, or kQ4TpInter under tp) and the cards that hand off the same layer at
-  // once (tp: 2, else 1: the startup measurement's batch).
+  // The model's MoE widths on a card (inter_ is half under tp), the CPU kernel shape (matching UP_KS / DN_KS), and
+  // the cards that hand off the same layer at once (tp: 2, else 1: the startup measurement's batch).
+  uint32_t e_ = 0, top_k_ = 0, slots_ = 0, hidden_ = 0, max_n_ = 0;
   uint32_t inter_ = 0, share_ = 1;
+  cpu::Q4Shape shape_{};
   // Costs in microseconds: an expert on the CPU at M rows, one over the link, a hand-off at M rows.
   std::array<double, kRows + 1> cpu_us_{}, hand_us_{};
   std::array<double, kRows + 1> startup_cpu_us_{};   // cpu_us_ as measure() left it
