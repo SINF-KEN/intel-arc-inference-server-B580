@@ -57,6 +57,10 @@ struct LookupInDFlashOptions {
   // that kept every draft.
   uint32_t wide_keep = 8;
   uint32_t wide_after = 1;
+  // Suffix-cascade bypass inside the drafter's window: when an exact match of >= kEnterMatch ids anywhere in the
+  // context yields >= cascade_min_draft continuation drafts, skip the GPU draft pass (backed off on low acceptance).
+  bool in_window_cascade = false;
+  uint32_t cascade_min_draft = 4;
 };
 
 // lookup inside MTP: the head's round a lookup verify would replace, in plain steps of the server's round costs
@@ -95,6 +99,10 @@ class LookupInDFlash {
     store_run_.reset();
     previous_size_ = store_cursor_ = 0;
     store_active_ = store_candidate_ = store_ahead_ = false;
+    cascade_active_ = false;
+    cascade_ema_ = 0.0;
+    cascade_n_ = 0;
+    cascade_cooldown_ = 0;
     session_counts = {};
   }
 
@@ -126,6 +134,8 @@ class LookupInDFlash {
   uint64_t deep = 0;                 // the wide verifies past wide_k drafts
   uint64_t narrowed = 0;             // requests kept at wide_k by two wide misses in a row
   uint64_t yielded = 0;              // lookup verifies not taken: the head's round expected more ids a plain step
+  uint64_t cascade_hits = 0;         // in-window suffix-cascade bypasses taken
+  uint64_t cascade_standdowns = 0;   // backoff cooldowns triggered by low in-window cascade acceptance
 
  private:
   bool step_store(const PromptLookup& m, uint32_t source_before);
@@ -142,6 +152,11 @@ class LookupInDFlash {
   uint32_t misses_ = 0;  // wide verifies in a row that missed, this request
   bool narrow_ = false;  // two of them - the request stays at wide_k
   uint32_t streak_ = 0;  // narrow lookup verifies in a row that kept every draft
+  bool cascade_active_ = false;
+  double cascade_ema_ = 0.0;
+  uint32_t cascade_n_ = 0, cascade_cooldown_ = 0;
+  static constexpr double kCascadeAlpha = 0.25, kCascadeMinAccept = 0.45;
+  static constexpr uint32_t kCascadeCooldown = 32;
   // A proposer's draft acceptance this request: kept drafts over checked ones (a verify's checks end at its first
   // miss), a prior worth kPriorWeight checks, the history decayed per observation. Lookup's prior is high - a copy
   // is near-certain - and its history fades while the head runs, so a request that left lookup can try it again.

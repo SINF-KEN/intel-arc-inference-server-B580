@@ -294,6 +294,10 @@ class SlotsEngineT : public server::BatchEngineIface {
   using Traits = SlotsTraits<E>;
   using EngineAdapter = typename Traits::Adapter;   // the slot's own adapter (one card's EngineAdapter, or tp's)
   static constexpr bool kPass = Traits::kPass;
+  static constexpr bool kDflashLookup = [] {
+    if constexpr (requires { Traits::kDflashLookup; }) return Traits::kLookupInside || Traits::kDflashLookup;
+    else return Traits::kLookupInside;
+  }();
 
  public:
   // `mtp_k` / `lookup`: the server's --spec (EngineAdapter's arguments, every slot alike). `hooked`: the prefix cache
@@ -336,7 +340,7 @@ class SlotsEngineT : public server::BatchEngineIface {
       const uint32_t ks = std::min(k, built_k_[s]);
       EngineAdapter& a = on(s);   // its batched commit made, the slot selected
       if constexpr (requires { a.set_spec(ks, lookup_, df_built_, false); })
-        a.set_spec(ks, lookup_, ks > 0 && df_built_, false);
+        a.set_spec(ks, lookup_, ks > 0 && df_built_, ks > 0 && df_built_ && kDflashLookup);
       else
         a.set_spec(ks, lookup_);
     }
@@ -595,9 +599,9 @@ class SlotsEngineT : public server::BatchEngineIface {
     live_ = live;
     for (auto& a : adapters_) a->set_live_costs(live);
   }
-  // lookup inside the drafter (Inkling's: its adapter's window), a lone row's and a batched row's alike
+  // lookup inside the drafter (its adapter's window), a lone row's and a batched row's alike
   uint32_t dflash_window() override {
-    if constexpr (Traits::kLookupInside) return adapters_[0]->dflash_window();
+    if constexpr (kDflashLookup) return adapters_[0]->dflash_window();
     return 0;
   }
   std::vector<std::vector<uint32_t>> step_spec(const std::vector<SpecRow>& rows) override {
@@ -1044,7 +1048,7 @@ class SlotsEngineT : public server::BatchEngineIface {
         }
       }
       if (!looked[i] && !r.sampling->greedy && !Traits::samples(e_)) k = 0;
-      if (Traits::kLookupInside && r.drafted != nullptr) *r.drafted = k;
+      if (kDflashLookup && r.drafted != nullptr) *r.drafted = k;
       runs.push_back({r.slot, k});
       Traits::count_k(a, k);
       if (k == 0 || looked[i]) continue;

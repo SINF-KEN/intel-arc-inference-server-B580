@@ -735,10 +735,40 @@ void test_prompt_pass_only() {
               "stay on the card; without it the request end restores OK\n");
 }
 
+// PrefixSession::begin's `prefix_hint`: when a request's shared prefix ends off a block boundary, begin() splits the
+// prompt pass at the grid-aligned boundary so the very next request with a different suffix restores there instead of
+// falling back to the previous block end.
+void test_prefix_hint() {
+  StateMockEngine e;
+  for (uint32_t i = 0; i < 32; ++i) e.words.push_back(2000 + i);
+  MallocAlloc m;
+  server::PrefixSession s(e, size_t(1) << 20, &m);
+  const Ids shared = seq(18, 100);   // block = 4 -> off-block boundary at 18
+  const Ids pa = cat(shared, seq(7, 500));
+  const Ids pb = cat(shared, seq(6, 900));
+
+  const server::PrefixSession::Report ra = s.begin(pa, false, true, {}, nullptr, false, UINT32_MAX, 18);
+  (void)s.store_deferred();
+  CHECK(ra.kind == PrefixCache::Plan::Cold);
+  CHECK_EQ(ra.restart, 0u);
+  CHECK_EQ(e.p, uint32_t(pa.size()));
+  CHECK_EQ(e.prefilled, pa.size());
+  (void)s.end();
+
+  const server::PrefixSession::Report rb = s.begin(pb, false, true, {}, nullptr, false, UINT32_MAX, 18);
+  (void)s.store_deferred();
+  CHECK(rb.kind == PrefixCache::Plan::Restore);
+  CHECK_EQ(rb.restart, 18u);   // restored the exact prefix_hint boundary, not block 16
+  CHECK_EQ(e.p, uint32_t(pb.size()));
+  CHECK_EQ(e.prefilled, pa.size() + 6u);
+  std::printf("prefix_hint: serial PrefixSession snapshots off-block boundary and restores there on first reuse OK\n");
+}
+
 int main() {
   test_grid();
   test_prompt_pass_only();
   test_session_cancel();
+  test_prefix_hint();
   test_keep();
   test_pinned_pieces();
   test_tail();

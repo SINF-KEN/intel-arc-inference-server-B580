@@ -59,6 +59,9 @@ struct MtpCost {
   // microseconds (prompt_lookup.h), ~0 of a 32 ms plain step. draft[k - 1] = 0 for every K
   // the verify list covers.
   MtpCost with_free_drafts() const;
+  // Scale a VRAM-resident verify/draft cost table for a card holding `host_fraction` (0..1) of routed experts in
+  // host RAM. Returns `*this` unchanged when `host_fraction <= 0`.
+  MtpCost with_host_experts(double host_fraction, uint32_t experts, uint32_t top_k) const;
 
   // one block drafts all K rows. The int8 H1/B4 full/candidate totals and per-mode verify rows are
   // measured paired medians at depth4096 (2026-11-12, busy machine); the benchmark record. The full-head decomposition
@@ -146,6 +149,7 @@ struct RowCost {
   // Qwen4-35B-A3B on one card, several requests' rows in one verify (b70-serve's fixed table: its ids depend on the rows
   // a step takes, so they are not timed)
   static RowCost qwen4_35b_one_card();
+  RowCost with_host_experts(double host_fraction, uint32_t experts, uint32_t top_k) const;
 };
 
 // the scheduler's deal over a cost table: the drafts go one at a time to the row whose next draft is

@@ -421,6 +421,49 @@ void head_round() {
   std::printf("head round: lookup verifies only where they expect more ids a plain step than the head's round\n");
 }
 
+void in_window_suffix_cascade() {
+  LookupInDFlashOptions o = opts(2048, 7);
+  o.in_window_cascade = true;
+  o.cascade_min_draft = 4;
+  // Exact 8-token match inside the drafter's 2048-token window with >= 4 continuation drafts fires the bypass.
+  {
+    LookupInDFlash p(o);
+    const PromptLookup m = context(64, 4, 8);
+    const std::vector<uint32_t> d = p.propose(m);
+    CHECK_EQ(d.size(), size_t(7));
+    CHECK_EQ(d[0], 1008u);
+    CHECK_EQ(p.cascade_hits, uint64_t(1));
+    p.observe(7, 7);
+    CHECK_EQ(p.cascade_standdowns, uint64_t(0));
+  }
+  // Too few continuation drafts (< cascade_min_draft) stays on DFlash.
+  {
+    LookupInDFlash p(o);
+    PromptLookup m;
+    for (uint32_t i = 0; i < 11; ++i) m.append(1000 + i);
+    m.boundary();
+    for (uint32_t i = 0; i < 4; ++i) m.append(100000 + i);
+    for (uint32_t i = 0; i < 8; ++i) m.append(1000 + i);
+    CHECK(p.propose(m).empty());   // only 3 continuation ids left before boundary
+    CHECK_EQ(p.cascade_hits, uint64_t(0));
+  }
+  // Low acceptance on an in-window cascade triggers cooldown; DFlash rounds tick it down until it re-enables.
+  {
+    LookupInDFlash p(o);
+    const PromptLookup m = context(64, 4, 8);
+    CHECK_EQ(p.propose(m).size(), size_t(7));
+    p.observe(7, 1);   // acceptance 1/7 < 0.45: enters 32-step cooldown
+    CHECK_EQ(p.cascade_standdowns, uint64_t(1));
+    CHECK(p.propose(m).empty());   // suppressed during cooldown
+    for (int i = 0; i < 31; ++i) p.observe_head(7, 4);
+    CHECK(p.propose(m).empty());   // 1 step left
+    p.observe_head(7, 4);
+    CHECK_EQ(p.propose(m).size(), size_t(7));   // re-enabled
+    CHECK_EQ(p.cascade_hits, uint64_t(2));
+  }
+  std::printf("in-window suffix cascade: >= 8 match with >= 4 drafts bypasses drafter, backs off on low acceptance\n");
+}
+
 }  // namespace
 
 int main() {
@@ -432,6 +475,7 @@ int main() {
   deep_runs();
   deep64_runs();
   head_round();
+  in_window_suffix_cascade();
   std::printf("lookup_in_dflash_test: ok\n");
   return 0;
 }

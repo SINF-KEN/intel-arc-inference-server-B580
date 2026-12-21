@@ -105,9 +105,9 @@ template <> struct SlotsTraits<runtime::qwen4exp::Qwen4ExpEngine> {
   using Adapter = pp::PipelineEngineAdapterT<E>;
   using Run = E::Run;
   static constexpr size_t V = model::Qwen35::kVocab;
-  static constexpr bool kMtp = true, kCommitTogether = false, kLookupInside = false;
+  static constexpr bool kMtp = true, kCommitTogether = false, kLookupInside = false, kDflashLookup = true;
   static std::unique_ptr<Adapter> adapter(E& e, uint32_t vocab, uint32_t k, bool lookup, bool dflash) {
-    return std::make_unique<Adapter>(e, vocab, e.vocab(), k, lookup, dflash);
+    return std::make_unique<Adapter>(e, vocab, e.vocab(), k, lookup, dflash, dflash);
   }
   static l0::Context& context(E& e) { return e.context(); }
   static uint32_t prefill_tail(E&) { return 0; }   // Qwen4ExpEngine::prefill's own cut
@@ -176,9 +176,9 @@ template <> struct SlotsTraits<runtime::qwen4exp::Qwen4ExpTpEngine> {
   using Adapter = pp::PipelineEngineAdapterT<E>;
   using Run = E::Run;
   static constexpr size_t V = model::Qwen35::kVocab;
-  static constexpr bool kMtp = false, kCommitTogether = false, kLookupInside = false;
+  static constexpr bool kMtp = false, kCommitTogether = false, kLookupInside = false, kDflashLookup = true;
   static std::unique_ptr<Adapter> adapter(E& e, uint32_t vocab, uint32_t k, bool lookup, bool dflash) {
-    return std::make_unique<Adapter>(e, vocab, e.vocab(), k, lookup, dflash);
+    return std::make_unique<Adapter>(e, vocab, e.vocab(), k, lookup, dflash, dflash);
   }
   static l0::Context& context(E& e) { return e.context(); }
   static uint32_t prefill_tail(E&) { return 0; }
@@ -622,11 +622,21 @@ void fixed_round_costs(std::optional<server::LiveCost>& live, Adapter& adapter, 
 }
 
 // Qwen4-35B-A3B with the MTP head (`fixed`): its mode's table `c`; every other model or a DFlash drafter
-// options.mtp_adaptive.cost.
+// options.mtp_adaptive.cost. For Qwen4-35B-A3B (whose baseline table was measured at 100% VRAM residency), scale
+// verify row costs when routed experts reside in host RAM.
 template <class Adapter>
 void q4_round_costs(bool fixed, std::optional<server::LiveCost>& live, Adapter& adapter, server::Options& options,
                     const server::MtpCost& c, server::RowCost row_prior) {
-  fixed_round_costs(live, adapter, options, fixed ? c : options.mtp_adaptive.cost, row_prior);
+  server::MtpCost mc = fixed ? c : options.mtp_adaptive.cost;
+  const auto& d = adapter.eng.model().desc;
+  if (d.name == "qwen4-35b-a3b") {
+    const double hf = adapter.eng.host_expert_fraction();
+    if (hf > 0.0) {
+      mc = mc.with_host_experts(hf, d.experts, d.top_k);
+      row_prior = row_prior.with_host_experts(hf, d.experts, d.top_k);
+    }
+  }
+  fixed_round_costs(live, adapter, options, mc, row_prior);
 }
 
 // Drops options.vision when it ends. The tower's device memory is its card context's, and `options` (a serve path's
@@ -1227,6 +1237,10 @@ void q4_mtp_lookup(server::Options& options, bool on, uint32_t k) {
                server::LookupInDFlash::kStayMatch, k, runtime::qwen4exp::kWideK, runtime::qwen4exp::kWideRows);
 }
 
+void q4_dflash_lookup(server::Options& options, bool on) {
+  if (on && !options.spec_mtp_lookup) options.spec_dflash_lookup = true;
+}
+
 struct Qwen4ExpFiles {
   Qwen4ExpFiles(const std::string& snapshot, const cli::qwen4exp::DecodeArgs& a)
       : eos(eos_ids(snapshot)), model_type(loader::model_type_of(loader::read_json(snapshot + "config.json"))),
@@ -1452,7 +1466,8 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
     if (per > 1) pools.push_back(q4_shared_pool(e, g * per));
     for (uint32_t r = 0; r < per; ++r) {
       if (per > 1) e.select(r);   // the adapter's host rows are its request's
-      adapters.push_back(std::make_unique<Adapter>(e, tokenizer.vocab_used(), e.vocab(), draft_k, false, a.dflash.on));
+      adapters.push_back(
+          std::make_unique<Adapter>(e, tokenizer.vocab_used(), e.vocab(), draft_k, false, a.dflash.on, a.dflash.on));
       adapters.back()->set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed && slots_cut(true),
                                       dflash_seed(a.snapshot_dir));
       cards.push_back({adapters.back().get(), chunk, nullptr, 0,
@@ -1469,13 +1484,14 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
     for (auto& sl : slots) sl->set_live_costs(&*live);
   }
   q4_mtp_lookup(options, first.mtp_lookup(), a.mtp_k);
+  q4_dflash_lookup(options, a.dflash.on);
   cq::chat_options(options, files.eos, files.model_type);
   cli::ReplicaEngine requests(cards, options.prefix_cache_bytes != 0, /*wide_stride=*/true, std::move(pools),
                               pairs);
   cli::InPlace in = g_in_place;
   const bool dflash = a.dflash.on;
   in.set_proposer = [&adapters, &slots, dflash](uint32_t k, bool on) {
-    for (auto& ad : adapters) ad->set_spec(on ? k : 0, false, on && dflash, false);
+    for (auto& ad : adapters) ad->set_spec(on ? k : 0, false, on && dflash, on && dflash);
     for (auto& sl : slots) sl->set_spec(on ? k : 0);
   };
   if (e0.cpu_experts()) {   // one CPU pool serves every pair: its mode is the one switch
@@ -1632,6 +1648,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       if (a.dflash.on && !options.mtp_adaptive.fixed && slots_cut(a.snapshot_dir))
         slots.set_draft_calib(dflash_seed(a.snapshot_dir));
       q4_mtp_lookup(options, slots.adapter(0).mtp_lookup(), a.mtp_k);
+      q4_dflash_lookup(options, a.dflash.on);
       std::optional<server::LiveCost> live;   // the round costs: the table, not timed
       if (a.mtp_k > 0 || a.dflash.on) {
         q4_round_costs(fixed_costs, live, slots.adapter(0), options, server::MtpCost::qwen4_35b_tp(),
@@ -1672,7 +1689,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
         engine.select(r);   // the adapter's host rows are its request's
         adapters.push_back(std::make_unique<Q4TpAdapter>(
             engine, tokenizer.vocab_used(), engine.vocab(),
-            a.dflash.on ? std::min(a.dflash.max_k, engine.max_draft()) : a.mtp_k, false, a.dflash.on));
+            a.dflash.on ? std::min(a.dflash.max_k, engine.max_draft()) : a.mtp_k, false, a.dflash.on, a.dflash.on));
         adapters.back()->set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed && slots_cut(true),
                                         dflash_seed(a.snapshot_dir));
       }
@@ -1684,6 +1701,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
         for (auto& ad : adapters) ad->set_live_costs(&*live);
       }
       q4_mtp_lookup(options, adapters[0]->mtp_lookup(), a.mtp_k);
+      q4_dflash_lookup(options, a.dflash.on);
       cq::chat_options(options, eos, files->model_type);
       const std::unique_ptr<PinnedAlloc> prefix_alloc =
           make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
@@ -1715,7 +1733,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     }
     Q4TpAdapter engine_adapter(
         engine, tokenizer.vocab_used(), engine.vocab(),
-        a.dflash.on ? std::min(a.dflash.max_k, engine.max_draft()) : a.mtp_k, false, a.dflash.on);
+        a.dflash.on ? std::min(a.dflash.max_k, engine.max_draft()) : a.mtp_k, false, a.dflash.on, a.dflash.on);
     // DFlash: the drafter drafts its deepest block and a round verifies the count with the most expected ids per cost
     // (--spec-fixed-k: all of them)
     engine_adapter.set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed && slots_cut(true),
@@ -1727,12 +1745,13 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       q4_round_costs(fixed_costs, live, engine_adapter, options, server::MtpCost::qwen4_35b_tp(),
                      server::RowCost{.dflash = a.dflash.on, .v16 = 3.8});
     q4_mtp_lookup(options, engine_adapter.mtp_lookup(), a.mtp_k);
+    q4_dflash_lookup(options, a.dflash.on);
     cq::chat_options(options, eos, files->model_type);
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
         make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
     cli::InPlace in = g_in_place;
     host_experts_switch(in, engine.cpu_experts(), da.host_experts);
-    reconfigure_in_place(options, engine_adapter, a.dflash.on, false, in);
+    reconfigure_in_place(options, engine_adapter, a.dflash.on, a.dflash.on, in);
     // After every pinned allocation (the prefix cache's too): the first request does not pay the mirrors' first reads.
     std::print(stderr, "experts: the host-memory experts read once on both cards in {:.0f} ms\n",
                engine.read_host_experts());
@@ -1832,7 +1851,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       for (uint32_t r = 0; r < per; ++r) {
         if (per > 1) e.select(r);   // the adapter's host rows are its request's
         adapters.push_back(std::make_unique<Q4Adapter>(e, tokenizer.vocab_used(), e.vocab(),
-                                                       a.dflash.on ? a.dflash.max_k : a.mtp_k, false, a.dflash.on));
+                                                       a.dflash.on ? a.dflash.max_k : a.mtp_k, false, a.dflash.on,
+                                                       a.dflash.on));
         adapters.back()->set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed && slots_cut(true),
                                         dflash_seed(a.snapshot_dir));
         cards.push_back({adapters.back().get(), e.model().pf_rows, nullptr, 0,
@@ -1850,11 +1870,12 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       for (auto& sl : slots) sl->set_live_costs(&*live);
     }
     q4_mtp_lookup(options, first.mtp_lookup(), a.mtp_k);
+    q4_dflash_lookup(options, a.dflash.on);
     cq::chat_options(options, eos, files->model_type);
     cli::ReplicaEngine requests(cards, options.prefix_cache_bytes != 0, /*wide_stride=*/true, std::move(pools));
     cli::InPlace in = g_in_place;
     in.set_proposer = [&adapters, &slots, dflash = a.dflash.on](uint32_t k, bool on) {
-      for (auto& ad : adapters) ad->set_spec(on ? k : 0, false, on && dflash, false);
+      for (auto& ad : adapters) ad->set_spec(on ? k : 0, false, on && dflash, on && dflash);
       for (auto& sl : slots) sl->set_spec(on ? k : 0);
     };
     options.reconfigure = cli::reconfigure<Flags>(std::move(in), options);
@@ -1897,6 +1918,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
                   options.prefix_cache_bytes != 0, runtime::qwen4exp::Qwen4ExpEngine::kMaxRows, a.dflash.on);
     if (a.dflash.on && !options.mtp_adaptive.fixed && slots_cut(a.snapshot_dir)) slots.set_draft_calib(dflash_seed(a.snapshot_dir));
     q4_mtp_lookup(options, slots.adapter(0).mtp_lookup(), a.mtp_k);
+    q4_dflash_lookup(options, a.dflash.on);
     std::optional<server::LiveCost> live;   // the round costs: the table, not timed
     if (a.mtp_k > 0 || a.dflash.on) {
       q4_round_costs(fixed_costs, live, slots.adapter(0), options, server::MtpCost::qwen4_35b_one_card(),
@@ -1935,7 +1957,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     for (uint32_t r = 0; r < engine.seqs(); ++r) {
       engine.select(r);   // the adapter's host rows are its request's
       adapters.push_back(std::make_unique<Q4Adapter>(engine, tokenizer.vocab_used(), engine.vocab(),
-                                                     a.dflash.on ? a.dflash.max_k : a.mtp_k, false, a.dflash.on));
+                                                     a.dflash.on ? a.dflash.max_k : a.mtp_k, false, a.dflash.on,
+                                                     a.dflash.on));
       adapters.back()->set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed && slots_cut(true),
                                       dflash_seed(a.snapshot_dir));
     }
@@ -1947,6 +1970,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       for (auto& ad : adapters) ad->set_live_costs(&*live);
     }
     q4_mtp_lookup(options, adapters[0]->mtp_lookup(), a.mtp_k);
+    q4_dflash_lookup(options, a.dflash.on);
     cq::chat_options(options, eos, files->model_type);
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
         make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/c1 != nullptr);
@@ -1960,7 +1984,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     cli::InPlace in = g_in_place;
     host_experts_switch(in, engine.cpu_experts(), da.host_experts);
     in.set_proposer = [&adapters, dflash = a.dflash.on](uint32_t k, bool on) {
-      for (auto& ad : adapters) ad->set_spec(on ? k : 0, false, on && dflash, false);
+      for (auto& ad : adapters) ad->set_spec(on ? k : 0, false, on && dflash, on && dflash);
     };
     options.reconfigure = cli::reconfigure<Flags>(std::move(in), options);
     // After every pinned allocation (the prefix cache's too): the first request does not pay the mirrors' first reads.
@@ -1983,7 +2007,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     return listen_until_stopped(server, options);
   }
   Q4Adapter engine_adapter(engine, tokenizer.vocab_used(), engine.vocab(), a.dflash.on ? a.dflash.max_k : a.mtp_k,
-                           false, a.dflash.on);
+                           false, a.dflash.on, a.dflash.on);
   // DFlash: the drafter drafts its deepest block and a round verifies the count with the most expected ids per cost
   // (--spec-fixed-k: all of them)
   engine_adapter.set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed && slots_cut(true),
@@ -1994,13 +2018,14 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     q4_round_costs(fixed_costs, live, engine_adapter, options, server::MtpCost::qwen4_35b_one_card(),
                    server::RowCost{.dflash = a.dflash.on, .v16 = 4.2});
   q4_mtp_lookup(options, engine_adapter.mtp_lookup(), a.mtp_k);
+  q4_dflash_lookup(options, a.dflash.on);
   cq::chat_options(options, eos, files->model_type);
   // Pinned host memory of the one context both cards share: either device's copies reach it.
   const std::unique_ptr<PinnedAlloc> prefix_alloc =
       make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, c1 != nullptr);
   cli::InPlace in = g_in_place;
   host_experts_switch(in, engine.cpu_experts(), da.host_experts);
-  reconfigure_in_place(options, engine_adapter, a.dflash.on, false, in);
+  reconfigure_in_place(options, engine_adapter, a.dflash.on, a.dflash.on, in);
   // After every pinned allocation (the prefix cache's too): the first request does not pay the mirrors' first reads.
   std::print(stderr, "experts: the host-memory experts read once in {:.0f} ms\n", engine.read_host_experts());
   options.parallel_desc = "1 card";

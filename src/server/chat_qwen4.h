@@ -48,7 +48,8 @@ Qwen4Controls qwen4_controls(const nlohmann::json& kwargs, const nlohmann::json&
 // preserve_thinking false drops that reasoning.
 std::vector<PromptPiece> qwen4_prompt(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools,
                                       const Qwen4Controls& controls, std::vector<std::string>* images = nullptr,
-                                      const std::map<size_t, std::vector<uint32_t>>* reasoning_ids = nullptr);
+                                      const std::map<size_t, std::vector<uint32_t>>* reasoning_ids = nullptr,
+                                      size_t* prefix_piece_end = nullptr);
 
 // The ids of a prompt in pieces: each special piece through tok.encode(text, false) (the added tokens matched), each
 // other through tok.encode_plain(text), joined. With `memo` (the serial server's prompts, one at a time), the ids of the

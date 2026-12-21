@@ -38,7 +38,17 @@ std::vector<uint32_t> LookupInDFlash::propose(const PromptLookup& m, uint32_t ca
   }
   const bool was_store = store_active_;
   bool continued = false;
-  store_candidate_ = store_active_ = false;
+  store_candidate_ = store_active_ = cascade_active_ = false;
+  if (d.empty() && o_.in_window_cascade && cascade_cooldown_ == 0 && k > 0) {
+    const uint32_t need = std::min(o_.cascade_min_draft, k);
+    const uint32_t cmin = std::min(kEnterMatch, m.options().max_match);
+    std::vector<uint32_t> cd = m.propose(k, cmin, nullptr, PromptLookup::kNone);
+    if (cd.size() >= need) {
+      d = std::move(cd);
+      cascade_active_ = true;
+      ++cascade_hits;
+    }
+  }
   if (store_.enabled()) {
     continued = step_store(m, source_before);
     if (d.empty() && (!confirm_store_ || (lookup_ && was_store && continued))) {
@@ -72,7 +82,7 @@ std::vector<uint32_t> LookupInDFlash::propose(const PromptLookup& m, uint32_t ca
     }
   }
   if (d.empty()) {
-    store_active_ = false;
+    store_active_ = cascade_active_ = false;
     if (lookup_) ++exits;   // the match is gone (or the head's round wins): back to DFlash
     lookup_ = false;
     return d;
@@ -117,6 +127,16 @@ void LookupInDFlash::observe(uint32_t proposed, uint32_t kept) {
            : kept == proposed                     ? o_.deep_k
            : 2 * kept >= proposed                 ? std::max((w - 1) / 2, o_.wide_k)
                                                   : o_.wide_k;
+  if (cascade_active_) {
+    cascade_active_ = false;
+    const double f = double(kept) / double(proposed);
+    cascade_ema_ = cascade_n_++ == 0 ? f : cascade_ema_ + kCascadeAlpha * (f - cascade_ema_);
+    if (cascade_ema_ < kCascadeMinAccept) {
+      cascade_cooldown_ = kCascadeCooldown;
+      cascade_n_ = 0;
+      ++cascade_standdowns;
+    }
+  }
   if (kept < std::min(kStayAccepted, proposed)) {
     lookup_ = hot_ = store_active_ = false;
     width_ = o_.wide_k;
@@ -126,6 +146,7 @@ void LookupInDFlash::observe(uint32_t proposed, uint32_t kept) {
 }
 
 void LookupInDFlash::observe_head(uint32_t made, uint32_t kept) {
+  if (cascade_cooldown_ > 0) --cascade_cooldown_;
   if (made == 0) return;   // a plain step
   kept = std::min(kept, made);
   head_.add(kept, kept + (kept < made), kDecay);

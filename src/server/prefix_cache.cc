@@ -866,7 +866,7 @@ uint32_t PromptKv::begin(const std::vector<uint32_t>& prompt, uint32_t max_len, 
 PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, bool split_last,
                                            bool defer_prompt_end, const std::function<bool()>& cancelled,
                                            const std::vector<uint32_t>* keys, bool reuse_prompt_kv,
-                                           uint32_t max_tokens) {
+                                           uint32_t max_tokens, uint32_t prefix_hint) {
   Report r;
   const std::vector<uint32_t>& key = keys ? *keys : prompt;
   if (!cache_) {
@@ -937,7 +937,15 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, 
       prefill_end_ = end;
       cancelled_at_ = 0;
       cache_->hold_writes(true);
-      engine_.prefill(std::vector<uint32_t>(prompt.begin() + plan.restart, prompt.begin() + end));
+      const uint32_t grid = engine_.restore_grid();
+      const uint32_t blk = engine_.block();
+      const uint32_t snap_at = prefix_hint > 0 && grid > 0 ? (prefix_hint / grid) * grid : 0;
+      if (snap_at > plan.restart && snap_at < end && snap_at % blk != 0) {
+        engine_.prefill(std::vector<uint32_t>(prompt.begin() + plan.restart, prompt.begin() + snap_at));
+        engine_.prefill(std::vector<uint32_t>(prompt.begin() + snap_at, prompt.begin() + end));
+      } else {
+        engine_.prefill(std::vector<uint32_t>(prompt.begin() + plan.restart, prompt.begin() + end));
+      }
       cache_->hold_writes(false);
       defer_ = false;
       split_ = false;

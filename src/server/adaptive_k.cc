@@ -4,6 +4,8 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "common/expert_cost.h"
+
 namespace server {
 
 MtpCost MtpCost::bf16_head() { return MtpCost{}; }
@@ -205,6 +207,34 @@ MtpCost MtpCost::inkling_dspark_tp() {
 MtpCost MtpCost::with_free_drafts() const {
   MtpCost c = *this;
   c.draft.assign(verify.empty() ? 0 : verify.size() - 1, 0.0);
+  return c;
+}
+
+MtpCost MtpCost::with_host_experts(double host_fraction, uint32_t experts, uint32_t top_k) const {
+  if (!(host_fraction > 0.0) || experts == 0 || top_k == 0 || verify.empty()) return *this;
+  const double pcie_share = common::host_expert_share(host_fraction);
+  const double denom = 1.0 + pcie_share;
+  MtpCost c = *this;
+  c.verify[0] = 1.0;
+  for (uint32_t m = 1; m < c.verify.size(); ++m) {
+    const double r = common::expected_distinct_expert_scale(m + 1, experts, top_k);
+    c.verify[m] = (verify[m] + pcie_share * r) / denom;
+  }
+  for (double& d : c.draft) d /= denom;
+  return c;
+}
+
+RowCost RowCost::with_host_experts(double host_fraction, uint32_t experts, uint32_t top_k) const {
+  if (!(host_fraction > 0.0) || experts == 0 || top_k == 0) return *this;
+  const double pcie_share = common::host_expert_share(host_fraction);
+  const double denom = 1.0 + pcie_share;
+  RowCost c = *this;
+  c.v8 = (v8 + pcie_share * common::expected_distinct_expert_scale(8, experts, top_k)) / denom;
+  c.v16 = (v16 + pcie_share * common::expected_distinct_expert_scale(16, experts, top_k)) / denom;
+  c.v32 = (v32 + pcie_share * common::expected_distinct_expert_scale(32, experts, top_k)) / denom;
+  c.mtp_draft /= denom;
+  c.dflash8 /= denom;
+  c.dflash32 /= denom;
   return c;
 }
 
@@ -460,13 +490,15 @@ MtpCost LiveCost::cost(uint32_t i) const {
   const MtpCost p = cost_at_depth(prior_, kFirstDepth << i);
   const Depth& d = d_[i];
   double plain = d.verify[0].n ? d.verify[0].ms : 0;
-  uint32_t timed = 0;
-  for (uint32_t m = 1; m < kRows && !d.verify[0].n; ++m)
-    if (d.fresh(d.verify[m])) {
-      plain += d.verify[m].ms / p.verify[m];
-      ++timed;
-    }
-  if (timed) plain /= timed;
+  // When no plain step has been timed, anchor to the narrowest timed verify width so observed latency growth across
+  // wider rows (e.g. host-RAM expert reads on VRAM-constrained cards) is preserved rather than averaged away.
+  if (!d.verify[0].n) {
+    for (uint32_t m = 1; m < kRows; ++m)
+      if (d.fresh(d.verify[m])) {
+        plain = d.verify[m].ms / p.verify[m];
+        break;
+      }
+  }
   // An untimed K's draft is the prior's at that K scaled by the timed Ks' mean ratio to theirs: the MTP head drafts K
   // ids one after another (K = 1 a third of K = 3), the DFlash 2 pass its block whole (one cost whatever K).
   double draft = 0, ratio = 0;

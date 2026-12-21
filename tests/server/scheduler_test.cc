@@ -17,6 +17,7 @@
 
 #include "check.h"
 #include "server/mock.h"
+#include "server/chat_qwen4.h"
 #include "server/scheduler.h"
 
 namespace {
@@ -2784,6 +2785,59 @@ void test_layer_sliced_prefill() {
   std::printf("layer-sliced prefill: full pass width kept, mid-prefill decode yields, early clear, pool borrow deferred, pending force & cancel safe\n");
 }
 
+void test_prefix_hint_snap() {
+  // qwen4_prompt reports the exact piece boundary after a leading system prompt or penultimate turn.
+  {
+    const nlohmann::ordered_json msgs = nlohmann::ordered_json::array({
+        {{"role", "system"}, {"content", "Shared specification"}},
+        {{"role", "user"}, {"content", "Question A"}},
+    });
+    size_t piece_end = 0;
+    const auto pieces = server::qwen4_prompt(msgs, nlohmann::ordered_json::array(), {.effort = "off"}, nullptr,
+                                             nullptr, &piece_end);
+    CHECK(piece_end > 0 && piece_end < pieces.size());
+    std::string prefix_text;
+    for (size_t i = 0; i < piece_end; ++i) prefix_text += pieces[i].text;
+    CHECK(prefix_text.find("Shared specification") != std::string::npos);
+    CHECK(prefix_text.find("Question A") == std::string::npos);
+  }
+  // pass_snaps() engine: prompt A (3208 ids) with prefix_hint=3182 captures mid-chunk snapshot at 3136 alongside
+  // 3200 in one pass, so prompt B (3206 ids sharing 3182 ids) immediately restores 3136 on first reuse instead of 2048.
+  for (bool pass_snaps : {true, false}) {
+    MockBatchEngine eng(4, 8192);
+    configure(eng);
+    eng.blk = 2048;
+    eng.cut = 2048;
+    eng.pass = 2048;
+    eng.grid = 64;
+    eng.snaps = pass_snaps;
+    MallocAlloc alloc;
+    server::PrefixSlots cache(eng, 32 << 20, alloc);
+    Scheduler s(eng, opts(), &cache);
+    const std::vector<uint32_t> pa = P(311, 3208);
+    std::vector<uint32_t> pb(pa.begin(), pa.begin() + 3182);
+    const std::vector<uint32_t> suffix = P(999, 24);
+    pb.insert(pb.end(), suffix.begin(), suffix.end());
+
+    Out sa;
+    auto ra = make({pa, 2, {}}, sa, eng);
+    ra.prefix_hint = 3182;
+    s.submit(std::move(ra));
+    drain(s);
+    CHECK_EQ(sa.done_calls, 1);
+    CHECK_EQ(sa.fin.cached_tokens, 0u);
+
+    Out sb;
+    auto rb = make({pb, 2, {}}, sb, eng);
+    rb.prefix_hint = 3182;
+    s.submit(std::move(rb));
+    drain(s);
+    CHECK_EQ(sb.done_calls, 1);
+    CHECK_EQ(sb.fin.cached_tokens, 3136u);
+  }
+  std::printf("prefix_hint_snap: system/turn boundary checkpointing works with and without pass_snaps\n");
+}
+
 int main() {
   test_prompt_kv();
   test_recompute_answers();
@@ -2835,6 +2889,7 @@ int main() {
   test_row_groups();
   test_stall_budget();
   test_layer_sliced_prefill();
+  test_prefix_hint_snap();
   std::printf("scheduler_test: all cases passed\n");
   return 0;
 }

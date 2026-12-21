@@ -138,6 +138,16 @@ void PrefixSlots::prefilled(uint32_t slot, uint32_t end, bool last, uint32_t pas
     store(slot, end, split_end && !recompute_);
 }
 
+void PrefixSlots::prefilled_snap(uint32_t slot, uint32_t end, uint32_t pass_end) {
+  Slot& s = slots_.at(slot);
+  if (!s.valid) return;
+  s.resident.assign(s.prompt.begin(), s.prompt.begin() + end);
+  s.pass_end = end;
+  const uint32_t g = cache_.grid();
+  if (end > 0 && end < pass_end && (end % cache_.block() == 0 || (g > 1 && end % g == 0)))
+    store(slot, end, false);
+}
+
 void PrefixSlots::fed(uint32_t slot, uint32_t id) {
   Slot& s = slots_.at(slot);
   if (s.valid) {
@@ -682,6 +692,7 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
     o.max_k = impl_->cap;
     o.wide_k = impl_->dflash_lookup ? 0 : engine_.lookup_wide_k(slot);   // MTP's wide verify list
     o.deep_k = impl_->dflash_lookup ? 0 : engine_.lookup_deep_k(slot);   // and its 32- and 64-row lists
+    o.in_window_cascade = impl_->dflash_lookup;
     job->inside = std::make_unique<LookupInDFlash>(o);
     if (job->req.session_store)
       job->inside->reset(job->req.session_store->client(), impl_->mtp_lookup);
@@ -839,6 +850,17 @@ static uint32_t staged_rows(uint32_t base, uint32_t rows, uint32_t first_snap, u
   return rows - before + std::min(before, win);
 }
 
+uint32_t Scheduler::hint_snap(const Job& j) const {
+  if (!cache_ || j.req.prefix_hint == 0) return 0;
+  const uint32_t g = engine_.restore_grid();
+  if (g <= 1 || j.req.prefix_hint < g) return 0;
+  const uint32_t len = static_cast<uint32_t>(j.req.prompt.size());
+  const uint32_t end = j.split ? len - 1 : len;
+  const uint32_t at = (j.req.prefix_hint / g) * g;
+  if (at == 0 || at >= end || at % engine_.block() == 0 || at == runtime::restore_grid_point(end, g)) return 0;
+  return at;
+}
+
 BatchEngineIface::Chunk Scheduler::next_chunk(Job& j, bool cut) {
   const uint32_t len = static_cast<uint32_t>(j.req.prompt.size());
   const uint32_t slot = static_cast<uint32_t>(j.slot);
@@ -878,6 +900,26 @@ BatchEngineIface::Chunk Scheduler::next_chunk(Job& j, bool cut) {
   for (uint32_t s = 0; s < n_snaps; ++s)
     if (snaps[s] < j.prefilled + n) snaps[kept++] = snaps[s];
   n_snaps = kept;
+  // Chat prefix-boundary checkpoint: capture a grid-aligned snapshot at the end of the shared system prompt or prior
+  // turns inside the same pass when mid-chunk shadow snapshots are supported, else end the chunk there.
+  if (const uint32_t hs = hint_snap(j); hs > j.prefilled && hs < j.prefilled + n) {
+    if (engine_.pass_snaps()) {
+      const bool dup = std::find(snaps.begin(), snaps.begin() + n_snaps, hs) != snaps.begin() + n_snaps;
+      if (!dup && n_snaps < BatchEngineIface::Chunk::kMaxSnaps) {
+        const uint32_t first_snap = n_snaps > 0 ? std::min(snaps[0], hs) : hs;
+        if (df_cap == 0 || staged_rows(j.prefilled, n, first_snap, df_win) <= df_cap) {
+          snaps[n_snaps++] = hs;
+          std::sort(snaps.begin(), snaps.begin() + n_snaps);
+        }
+      }
+    } else {
+      n = hs - j.prefilled;
+      uint32_t trimmed = 0;
+      for (uint32_t s = 0; s < n_snaps; ++s)
+        if (snaps[s] < j.prefilled + n) snaps[trimmed++] = snaps[s];
+      n_snaps = trimmed;
+    }
+  }
   BatchEngineIface::Chunk c{slot, j.req.prompt.data() + j.prefilled, n, !j.split && j.prefilled + n == len, false,
                             &j.req.sampling};
   c.snap = n_snaps > 0 ? snaps[n_snaps - 1] : 0;
@@ -1097,7 +1139,7 @@ void Scheduler::prefill_done(PrefillCall& call, std::exception_ptr error) {
           const auto store_mid = [&](uint32_t at) {
             engine_.snap_view_at(c.slot, at);
             try {
-              cache_->prefilled(c.slot, at, false, j->split ? len - 1 : len);
+              cache_->prefilled_snap(c.slot, at, j->split ? len - 1 : len);
             } catch (...) {
               engine_.snap_view_at(c.slot, 0);
               throw;
@@ -1112,7 +1154,13 @@ void Scheduler::prefill_done(PrefillCall& call, std::exception_ptr error) {
         }
         // The prompt-end snapshot: at len, or at len - 1 under split-last.
         const bool prompt_end = c.last || (j->split && j->prefilled == len - 1);
-        if (cache_) cache_->prefilled(c.slot, j->prefilled, prompt_end, j->split ? len - 1 : len);
+        const uint32_t pass_end = j->split ? len - 1 : len;
+        if (cache_) {
+          if (!prompt_end && j->prefilled == hint_snap(*j))
+            cache_->prefilled_snap(c.slot, j->prefilled, pass_end);
+          else
+            cache_->prefilled(c.slot, j->prefilled, prompt_end, pass_end);
+        }
       }
     } catch (const std::exception& e) {
       finish(j, Finish::Error, e.what());
@@ -1384,9 +1432,13 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
         j->inside->observe(j->proposed, kept_drafts);
       } else if (j->step_k) {
         j->step_k->observe(kept_drafts, k);
+        if (j->inside) j->inside->observe_head(std::min(k, j->drafted), kept_drafts);
       } else if (j->policy) {
         const uint32_t made = std::min(k, j->drafted);
         j->policy->observe(made, std::min(made, kept_drafts));
+        if (j->inside) j->inside->observe_head(made, kept_drafts);
+      } else if (j->inside) {
+        j->inside->observe_head(std::min(k, j->drafted), kept_drafts);
       }
       ++j->fin.spec_iters;
       const uint32_t drafted = own ? j->proposed : std::min(k, j->drafted);

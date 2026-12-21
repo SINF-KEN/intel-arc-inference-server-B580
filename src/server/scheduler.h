@@ -187,6 +187,10 @@ struct SchedRequest {
   // --prefix-split-last (a chat request): prefill to len - 1, the last id by the
   // decode replay, so the prompt-end snapshot sits at len - 1. Only with a cache.
   bool split_last = false;
+  // Optional chat prefix boundary (e.g. end of system prompt or penultimate message): when set and a prefix cache is
+  // active, the scheduler also snapshots at the restore-grid multiple at or below this position so the first reuse
+  // restores the shared prefix instead of falling back to the preceding block boundary. 0 = none.
+  uint32_t prefix_hint = 0;
   Sampling sampling;
   std::shared_ptr<SessionStore> session_store;
   // Tick thread, in order: every id the request keeps (an EOS that ends it is not passed).
@@ -280,6 +284,8 @@ struct SlotCacheIface {
   // After a prefill call: the slot holds prompt[0:end); `last` when the prompt is in. `pass_end`: where the prompt
   // pass ends (len, or len - 1 under --prefix-split-last), whose grid point is a snapshot point.
   virtual void prefilled(uint32_t slot, uint32_t end, bool last, uint32_t pass_end) = 0;
+  // Explicit mid-pass or prefix-boundary snapshot at a restore-grid point `end` inside [0, pass_end).
+  virtual void prefilled_snap(uint32_t slot, uint32_t end, uint32_t pass_end) { prefilled(slot, end, false, pass_end); }
   virtual void fed(uint32_t slot, uint32_t id) = 0;   // every id a step consumed
   virtual void end(uint32_t slot) = 0;   // request end: snapshot the slot's final state
   virtual void fail(uint32_t slot) = 0;  // the slot's session is unknown after an error
@@ -313,6 +319,7 @@ class PrefixSlots : public SlotCacheIface {
   uint32_t match(uint32_t slot, const std::vector<uint32_t>& prompt) override;
   uint32_t begin(uint32_t slot, const std::vector<uint32_t>& prompt) override;
   void prefilled(uint32_t slot, uint32_t end, bool last, uint32_t pass_end) override;
+  void prefilled_snap(uint32_t slot, uint32_t end, uint32_t pass_end) override;
   void fed(uint32_t slot, uint32_t id) override;
   void end(uint32_t slot) override;
   void fail(uint32_t slot) override;
@@ -391,6 +398,7 @@ class Scheduler {
   void grant(const std::shared_ptr<Job>& job, uint32_t slot)
     pre(job != nullptr && job->slot < 0);   // a waiting request (a paused one gave its slot back)
   // a granted request's next prefill call, never empty
+  uint32_t hint_snap(const Job& job) const;
   BatchEngineIface::Chunk next_chunk(Job& job, bool cut)
     pre(job.slot >= 0 && job.prefilled <= job.req.prompt.size())
     post(c: c.n >= 1);

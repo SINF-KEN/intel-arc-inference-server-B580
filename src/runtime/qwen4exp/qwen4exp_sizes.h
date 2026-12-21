@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "common/enum_reflect.h"
+#include "common/expert_cost.h"
 #include "kernels/dflash_dims.h"      // kM
 #include "loader/dflash_layout.h"     // DraftFormat
 #include "loader/qwen4exp_ple_hash.h"   // Q4PleScale (header-only)
@@ -574,6 +576,26 @@ inline constexpr RowsPrice kRowsPriceFlashNextTp{
 inline const RowsPrice& rows_price_tp(const model::Qwen4ExpDesc& d) {
   return d.name == "qwen3.8-flash-next" ? kRowsPriceFlashNextTp : kRowsPriceTp;
 }
+
+// Adjust a VRAM-resident RowsPrice table for a card that holds `host_fraction` (0..1) of routed experts in host RAM.
+// When all experts fit in VRAM (host_fraction <= 0), returns `base` unchanged. Otherwise adds the per-width PCIe
+// expert-read cost proportional to expected distinct experts per layer; drafter passes stay in VRAM unchanged.
+inline RowsPrice rows_price_for_tier(const RowsPrice& base, double host_fraction, uint32_t experts, uint32_t top_k) {
+  if (!(host_fraction > 0.0) || experts == 0 || top_k == 0) return base;
+  const double pcie1 = base.own[0] * common::host_expert_share(host_fraction);
+  const auto add = [&](double ms, uint32_t rows) {
+    return ms + pcie1 * common::expected_distinct_expert_scale(rows, experts, top_k);
+  };
+  RowsPrice p = base;
+  for (uint32_t i = 0; i < kDfRows; ++i) p.own[i] = add(base.own[i], i + 1);
+  p.list8 = add(base.list8, 8);
+  p.list16[0] = add(base.list16[0], 16);
+  p.list16[1] = add(base.list16[1], 12);
+  p.list16[2] = add(base.list16[2], 16);
+  p.list84 = add(base.list84, 16);
+  for (uint32_t i = 0; i < p.list32.size(); ++i) p.list32[i] = add(base.list32[i], (i + 2) * kVerifyRows);
+  return p;
+}
 // the drafter's batched passes over the runs that draft, packed in call order while their rows fit `cap` (as
 // draft_tap_rows packs them), each priced by the 8-row blocks its runs' blocks pack into (first fit, as
 // runtime::dflash::pack_rows packs them: one block the 8-row pass, two pass16, more pass32)
@@ -1075,6 +1097,9 @@ struct ExpertTier {
   std::vector<uint32_t> lend_order(uint32_t first, uint32_t n, const std::vector<uint8_t>& placed) const;
   bool resident(uint32_t l, uint32_t e) const { return vram[size_t(l) * experts + e] != 0; }
   uint32_t n_vram(uint32_t l) const;
+  double host_fraction() const {
+    return vram.empty() ? 0.0 : double(std::ranges::count(vram, 0)) / double(vram.size());
+  }
   bool all() const;                          // every expert resident: today's layout
   size_t host_bytes(const model::Qwen4ExpDesc& d) const;   // the pinned mirror: the non-resident experts' blocks
 };

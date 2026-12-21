@@ -306,7 +306,8 @@ class Server {
   // The request's prompt text; a format that builds it in pieces (Qwen4) also returns them in `pieces` (else empty: the
   // text is encoded whole), and its image parts' URLs in `images` in the order of their pads. Image parts are refused
   // (BadRequest) without a vision side.
-  std::string render_prompt(const Request& r, std::vector<PromptPiece>& pieces, std::vector<std::string>& images);
+  std::string render_prompt(const Request& r, std::vector<PromptPiece>& pieces, std::vector<std::string>& images,
+                            size_t* prefix_piece_end = nullptr, size_t* prefix_char_end = nullptr);
   // The encoded prompt's images read as far as their headers (VisionIface::probe, into `probes`), nothing decoded, and
   // the prompt with each image's pad expanded to its tokens (/tokenize's ids). Refused (BadRequest) before any header
   // is read for more images than --limit-mm-per-prompt, then for an image whose URL or header the vision side refuses

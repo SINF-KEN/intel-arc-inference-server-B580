@@ -281,7 +281,7 @@ class PrefixSession {
   // the engine prefills.
   Report begin(const std::vector<uint32_t>& prompt, bool split_last = false, bool defer_prompt_end = false,
                const std::function<bool()>& cancelled = {}, const std::vector<uint32_t>* keys = nullptr,
-               bool reuse_prompt_kv = false, uint32_t max_tokens = UINT32_MAX);
+               bool reuse_prompt_kv = false, uint32_t max_tokens = UINT32_MAX, uint32_t prefix_hint = 0);
   // The deferred prompt-end snapshot's state and KV (nothing without one). Returns the store time in ms.
   double store_deferred();
   void fed(uint32_t id);                 // every id step() returned: its KV is written

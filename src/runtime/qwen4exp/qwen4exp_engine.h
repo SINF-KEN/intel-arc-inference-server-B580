@@ -275,6 +275,7 @@ class Qwen4ExpEngine {
   void snap_view_at(uint32_t at);
   uint32_t df_staging_cap() const;
   uint32_t df_window() const;
+  uint32_t drafter_window() const { return drafter_ ? drafter_->window() : 0; }
   // The head of slot `slot`'s ending run of the last prefill_runs call: decode's final mixer, lm_head and the argmax
   // from its last row (pos = the prompt's end, the first id in cur_token, as after prefill()).
   void prefill_head(uint32_t slot);
@@ -440,14 +441,17 @@ class Qwen4ExpEngine {
     return rows_max_k(uint32_t(std::ranges::count_if(slots, [&](uint32_t s) { return group_of(s) == group_of(slot); })),
                       group_of(slot));
   }
+  double host_expert_fraction() const { return model_.tier.host_fraction(); }
   // what a step over these requests (`slots`) at these drafts (call order) beside the drafter costs: each row group's
   // batched draft passes and list, one group after the other (rows_step_price, ms at kRowsPriceOneCard; a step over
   // both groups the 32-row list, rows_list32_price); infinity where a group's list does not take its runs
   double rows_price(const std::vector<uint32_t>& slots, const std::vector<uint32_t>& ks) const {
-    if (spans(slots)) return rows_list32_price(kRowsPriceOneCard, ks, drafter_->draft_rows_max());
+    const RowsPrice price =
+        rows_price_for_tier(kRowsPriceOneCard, host_expert_fraction(), model_.desc.experts, model_.desc.top_k);
+    if (spans(slots)) return rows_list32_price(price, ks, drafter_->draft_rows_max());
     std::vector<uint32_t> group;
     for (uint32_t s : slots) group.push_back(group_of(s));
-    return rows_step_price(kRowsPriceOneCard, group, ks,
+    return rows_step_price(price, group, ks,
                            {!groups_[0].lists8.empty(), !groups_[1].lists8.empty()},
                            {!groups_[0].lists84.empty(), !groups_[1].lists84.empty()}, drafter_->draft_rows_max());
   }

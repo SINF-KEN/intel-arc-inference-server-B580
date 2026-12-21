@@ -288,7 +288,9 @@ Qwen4Controls qwen4_controls(const json& kwargs, const json& reasoning_effort) {
 
 std::vector<PromptPiece> qwen4_prompt(const ojson& messages, const ojson& tools, const Qwen4Controls& controls,
                                       std::vector<std::string>* images,
-                                      const std::map<size_t, std::vector<uint32_t>>* reasoning_ids) {
+                                      const std::map<size_t, std::vector<uint32_t>>* reasoning_ids,
+                                      size_t* prefix_piece_end) {
+  if (prefix_piece_end) *prefix_piece_end = 0;
   ojson msgs = ojson::array();
   for (ojson m : messages) {
     if (m.value("role", std::string()) == "developer") m["role"] = "system";
@@ -315,6 +317,7 @@ std::vector<PromptPiece> qwen4_prompt(const ojson& messages, const ojson& tools,
 
   Pieces p;
   // the effort's system turn comes first and carries the tools
+  size_t tools_end = 0;
   p.sp("<|im_start|>system\n");
   p.dt("Reasoning effort is set to " + controls.effort + ".");
   if (!tools_norm.empty()) {
@@ -322,7 +325,11 @@ std::vector<PromptPiece> qwen4_prompt(const ojson& messages, const ojson& tools,
     tools_block(p, tools_norm);
   }
   p.sp("<|im_end|>\n");
-  for (const ojson& m : msgs) {
+  if (!tools_norm.empty()) tools_end = p.out.size();
+  size_t system_end = 0, penult_end = 0;
+  bool leading_system = true;
+  for (size_t i = 0; i < msgs.size(); ++i) {
+    const ojson& m = msgs[i];
     const std::string role = m.at("role").get<std::string>();
     if (role == "assistant") {
       assistant(p, m);
@@ -335,11 +342,18 @@ std::vector<PromptPiece> qwen4_prompt(const ojson& messages, const ojson& tools,
       content(p, m.value("content", ojson()));
       p.sp("<|im_end|>\n");
     }
+    if (role == "system" && leading_system) {
+      if (i + 1 < msgs.size()) system_end = p.out.size();
+    } else {
+      leading_system = false;
+    }
+    if (i + 2 == msgs.size()) penult_end = p.out.size();
   }
   p.sp("<|im_start|>assistant\n");
   p.sp("<think>");
   if (controls.effort == "off") p.sp("</think>");
   if (images) *images = std::move(p.images);
+  if (prefix_piece_end) *prefix_piece_end = penult_end ? penult_end : (system_end ? system_end : tools_end);
   return p.out;
 }
 
