@@ -2648,6 +2648,26 @@ void test_layer_sliced_prefill() {
     same_as_alone("layer-sliced, A decoding", {P(311, 1000), 12, {}}, a, 8192);
     same_as_alone("layer-sliced, B injected", {P(312, 2048), 4, {}}, b, 8192);
   }
+  // Four decode steps per slice: six remaining tokens finish on the second yield, before the next prompt.
+  {
+    MockBatchEngine eng(2, 8192);
+    configure(eng);
+    eng.cut = eng.pass = 2048;
+    eng.sliced = true;
+    eng.yield_slices = 4;
+    setenv("B70_DECODE_PER_SLICE", "4", 1);
+    Scheduler s(eng, opts());
+    unsetenv("B70_DECODE_PER_SLICE");
+    Out a, b;
+    CHECK(s.submit(make({P(311, 1000), 7, {}}, a, eng)) != nullptr);
+    while (a.ids.empty()) s.tick();
+    CHECK(s.submit(make({P(312, 2048), 4, {}}, b, eng)) != nullptr);
+    drain(s);
+    CHECK_EQ(eng.yields_run, 2u);
+    CHECK(a.t.back() < b.t.front());
+    same_as_alone("multiple decode rounds", {P(311, 1000), 7, {}}, a, 8192);
+    same_as_alone("prefill beside multiple rounds", {P(312, 2048), 4, {}}, b, 8192);
+  }
   // 2. Early stop: when the only decoding slot finishes on the 1st yield slice, later slices skip yielding.
   {
     MockBatchEngine eng(2, 8192);

@@ -291,6 +291,7 @@ struct Scheduler::Impl {
   std::vector<uint32_t> call_rows;
   uint32_t sub_block = 0;   // validated B70_PREFIX_SUB_BLOCK stride cached at startup
   bool step_log = false;   // B70_STEP_LOG=1: each tick's prefill call and decode step on stderr
+  uint32_t decode_per_slice = 1;
   bool in_prefill_yield = false;
   std::vector<uint32_t> deferred_returns;
   std::atomic<double> kv_usage{0};            // SchedulerOptions::kv_usage: written by the tick thread
@@ -326,6 +327,11 @@ Scheduler::Scheduler(BatchEngineIface& engine, SchedulerOptions opts, SlotCacheI
   impl_->cost.resize(impl_->n_cards);
   impl_->call_t0.assign(impl_->n_cards, 0);
   impl_->call_rows.assign(impl_->n_cards, 0);
+  if (const char* v = std::getenv("B70_DECODE_PER_SLICE"); v && *v) {
+    if (*v < '1' || *v > '8' || v[1] != '\0')
+      throw std::invalid_argument("B70_DECODE_PER_SLICE must be an integer in 1..8");
+    impl_->decode_per_slice = uint32_t(*v - '0');
+  }
   if (const char* v = std::getenv("B70_STEP_LOG")) {
     if (std::string(v) != "1") throw std::invalid_argument("B70_STEP_LOG: 1 or unset, got \"" + std::string(v) + "\"");
     impl_->step_log = true;
@@ -2154,9 +2160,12 @@ bool Scheduler::tick() {
             bool& f;
             ~ClearFlag() { f = false; }
           } clr{impl_->in_prefill_yield};
-          const bool progressed = decode_round();
+          // A step can finish the last request or defer it until the pass releases the pool.
+          bool more = true;
+          for (uint32_t i = 0; i < impl_->decode_per_slice && more; ++i)
+            more = decode_round() && std::any_of(impl_->slots.begin(), impl_->slots.end(), can_yield_decode);
           yield_ms += (now() - yt0) * 1e3;
-          return progressed && std::any_of(impl_->slots.begin(), impl_->slots.end(), can_yield_decode);
+          return more;
         });
       }
       struct ClearYield {

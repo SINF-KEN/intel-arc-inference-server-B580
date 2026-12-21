@@ -270,6 +270,30 @@ void test_budget() {
               " release() unpins (Review Focus 2) OK\n");
 }
 
+void test_second_chance() {
+  MallocAlloc m;
+  const Ids a = {1}, b = {2};
+  for (bool enabled : {false, true}) {
+    setenv("B70_PREFIX_SECOND_CHANCE", enabled ? "1" : "0", 1);
+    PrefixCache c(2 * (kState + kKv), kState, kKv, kB, m);
+    prefill(c, a, 0);
+    CHECK_EQ(c.plan({1, 9}, {}, false).restart, 1u);
+    c.release();
+    prefill(c, b, 0);
+    prefill(c, {3}, 0);
+    bool snap = false;
+    c.holds(a, 1, &snap);
+    CHECK_EQ(snap, enabled);
+    c.holds(b, 1, &snap);
+    CHECK_EQ(snap, !enabled);
+    prefill(c, {4}, 0);   // no second restore, no further protection
+    c.holds(a, 1, &snap);
+    CHECK(!snap);
+    CHECK_EQ(c.bytes_used(), c.budget());
+  }
+  unsetenv("B70_PREFIX_SECOND_CHANCE");
+}
+
 void test_collision() {
   MallocAlloc m;
   PrefixCache c(1 << 20, kState, kKv, kB, m,
@@ -722,6 +746,7 @@ int main() {
   test_plans();
   test_kv_bytes_fn();
   test_budget();
+  test_second_chance();
   test_collision();
   test_kv_form();
   test_stress();

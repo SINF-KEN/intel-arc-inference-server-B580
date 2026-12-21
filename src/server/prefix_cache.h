@@ -10,7 +10,7 @@
 //     at base (the root when base = 0).
 // Every entry stores the exact ids it covers and a 64-bit hash chain over them; a lookup
 // matches the hash and then compares the ids, so a collision never produces a wrong hit.
-// Eviction is LRU over leaves only (a block with a child is never evicted, so no snapshot
+// Eviction is LRU over leaves only by default (a block with a child is never evicted, so no snapshot
 // outlives its blocks), and entries in use by the current request are pinned until
 // release().
 //
@@ -213,6 +213,7 @@ class PrefixCache {
   uint64_t next_keep_ = 0;
   size_t used_ = 0;
   uint64_t clock_ = 0;
+  bool second_chance_ = false;
   size_t n_resident_ = 0, n_dead_ = 0;
   std::unique_ptr<PrefixDisk> disk_;
   std::map<std::string, Entry*> by_file_;   // file name -> the entry it belongs to

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <map>
@@ -29,6 +30,7 @@ struct PrefixCache::Entry {
   size_t state_alloc = 0;
   std::vector<Entry*> children;
   uint64_t lru = 0;
+  bool reused = false;   // restored since the last second chance
   int pins = 0;
   bool ready = false;
   // The disk tier. A stub (resident false) is an entry only its file holds: its ids, sizes and place in the tree stay
@@ -94,6 +96,11 @@ PrefixCache::PrefixCache(size_t budget_bytes, size_t state_bytes, KvBytesFn kv_b
       alloc_(alloc),
       hash_(std::move(hash)),
       root_(std::make_unique<Entry>()) {
+  if (const char* v = std::getenv("B70_PREFIX_SECOND_CHANCE"); v && *v) {
+    if (std::strcmp(v, "1") == 0) second_chance_ = true;
+    else if (std::strcmp(v, "0") != 0)
+      throw std::invalid_argument("B70_PREFIX_SECOND_CHANCE must be 0 or 1");
+  }
   root_->ready = true;
   root_->hash = kv_form;   // every chain starts from the KV form (0 = bf16)
   root_->id = kv_form;
@@ -160,16 +167,25 @@ void PrefixCache::but_a_rooms_too_small_cant_fit_that_mass(Entry* e) {
 bool PrefixCache::excommunicado() {
   reap();
   Entry* victim = nullptr;
+  Entry* cold = nullptr;
   for (auto& u : all_) {
     Entry* e = u.get();
     if (!e->resident || e->res_kids != 0 || e->pins > 0 || !e->ready || e->writing) continue;
     if (e->in_plan && (!e->on_disk || e->dead)) continue;   // it would leave the tree under plan()
     if (victim == nullptr || e->lru < victim->lru) victim = e;
+    if (second_chance_ && !e->reused && (!cold || e->lru < cold->lru)) cold = e;
   }
   if (victim == nullptr) return false;
+  // A run of one-off prompts can flush a shared prefix. Move a restored snapshot to the back once.
+  // If every eligible leaf was reused, fall back to ordinary LRU.
+  if (victim->reused && cold) {
+    victim->reused = false;
+    victim->lru = ++clock_;
+    victim = cold;
+  }
   // A dropped snapshot is a prefix cache miss for the next prompt that would have restored from it: say so.
   const bool kept = victim->on_disk && !victim->dead;
-  std::print(stderr, "prefix cache: full - dropped the least recently used {} ending at {:d} ids ({:.1f} MB) for a new entry{}; "
+  std::print(stderr, "prefix cache: full - dropped {} ending at {:d} ids ({:.1f} MB) for a new entry{}; "
                      "{:d} entries left, {:.2f} of {:.2f} GB\n",
              victim->is_block ? "block" : "snapshot", victim->end, victim->bytes / 1e6,
              !disk_ ? "" : kept ? " (still on disk)" : victim->children.empty() ? " (not on disk)"
@@ -465,6 +481,7 @@ PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
       out.kv_from = std::min(out.kv_from, best->begin);
     }
     best->lru = ++clock_;
+    best->reused = second_chance_;
     pin(best);
     maybe_write(best);
     touch(best);
@@ -642,6 +659,7 @@ void PrefixCache::to_stub(Entry* e) {
   --n_resident_;
   --e->parent->res_kids;
   e->resident = false;
+  e->reused = false;
   e->state = e->kv = e->head = nullptr;
 }
 
