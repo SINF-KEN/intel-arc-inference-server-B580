@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
@@ -89,7 +90,9 @@ class Walk {
         injected_(injected), dense_(pf_dense_rows(pos, C)), mtp_(mtp), ctl_(ctl),
         ids_(ids), tp_(tp), ring_(ring), taps_(taps), ple_stage_(ple_stage), split_(tp && tp_split_rows(pos, C)),
         ctrl_(ctl), rows_(C),
-        R_(tp && tp->rows ? tp->rows : rows ? rows : s.rows), wide_(C > kPfC), rsplit_(tp && rsplit),
+        R_(tp && tp->rows ? tp->rows : rows ? rows : s.rows),
+        SR_((!mtp && !taps && C <= kPfCShort) ? std::min(R_, kPfCShort) : R_),
+        wide_(C > kPfC), rsplit_(tp && rsplit),
         r0_(rsplit_ && tp->rank == 1 ? tp_rows_cut(C) : 0),
         mine_(!rsplit_ ? C : tp->rank == 1 ? C - tp_rows_cut(C) : tp_rows_cut(C)) {}
 
@@ -109,6 +112,11 @@ class Walk {
     runs_ = runs;
     before_ = before;
     split_ = false;
+    const bool fits_short = !mtp_ && rows_ <= kPfCShort &&
+                            std::all_of(runs.begin(), runs.end(), [](const Q4PfRun& r) {
+                              return !r.taps && r.row0 + ((r.C + 7u) & ~7u) <= kPfCShort;
+                            });
+    SR_ = fits_short ? std::min(R_, kPfCShort) : R_;
   }
   void set_yield(uint32_t every, const std::function<void()>& fn) {
     yield_every_ = every;
@@ -690,7 +698,7 @@ class Walk {
   // the fin's fp32 operand arguments, from this card's first row: xf, and with the experts' rows gq / gs; their count
   size_t fin_ptrs(uint32_t ops, std::array<const void*, 3>& p) const {
     if (!ops) return 0;
-    const PfXRows xr = pf_x_rows(d_, R_);
+    const PfXRows xr = pf_x_rows(d_, SR_);
     const size_t r0 = r0_, H = d_.hidden;
     p[0] = xat(xr.xf) + r0 * H * 4;
     if (!(ops & prefill::kQ4ExpertX)) return 1;
@@ -702,7 +710,7 @@ class Walk {
   // rotation, one scale a row, K zero-extended to whole 1024 blocks) for its first linear (x8_), an int3 layer's rotated
   // rows (q4_rot_x_quant) for the routed experts (xr8_); the experts' 64-column groups the fin wrote itself (xe8_).
   void fin_operands(uint32_t ops) {
-    const PfXRows xr = pf_x_rows(d_, R_);
+    const PfXRows xr = pf_x_rows(d_, SR_);
     const uint32_t H = d_.hidden, Kq = int8_padded_k(H), mine = rsplit_ ? mine_ : rows_;
     const size_t r0 = r0_;
     if (ops & prefill::kQ4MixerX) {
@@ -722,7 +730,7 @@ class Walk {
   }
   // the pieces of fin_operands' rows that cross with x's under the row split (tp_hc)
   void fin_pieces(uint32_t ops, std::vector<Piece>& ps) const {
-    const PfXRows xr = pf_x_rows(d_, R_);
+    const PfXRows xr = pf_x_rows(d_, SR_);
     const size_t r0 = r0_, n = mine_, H = d_.hidden, Kq = int8_padded_k(d_.hidden);
     const auto add = [&](size_t off, size_t row) {
       ps.push_back({xat(off) + r0 * row, static_cast<uint8_t*>(tp_->peer_x) + off + r0 * row, n * row});
@@ -996,7 +1004,7 @@ class Walk {
   void ple_mix(const loader::Q4Layer& L) {
     const loader::Q4PleOffsets o = loader::q4_ple_offsets(d_);
     void* gated = s_.xg.ptr();
-    void* gn = at(s_.xg, size_t(R_) * d_.hc_n() * 2);
+    void* gn = at(s_.xg, size_t(SR_) * d_.hc_n() * 2);
     const void* pw = at(*L.ple, o.norm_key);
     const std::string v = kq::pf_ple_variant(R_, sh());
     // this card's PLE rows from row g: their key||value, H, gated and gn rows
@@ -1025,7 +1033,7 @@ class Walk {
   void mixer_in(const loader::DeviceWeight& w, uint32_t ld, bool bf16_out = false) {
     X8 x8;
     if (std::exchange(x8_, false)) {
-      const PfXRows xr = pf_x_rows(d_, R_);
+      const PfXRows xr = pf_x_rows(d_, SR_);
       x8 = {xat(xr.q), reinterpret_cast<const float*>(xat(xr.s))};
     }
     linear(w, x_(), s_.partials.ptr(), ld, bf16_out, false, x8);
@@ -1049,7 +1057,7 @@ class Walk {
   // the GDN chain over the chunk's (a run's) rows of qkv||z (bf16 words: `zb`) and a||b, its gated head into attn_out,
   // in calls of at most gdn_call_rows rows; `had`: the head's rows rotated and quantised into the int8 walk's xq / xs
   void gdn_rows(uint32_t l, const loader::Q4Layer& L, bool zb, bool had) {
-    const GdnScratchSizes g = gdn_scratch_sizes(R_);
+    const GdnScratchSizes g = gdn_scratch_sizes(SR_);
     const uint32_t w = gdn_call_rows(c_.gdn_v_heads);
     const size_t qkvz_row = size_t(pf_ld(c_.qkvz_n())) * (zb ? 2 : 4), ab_row = size_t(kq::kPfAbPitch) * 4,
                  y_row = size_t(c_.gdn_z_n()) * 2;
@@ -1078,8 +1086,8 @@ class Walk {
     gb.w = carve(g.w);
     gb.u = carve(g.u);
     gb.o = carve(g.o);
-    require(off == g.total() && (R_ == s_.rows ? off == s_.gdn.size() : off <= s_.gdn.size()),
-            "the GDN scratch is not gdn_scratch_sizes'");   // a kPfC-row walk on a wider scratch: its first bytes
+    require(off == g.total() && (SR_ == s_.rows ? off == s_.gdn.size() : off <= s_.gdn.size()),
+            "the GDN scratch is not gdn_scratch_sizes'");   // a narrower walk on a wider scratch: its first bytes
     const uint32_t K = c_.gdn_z_n();
     if (had) gb.had_sgn = s_.i8->signs_f32(K).as<float>();
     gb.had_f32 = had && pf_fp32(d_, prefill::kQ4Head, tp_);
@@ -1257,11 +1265,11 @@ class Walk {
       if (d_.kv8)
         launch(kv_kernel(kq::kv8_variant(fv), "pf_flash_attn_kv8", 9), gx, c_.kv_heads, gz,
                {PtrArg(q16), PtrArg(kv_k), PtrArg(ks), PtrArg(kv_v), PtrArg(vs), PtrArg(o),
-                arg_val(pos_), arg_val(dense_), arg_val(R_)});
+                arg_val(pos_), arg_val(dense_), arg_val(SR_)});
       else
         launch(kv_kernel(fv, "pf_flash_attn", 7), gx, c_.kv_heads, gz,
                {PtrArg(q16), PtrArg(kv_k), PtrArg(kv_v), PtrArg(o), arg_val(pos_), arg_val(dense_),
-                arg_val(R_)});
+                arg_val(SR_)});
     }
     if (sparse > 0) {
       // q4_pf_sparse_attn(Q, Kc, Vc, lists, O, r0, rows[, Ks, Vs]) - grid (sparse rows, 2 kv heads), after the flash
@@ -1270,15 +1278,15 @@ class Walk {
       if (i8s())
         launch(kv_kernel(kq::kv8_variant(sv) + "_I8S", "q4_pf_sparse_attn", 10), sparse, c_.kv_heads, 1,
                {PtrArg(q16), PtrArg(kv_k), PtrArg(kv_v), PtrArg(lists), PtrArg(o), arg_val(dense_),
-                arg_val(R_), PtrArg(ks), PtrArg(vs), PtrArg(s_.ab.ptr())});
+                arg_val(SR_), PtrArg(ks), PtrArg(vs), PtrArg(s_.ab.ptr())});
       else if (d_.kv8)   // the bf16 q (`l0`, or a chunk with dense rows): int8 scores on q quantised in the kernel
         launch(kv_kernel(kq::kv8_variant(sv) + "_I8SQ", "q4_pf_sparse_attn", 9), sparse, c_.kv_heads, 1,
                {PtrArg(q16), PtrArg(kv_k), PtrArg(kv_v), PtrArg(lists), PtrArg(o), arg_val(dense_),
-                arg_val(R_), PtrArg(ks), PtrArg(vs)});
+                arg_val(SR_), PtrArg(ks), PtrArg(vs)});
       else
         launch(kv_kernel(sv, "q4_pf_sparse_attn", 7), sparse, c_.kv_heads, 1,
                {PtrArg(q16), PtrArg(kv_k), PtrArg(kv_v), PtrArg(lists), PtrArg(o), arg_val(dense_),
-                arg_val(R_)});
+                arg_val(SR_)});
     }
     prefill::profile_wait(cx_, Phase::kAttnFlash);
   }
@@ -1297,12 +1305,12 @@ class Walk {
                     : kc_(kernels::fp32_form(gv, f32), "pf_attn_gate_had"),
              1, C_, 1,
              {PtrArg(s_.o.ptr()), PtrArg(s_.partials.ptr()), PtrArg(s_.i8->signs_f32(K).ptr()),
-              PtrArg(s_.i8->xq().ptr()), PtrArg(s_.i8->xs().ptr()), arg_val(uint32_t(R_ * d_.head_dim))});
+              PtrArg(s_.i8->xq().ptr()), PtrArg(s_.i8->xs().ptr()), arg_val(uint32_t(SR_ * d_.head_dim))});
       mixer_out(*L.qsa_o, true);
       return;
     }
     launch(d_.kv8 ? kc_(kq::kv8_variant(gv), "pf_attn_gate_kv8") : kc_(gv, "pf_attn_gate"), c_.q_heads, C_, 1,
-           {PtrArg(s_.o.ptr()), PtrArg(s_.partials.ptr()), PtrArg(s_.attn_out.ptr()), arg_val(uint32_t(R_ * d_.head_dim))});
+           {PtrArg(s_.o.ptr()), PtrArg(s_.partials.ptr()), PtrArg(s_.attn_out.ptr()), arg_val(uint32_t(SR_ * d_.head_dim))});
     mixer_out(*L.qsa_o);
   }
 
@@ -1390,7 +1398,7 @@ class Walk {
     // under q4_int3, its routed rows fp32 into q4_rot_h_quant)
     const bool fx = std::exchange(xe8_, false), fr = std::exchange(xr8_, false) && x3;
     const bool fh = x3 ? fr : pf_fp32(d_, prefill::kQ4ExpertH, tp_);
-    const PfXRows xl = pf_x_rows(d_, R_);
+    const PfXRows xl = pf_x_rows(d_, SR_);
     uint8_t* xq = fx ? xat(xl.q) : pq;
     float* xs = reinterpret_cast<float*>(fx ? xat(xl.s) : pq + size_t(C_) * d_.hidden);
     const size_t RT = size_t(tmax) * kPfTm;
@@ -1828,6 +1836,7 @@ class Walk {
   const void* ctrl_;                // ctl_, or the head's chunk Control for its pass
   uint32_t rows_;                   // the rows a combine / up_mix / linear covers: C, or the head's rows
   const uint32_t R_;                // the scratch's chunk rows (kPfC or kPfCWide): every [rows] stride, the M builds
+  uint32_t SR_;                     // short-walk stride (kPfCShort when <= kPfCShort rows, else R_) for gdn/xg/o/x
   const bool wide_;                 // a chunk past kPfC rows - the block-store slabs, pf_gemm_T0_R
   // tp: the gated residuals split by rows (Q4TpChunk::rsplit) - this card's first row and rows of the chunk (0 and C
   // without the split); its fold, norm and up-mix cover those, the blocks every row
@@ -2254,7 +2263,7 @@ Q4PfRingState::Q4PfRingState(l0::Context& c, const loader::Q4DevicePart& part, c
   }
   if (buffer > 0)
     for (auto& b : stage) b = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, buffer);
-  for (uint32_t L = 0; L < 5; ++L) plan(L, t);   // no lend yet: every level the load's table
+  for (uint32_t L = 0; L < kLendLevels; ++L) plan(L, t);   // no lend yet: every level the load's table
   rows = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, t.size() * 8);
   imm.copy(rows->ptr(), rows_at[0].data(), t.size() * 8);
   ev = std::make_unique<l0::SyncEventPool>(ctx, std::vector<const l0::Context*>{&ctx}, 2 * n);
@@ -2295,9 +2304,9 @@ void Q4PfRingState::plan(uint32_t lv, std::vector<uint64_t> t) {
   }
   rows_at[lv] = std::move(t);
 }
-void Q4PfRingState::plan_levels(const std::array<std::vector<uint64_t>, 5>& at) {
-  for (uint32_t L = 0; L < 5; ++L) plan(L, at[L]);
-  level = 5;   // the device's rows are the load's: the next use_level writes its level's
+void Q4PfRingState::plan_levels(const std::array<std::vector<uint64_t>, kLendLevels>& at) {
+  for (uint32_t L = 0; L < kLendLevels; ++L) plan(L, at[L]);
+  level = kLendLevels;   // the device's rows are the load's: the next use_level writes its level's
 }
 void Q4PfRingState::use_level(uint32_t lv) {
   if (lv == level) return;
@@ -2317,7 +2326,7 @@ Q4PfRing Q4PfRingState::view(bool issue_first, bool issue_rest, bool deferred) {
   r.stage[0] = stage[0] ? stage[0]->ptr() : nullptr;
   r.stage[1] = stage[1] ? stage[1]->ptr() : nullptr;
   r.rows = rows->as<uint8_t>();
-  r.segs = segs_at[level < 5 ? level : 0].data();
+  r.segs = segs_at[level < kLendLevels ? level : 0].data();
   r.list = list;
   r.ev = ev.get();
   r.issue_first = issue_first;
@@ -2377,6 +2386,18 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
     else if (std::strcmp(lv, "1") != 0)
       throw std::invalid_argument("B70_Q4_DYNAMIC_LRU must be '0' or '1', got '" + std::string(lv) + "'");
   }
+  if (const char* pv = std::getenv("B70_Q4_DECODE_PROMOTE"); pv && *pv) {
+    char* end = nullptr;
+    const long v = std::strtol(pv, &end, 10);
+    if (!end || *end != '\0' || v < 0 || v > 64)
+      throw std::invalid_argument("B70_Q4_DECODE_PROMOTE must be 0..64, got '" + std::string(pv) + "'");
+    promo_stride_ = v == 1 ? 8u : uint32_t(v);
+  }
+  if (const char* sv = std::getenv("B70_Q4_LEND_STATS"); sv && *sv) {
+    if (std::strcmp(sv, "1") == 0) stats_enabled_ = true;
+    else if (std::strcmp(sv, "0") != 0)
+      throw std::invalid_argument("B70_Q4_LEND_STATS must be '0' or '1', got '" + std::string(sv) + "'");
+  }
   if (tier.rank.empty()) return;
   for (uint32_t i = 0; i < n; ++i)
     for (uint32_t rpos = 0; rpos < E; ++rpos) {
@@ -2419,7 +2440,7 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
     write_table();
   }
   size_t r = 0, off = 0;   // the region and the offset in it the next block goes to
-  uint8_t cls = 3;         // the expert's class so far: the lowest of its blocks' regions
+  uint8_t cls = 4;         // the expert's class so far: the lowest of its blocks' regions
   const auto place = [&](size_t bytes) -> void* {
     while (r < regions.size() && off + bytes > regions[r].bytes) {
       ++r;
@@ -2428,34 +2449,51 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
     if (r == regions.size()) return nullptr;
     void* p = static_cast<uint8_t*>(regions[r].ptr) + off;
     off += (bytes + 255) / 256 * 256;
-    cls = std::min<uint8_t>(cls, regions[r].far ? 3 : regions[r].tail ? 2 : regions[r].keep ? 1 : 0);
+    cls = std::min<uint8_t>(cls, regions[r].far          ? 4
+                                 : regions[r].tail       ? 3
+                                 : regions[r].keep       ? 2
+                                 : regions[r].short_tail ? 1
+                                                         : 0);
     return p;
   };
   for (uint32_t j : tier.lend_order(part.first, n, placed_)) {
     const uint32_t i = j / E, e = j % E;
     const size_t a = size_t(i) * 2 * E + e, b = a + E;   // its gate||up and down rows
-    cls = 3;
+    cls = 4;
     void* pg = place(gu_[i]);
     void* pd = pg ? place(dn_[i]) : nullptr;
     if (!pd) break;
     copies.push_back({pg, reinterpret_cast<const void*>(orig[a]), gu_[i], cls, a});
     copies.push_back({pd, reinterpret_cast<const void*>(orig[b]), dn_[i], cls, b});
     placed_[j] = 1;
-    for (uint32_t L = 4 - cls; L < 5; ++L) {   // the levels that hold this class
+    for (uint32_t L = kMaxLevel - cls; L < kLevels; ++L) {   // the levels that hold this class
       at[L][a] = reinterpret_cast<uint64_t>(pg);
       at[L][b] = reinterpret_cast<uint64_t>(pd);
     }
     ++n_;
-    k_ += cls >= 1;
-    t_ += cls >= 2;
-    f_ += cls == 3;
+    s_ += cls >= 1;
+    k_ += cls >= 2;
+    t_ += cls >= 3;
+    f_ += cls == 4;
   }
-  if (dynamic_) {
+  if (dynamic_ || promo_stride_ > 0) {
     orig_perm_ = perm_;
     slot_.resize(perm_.size());
     for (uint32_t j = 0; j < slot_.size(); ++j) slot_[j] = j;
     orig_dyn_score_ = dyn_score_;
     orig_copies_ = copies;
+  }
+  if (promo_stride_ > 0 && !copies.empty()) {
+    promo_ev_ = std::make_unique<l0::SyncEventPool>(ctx, std::vector<const l0::Context*>{&ctx}, 1);
+    promo_miss_.assign(size_t(n) * E, 0);
+    promo_req_miss_.assign(size_t(n) * E, 0.0f);
+    slot_of_expert_.assign(size_t(n) * E, -1);
+    slot_last_hit_.assign(copies.size() / 2, 0);
+    slot_heat_.assign(copies.size() / 2, 0.0f);
+    for (size_t k = 0; k < copies.size(); k += 2) {
+      const size_t i = copies[k].row / (2 * E), e = copies[k].row % E;
+      slot_of_expert_[i * E + e] = int32_t(k / 2);
+    }
   }
 }
 void Q4LendState::append_batch() {
@@ -2465,7 +2503,7 @@ void Q4LendState::append_batch() {
   static const size_t batch = std::getenv("B70_Q4_SMALL_BATCH") ? size_t(32) << 20 : kLendBatchBytes;
   for (; next_ < copies.size() && bytes < batch; ++next_) {
     const Copy& c = copies[next_];
-    if (c.cls >= 4 - level_) continue;   // in place: the table's level holds it
+    if (c.cls >= kMaxLevel - level_) continue;   // in place: the table's level holds it
     ZE_CHECK(zeCommandListAppendMemoryCopy(list, c.dst, c.src, c.bytes, nullptr, 0, nullptr));
     bytes += c.bytes;
   }
@@ -2481,7 +2519,7 @@ void Q4LendState::write_table() {
   cur_ = at[level_];
   if (filling_)   // the landed batches' copies (those the level does not hold already)
     for (size_t i = 0; i < pub_; ++i)
-      if (copies[i].cls < 4 - level_) cur_[copies[i].row] = reinterpret_cast<uint64_t>(copies[i].dst);
+      if (copies[i].cls < kMaxLevel - level_) cur_[copies[i].row] = reinterpret_cast<uint64_t>(copies[i].dst);
   for (const Group& g : reqs_)
     if (g.lent)
       for (const auto& [i, v] : g.rows) cur_[i] = v;
@@ -2525,7 +2563,21 @@ void Q4LendState::set_rows(const Group& g, bool in) {
     for (auto& t : at) t[i] = in ? v : host_[i];
 }
 Q4LendState::~Q4LendState() {
-  if (segments_copying()) zeCommandListHostSynchronize(list, UINT64_MAX);
+  if (segments_copying() || !promo_inflight_.empty()) zeCommandListHostSynchronize(list, UINT64_MAX);
+  if (stats_enabled_) {
+    const uint64_t total_obs = stat_decode_obs_hits_ + stat_decode_obs_misses_;
+    const double hit_pct = total_obs > 0 ? 100.0 * double(stat_decode_obs_hits_) / double(total_obs) : 0.0;
+    const double miss_per_tok = stat_decode_obs_rows_ > 0 ? double(stat_decode_obs_misses_) / double(stat_decode_obs_rows_) : 0.0;
+    std::fprintf(stderr,
+                 "experts lend stats: retargets=%llu l2_swaps=%llu (%.1f MiB) promo_batches=%llu promo_experts=%llu "
+                 "(%.1f MiB) promo_cooldowns=%llu decode_obs_rows=%llu hit=%.2f%% misses/tok=%.2f\n",
+                 static_cast<unsigned long long>(stat_retarget_calls_),
+                 static_cast<unsigned long long>(stat_l2_swaps_), double(stat_l2_bytes_) / (1024.0 * 1024.0),
+                 static_cast<unsigned long long>(stat_promo_batches_),
+                 static_cast<unsigned long long>(stat_promo_experts_), double(stat_promo_bytes_) / (1024.0 * 1024.0),
+                 static_cast<unsigned long long>(stat_promo_skipped_churn_),
+                 static_cast<unsigned long long>(stat_decode_obs_rows_), hit_pct, miss_per_tok);
+  }
 }
 void Q4LendState::SegOps::copy(void* dst, const void* src, size_t bytes) {
   ZE_CHECK(zeCommandListAppendMemoryCopy(list, dst, src, bytes, nullptr, 0, nullptr));
@@ -2592,7 +2644,8 @@ void Q4LendState::reclaim_request(uint32_t g) {
   write_table();
 }
 void Q4LendState::fill() {
-  if (copies.empty() || filling_ || level_ == 4) return;
+  if (!promo_inflight_.empty()) finish_promotions(/*write=*/true);
+  if (copies.empty() || filling_ || level_ == kMaxLevel) return;
   next_ = pub_ = 0;
   head_ = inflight_ = 0;
   append_batch();
@@ -2600,14 +2653,18 @@ void Q4LendState::fill() {
   filling_ = true;
 }
 void Q4LendState::fill_now() {
-  if (copies.empty() || filling_ || level_ == 4) return;
+  if (!promo_inflight_.empty()) finish_promotions(/*write=*/true);
+  if (copies.empty() || filling_ || level_ == kMaxLevel) return;
   for (const Copy& c : copies)
-    if (c.cls < 4 - level_) ZE_CHECK(zeCommandListAppendMemoryCopy(list, c.dst, c.src, c.bytes, nullptr, 0, nullptr));
+    if (c.cls < kMaxLevel - level_) ZE_CHECK(zeCommandListAppendMemoryCopy(list, c.dst, c.src, c.bytes, nullptr, 0, nullptr));
   ZE_CHECK(zeCommandListHostSynchronize(list, UINT64_MAX));
-  set_level(4);
+  set_level(kMaxLevel);
 }
 bool Q4LendState::ready() const {
-  return (filling_ && inflight_ > 0 && ev->signalled(head_)) || (ret_ && ret_->due());
+  return (filling_ && inflight_ > 0 && ev->signalled(head_)) || (ret_ && ret_->due()) ||
+         (!promo_inflight_.empty() && promo_ev_ && promo_ev_->signalled(0)) ||
+         (promo_pending_.load(std::memory_order_acquire) && promo_inflight_.empty() && level_ == kMaxLevel && !filling_ &&
+          !segments_copying());
 }
 bool Q4LendState::lend() {
   const bool landed = ret_ && land(ret_->poll());   // the segments whose copies have all landed: their rows in
@@ -2618,28 +2675,39 @@ bool Q4LendState::lend() {
     --inflight_;
     if (next_ < copies.size()) append_batch();
   }
+  bool changed = landed;
   if (filling_ && inflight_ == 0) {
     filling_ = false;
-    set_level(4);
-    return true;
+    set_level(kMaxLevel);
+    changed = true;
+  } else if (pub_ != was) {
+    write_table();
+    changed = true;
   }
-  if (pub_ == was) return landed;
-  write_table();
-  return true;
+  if (!promo_inflight_.empty() && promo_ev_ && promo_ev_->signalled(0)) {
+    changed = publish_promotions(/*write=*/true) || changed;
+  }
+  if (promo_pending_.load(std::memory_order_acquire) && promo_inflight_.empty() && level_ == kMaxLevel && !filling_ &&
+      !segments_copying()) {
+    changed = launch_decode_promotions() || changed;
+  }
+  return changed;
 }
-bool Q4LendState::reclaim(bool staged, uint32_t walk) {
+bool Q4LendState::reclaim(bool staged, uint32_t walk, bool short_walk) {
+  promo_pending_.store(false, std::memory_order_release);
   // the most a prefill of this kind leaves lent
-  const uint32_t cap = walk > kPfCWide ? 0 : walk > kPfC ? 1 : staged ? 2 : 3;
+  const uint32_t cap = walk > kPfCWide ? 0 : walk > kPfC ? 1 : staged ? 2 : short_walk ? 4 : 3;
   uint32_t level = std::min(level_, cap);
   bool landed = false;   // the table holds a fill's landed batches past its level
+  if (!promo_inflight_.empty()) landed = finish_promotions(/*write=*/false) || landed;
   if (filling_) {   // the batches in flight land first: the table holds the fill's first level and its landed batches
     ZE_CHECK(zeCommandListHostSynchronize(list, UINT64_MAX));
-    landed = pub_ > 0;
+    landed = pub_ > 0 || landed;
     filling_ = false;
     inflight_ = 0;
     // the copies are placed by class, highest first: the ones level `cap` holds are in place once the fill passed them
     size_t need = 0;
-    while (need < copies.size() && copies[need].cls >= 4 - cap) ++need;
+    while (need < copies.size() && copies[need].cls >= kMaxLevel - cap) ++need;
     if (cap > level_ && need > 0 && next_ >= need) level = cap;
   }
   if (level == level_ && !landed) return false;
@@ -2647,17 +2715,226 @@ bool Q4LendState::reclaim(bool staged, uint32_t walk) {
   return true;
 }
 bool Q4LendState::sample_decode_step(uint32_t rows) {
-  if (!dynamic_ || rows == 0) return false;
-  if (rows > 1) return true;
+  if ((!dynamic_ && !promo_stride_) || rows == 0) return false;
+  if (promo_stride_ > 0 || rows > 1) return true;
   std::lock_guard<std::mutex> lk(dec_mu_);
   return (++dec_step_ & 3u) == 0;
 }
 void Q4LendState::observe_decode(std::span<const uint32_t> counts, uint32_t rows) {
-  if (!dynamic_ || rows == 0) return;
+  if ((!dynamic_ && !promo_stride_) || rows == 0) return;
   std::lock_guard<std::mutex> lk(dec_mu_);
   if (counts.size() < dec_counts_.size()) return;
-  for (size_t j = 0; j < dec_counts_.size(); ++j) dec_counts_[j] += counts[j];
-  dec_rows_ += rows;
+  if (dynamic_) {
+    for (size_t j = 0; j < dec_counts_.size(); ++j) dec_counts_[j] += counts[j];
+    dec_rows_ += rows;
+  }
+  if (promo_stride_ > 0 || stats_enabled_) {
+    stat_decode_obs_rows_ += rows;
+    const bool track_slots = promo_stride_ > 0 && !slot_of_expert_.empty();
+    for (size_t j = 0; j < dec_counts_.size(); ++j) {
+      const uint32_t c = counts[j];
+      if (c == 0) continue;
+      if (perm_[j] || placed_[j]) {
+        stat_decode_obs_hits_ += c;
+        if (track_slots) {
+          const int32_t s = slot_of_expert_[j];
+          if (s >= 0) {
+            slot_last_hit_[size_t(s)] = promo_step_;
+            slot_heat_[size_t(s)] += float(c);
+          }
+        }
+      } else {
+        stat_decode_obs_misses_ += c;
+        if (track_slots) promo_miss_[j] += c;
+      }
+    }
+    if (track_slots) {
+      promo_rows_ += rows;
+      if (promo_rows_ >= promo_stride_ && level_ == kMaxLevel && !filling_ && !segments_copying() &&
+          promo_inflight_.empty())
+        promo_pending_.store(true, std::memory_order_release);
+    }
+  }
+}
+bool Q4LendState::publish_promotions(bool write) {
+  if (promo_inflight_.empty()) return false;
+  for (const PromoSlot& ps : promo_inflight_) {
+    const uint32_t i = ps.new_j / E_, e = ps.new_j % E_;
+    const size_t a = size_t(i) * 2 * E_ + e, b = a + E_;
+    const uint8_t cls = copies[ps.k].cls;
+    copies[ps.k].src = reinterpret_cast<const void*>(host_[a]);
+    copies[ps.k].row = a;
+    copies[ps.k + 1].src = reinterpret_cast<const void*>(host_[b]);
+    copies[ps.k + 1].row = b;
+    placed_[ps.new_j] = 1;
+    const size_t s = ps.k / 2;
+    slot_of_expert_[ps.new_j] = int32_t(s);
+    slot_last_hit_[s] = promo_step_;
+    slot_heat_[s] = promo_req_miss_[ps.new_j];
+    promo_req_miss_[ps.new_j] = 0.0f;
+    for (uint32_t L = kMaxLevel - cls; L < kLevels; ++L) {
+      at[L][a] = reinterpret_cast<uint64_t>(copies[ps.k].dst);
+      at[L][b] = reinterpret_cast<uint64_t>(copies[ps.k + 1].dst);
+    }
+  }
+  promo_inflight_.clear();
+  replan = true;
+  if (write) write_table();
+  return true;
+}
+bool Q4LendState::finish_promotions(bool write) {
+  if (promo_inflight_.empty()) return false;
+  if (!promo_ev_->host_wait(0, UINT64_MAX))
+    throw std::runtime_error("runtime::qwen4exp::Q4LendState: a decode-promotion expert copy did not land");
+  return publish_promotions(write);
+}
+bool Q4LendState::launch_decode_promotions() {
+  promo_pending_.store(false, std::memory_order_release);
+  if (promo_stride_ == 0 || copies.empty() || level_ != kMaxLevel || filling_ || segments_copying() ||
+      !promo_inflight_.empty())
+    return false;
+  const size_t total_e = size_t(layers_) * E_;
+  const size_t nslots = copies.size() / 2;
+  thread_local std::vector<uint32_t> miss;
+  miss.resize(total_e);
+  uint32_t window_rows = promo_stride_;
+  {
+    std::lock_guard<std::mutex> lk(dec_mu_);
+    std::copy(promo_miss_.begin(), promo_miss_.end(), miss.begin());
+    std::fill(promo_miss_.begin(), promo_miss_.end(), 0u);
+    window_rows = std::max(promo_stride_, promo_rows_);
+    promo_rows_ = 0;
+  }
+  const uint32_t cur_window = promo_step_++;
+  constexpr float kMissDecay = 0.50f;
+  constexpr float kSlotDecay = 0.65f;
+  // Estimate expected net saved misses over horizon H minus transfer/contention cost:
+  //   V(e, v) = H * (rate_e - rate_v) - C_transfer_misses
+  // Under elevated prompt domain-shift churn (promo_churn_ -> 1), shrink the amortization horizon,
+  // tighten the transfer-cost hurdle and cap per-batch BCS transfers so short turns are not stalled.
+  const float churn = std::clamp(promo_churn_, 0.0f, 1.0f);
+  const float horizon = 48.0f - 20.0f * churn;            // 48 tok stable -> 28 tok under rapid alternation
+  const float transfer_cost = 1.40f + 0.80f * churn;      // 1.4 misses stable -> 2.2 misses under rapid alternation
+  const float admit_min = 1.85f + 0.45f * churn;          // >= 1.85 stable -> >= 2.30 decayed misses under high churn
+  const size_t max_batch = size_t(std::lround(16.0f - 6.0f * churn));   // 16 stable -> 10 under rapid alternation
+  const float eff_miss_rows = float(window_rows) / (1.0f - kMissDecay);
+  const float eff_slot_rows = float(window_rows) / (1.0f - kSlotDecay);
+  std::vector<uint32_t> cands;
+  for (size_t j = 0; j < total_e; ++j) {
+    promo_req_miss_[j] = promo_req_miss_[j] * kMissDecay + float(miss[j]);
+    if (eligible_[j] && !placed_[j] && !pinned_[j] && promo_req_miss_[j] >= admit_min)
+      cands.push_back(uint32_t(j));
+  }
+  for (size_t s = 0; s < nslots; ++s) slot_heat_[s] *= kSlotDecay;
+  if (cands.empty() || max_batch == 0) return false;
+  const size_t ncand = std::min(max_batch, cands.size());
+  if (cands.size() > ncand)
+    std::partial_sort(cands.begin(), cands.begin() + ncand, cands.end(), [&](uint32_t x, uint32_t y) {
+      if (promo_req_miss_[x] != promo_req_miss_[y]) return promo_req_miss_[x] > promo_req_miss_[y];
+      return dyn_score_[x] > dyn_score_[y];
+    });
+  else
+    std::sort(cands.begin(), cands.end(), [&](uint32_t x, uint32_t y) {
+      if (promo_req_miss_[x] != promo_req_miss_[y]) return promo_req_miss_[x] > promo_req_miss_[y];
+      return dyn_score_[x] > dyn_score_[y];
+    });
+
+  // Only evict L1 scratch slots that were not routed in the just-finished window; coldest and least-recently-used
+  // first, preferring transient slots (lower cls, lower dyn_score_) so decode promotion does not overwrite
+  // cross-domain anchor slots (cls >= 2) during short single-turn bursts.
+  const bool protect_anchors = churn > 0.30f;
+  std::vector<size_t> victims;
+  victims.reserve(nslots);
+  for (size_t s = 0; s < nslots; ++s) {
+    if (slot_last_hit_[s] < cur_window) {
+      if (protect_anchors && copies[s * 2].cls >= 2) continue;
+      victims.push_back(s);
+    }
+  }
+  if (victims.empty()) return false;
+  const auto victim_less = [&](size_t a, size_t b) {
+    const uint8_t ca = copies[a * 2].cls, cb = copies[b * 2].cls;
+    const bool aa = ca >= 2, ab = cb >= 2;
+    if (aa != ab) return !aa;   // always evict cls <= 1 before disturbing cls >= 2 anchor slots
+    const float ha = slot_heat_[a] > 0.10f ? slot_heat_[a] : 0.0f;
+    const float hb = slot_heat_[b] > 0.10f ? slot_heat_[b] : 0.0f;
+    if (ha != hb) return ha < hb;
+    if (slot_last_hit_[a] != slot_last_hit_[b]) return slot_last_hit_[a] < slot_last_hit_[b];
+    const size_t ra = copies[a * 2].row, rb = copies[b * 2].row;
+    const size_t ja = (ra / (2 * E_)) * E_ + (ra % E_), jb = (rb / (2 * E_)) * E_ + (rb % E_);
+    return dyn_score_[ja] < dyn_score_[jb];
+  };
+  const bool uniform_blocks = std::all_of(gu_.begin(), gu_.end(), [&](size_t b) { return b == gu_[0]; }) &&
+                              std::all_of(dn_.begin(), dn_.end(), [&](size_t b) { return b == dn_[0]; });
+  const size_t nvict = std::min(ncand, victims.size());
+  if (uniform_blocks && victims.size() > nvict)
+    std::partial_sort(victims.begin(), victims.begin() + nvict, victims.end(), victim_less);
+  else
+    std::sort(victims.begin(), victims.end(), victim_less);
+
+  std::vector<uint8_t> victim_used(victims.size(), 0);
+  std::vector<PromoSlot> plan;
+  plan.reserve(nvict);
+  for (size_t idx = 0; idx < ncand && plan.size() < nvict; ++idx) {
+    const uint32_t cj = cands[idx];
+    const uint32_t ci = cj / E_;
+    size_t vpos = victims.size();
+    for (size_t vp = 0; vp < victims.size(); ++vp) {
+      if (victim_used[vp]) continue;
+      const size_t vs = victims[vp];
+      if (gu_[ci] <= orig_copies_[vs * 2].bytes && dn_[ci] <= orig_copies_[vs * 2 + 1].bytes) {
+        vpos = vp;
+        break;
+      }
+    }
+    if (vpos == victims.size()) continue;
+    const size_t vs = victims[vpos];
+    const float rate_e = promo_req_miss_[cj] / eff_miss_rows;
+    const float rate_v = slot_heat_[vs] / eff_slot_rows;
+    const float expected_net_saves = horizon * (rate_e - rate_v) - transfer_cost;
+    if (expected_net_saves <= 0.0f) {
+      if (uniform_blocks) break;
+      continue;
+    }
+    victim_used[vpos] = 1;
+    plan.push_back({vs * 2, cj});
+  }
+  if (plan.empty()) return false;
+
+  // Phase 1: detach victims in the live address table synchronously before BCS writes their VRAM slots.
+  for (const PromoSlot& ps : plan) {
+    const size_t a = copies[ps.k].row, b = copies[ps.k + 1].row;
+    const size_t i = a / (2 * E_), e = a % E_;
+    const size_t old_j = i * E_ + e;
+    const uint8_t cls = copies[ps.k].cls;
+    placed_[old_j] = 0;
+    slot_of_expert_[old_j] = -1;
+    for (uint32_t L = kMaxLevel - cls; L < kLevels; ++L) {
+      at[L][a] = host_[a];
+      at[L][b] = host_[b];
+    }
+  }
+  replan = true;
+  write_table();
+
+  // Phase 2: issue async H2D copies on BCS behind a host-visible event; decode continues on CCS without waiting.
+  promo_ev_->host_reset(0);
+  for (const PromoSlot& ps : plan) {
+    const uint32_t i = ps.new_j / E_, e = ps.new_j % E_;
+    const size_t a = size_t(i) * 2 * E_ + e, b = a + E_;
+    copies[ps.k].bytes = gu_[i];
+    copies[ps.k + 1].bytes = dn_[i];
+    ZE_CHECK(zeCommandListAppendMemoryCopy(list, copies[ps.k].dst, reinterpret_cast<const void*>(host_[a]), gu_[i],
+                                           nullptr, 0, nullptr));
+    ZE_CHECK(zeCommandListAppendMemoryCopy(list, copies[ps.k + 1].dst, reinterpret_cast<const void*>(host_[b]), dn_[i],
+                                           nullptr, 0, nullptr));
+    stat_promo_bytes_ += gu_[i] + dn_[i];
+  }
+  ZE_CHECK(zeCommandListAppendBarrier(list, promo_ev_->handle(0), 0, nullptr));
+  promo_inflight_ = std::move(plan);
+  ++stat_promo_batches_;
+  stat_promo_experts_ += promo_inflight_.size();
+  return true;
 }
 bool Q4LendState::retarget_routes(const Qwen4ExpPrefillScratch& s, const model::Qwen4ExpDesc& d,
                                   uint32_t wrows, uint32_t nrows, uint32_t max_swaps) {
@@ -2686,6 +2963,7 @@ bool Q4LendState::retarget_routes(const Qwen4ExpPrefillScratch& s, const model::
 }
 bool Q4LendState::retarget(std::span<const uint32_t> counts, uint32_t sample_rows, uint32_t max_swaps) {
   if (!dynamic_ || copies.empty() || filling_ || counts.size() < size_t(layers_) * E_) return false;
+  ++stat_retarget_calls_;
   const size_t total_e = size_t(layers_) * E_;
   // Fold accumulated decode-time routing statistics into L2 heat first so active generation domains stay hot.
   {
@@ -2712,8 +2990,9 @@ bool Q4LendState::retarget(std::span<const uint32_t> counts, uint32_t sample_row
   }
   if (active_host == 0) return false;
   bool table_changed = false;
+  float keep_cov = 1.0f;
   if (level_ > 0) {
-    const uint32_t kept_cls = 4 - level_;
+    const uint32_t kept_cls = kMaxLevel - level_;
     uint32_t kept_hits = 0, total_host_hits = 0;
     for (size_t j = 0; j < size_t(layers_) * E_; ++j)
       if (eligible_[j]) total_host_hits += counts[j];
@@ -2723,14 +3002,36 @@ bool Q4LendState::retarget(std::span<const uint32_t> counts, uint32_t sample_row
         kept_hits += counts[i * E_ + e];
       }
     }
+    if (total_host_hits > 0) keep_cov = float(kept_hits) / float(total_host_hits);
     // If kept scratch slots cover less than 25% of this prompt's host expert traffic, drop to level 0
     // so every scratch slot retargets to the active prompt's hottest experts and refills via BCS.
+    // On a short-walk level (level_ == 4, ~90% of scratch kept), a partial shift (< 45% coverage)
+    // releases cls == 1 short-tail slots (level_ -> 3) while keeping the 320 cls >= 2 anchor slots resident.
     if (total_host_hits > 0 && kept_hits * 4 < total_host_hits) {
       set_level(0);
       table_changed = true;
+    } else if (level_ == 4 && total_host_hits > 0 && kept_hits * 100 < total_host_hits * 45) {
+      set_level(3);
+      table_changed = true;
     }
   }
-  const uint32_t cut_cls = 4 - level_;
+  if (promo_stride_ > 0 && !slot_of_expert_.empty()) {
+    // Track domain stability from how well kept L1 scratch slots match the incoming prompt.
+    // On a domain shift, clear stale miss heat and cool outgoing L1 slots so decode promotion does not
+    // chase the outgoing domain or overwrite cross-domain cls >= 2 anchor slots.
+    const bool domain_shift = keep_cov < 0.45f;
+    promo_churn_ = domain_shift ? std::min(1.0f, promo_churn_ * 0.55f + 0.50f) : promo_churn_ * 0.45f;
+    if (domain_shift) ++stat_promo_skipped_churn_;
+    std::lock_guard<std::mutex> lk(dec_mu_);
+    std::fill(promo_miss_.begin(), promo_miss_.end(), 0u);
+    promo_rows_ = 0;
+    const float miss_keep = domain_shift ? 0.0f : 0.35f;
+    for (float& m : promo_req_miss_) m *= miss_keep;
+    const float slot_keep = domain_shift ? 0.30f : 0.75f;
+    for (float& h : slot_heat_) h *= slot_keep;
+    promo_pending_.store(false, std::memory_order_release);
+  }
+  const uint32_t cut_cls = kMaxLevel - level_;
   // Release every reclaimed scratch slot (cls < cut_cls) first so those host experts can also compete for permanent VRAM.
   std::vector<size_t> free_slots;
   for (size_t k = 0; k < copies.size(); k += 2) {
@@ -2739,7 +3040,12 @@ bool Q4LendState::retarget(std::span<const uint32_t> counts, uint32_t sample_row
     const size_t a = copies[k].row, b = copies[k + 1].row;
     const size_t i = a / (2 * E_), e = a % E_;
     placed_[i * E_ + e] = 0;
-    for (uint32_t L = 4 - cls; L < 5; ++L) {
+    if (!slot_of_expert_.empty()) {
+      slot_of_expert_[i * E_ + e] = -1;
+      slot_last_hit_[k / 2] = 0;
+      slot_heat_[k / 2] = 0.0f;
+    }
+    for (uint32_t L = kMaxLevel - cls; L < kLevels; ++L) {
       at[L][a] = host_[a];
       at[L][b] = host_[b];
     }
@@ -2847,7 +3153,13 @@ bool Q4LendState::retarget(std::span<const uint32_t> counts, uint32_t sample_row
     copies[k + 1].bytes = dn_[i];
     copies[k + 1].row = b;
     placed_[j] = 1;
-    for (uint32_t L = 4 - cls; L < 5; ++L) {
+    if (!slot_of_expert_.empty()) {
+      slot_of_expert_[j] = int32_t(k / 2);
+      slot_last_hit_[k / 2] = promo_step_;
+      slot_heat_[k / 2] = 1.0f;
+      promo_req_miss_[j] = 0.0f;
+    }
+    for (uint32_t L = kMaxLevel - cls; L < kLevels; ++L) {
       at[L][a] = reinterpret_cast<uint64_t>(copies[k].dst);
       at[L][b] = reinterpret_cast<uint64_t>(copies[k + 1].dst);
     }
@@ -2861,9 +3173,14 @@ bool Q4LendState::shared_mirror(uint32_t layer) const {
 }
 void Q4LendState::execute_swaps(const std::vector<SwapPair>& swaps, size_t nswap) {
   if (nswap == 0) return;
+  stat_l2_swaps_ += nswap;
   constexpr size_t kSwapBatch = 16;
   size_t slot_bytes = 0;
   for (uint32_t i = 0; i < layers_; ++i) slot_bytes = std::max(slot_bytes, gu_[i] + dn_[i]);
+  for (size_t s = 0; s < nswap; ++s) {
+    const uint32_t li = swaps[s].vc / E_;
+    stat_l2_bytes_ += uint64_t(gu_[li] + dn_[li]) * 2;
+  }
   for (uint32_t bi = 0; bi < (nswap > kSwapBatch ? 2u : 1u); ++bi)
     if (!swap_stage_[bi])
       swap_stage_[bi] = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, kSwapBatch * slot_bytes);
@@ -2915,7 +3232,7 @@ void Q4LendState::execute_swaps(const std::vector<SwapPair>& swaps, size_t nswap
       host_[vc_b] = h_dn;
       host_[hh_a] = v_gu;
       host_[hh_b] = v_dn;
-      for (uint32_t L = 0; L < 5; ++L) {
+      for (uint32_t L = 0; L < kLevels; ++L) {
         at[L][vc_a] = h_gu;
         at[L][vc_b] = h_dn;
         at[L][hh_a] = v_gu;
@@ -2941,7 +3258,7 @@ void Q4LendState::execute_swaps(const std::vector<SwapPair>& swaps, size_t nswap
   commit_batch(cur_off, cur_nb, cur);
 }
 void Q4LendState::reset_to_load() {
-  if (!dynamic_ || orig_perm_.empty()) return;
+  if ((!dynamic_ && !promo_stride_) || orig_perm_.empty()) return;
   reclaim(true, kPfCMax);
   // Restore every in-place L2 VRAM <-> host-mirror swap back to load-time ownership.
   if (!gu_.empty() && !dn_.empty()) {
@@ -2988,7 +3305,7 @@ void Q4LendState::reset_to_load() {
     const size_t a = copies[k].row, b = copies[k + 1].row;
     const size_t i = a / (2 * E_), e = a % E_;
     placed_[i * E_ + e] = 0;
-    for (uint32_t L = 4 - copies[k].cls; L < 5; ++L) {
+    for (uint32_t L = kMaxLevel - copies[k].cls; L < kLevels; ++L) {
       at[L][a] = host_[a];
       at[L][b] = host_[b];
     }
@@ -3000,7 +3317,7 @@ void Q4LendState::reset_to_load() {
     copies[k].src = reinterpret_cast<const void*>(host_[a]);
     copies[k + 1].src = reinterpret_cast<const void*>(host_[b]);
     placed_[i * E_ + e] = 1;
-    for (uint32_t L = 4 - copies[k].cls; L < 5; ++L) {
+    for (uint32_t L = kMaxLevel - copies[k].cls; L < kLevels; ++L) {
       at[L][a] = reinterpret_cast<uint64_t>(copies[k].dst);
       at[L][b] = reinterpret_cast<uint64_t>(copies[k + 1].dst);
     }
@@ -3011,16 +3328,33 @@ void Q4LendState::reset_to_load() {
     std::fill(dec_counts_.begin(), dec_counts_.end(), 0u);
     dec_rows_ = 0;
     dec_step_ = 0;
+    std::fill(promo_miss_.begin(), promo_miss_.end(), 0u);
+    std::fill(promo_req_miss_.begin(), promo_req_miss_.end(), 0.0f);
+    std::fill(slot_of_expert_.begin(), slot_of_expert_.end(), -1);
+    std::fill(slot_last_hit_.begin(), slot_last_hit_.end(), 0u);
+    std::fill(slot_heat_.begin(), slot_heat_.end(), 0.0f);
+    for (size_t k = 0; k < copies.size(); k += 2) {
+      if (!slot_of_expert_.empty()) {
+        const size_t i = copies[k].row / (2 * E_), e = copies[k].row % E_;
+        slot_of_expert_[i * E_ + e] = int32_t(k / 2);
+      }
+    }
+    promo_rows_ = 0;
+    promo_step_ = 1;
+    promo_churn_ = 0.0f;
+    promo_pending_.store(false, std::memory_order_release);
   }
   replan = true;
   write_table();
 }
 bool Q4LendState::finish() {
+  promo_pending_.store(false, std::memory_order_release);
   bool moved = ret_ && land(ret_->finish());
   while (filling_) {
     ZE_CHECK(zeCommandListHostSynchronize(list, UINT64_MAX));
     moved = lend() || moved;
   }
+  if (!promo_inflight_.empty()) moved = finish_promotions(/*write=*/true) || moved;
   return moved;
 }
 const std::vector<uint64_t>& Q4LendState::rows() const { return cur_; }
@@ -3053,6 +3387,33 @@ std::vector<Q4LendState::Region> lend_tail_regions(const std::vector<Q4WalkBytes
     r.push_back(g);
   }
   return r;
+}
+
+std::vector<Q4LendState::Region> lend_short_tail_regions(const std::vector<std::pair<const l0::Mem*, size_t>>& short_bufs,
+                                                         std::vector<Q4LendState::Region> regions) {
+  const auto page = [](size_t b) { return (b + 4095) & ~size_t(4095); };
+  std::vector<Q4LendState::Region> hi, st, lo;
+  for (Q4LendState::Region g : regions) {
+    if (g.far || g.tail || g.keep || g.short_tail) {
+      hi.push_back(g);
+      continue;
+    }
+    size_t cut = g.bytes;
+    for (const auto& [m, sb] : short_bufs) {
+      if (m->ptr() == g.ptr) {
+        cut = std::min(g.bytes, page(sb));
+        break;
+      }
+    }
+    if (cut < g.bytes) {
+      st.push_back({static_cast<uint8_t*>(g.ptr) + cut, g.bytes - cut, false, false, false, true});
+      g.bytes = cut;
+    }
+    if (g.bytes > 0) lo.push_back(g);
+  }
+  hi.insert(hi.end(), st.begin(), st.end());
+  hi.insert(hi.end(), lo.begin(), lo.end());
+  return hi;
 }
 
 bool q4_project_wide(TapDrafter& d, prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s,

@@ -219,6 +219,7 @@ size_t decode_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p
 // (pf_chunk_choice), and every [kPfC] term below is [rows]. A 4096-row chunk reads each missed expert once a chunk, not
 // twice, and its slab GEMMs run the N-fastest order (each activation block read once a slab, not once a wave).
 inline constexpr uint32_t kPfC = 2048, kPfCWide = 4096;
+inline constexpr uint32_t kPfCShort = 256;   // short-prompt row cutoff whose row-major scratch tails stay lent
 // The widest scratch a planner may take (8192 or 16384 rows, kPfCMax): pf_wide_rows rounds an asked chunk past kPfC up to
 // the scratch widths the kernels that bake M are built at (4096, 8192, 16384).
 inline constexpr uint32_t kPfCMax = 16384;

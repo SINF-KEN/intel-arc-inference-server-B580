@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -252,7 +253,8 @@ struct Q4PfRingState {
   void reset();
   void read_all();   // every layer's copies into its buffer on the list, no events (the caller waits)
   // the staged rows and copies over each table the lend's levels hold (Q4LendState::at); level 0 until then
-  void plan_levels(const std::array<std::vector<uint64_t>, 5>& at);
+  static constexpr uint32_t kLendLevels = 6;
+  void plan_levels(const std::array<std::vector<uint64_t>, kLendLevels>& at);
   // before a prefill, every list idle: the staged rows of the lend's level `level` onto the device
   void use_level(uint32_t level);
   std::unique_ptr<l0::Mem> stage[2], rows;   // the stages: none when every expert is resident
@@ -265,8 +267,8 @@ struct Q4PfRingState {
   std::vector<size_t> mirror_bytes;
   std::vector<size_t> gu, dn;         // each layer's gate||up and down block bytes (an int3 layer's are smaller)
   uint32_t E = 0;
-  std::array<std::vector<uint64_t>, 5> rows_at;                 // host: the staged rows over each level's table
-  std::array<std::vector<std::vector<Q4PfRingSeg>>, 5> segs_at;   // each level's copies, a layer each
+  std::array<std::vector<uint64_t>, kLendLevels> rows_at;                 // host: the staged rows over each level's table
+  std::array<std::vector<std::vector<Q4PfRingSeg>>, kLendLevels> segs_at;   // each level's copies, a layer each
   uint32_t level = 0;                                           // the level whose rows the device holds
   void plan(uint32_t level, std::vector<uint64_t> table);
 };
@@ -291,12 +293,15 @@ std::unique_ptr<Q4PfRingState> make_pf_ring(l0::Context& ctx, const loader::Q4De
 // prompt short enough for kPfC-row chunks (Q4TpPrefill::rows) leaves both, a kPfCWide-row walk the far tails, only the
 // widest walk takes them all back (reclaim(staged, walk rows)).
 struct Q4LendState {
+  static constexpr uint32_t kLevels = Q4PfRingState::kLendLevels;
+  static constexpr uint32_t kMaxLevel = kLevels - 1;
   struct Region {
     void* ptr;
     size_t bytes;
-    bool keep = false;   // no prefill without the read ahead writes it
-    bool tail = false;   // only a walk wider than kPfC rows writes it
-    bool far = false;    // only a walk wider than kPfCWide rows writes it
+    bool keep = false;        // no prefill without the read ahead writes it
+    bool tail = false;        // only a walk wider than kPfC rows writes it
+    bool far = false;         // only a walk wider than kPfCWide rows writes it
+    bool short_tail = false;  // only a walk with > kPfCShort rows writes it
   };
   // `regions`: the idle buffers, the far tails first, then the tails, then the kept ones; `tier`: the device's (rank
   // empty: nothing lent); `list`: the copy-engine list. `segments`: the KV pool's segments (runtime::ElasticKv's
@@ -320,12 +325,15 @@ struct Q4LendState {
   bool finish();
   bool ready() const;   // a fill's or a segment's oldest batch has landed: lend() has work
   // before a prefill: `staged` it may use the read ahead (else the kept regions' experts stay); `walk` its rows (up to
-  // kPfC the tails' and far tails' experts stay, up to kPfCWide the far tails'); true when the table's rows changed
-  bool reclaim(bool staged, uint32_t walk = kPfC);
+  // kPfC the tails' and far tails' experts stay, up to kPfCWide the far tails'); `short_walk` true when an unstaged
+  // non-MTP prompt runs <= kPfCShort rows (the short-tail regions stay too); true when the table's rows changed
+  bool reclaim(bool staged, uint32_t walk = kPfC, bool short_walk = false);
   // Update decayed routing heat from the last prefill pass, swap cold permanent VRAM experts with hotter
   // same-layer host experts in-place (bounded by max_swaps), and retarget reclaimed scratch slots globally
   // when B70_Q4_DYNAMIC_LEND=1. Returns true if level_ or table rows changed.
   bool dynamic_on() const { return dynamic_; }
+  bool decode_promote_on() const { return promo_stride_ > 0; }
+  bool stats_on() const { return stats_enabled_; }
   bool sample_decode_step(uint32_t rows);
   void observe_decode(std::span<const uint32_t> counts, uint32_t rows);
   bool retarget_routes(const Qwen4ExpPrefillScratch& s, const model::Qwen4ExpDesc& d,
@@ -351,23 +359,24 @@ struct Q4LendState {
   uint32_t segment_experts() const;   // the experts the segments hold now (their rows at them)
   bool segments_copying() const { return ret_ && ret_->busy(); }
   bool replan = false;   // a segment's rows moved, in every level: the read ahead plans again (the caller clears it)
-  bool all_lent() const { return level_ == 4; }   // every copy in place, the table pointing at them
+  bool all_lent() const { return level_ == kMaxLevel; }   // every copy in place, the table pointing at them
   uint32_t experts() const { return n_; }   // the experts lent (both blocks each)
-  uint32_t kept_experts() const { return k_; }   // of them in the kept regions, the tails or the far tails
-  uint32_t tail_experts() const { return t_; }   // of them in the tails or the far tails
-  uint32_t far_experts() const { return f_; }    // of them in the far tails
+  uint32_t short_experts() const { return s_; }  // of them kept across <= kPfCShort-row unstaged prompts (cls >= 1)
+  uint32_t kept_experts() const { return k_; }   // of them in the kept regions, the tails or the far tails (cls >= 2)
+  uint32_t tail_experts() const { return t_; }   // of them in the tails or the far tails (cls >= 3)
+  uint32_t far_experts() const { return f_; }    // of them in the far tails (cls == 4)
   struct Copy {
     void* dst;
     const void* src;
     size_t bytes;
-    uint8_t cls;   // the lowest of its expert's blocks' regions: 3 far tails, 2 tails, 1 kept, 0 else
+    uint8_t cls;   // the lowest of its expert's blocks' regions: 4 far tails, 3 tails, 2 kept, 1 short tails, 0 else
     size_t row;    // the table entry that points at it once lent
   };
   l0::Context& ctx;
   void* table = nullptr;
-  // the table at each level: [0] orig, [1] the far tails' experts lent, [2] and the tails', [3] and the kept regions',
-  // [4] every lent one - level L holds the copies of class >= 4 - L
-  std::array<std::vector<uint64_t>, 5> at;
+  // the table at each level: [0] orig, [1] far tails lent, [2] + tails, [3] + kept regions, [4] + short tails,
+  // [5] every lent one - level L holds the copies of class >= kMaxLevel - L
+  std::array<std::vector<uint64_t>, kLevels> at;
   std::vector<Copy> copies;
   std::unique_ptr<l0::SyncEventPool> ev;   // [b]: batch slot b landed
   ze_command_list_handle_t list = nullptr;
@@ -377,7 +386,7 @@ struct Q4LendState {
   size_t pub_ = 0;          // the running fill's copies [0, pub_) landed: their rows in the table
   uint32_t head_ = 0, inflight_ = 0;   // the oldest batch's slot, the batches on the list
   std::array<size_t, 2> end_{};        // [slot]: the copy past its batch's last
-  uint32_t n_ = 0, k_ = 0, t_ = 0, f_ = 0;
+  uint32_t n_ = 0, s_ = 0, k_ = 0, t_ = 0, f_ = 0;
   void append_batch();
   void set_level(uint32_t level);
   struct Group {
@@ -416,9 +425,39 @@ struct Q4LendState {
     float gain;
     uint32_t vc, hh;
   };
+  struct PromoSlot {
+    size_t k;         // even index into copies (k = gate_up, k + 1 = down)
+    uint32_t new_j;   // expert (layer * E_ + expert) copying into copies[k..k+1]
+  };
   bool shared_mirror(uint32_t layer) const;
   void execute_swaps(const std::vector<SwapPair>& swaps, size_t nswap);
+  bool publish_promotions(bool write);
+  bool finish_promotions(bool write);
+  bool launch_decode_promotions();
   std::array<std::unique_ptr<l0::Mem>, 2> swap_stage_;   // double-buffered lazy pinned host staging for BCS swaps
+  std::unique_ptr<l0::SyncEventPool> promo_ev_;          // [0]: async decode-promotion BCS batch landed
+  std::vector<PromoSlot> promo_inflight_;                // victims detached, hot experts copying on BCS
+  std::atomic<bool> promo_pending_{false};               // decode miss window ready for between-step check
+  uint32_t promo_stride_ = 0;                            // decode rows per promotion window (0: off)
+  uint32_t promo_step_ = 1;                              // monotonic promotion-window counter (0: never hit)
+  uint32_t promo_rows_ = 0;                              // decode rows accumulated since last promotion check
+  float promo_churn_ = 0.0f;                             // EMA [0..1] of prompt domain-shift churn
+  std::vector<uint32_t> promo_miss_;                     // [layer][expert]: host misses in current window
+  std::vector<float> promo_req_miss_;                    // [layer][expert]: decayed decode miss heat
+  std::vector<int32_t> slot_of_expert_;                  // [layer][expert]: L1 scratch slot index, or -1
+  std::vector<uint32_t> slot_last_hit_;                  // [slot]: last promo_step_ this L1 slot was routed
+  std::vector<float> slot_heat_;                         // [slot]: decayed decode hit heat of this L1 slot
+  bool stats_enabled_ = false;
+  uint64_t stat_promo_batches_ = 0;
+  uint64_t stat_promo_experts_ = 0;
+  uint64_t stat_promo_bytes_ = 0;
+  uint64_t stat_promo_skipped_churn_ = 0;
+  uint64_t stat_l2_swaps_ = 0;
+  uint64_t stat_l2_bytes_ = 0;
+  uint64_t stat_retarget_calls_ = 0;
+  uint64_t stat_decode_obs_rows_ = 0;
+  uint64_t stat_decode_obs_hits_ = 0;
+  uint64_t stat_decode_obs_misses_ = 0;
   const loader::Q4DevicePart* part_ = nullptr;
   std::vector<uint8_t> orig_perm_;
   std::vector<uint32_t> slot_;   // load-time owner of each expert's current physical slot
@@ -454,6 +493,10 @@ struct Q4WalkBytes {
 };
 std::vector<Q4LendState::Region> lend_tail_regions(const std::vector<Q4WalkBytes>& bufs,
                                                    std::vector<Q4LendState::Region> base);
+// Carve the untouched row-major tails past `short_bufs` (bytes used by a <= kPfCShort-row walk) out of the cls-0
+// regions of `regions`, placing them as short_tail (cls = 1) regions before the remaining cls-0 heads.
+std::vector<Q4LendState::Region> lend_short_tail_regions(const std::vector<std::pair<const l0::Mem*, size_t>>& short_bufs,
+                                                         std::vector<Q4LendState::Region> regions);
 
 // the DFlash drafter's taps of a chunk (one card, and tp's card 1; the drafter in place of the MTP head): after
 // the combine that materialises layer l's output, for each l in `layers` the device holds, tap_mean writes the mean of

@@ -2670,5 +2670,119 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
+  {
+    // Non-uniform per-layer permanent expert quotas (B70_Q4_NONUNIFORM=1) fit every 1-card and tp mode
+    // (l0 / l0-int8, bf16 / int8 KV) at default and max context while shifting permanent slots to skewed layers.
+    struct EnvGuard {
+      bool had = false;
+      std::string prev;
+      EnvGuard() {
+        if (const char* v = std::getenv("B70_Q4_NONUNIFORM")) {
+          had = true;
+          prev = v;
+        }
+      }
+      ~EnvGuard() {
+        if (had) setenv("B70_Q4_NONUNIFORM", prev.c_str(), 1);
+        else unsetenv("B70_Q4_NONUNIFORM");
+      }
+    } guard;
+    // Skewed profile: even layers concentrate on top 32 experts; odd layers are flat across top 180.
+    std::vector<uint32_t> skewed(size_t(ours.layers) * ours.experts, 1u);
+    for (uint32_t l = 0; l < ours.layers; ++l) {
+      for (uint32_t e = 0; e < ours.experts; ++e) {
+        if ((l & 1u) == 0) skewed[size_t(l) * ours.experts + e] = e < 32 ? 1000u : 1u;
+        else skewed[size_t(l) * ours.experts + e] = e < 480 ? 200u : 1u;
+      }
+    }
+    setenv("B70_Q4_NONUNIFORM", "2", 1);
+    bool threw = false;
+    try {
+      const rq::ExpertBudget b = rq::expert_budget(ours, Q4Placement::one(ours), 16384, true, false, true, caps, kReserve);
+      (void)rq::fill_tier(ours, b, &skewed);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
+    setenv("B70_Q4_NONUNIFORM", "1", 1);
+    for (const bool pf_int8 : {false, true}) {
+      for (const bool kv8 : {false, true}) {
+        Qwen4ExpDesc d = ours;
+        d.pf_int8 = pf_int8;
+        d.kv8 = kv8;
+        for (const uint32_t L : {16384u, 65536u}) {
+          // One card
+          {
+            const Q4Placement pl = Q4Placement::one(d);
+            const rq::ExpertBudget b = rq::expert_budget(d, pl, L, true, false, true, caps, kReserve);
+            const rq::ExpertTier t = rq::fill_tier(d, b, &skewed);
+            std::vector<rq::DevicePlan> dp = rq::plan(d, pl, L, true, false, false, true);
+            rq::apply_tier(dp, d, t);
+            CHECK(rq::fits(dp, caps, kReserve));
+            CHECK(t.n_vram(1) > t.n_vram(0));
+            const rq::ExpertBudget bw = rq::expert_budget(d, pl, L, true, false, true, caps, kReserve, rq::kPfCWide);
+            const rq::PfChunkChoice ch = rq::pf_chunk_choice(d, b, bw, &skewed, false);
+            CHECK(ch.rows == rq::kPfC || ch.rows == rq::kPfCWide);
+            CHECK(ch.ms_wide >= ch.ms_narrow);
+          }
+          // Tensor parallel
+          {
+            const Q4Placement tp = Q4Placement::tp2(d, model::Q4TpEnds::Split);
+            const rq::ExpertBudget b = rq::tp_expert_budget(d, tp, L, true, false, true, caps, kReserve);
+            std::vector<rq::DevicePlan> dp = rq::tp_plan(d, tp, L, true, false, false, true);
+            for (uint32_t r = 0; r < 2; ++r) {
+              const rq::ExpertTier t = rq::tp_fill_tier(d, b, r, &skewed);
+              std::vector<rq::DevicePlan> one_dp = {dp[r]};
+              rq::apply_tier(one_dp, model::q4_tp_card(d, r), t);
+              CHECK(one_dp[0].total() + kReserve <= caps[r]);
+              CHECK(t.n_vram(1) > t.n_vram(0));
+            }
+            const rq::ExpertBudget bw = rq::tp_expert_budget(d, tp, L, true, false, true, caps, kReserve, rq::kPfCWide);
+            const rq::PfChunkChoice ch = rq::pf_chunk_choice(d, b, bw, &skewed, true);
+            CHECK_EQ(ch.rows, rq::kPfCWide);
+          }
+        }
+      }
+    }
+    // Constrained single-card VRAM (12.55 GB, Qwen4-35B-A3B shape) with a skewed profile:
+    // non-uniform quotas must not flip 2048 -> 4096 rows by masking permanent-tier loss behind lent scratch.
+    {
+      std::string types;
+      for (uint32_t l = 0; l < 40; ++l)
+        types += std::string(l ? "," : "") + (l % 4 == 3 ? "\"full_attention\"" : "\"linear_attention\"");
+      const std::string cfg =
+          R"({"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","hidden_size":2048,"hc_count":4,)"
+          R"("hc_lowrank":256,"vocab_size":248320,"max_position_embeddings":1048576,"linear_num_key_heads":16,)"
+          R"("linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,)"
+          R"("num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"indexer_n_heads":4,"indexer_head_dim":128,)"
+          R"("indexer_budget":2048,"indexer_compress_ratio":4,"indexer_kv_heads":1,"hidden_act":"silu",)"
+          R"("output_gate_type":"sigmoid","num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,)"
+          R"("shared_expert_intermediate_size":512,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,)"
+          R"("ple_embed_dim":2048,"ple_conv_kernel_size":4,"make_ngram_vocab_size_divisible_by":512,)"
+          R"("ngram_vocab_size_base":10000000,"eos_token_id":248044,"mtp_num_hidden_layers":1,"num_hidden_layers":40,)"
+          R"("rms_norm_eps":1e-06,"full_attention_interval":4,"rope_parameters":{"partial_rotary_factor":0.25,)"
+          R"("rope_theta":10000000,"rope_type":"default"},"layer_types":[)" + types + "]}}";
+      Qwen4ExpDesc q35 = model::qwen4exp_desc(common::json::parse(cfg), ours.forms);
+      q35.pf_int8 = true;
+      q35.kv8 = true;
+      const Q4Placement one = Q4Placement::one(q35);
+      std::array<size_t, model::kQ4TpCards> b580_caps{};
+      b580_caps[0] = 12553000000ull;
+      constexpr size_t kB580Reserve = 1000000000ull;
+      std::vector<uint32_t> narrow_skew(size_t(q35.layers) * q35.experts, 1u);
+      for (uint32_t l = 0; l < q35.layers; ++l) {
+        const uint32_t hot = (l & 1u) ? 140u : 80u;
+        for (uint32_t e = 0; e < q35.experts; ++e)
+          narrow_skew[size_t(l) * q35.experts + e] = e < hot ? (2000u - e * 10u) : 5u;
+      }
+      const rq::ExpertBudget bn = rq::expert_budget(q35, one, 24576, true, false, true, b580_caps, kB580Reserve, rq::kPfC);
+      const rq::ExpertBudget bw = rq::expert_budget(q35, one, 24576, true, false, true, b580_caps, kB580Reserve, rq::kPfCWide);
+      const rq::PfChunkChoice ch = rq::pf_chunk_choice(q35, bn, bw, &narrow_skew, false);
+      CHECK_EQ(ch.rows, rq::kPfC);
+      CHECK(ch.ms_wide > ch.ms_narrow * (1.0 + rq::kPfWideDecodeBar));
+    }
+    unsetenv("B70_Q4_NONUNIFORM");
+    std::printf("non-uniform permanent quotas: one card and tp fit l0/l0-int8 x bf16/int8 at 16k and 64k OK\n");
+  }
   return 0;
 }

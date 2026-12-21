@@ -188,9 +188,29 @@ void Qwen4ExpEngine::prepare_prefill() {
     std::vector<std::vector<std::pair<void*, size_t>>> segs;
     const ElasticKv* e = kv_pool_ ? kv_pool_->elastic.get() : nullptr;
     for (uint32_t j = 0; e && j < e->segments(); ++j) segs.push_back(e->segment_runs(j));
-    D.lend = std::make_unique<Q4LendState>(stage_ctx(), model_.parts[0], d, model_.tier,
-                                           lend_tail_regions(bufs, lend_regions(D.s, D.ring.get())), D.ring->list,
-                                           segs, e ? e->borrowed() : 0);
+    const PrefillSizes n256 = prefill_sizes(d, max_len_, kPfCShort);
+    const size_t rt256 = size_t(pf_tiles(d, kPfCShort)) * kPfTm;
+    const size_t part_i8 = size_t(kPfCShort) * (d.hidden + d.hidden / 64 * 4) +
+                           rt256 * (d.moe_inter + d.moe_inter / 64 * 4) +
+                           size_t(kPfCShort) * (d.hidden + d.hidden / 64 * 4);
+    const std::vector<std::pair<const l0::Mem*, size_t>> short_bufs = {
+        {&D.s.partials, std::max(n256.partials, part_i8)},
+        {&D.s.xn, n256.xn},
+        {&D.s.h, n256.h},
+        {&D.s.q16, n256.q16},
+        {&D.s.attn_out, n256.attn_out},
+        {&D.s.idx_f32, n256.idx_f32},
+        {&D.s.down_f32, n256.down_f32},
+        {&D.s.y, std::max(n256.y, size_t(kPfCShort) * d.ple_e() * 2)},
+        {&D.s.gdn, n256.gdn},
+        {&D.s.xg, std::max({n256.xg, size_t(kPfCShort) * d.hc_n() * 4, rt256 * (d.moe_inter + d.moe_inter / 64 * 4)})},
+        {&D.s.o, n256.o},
+        {&D.s.x, n256.x},
+    };
+    D.lend = std::make_unique<Q4LendState>(
+        stage_ctx(), model_.parts[0], d, model_.tier,
+        lend_short_tail_regions(short_bufs, lend_tail_regions(bufs, lend_regions(D.s, D.ring.get()))), D.ring->list,
+        segs, e ? e->borrowed() : 0);
     D.ring->plan_levels(D.lend->at);   // the read ahead copies only what the prompt's level leaves on the host
     if (e && e->segments() > 0)
       std::fprintf(stderr, "experts: the KV pool's %u segments (%.3f GB) hold %u more experts until the pool borrows "
@@ -200,9 +220,10 @@ void Qwen4ExpEngine::prepare_prefill() {
       for (uint32_t l = 0; l < d.layers; ++l) res += model_.tier.n_vram(l);
       const double all = double(d.layers) * d.experts;
       std::fprintf(stderr, "experts: the idle prefill scratch is lent to %u more experts between prefills "
-                   "(resident f %.3f -> %.3f while decoding; %u of them stay through a prompt under %u ids, %u through "
+                   "(resident f %.3f -> %.3f while decoding; %u stay through <= %u ids, %u under %u ids, %u through "
                    "one walked at %u rows)\n", D.lend->experts(), res / all, (res + D.lend->experts()) / all,
-                   D.lend->kept_experts(), kPfRingMinRows, D.lend->tail_experts(), kPfC);
+                   D.lend->short_experts(), kPfCShort, D.lend->kept_experts(), kPfRingMinRows, D.lend->tail_experts(),
+                   kPfC);
     }
     // lent from the load on: a first prompt (and a decode before it) holds what every later one does
     D.lend->fill_now();
@@ -235,7 +256,7 @@ void Qwen4ExpEngine::prepare_prefill() {
     }
     return due;
   };
-  if (ps->dev->lend && ps->dev->lend->dynamic_on()) {
+  if (ps->dev->lend && (ps->dev->lend->dynamic_on() || ps->dev->lend->decode_promote_on())) {
     pf_decode_route_ = [this, ps](l0::CmdList& imm, const Qwen4ExpBuffers& bufs, uint32_t rows, uint32_t cut_rows) {
       Q4LendState* const L = ps->dev->lend.get();
       if (!L || model_.desc.dense() || !L->sample_decode_step(rows)) return;
@@ -458,12 +479,6 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   // tails (Q4LendState::reclaim)
   const bool staged = ids.size() >= kPfRingMinRows;
   Qwen4ExpPrefillState::Dev& D = *P.dev;
-  if (Q4LendState* L = D.lend.get()) {
-    if (L->reclaim(staged, wrows))   // the table's rows changed (the lent requests' rows stay laid over them)
-      for (const std::unique_ptr<Seq>& r : seqs_)   // every request's CPU copy of the rows
-        if (r->cpu) r->cpu->set_rows(0, L->rows());
-    D.ring->use_level(L->level_);   // its staged rows over the experts this prompt leaves lent
-  }
   Qwen4ExpMtpPrefill mp[kPfDepth];   // the head's pass, a slot each (its Control: the slot's)
   if (q().mtp)
     for (uint32_t k = 0; k < kPfDepth; ++k) {
@@ -550,6 +565,21 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   for (uint32_t j = 0; j < n; j += joins(j) ? 2 : 1) u0.push_back(j);
   const uint32_t nunit = uint32_t(u0.size());
   const auto unit_n = [&](uint32_t u) { return (u + 1 < nunit ? u0[u + 1] : n) - u0[u]; };
+  bool short_walk = !staged && !q().mtp && !drafter_ && ids.size() <= kPfCShort;
+  for (uint32_t u = 0; short_walk && u < nunit; ++u) {
+    uint32_t row0 = 0;
+    for (uint32_t h = 0; h < unit_n(u); ++h) {
+      const uint32_t c = chunks[u0[u] + h].C;
+      if (row0 + ((c + 7u) & ~7u) > kPfCShort) short_walk = false;
+      row0 += c;
+    }
+  }
+  if (Q4LendState* L = D.lend.get()) {
+    if (L->reclaim(staged, wrows, short_walk))   // the table's rows changed (the lent requests' rows stay laid over them)
+      for (const std::unique_ptr<Seq>& r : seqs_)   // every request's CPU copy of the rows
+        if (r->cpu) r->cpu->set_rows(0, L->rows());
+    D.ring->use_level(L->level_);   // its staged rows over the experts this prompt leaves lent
+  }
   struct Snap {
     uint32_t at, h;
     uint8_t* sh;
@@ -1015,9 +1045,13 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   P.walk = wrows;
   const uint64_t tmo = P.timeout_ns;
   const bool staged = total >= kPfRingMinRows;
+  const bool parts_short = std::all_of(parts.begin(), parts.end(), [](const Part& p) {
+    return p.row0 + ((p.rows + 7u) & ~7u) <= kPfCShort;
+  });
+  const bool short_walk = !staged && !q().mtp && !drafter_ && fill <= kPfCShort && parts_short;
   Qwen4ExpPrefillState::Dev& D = *P.dev;
   if (Q4LendState* L = D.lend.get()) {
-    if (L->reclaim(staged, wrows))
+    if (L->reclaim(staged, wrows, short_walk))
       for (const std::unique_ptr<Seq>& r : seqs_)
         if (r->cpu) r->cpu->set_rows(0, L->rows());
     D.ring->use_level(L->level_);
