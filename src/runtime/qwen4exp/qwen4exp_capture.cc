@@ -216,9 +216,9 @@ class Walk {
               "the head GEMV at the draft rows is not compiled");
       return;
     }
-    require(spec_.kind == ListKind::Verify && !tap_ && !injected_ && !spec_.cpu,
+    require(spec_.kind == ListKind::Verify && !tap_ && !injected_,
             "a verify over several requests is one card's (with the MTP head or the drafter's taps) or a tp card's "
-            "(the drafter's, its 16-row crossings), no CPU experts, debug tap or injection");
+            "(the drafter's, its 16-row crossings), no debug tap or injection");
     uint32_t rows = 0;
     for (const RowRun& r : spec_.runs) rows += r.rows;
     // the 32-row list over up to 8 requests' 4 rows: a tp card's, or one card's beside the drafter
@@ -1468,9 +1468,9 @@ class Walk {
             "the 16-row MoE's schedule / partial rows do not fit argmax_part / logits");
     const bool rows32 = tpm && M_ == kq::kTpRows;   // a tp card's 32-row list: the rows form with the tp finish
     const bool x3 = x_rot != nullptr;
-    const std::string mv4 = rows32 ? kq::tp_rows_moe_variant(M_, tbl, sh())
+    const std::string mv4 = rows32 ? kq::tp_rows_moe_variant(M_, tbl, sh(), cpu)
                            : tpm  ? kq::tp_wide_moe_variant(M_, tbl, cpu, sh())
-                           : rows() ? kq::rows_moe_variant(M_, tbl, sh())
+                           : rows() ? kq::rows_moe_variant(M_, tbl, sh(), cpu)
                                     : kq::wide_moe_variant(M_, tbl, cpu, sh());
     const std::string mv = x3 ? mv4 + "_X3" : mv4;
     // the rows form's pairs in chunks: its grids' y (a shape set's every planned form where wide_moe_scalar)
@@ -1504,9 +1504,9 @@ class Walk {
       launch(k, tpm ? kq::tp_moe_gate_up_groups(sh()) : kq::moe_gate_up_groups(sh()), M_ * ch_y);
     }
     if (x3) rot_h();
-    if (cpu) step_.list.wait_event(ch.done);
     {
-      // q4_moe_down(plan, h, w_dn, w_sh_dn, part [, cpu_y]), grid (2560 / 16, ceil((10 M + 1) / 11))
+      // q4_moe_down(plan, h, w_dn, w_sh_dn, part), grid (HIDDEN / 16, ceil((top_k * M + 1) / (top_k + 1)) * ch_y)
+      // Under CPU_ROUTE, CPU-assigned sets return immediately so the CPU overlaps both gate||up and down.
       l0::Kernel& k = kernel(mv, "q4_moe_down", kq::moe_down_union_wg(sh()));
       if (tbl) k.indirect_host();
       k.arg_ptr(0, plan);
@@ -1514,18 +1514,19 @@ class Walk {
       k.arg_ptr(2, tbl ? static_cast<uint8_t*>(L.expert_row) + size_t(d_.experts) * 8 : L.down->ptr());
       k.arg_ptr(3, at(*L.shared, L.shared_down_offset));
       k.arg_ptr(4, part);
-      if (cpu) k.arg_ptr(5, ch.cpu_y);
       launch(k, d_.hidden / 16, (M_ * d_.top_k + 1 + d_.top_k) / (d_.top_k + 1) * ch_y);
     }
+    if (cpu) step_.list.wait_event(ch.done);
     // the finish, held back at the shape set's hc_tail_rows for the next combine (combine(): with its norm weights `w` the _HCT form, which writes H
-    // and xn as q4_hc_combine_norm _Y does instead of y)
+    // and xn as q4_hc_combine_norm _Y does instead of y); under CPU_ROUTE, q4_moe_finish reads cpu_y directly for CPU slots (flushed here)
     void* y = b_->y.ptr();
+    const float* const cpu_y = ch.cpu_y;
     if (tpm) {
-      // q4_moe_finish_mail(route, part, peer_box, box, state, spin_limit, rank, y), grid (2560 / 256, M): the card's
+      // q4_moe_finish_mail(route, part, peer_box, box, state, spin_limit, rank, y [, plan, cpu_y]), grid (HIDDEN / 256, M): the card's
       // combine into the peer's box, the peer's out of its own (the wide lists' MoE landing), the sum and the roundings;
       // _HCT: (..., rank, ctrl, H, inj, norm_w, xn), grid (1, M)
       const TpLink* t = tp_->moe;
-      tail_ = [this, mv, rt, part, t, y](const float* w) {
+      tail_ = [this, mv, rt, part, t, y, cpu, plan, cpu_y](const float* w) {
         l0::Kernel& k = w ? kernel(kq::tp_wide_moe_tail_variant(M_, sh()), "q4_moe_finish_mail", kq::kHcTailWg)
                           : kernel(mv, "q4_moe_finish_mail", kq::kWideMoeFinishWg);
         k.arg_ptr(0, rt);
@@ -1540,12 +1541,16 @@ class Walk {
           launch(k, 1, M_);
         } else {
           k.arg_ptr(7, y);
+          if (cpu) {
+            k.arg_ptr(8, plan);
+            k.arg_ptr(9, cpu_y);
+          }
           launch(k, d_.hidden / kq::kWideMoeFinishWg, M_);
         }
       };
     } else {
-      // q4_moe_finish(route, part, y), grid (2560 / 256, M); _HCT: (route, part, ctrl, H, inj, norm_w, xn), grid (1, M)
-      tail_ = [this, mv, rt, part, y](const float* w) {
+      // q4_moe_finish(route, part, y [, plan, cpu_y]), grid (HIDDEN / 256, M); _HCT: (route, part, ctrl, H, inj, norm_w, xn), grid (1, M)
+      tail_ = [this, mv, rt, part, y, cpu, plan, cpu_y](const float* w) {
         l0::Kernel& k = w ? kernel(kq::wide_moe_tail_variant(M_, sh()), "q4_moe_finish", kq::kHcTailWg)
                           : kernel(mv, "q4_moe_finish", kq::kWideMoeFinishWg);
         k.arg_ptr(0, rt);
@@ -1555,12 +1560,16 @@ class Walk {
           launch(k, 1, M_);
         } else {
           k.arg_ptr(2, y);
+          if (cpu) {
+            k.arg_ptr(3, plan);
+            k.arg_ptr(4, cpu_y);
+          }
           launch(k, d_.hidden / kq::kWideMoeFinishWg, M_);
         }
       };
     }
     tail_layer_ = layer_;
-    if (M_ != sh().hc_tail_rows) flush_tail();   // the HC tail only at the rows it measured faster at (Q4Shapes)
+    if (cpu || M_ != sh().hc_tail_rows) flush_tail();   // the HC tail only at the rows it measured faster at (Q4Shapes), without CPU_ROUTE
     src_ = HcSrc::Y;
   }
   // an HC tail's arguments from `a` on: ctrl, H, inj, norm_w, xn (q4_hc_tail.h)

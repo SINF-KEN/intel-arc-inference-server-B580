@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <memory>
 #include <random>
 #include <string>
@@ -555,6 +556,115 @@ int main(int argc, char** argv) {
         std::printf("  time %s, %s: two 16-row blocks %.2f us, one 32-row block %.2f us (x%.3f)\n", r32f.name.c_str(),
                     rname, ra[1], rc[1], rc[1] / ra[1]);
       }
+    }
+  }
+  // Post-down CPU_ROUTE + PL_MASK bit-exactness (including cut_rows != 0): run GPU-only reference to obtain exact
+  // fp32 down partials as cpu_y, poison CPU block's part with NaN so any missed GPU slot or misread CPU slot fails
+  // immediately, and verify kept rows of y / sums are bitwise identical to GPU-only.
+  {
+    const l0::Mem dec = d.up([&] {
+      std::vector<uint32_t> v(32 * sh.top_k + 1);
+      for (uint32_t n = 0; n < v.size(); ++n) v[n] = (n + 1) / 2;
+      return v;
+    }());
+    const auto check_cpu = [&](const std::string& ref_name, const std::string& cpu_name, uint32_t M, bool tp, bool rows,
+                               uint32_t cut_rows) {
+      if (!std::ifstream(dir + "/" + cpu_name + ".bin").good()) return;
+      const Weights& W = tp ? half : one;
+      const Form rf{ref_name, M, tp, true, rows};
+      const std::vector<uint32_t> rv = routes(sh, M, false, 701 + M + (tp ? 100 : 0) + (rows ? 50 : 0));
+      std::vector<uint16_t> xv(size_t(M) * sh.hidden);
+      std::mt19937 rng(801 + M);
+      std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+      for (uint16_t& e : xv) e = common::f32_to_bf16(ud(rng));
+      const l0::Mem rbm = d.up(rv), xbm = d.up(xv);
+
+      // Reference GPU-only run: produces both exact ref_part (used as cpu_y) and expected y / sums.
+      Block rb_ref(d, dir, rf, sh, W, rbm, xbm, cut_rows);
+      {
+        l0::CmdList cl = l0::CmdList::regular(d.ctx);
+        rb_ref.append(cl, rf, sh);
+        cl.close();
+        d.q.execute(cl, &d.f);
+        d.f.wait();
+      }
+      const std::vector<uint16_t> want_y = d.read<uint16_t>(rb_ref.y);
+      const std::vector<uint32_t> ref_part_all = d.read<uint32_t>(rb_ref.part);
+      const size_t part_words = size_t(M) * (sh.top_k + 1) * sh.hidden;
+      std::vector<uint32_t> want_sums;
+      if (tp) want_sums.assign(ref_part_all.begin() + part_words, ref_part_all.end());
+
+      // CPU_ROUTE run: part initialized to NaN so any misrouted slot immediately diverges.
+      l0::Module cmod(d.ctx, dir + "/" + cpu_name + ".bin");
+      l0::Kernel kp(cmod, "q4_moe_plan"), kg(cmod, "q4_moe_gate_up"), kd(cmod, "q4_moe_down"),
+          kf(cmod, tp ? "q4_moe_finish_part" : "q4_moe_finish");
+      for (l0::Kernel* kk : {&kp, &kg, &kd, &kf}) kk->indirect_host();
+      l0::Mem plan = d.zeros(size_t(qk::wide_moe_plan_words(M, sh.top_k)) * 4);
+      l0::Mem h = d.zeros(size_t(M) * sh.slots() * (tp ? qk::tp_inter(sh) : sh.inter) * 2);
+      l0::Mem part(d.ctx, l0::MemKind::Device, rb_ref.part.size());
+      d.imm.fill(part.ptr(), 0x7FC00000u, part.size());
+      l0::Mem y = d.zeros(size_t(M) * sh.hidden * 2);
+      l0::Mem cut = d.up(std::vector<uint32_t>{cut_rows});
+      const uint64_t mlo = reinterpret_cast<uint64_t>(W.gu.ptr()), msz = W.gu.size() / 2;
+      const auto* tb = static_cast<const uint8_t*>(W.table.ptr());
+
+      kp.group_size(qk::wide_moe_plan_wg(M, sh.top_k));
+      kp.arg_ptr(0, rbm.ptr()); kp.arg_ptr(1, plan.ptr()); kp.arg_ptr(2, cut.ptr());
+      kp.arg_ptr(3, tb); kp.arg<uint64_t>(4, mlo); kp.arg<uint64_t>(5, msz); kp.arg_ptr(6, dec.ptr());
+
+      kg.group_size(tp ? qk::tp_moe_gate_up_wg() : qk::moe_gate_up_wg(sh));
+      kg.arg_ptr(0, plan.ptr()); kg.arg_ptr(1, xbm.ptr()); kg.arg_ptr(2, tb); kg.arg_ptr(3, W.sh_gu.ptr()); kg.arg_ptr(4, h.ptr());
+
+      kd.group_size(qk::moe_down_union_wg(sh));
+      kd.arg_ptr(0, plan.ptr()); kd.arg_ptr(1, h.ptr()); kd.arg_ptr(2, tb + size_t(sh.experts) * 8);
+      kd.arg_ptr(3, W.sh_dn.ptr()); kd.arg_ptr(4, part.ptr());
+
+      kf.group_size(qk::kWideMoeFinishWg);
+      kf.arg_ptr(0, rbm.ptr()); kf.arg_ptr(1, part.ptr());
+      kf.arg_ptr(2, tp ? static_cast<const uint8_t*>(part.ptr()) + part_words * 4 : y.ptr());
+      kf.arg_ptr(3, plan.ptr()); kf.arg_ptr(4, rb_ref.part.ptr());
+
+      const uint32_t ch = rows ? qk::kRowsMoeChunks : 1;
+      l0::CmdList cl = l0::CmdList::regular(d.ctx);
+      cl.launch(kp, 1);
+      cl.launch(kg, tp ? qk::tp_moe_gate_up_groups(sh) : qk::moe_gate_up_groups(sh), M * ch);
+      cl.launch(kd, sh.hidden / 16, (M * sh.top_k + 1 + sh.top_k) / (sh.top_k + 1) * ch);
+      cl.launch(kf, sh.hidden / qk::kWideMoeFinishWg, M);
+      cl.close();
+      d.q.execute(cl, &d.f);
+      d.f.wait();
+
+      const std::vector<uint32_t> plan_v = d.read<uint32_t>(plan);
+      const uint32_t pl_mask_off = qk::wide_moe_plan_words(M, sh.top_k) - M;
+      uint32_t any_mask = 0;
+      for (uint32_t m = 0; m < M; ++m) any_mask |= plan_v[pl_mask_off + m];
+
+      bool ok = any_mask != 0;
+      if (!tp) {
+        const std::vector<uint16_t> got_y = d.read<uint16_t>(y);
+        for (uint32_t m = 0; m < M && ok; ++m) {
+          if ((cut_rows >> m) & 1u) continue;
+          ok = std::equal(want_y.begin() + size_t(m) * sh.hidden, want_y.begin() + size_t(m + 1) * sh.hidden,
+                          got_y.begin() + size_t(m) * sh.hidden);
+        }
+      } else {
+        const std::vector<uint32_t> got_part = d.read<uint32_t>(part);
+        for (uint32_t m = 0; m < M && ok; ++m) {
+          if ((cut_rows >> m) & 1u) continue;
+          const size_t s0 = size_t(m) * 2 * sh.hidden, s1 = size_t(m + 1) * 2 * sh.hidden;
+          ok = std::equal(want_sums.begin() + s0, want_sums.begin() + s1, got_part.begin() + part_words + s0);
+        }
+      }
+      report(cpu_name + " (cut=0x" + ([&] { char b[16]; std::snprintf(b, sizeof(b), "%x", cut_rows); return std::string(b); })() +
+                 "): post-down CPU_ROUTE bitwise GPU-only", ok);
+    };
+    check_cpu(qk::wide_moe_variant(8, true, false, sh), qk::wide_moe_variant(8, true, true, sh), 8, false, qk::wide_moe_scalar(sh), 0u);
+    check_cpu(qk::rows_moe_variant(16, true, sh, false), qk::rows_moe_variant(16, true, sh, true), 16, false, true, 0u);
+    check_cpu(qk::rows_moe_variant(16, true, sh, false), qk::rows_moe_variant(16, true, sh, true), 16, false, true, 0xA240u);
+    check_cpu(qk::tp_wide_moe_variant(16, true, false, sh), qk::tp_wide_moe_variant(16, true, true, sh), 16, true, qk::wide_moe_scalar(sh), 0x8420u);
+    if (set == "q4m") {
+      check_cpu(qk::rows_moe_variant(32, true, sh, false), qk::rows_moe_variant(32, true, sh, true), 32, false, true, 0xFF00A240u);
+      check_cpu(qk::tp_rows_moe_variant(32, true, sh, false), qk::tp_rows_moe_variant(32, true, sh, true), 32, true, true, 0xFF00A240u);
     }
   }
   if (failures) {

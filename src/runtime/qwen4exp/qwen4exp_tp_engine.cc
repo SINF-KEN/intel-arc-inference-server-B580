@@ -1660,7 +1660,7 @@ struct Rebind {
 // taps the drafter's layers of every row, the group's 16 rows of the row taps; kAllRows all 32); `prof` a timestamp
 // event a launch
 CapturedStep Qwen4ExpTpEngine::group_list(uint32_t g, uint32_t r, const std::vector<uint32_t>& order, uint32_t rows,
-                                          uint32_t wide, uint32_t M, ProfileEvents* prof) {
+                                          uint32_t wide, uint32_t M, ProfileEvents* prof, CpuExperts* cpu) {
   std::vector<RowRun> runs;
   for (uint32_t sq : order) runs.push_back({&seqs_[sq]->cards[r]->buffers, nullptr, sq == wide ? kDfRows : rows});
   ListSpec ls;
@@ -1668,6 +1668,8 @@ CapturedStep Qwen4ExpTpEngine::group_list(uint32_t g, uint32_t r, const std::vec
   ls.M = M;
   ls.runs = runs;
   ls.prof = prof;
+  ls.cpu = cpu;
+  ls.card = r;
   if (r == 0) {
     const size_t tap_row = drafter_->tap_layers().size() * size_t(model_.desc.hidden) * 2;
     ls.df_taps = static_cast<uint8_t*>(drafter_->rows_taps().ptr()) + (g == kAllRows ? 0 : g * kWideRows) * tap_row;
@@ -1699,21 +1701,29 @@ std::vector<std::pair<std::string, double>> Qwen4ExpTpEngine::profile_rows(const
     if (per[i] == kDfRows && runs.size() > 2) wide = runs[i].slot;
   if (wide != ~0u) throw std::invalid_argument("profile_rows: a set with one request at 8 rows is not profiled");
   const bool two8 = g != kAllRows && runs.size() == 2 && per[0] == kDfRows, two4 = g != kAllRows && two_short(ks);
+  const uint32_t list_m = two4 ? kDfRows : g == kAllRows ? kTpRows : kWideRows;
+  CpuExperts* const cpu = seqs_[0]->cpu.get();
+  const bool use_cpu = cpu && cpu->on(list_m) &&
+                       !(two8 ? gr.cpu_lists8 : two4 ? gr.cpu_lists2 : gr.cpu_lists)[0].empty();
+  const auto& list_set = [&](uint32_t r) -> auto& {
+    return (use_cpu ? (two8 ? gr.cpu_lists8 : two4 ? gr.cpu_lists2 : gr.cpu_lists)
+                    : (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists))[r];
+  };
   const std::vector<uint32_t> key = g == kAllRows ? every_slot() : order;
   std::array<std::unique_ptr<ProfileEvents>, 2> prof;
   std::array<std::optional<CapturedStep>, 2> kept;
   for (uint32_t r = 0; r < 2; ++r) {
-    auto& lists = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r];
+    auto& lists = list_set(r);
     prof[r] = std::make_unique<ProfileEvents>(gr.cards[r]->ctx);
-    CapturedStep p = group_list(g, r, key, two8 ? kDfRows : kVerifyRows, ~0u,
-                                two4 ? kDfRows : g == kAllRows ? kTpRows : kWideRows, prof[r].get());
+    CapturedStep p =
+        group_list(g, r, key, two8 ? kDfRows : kVerifyRows, ~0u, list_m, prof[r].get(), use_cpu ? cpu : nullptr);
     kept[r].emplace(std::move(lists.at(key)));
     lists.erase(key);
     lists.emplace(key, std::move(p));
   }
   std::vector<std::pair<std::string, double>> out;
   for (uint32_t r = 0; r < 2; ++r) {
-    const CapturedStep& l = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r].at(key);
+    const CapturedStep& l = list_set(r).at(key);
     for (size_t k = 0; k < l.kernel_count; ++k) out.emplace_back("d" + std::to_string(r) + " " + l.labels[k], 0.0);
   }
   double wall = 0, span[2] = {};   // span: a card's first launch's start to its last one's end
@@ -1734,7 +1744,7 @@ std::vector<std::pair<std::string, double>> Qwen4ExpTpEngine::profile_rows(const
     }
     size_t at = 0;
     for (uint32_t r = 0; r < 2; ++r) {
-      const size_t n = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r].at(key).kernel_count;
+      const size_t n = list_set(r).at(key).kernel_count;
       for (size_t k = 0; k < n; ++k, ++at) out[at].second += prof[r]->events[k].duration_us() / replays;
       span[r] += prof[r]->events[n - 1].elapsed_us(prof[r]->events[0]) / replays;
     }
@@ -1743,7 +1753,7 @@ std::vector<std::pair<std::string, double>> Qwen4ExpTpEngine::profile_rows(const
   out.emplace_back("host wall ms", wall * 1000);
   for (uint32_t r = 0; r < 2; ++r) out.emplace_back("d" + std::to_string(r) + " span", span[r]);
   for (uint32_t r = 0; r < 2; ++r) {
-    auto& lists = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r];
+    auto& lists = list_set(r);
     lists.erase(key);
     lists.emplace(key, std::move(*kept[r]));
   }
@@ -1754,10 +1764,21 @@ void Qwen4ExpTpEngine::build_rows() {
   const model::Qwen4ExpDesc& d = model_.desc;
   const kernels::qwen4exp::Q4Shapes& sh = kernels::qwen4exp::shapes(d);
   const uint32_t seqs = uint32_t(seqs_.size());
-  if (rows_built() || !drafter_ || !drafter_->split() || q().cpu || seqs < 2 || !rows_drafter(d) ||
+  if (rows_built() || !drafter_ || !drafter_->split() || seqs < 2 || !rows_drafter(d) ||
       !std::ifstream(kernels::path(kernels::qwen4exp::tp_wide_moe_cross_variant(0, kWideRows, sh))).good() ||
       !std::ifstream(kernels::path(kernels::qwen4exp::tp_gdn_defer_runs_variant(kVerifyRows, 4, sh))).good())
     return;
+  CpuExperts* const cpu = seqs_[0]->cpu.get();
+  const auto has_cpu_bins = [&](uint32_t M, bool rows32) {
+    if (!cpu) return false;
+    const std::string mv = rows32 ? kernels::qwen4exp::tp_rows_moe_variant(M, true, sh, true)
+                                  : kernels::qwen4exp::tp_wide_moe_variant(M, true, true, sh);
+    return std::ifstream(kernels::path(mv)).good() &&
+           std::ifstream(kernels::path(kernels::qwen4exp::route_variant(M, sh, true))).good();
+  };
+  const bool cpu16 = has_cpu_bins(kWideRows, false);
+  const bool cpu8 = has_cpu_bins(kDfRows, false);
+  const bool cpu32 = has_cpu_bins(kTpRows, true);
   group1_ = rows_group1(seqs);
   const auto cards = [&](RowGroup& gr, uint32_t rows) {
     for (uint32_t r = 0; r < 2; ++r) {
@@ -1777,7 +1798,9 @@ void Qwen4ExpTpEngine::build_rows() {
     RowGroup& gr = groups_[g];
     cards(gr, kWideRows);
     const auto rows_list = [&](uint32_t r, const std::vector<uint32_t>& order, uint32_t rows, uint32_t wide = ~0u,
-                               uint32_t M = kWideRows) { return group_list(g, r, order, rows, wide, M, nullptr); };
+                               uint32_t M = kWideRows, CpuExperts* list_cpu = nullptr) {
+      return group_list(g, r, order, rows, wide, M, nullptr, list_cpu);
+    };
     for (uint32_t set = 1; set < (1u << seqs); ++set) {
       std::vector<uint32_t> order;
       for (uint32_t q = 0; q < seqs; ++q)
@@ -1787,12 +1810,18 @@ void Qwen4ExpTpEngine::build_rows() {
         continue;
       for (uint32_t r = 0; r < 2; ++r) {
         gr.lists[r].emplace(order, rows_list(r, order, kVerifyRows));
+        if (cpu16) gr.cpu_lists[r].emplace(order, rows_list(r, order, kVerifyRows, ~0u, kWideRows, cpu));
         if (eight_ && order.size() * kDfRows == kWideRows) {
           gr.lists8[r].emplace(order, rows_list(r, order, kDfRows));
           gr.lists2[r].emplace(order, rows_list(r, order, kVerifyRows, ~0u, kDfRows));   // 4 rows each, 8 shared
+          if (cpu16) gr.cpu_lists8[r].emplace(order, rows_list(r, order, kDfRows, ~0u, kWideRows, cpu));
+          if (cpu8) gr.cpu_lists2[r].emplace(order, rows_list(r, order, kVerifyRows, ~0u, kDfRows, cpu));
         }
         if (eight_ && kDfRows + (order.size() - 1) * kVerifyRows == kWideRows)   // three: one at 8 rows
-          for (uint32_t w : order) gr.lists84[r].emplace(std::pair{order, w}, rows_list(r, order, kVerifyRows, w));
+          for (uint32_t w : order) {
+            gr.lists84[r].emplace(std::pair{order, w}, rows_list(r, order, kVerifyRows, w));
+            if (cpu16) gr.cpu_lists84[r].emplace(std::pair{order, w}, rows_list(r, order, kVerifyRows, w, kWideRows, cpu));
+          }
       }
     }
   }
@@ -1805,8 +1834,12 @@ void Qwen4ExpTpEngine::build_rows() {
   if (group1_ && std::ifstream(kernels::path(kernels::qwen4exp::tp_gdn_defer_runs_variant(kVerifyRows, seqs, sh))).good() &&
       std::ifstream(kernels::path(kernels::qwen4exp::tp_rows_moe_variant(kTpRows, false, sh))).good()) {
     cards(all_, kTpRows);
-    for (uint32_t r = 0; r < 2; ++r)
+    for (uint32_t r = 0; r < 2; ++r) {
       all_.lists[r].emplace(every_slot(), group_list(kAllRows, r, every_slot(), kVerifyRows, ~0u, kTpRows, nullptr));
+      if (cpu32)
+        all_.cpu_lists[r].emplace(every_slot(),
+                                  group_list(kAllRows, r, every_slot(), kVerifyRows, ~0u, kTpRows, nullptr, cpu));
+    }
   }
 }
 
@@ -1911,13 +1944,16 @@ void Qwen4ExpTpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
     for (uint32_t sq : key)
       if (!std::ranges::binary_search(order, sq)) idle.push_back(sq);
   const std::lock_guard running(run_mu_);   // another request's lists are not on the cards
-  // each run's rows past its drafts, the idle requests' rows below the last run's: the MoE plans none of their pairs
-  // (Control::cut_rows)
+  const bool two8 = !all32 && runs.size() == 2 && per[0] == kDfRows, two4 = !all32 && two_short(ks);
+  const uint32_t list_m = all32 ? kTpRows : two4 ? kDfRows : kWideRows;
+  // each run's rows past its drafts, the idle requests' rows below the last run's, and dead tail rows past `all`:
+  // the MoE plans none of their pairs (Control::cut_rows)
   uint32_t cut = 0;
   for (size_t i = 0; i < runs.size(); ++i)
     for (uint32_t r = runs[i].k + 1; r < per[i]; ++r) cut |= 1u << (row0[i] + r);
   for (uint32_t sq : idle)
     if (sq * kVerifyRows < all) cut |= ((1u << kVerifyRows) - 1) << (sq * kVerifyRows);
+  for (uint32_t r = all; r < list_m; ++r) cut |= 1u << r;
   for (auto& rc : gr.cards) {
     rc->ctl->n_active = all;
     rc->ctl->cut_rows = cut;
@@ -1958,11 +1994,17 @@ void Qwen4ExpTpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
     q().verify_pos = p;
   }
   if (pf_lend_) pf_lend_(false);   // no step runs here: the table rows may change
-  const bool two8 = !all32 && runs.size() == 2 && per[0] == kDfRows, two4 = !all32 && two_short(ks);
+  CpuExperts* const cpu = seqs_[0]->cpu.get();
+  const bool cpu_on = cpu && cpu->on(list_m) &&
+                      !(wide != ~0u ? gr.cpu_lists84[0].empty()
+                                    : (two8 ? gr.cpu_lists8 : two4 ? gr.cpu_lists2 : gr.cpu_lists)[0].empty());
   std::array<CapturedStep*, 2> list;
   for (uint32_t r = 0; r < 2; ++r)
-    list[r] = wide != ~0u ? &gr.lists84[r].at({order, wide})
-                          : &(two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r].at(key);
+    list[r] = cpu_on
+                  ? (wide != ~0u ? &gr.cpu_lists84[r].at({order, wide})
+                                 : &(two8 ? gr.cpu_lists8 : two4 ? gr.cpu_lists2 : gr.cpu_lists)[r].at(key))
+                  : (wide != ~0u ? &gr.lists84[r].at({order, wide})
+                                 : &(two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r].at(key));
   // the idle requests' Controls in the list: no rows and no committed rows to replay, as they were afterwards (their
   // next step replays them); their gathers' wait passes
   struct Held {
@@ -2005,11 +2047,13 @@ void Qwen4ExpTpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
     for (uint32_t sq : key) h.push_back(seqs_[sq]->cards[r]->ctl_out.handle());
     rc.queue.execute(uint32_t(h.size()), h.data(), &rc.fence);
   };
+  if (cpu_on) cpu->before_step(list_m, cut);
   side_.start([&] { run(1); });
   try {
     run(0);
   } catch (...) {
     side_.join();
+    if (cpu_on) cpu->reset();
     restore();
     throw;
   }
@@ -2036,6 +2080,7 @@ void Qwen4ExpTpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
       pf_decode_route_(r, gr.cards[r]->imm, gr.cards[r]->buffers, all, cut);
   restore();
   if (!bad.empty()) {
+    if (cpu_on) cpu->reset();
     for (const Run& x : runs) {
       use(x.slot);
       q().broken = true;

@@ -733,6 +733,7 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
 #define PL_ND 0
 #define PL_SET(d) (1u + 4u * (d))
 #define PL_PAIRS (1u + 4u * (NPAIR + 1u))
+#define PL_MASK (PL_PAIRS + NPAIR + M)
 #define WG_PLAN (NPAIR < 256 ? 256 : 512)   /* kernels::qwen4exp::wide_moe_plan_wg */
 #if NPAIR >= WG_PLAN
 #error "q4_moe_union UNION_PLAN: q4_moe_plan holds a pair a work-item and set 0 .. nd a work-item (NPAIR < 512)"
@@ -770,12 +771,11 @@ __kernel void q4_moe_plan(__global const uint* restrict route, __global uint* re
 #endif
                           ) {
   __local uint s_id[NPAIR], s_rk[NPAIR + 1], s_e[NPAIR + 1], s_cnt[NPAIR + 1], s_cpu[NPAIR + 1], s_sg[WG_PLAN / SG];
-  const uint p = get_local_id(0);
 #if CPU_ROUTE
-  const uint skip = 0;
-#else
-  const uint skip = cut[0] & (M < 32 ? (1u << M) - 1u : ~0u);
+  __local uint s_pcpu[NPAIR];
 #endif
+  const uint p = get_local_id(0);
+  const uint skip = cut[0] & (M < 32 ? (1u << M) - 1u : ~0u);
   const bool live = p < NPAIR && ((skip >> (p / MOE_K)) & 1u) == 0;
   uint id = 0;
   if (live) id = min(route[(size_t)(p / MOE_K) * RW + R_IDS + p % MOE_K], (uint)(MOE_E - 1));
@@ -814,6 +814,9 @@ __kernel void q4_moe_plan(__global const uint* restrict route, __global uint* re
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   const uint d = live ? 1u + s_rk[own] : 0u;
+#if CPU_ROUTE
+  if (p < NPAIR) s_pcpu[p] = live && s_cpu[d] ? (1u << (p % MOE_K)) : 0u;
+#endif
   const uint n = p <= nd ? s_cnt[p] : 0u;
   uint all;
   const uint o = plan_scan(n, s_sg, &all);
@@ -829,6 +832,13 @@ __kernel void q4_moe_plan(__global const uint* restrict route, __global uint* re
     plan[PL_PAIRS + p - popcount(skip & ((1u << p) - 1u))] = p * SLOTS + SHARED_SLOT;
   barrier(CLK_LOCAL_MEM_FENCE);
   if (live) plan[PL_PAIRS + s_rk[d] + k] = (p / MOE_K) * SLOTS + p % MOE_K;
+#if CPU_ROUTE
+  if (p < M) {
+    uint mask = 0u;
+    for (uint slot = 0; slot < MOE_K; ++slot) mask |= s_pcpu[p * MOE_K + slot];
+    plan[PL_MASK + p] = mask;
+  }
+#endif
 }
 
 
@@ -898,27 +908,17 @@ __kernel void q4_moe_gate_up(__global const uint* restrict plan, __global const 
 __attribute__((reqd_work_group_size(WG_DN, 1, 1)))
 Q4_SG16
 __kernel void q4_moe_down(__global const uint* restrict plan, __global const ushort* restrict h,
-                          __global const uint* restrict w, SH_T restrict w_sh, __global float* restrict part
-#if CPU_ROUTE
-                          , __global const float* restrict cpu_y
-#endif
-                          ) {
+                          __global const uint* restrict w, SH_T restrict w_sh, __global float* restrict part) {
   const uint lane = get_sub_group_local_id();
   PL_SETUP(get_group_id(1) * SLOTS + get_sub_group_id());
   const uint n_tile = get_group_id(0);
   if (set > plan[PL_ND]) return;   // uniform across the sub-group (no barrier below)
+#if CPU_ROUTE
+  if (plan[PL_SET(set) + 3]) return;   // computed on the CPU; finish reads cpu_y after down completes
+#endif
   const bool shared = set == 0;
   const uint e = plan[PL_SET(set)], off = plan[PL_SET(set) + 1], n_all = plan[PL_SET(set) + 2];
   const size_t col = (size_t)n_tile * SG + lane;
-#if CPU_ROUTE
-  if (plan[PL_SET(set) + 3]) {   // the slices' tree over {cpu sum, -0, ...} is the cpu sum
-    for (uint k = 0; k < n_all; ++k) {
-      const uint rs = plan[PL_PAIRS + off + k];
-      part[(size_t)rs * HIDDEN + col] = cpu_y[(size_t)rs * HIDDEN + col];
-    }
-    return;
-  }
-#endif
   for (uint base = PL_FIRST(PL_CH_DN); base < n_all; base += PL_STEP(PL_CH_DN)) {
     const uint n = min((uint)PL_N(PL_CH_DN), n_all - base);
     uint xo[PL_N(PL_CH_DN)], rs[PL_N(PL_CH_DN)];   // a pass's rows (PL_ROWS: a chunk's)
@@ -960,6 +960,23 @@ __kernel void q4_moe_down(__global const uint* restrict plan, __global const ush
 #endif  // !HC_TAIL
 
 #define WG_FIN 256
+#if CPU_ROUTE
+#define FIN_CPU_ARGS , __global const uint* restrict plan, __global const float* restrict cpu_y
+inline ushort q4_fin_col_cpu(const __global uint* restrict rr, const __global float* restrict pm,
+                             const __global float* restrict cm, uint cmask) {
+  float sum = 0.0f;
+  for (uint k = 0; k < MOE_K; ++k) {
+    const float pv = ((cmask >> k) & 1u) ? cm[(size_t)k * HIDDEN] : pm[(size_t)k * HIDDEN];
+    const float t = rf(rf(pv) * as_float(rr[R_W + k]));
+    sum = sum + t;
+  }
+  const ushort r_b = rne_bf16(sum);
+  const ushort sh_b = rne_bf16(rf(pm[(size_t)SHARED_SLOT * HIDDEN]) * as_float(rr[R_SG]));
+  return rne_bf16(bf16f(r_b) + bf16f(sh_b));
+}
+#else
+#define FIN_CPU_ARGS
+#endif
 inline ushort q4_fin_col(const __global uint* restrict rr, const __global float* restrict pm) {
   float sum = 0.0f;
   for (uint k = 0; k < MOE_K; ++k) {
@@ -990,10 +1007,15 @@ __kernel void q4_moe_finish(__global const uint* restrict route, __global const 
 #else
 __attribute__((reqd_work_group_size(WG_FIN, 1, 1)))
 __kernel void q4_moe_finish(__global const uint* restrict route, __global const float* restrict part,
-                            __global ushort* restrict y) {
+                            __global ushort* restrict y FIN_CPU_ARGS) {
   const uint m = get_group_id(1);
   const size_t col = (size_t)get_group_id(0) * WG_FIN + get_local_id(0);
+#if CPU_ROUTE
+  const size_t off = (size_t)m * SLOTS * HIDDEN + col;
+  y[(size_t)m * HIDDEN + col] = q4_fin_col_cpu(route + (size_t)m * RW, part + off, cpu_y + off, plan[PL_MASK + m]);
+#else
   y[(size_t)m * HIDDEN + col] = q4_fin_col(route + (size_t)m * RW, part + (size_t)m * SLOTS * HIDDEN + col);
+#endif
 }
 #endif
 
@@ -1007,13 +1029,25 @@ __kernel void q4_moe_finish(__global const uint* restrict route, __global const 
 #if !HC_TAIL
 __attribute__((reqd_work_group_size(WG_FIN, 1, 1)))
 __kernel void q4_moe_finish_part(__global const uint* restrict route, __global const float* restrict part,
-                                 __global float* restrict sums) {
+                                 __global float* restrict sums FIN_CPU_ARGS) {
   const uint m = get_group_id(1);
   const size_t col = (size_t)get_group_id(0) * WG_FIN + get_local_id(0);
   const __global uint* restrict rr = route + (size_t)m * RW;
-  const __global float* restrict pm = part + (size_t)m * SLOTS * HIDDEN + col;
+  const size_t off = (size_t)m * SLOTS * HIDDEN + col;
+  const __global float* restrict pm = part + off;
+#if CPU_ROUTE
+  const __global float* restrict cm = cpu_y + off;
+  const uint cmask = plan[PL_MASK + m];
+#endif
   float sum = 0.0f;
-  for (uint k = 0; k < MOE_K; ++k) sum = sum + pm[(size_t)k * HIDDEN] * as_float(rr[R_W + k]);
+  for (uint k = 0; k < MOE_K; ++k) {
+#if CPU_ROUTE
+    const float pv = ((cmask >> k) & 1u) ? cm[(size_t)k * HIDDEN] : pm[(size_t)k * HIDDEN];
+#else
+    const float pv = pm[(size_t)k * HIDDEN];
+#endif
+    sum = sum + pv * as_float(rr[R_W + k]);
+  }
   sums[(size_t)m * 2 * HIDDEN + col] = sum;
   sums[((size_t)m * 2 + 1) * HIDDEN + col] = pm[(size_t)SHARED_SLOT * HIDDEN];
 }
@@ -1064,6 +1098,36 @@ inline ushort q4_fin_mail_col(const __global uint* restrict rr, const __global f
   const ushort sh_b = rne_bf16(rf(s) * as_float(rr[R_SG]));
   return rne_bf16(bf16f(r_b) + bf16f(sh_b));
 }
+#if CPU_ROUTE
+inline ushort q4_fin_mail_col_cpu(const __global uint* restrict rr, const __global float* restrict pm,
+                                  const __global float* restrict cm, uint cmask, __global uint* peer_box,
+                                  __global uint* box, __global uint* state, uint spin_limit, uint rank, size_t at) {
+  float sum = 0.0f;
+  for (uint k = 0; k < MOE_K; ++k) {
+    const float pv = ((cmask >> k) & 1u) ? cm[(size_t)k * HIDDEN] : pm[(size_t)k * HIDDEN];
+    sum = sum + pv * as_float(rr[R_W + k]);
+  }
+  const float sh = pm[(size_t)SHARED_SLOT * HIDDEN];
+  mail_put(peer_box + at, sum);
+  mail_put(peer_box + at + HIDDEN, sh);
+  const float2 peer = mail_take2(box, at, at + HIDDEN, state, spin_limit, (uint)at);
+  float r = 0.f, s = 0.f;
+  if (rank == 0u) {
+    r += sum;
+    r += peer.x;
+    s += sh;
+    s += peer.y;
+  } else {
+    r += peer.x;
+    r += sum;
+    s += peer.y;
+    s += sh;
+  }
+  const ushort r_b = rne_bf16(r);
+  const ushort sh_b = rne_bf16(rf(s) * as_float(rr[R_SG]));
+  return rne_bf16(bf16f(r_b) + bf16f(sh_b));
+}
+#endif
 #if HC_TAIL
 // _HCT: q4_moe_finish_mail(route, part, peer_box, box, state, spin_limit, rank, ctrl, H, inj, norm_w, xn), grid (1, M),
 // WG 1024 - the crossing for every row, then the next gated residual's combine and norm (q4_hc_tail.h).
@@ -1087,11 +1151,18 @@ __kernel void q4_moe_finish_mail(__global const uint* restrict route, __global c
 __attribute__((reqd_work_group_size(WG_FIN, 1, 1)))
 __kernel void q4_moe_finish_mail(__global const uint* restrict route, __global const float* restrict part,
                                  __global uint* peer_box, __global uint* box, __global uint* state, uint spin_limit,
-                                 uint rank, __global ushort* restrict y) {
+                                 uint rank, __global ushort* restrict y FIN_CPU_ARGS) {
   const uint m = get_group_id(1);
   const size_t col = (size_t)get_group_id(0) * WG_FIN + get_local_id(0);
+#if CPU_ROUTE
+  const size_t off = (size_t)m * SLOTS * HIDDEN + col;
+  y[(size_t)m * HIDDEN + col] =
+      q4_fin_mail_col_cpu(route + (size_t)m * RW, part + off, cpu_y + off, plan[PL_MASK + m], peer_box, box, state,
+                          spin_limit, rank, (size_t)m * 2 * HIDDEN + col);
+#else
   y[(size_t)m * HIDDEN + col] = q4_fin_mail_col(route + (size_t)m * RW, part + (size_t)m * SLOTS * HIDDEN + col,
                                                 peer_box, box, state, spin_limit, rank, (size_t)m * 2 * HIDDEN + col);
+#endif
 }
 #endif
 #endif  // MOE_TP_FIN

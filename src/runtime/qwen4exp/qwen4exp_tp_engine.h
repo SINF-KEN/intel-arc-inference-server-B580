@@ -525,6 +525,8 @@ class Qwen4ExpTpEngine {
     std::array<std::unique_ptr<Card>, 2> cards;
     std::array<std::map<std::vector<uint32_t>, CapturedStep>, 2> lists, lists8, lists2;
     std::array<std::map<std::pair<std::vector<uint32_t>, uint32_t>, CapturedStep>, 2> lists84;
+    std::array<std::map<std::vector<uint32_t>, CapturedStep>, 2> cpu_lists, cpu_lists8, cpu_lists2;
+    std::array<std::map<std::pair<std::vector<uint32_t>, uint32_t>, CapturedStep>, 2> cpu_lists84;
   };
   std::array<RowGroup, 2> groups_;
   // past 4 requests the 32-row list's card (kTpRows rows) and a list a card in `lists` under every request (request r's
@@ -543,7 +545,7 @@ class Qwen4ExpTpEngine {
   uint32_t group1_ = 0;   // the second group's first request (0: one group)
   void verify_group(uint32_t g, const std::vector<Run>& runs);   // verify_rows' runs of one group (kAllRows: all_)
   CapturedStep group_list(uint32_t g, uint32_t r, const std::vector<uint32_t>& order, uint32_t rows, uint32_t wide,
-                          uint32_t M, ProfileEvents* prof);
+                          uint32_t M, ProfileEvents* prof, CpuExperts* cpu = nullptr);
   std::vector<Run> rows_runs_;          // the last verify_rows' runs, its argmaxes back to back
   std::vector<uint32_t> rows_ids_;
   uint32_t seq_ = 0;   // the selected request

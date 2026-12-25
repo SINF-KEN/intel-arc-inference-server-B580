@@ -1380,8 +1380,8 @@ inline std::string wide_moe_variant(unsigned M, bool table, bool cpu = false, co
 // The list over several requests' 4-row verifies: the same schedule, each pair's gate||up the 4-row _U's scalar chain
 // (q4_moe_union.cl PL_ROWS), so each row is its own verify's bitwise.
 // Each set's pairs in chunks (q4_moe_union.cl PL_UNITS): its gate||up and down grids' y x kRowsMoeChunks.
-inline std::string rows_moe_variant(unsigned M, bool table, const Q4Shapes& sh = kFlashNext) {
-  return moe_variant(M, false, table, true, false, sh) + "_PLR";
+inline std::string rows_moe_variant(unsigned M, bool table, const Q4Shapes& sh = kFlashNext, bool cpu = false) {
+  return moe_variant(M, false, table, true, false, sh) + "_PLR" + (cpu ? "_CPU" : "");
 }
 inline constexpr unsigned kRowsMoeChunks = 4;
 // The wide lists' MoE finish with the next gated residual's combine and norm (q4_moe_union.cl HC_TAIL,
@@ -1397,7 +1397,7 @@ inline constexpr unsigned wide_moe_plan_wg(unsigned M = kWideRows, unsigned top_
   return M * top_k < 256 ? 256 : 512;
 }
 inline constexpr unsigned wide_moe_plan_words(unsigned M = kWideRows, unsigned top_k = kTopK) {
-  return 1 + 4 * (M * top_k + 1) + M * (top_k + 1);
+  return 1 + 4 * (M * top_k + 1) + M * (top_k + 1) + M;
 }
 // `head`: the MTP head's KV pass in the list (the drafter's lists have none).
 inline std::vector<std::string> wide_variants(const model::Qwen4ExpDesc& d, bool int8_head, bool ple_bf16_scale,
@@ -1464,8 +1464,8 @@ inline std::string tp_wide_moe_variant(unsigned M, bool table, bool cpu = false,
 }
 // the tp card's list over several requests in one 32-row list: the rows form (q4_moe_union.cl PL_ROWS PL_DPAS) with the
 // tp finish, grids' y x kRowsMoeChunks
-inline std::string tp_rows_moe_variant(unsigned M, bool table, const Q4Shapes& sh = kFlashNext) {
-  return tp_wide_moe_variant(M, table, false, sh) + "R";
+inline std::string tp_rows_moe_variant(unsigned M, bool table, const Q4Shapes& sh = kFlashNext, bool cpu = false) {
+  return tp_wide_moe_variant(M, table, false, sh) + "R" + (cpu ? "_CPU" : "");
 }
 // q4_moe_finish_mail with the next combine and norm (HC_TAIL): (route, part, peer_box, box, state, spin_limit, rank,
 // ctrl, H, inj, norm_w, xn), grid (1, M), WG kHcTailWg

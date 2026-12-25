@@ -575,7 +575,8 @@ class Qwen4ExpEngine {
   CapturedStep& active() const;
   // One step of `list` (the bounds, the PLE reads) - step_once's body; the plain step, the verify lists.
   // `wide`: a wide-form list (its rows' ids in Control::wide_cur; --n-gram-location ssd stages them from there).
-  void submit(CapturedStep& list, bool wide = false);
+  void submit(CapturedStep& list, bool wide = false, CpuExperts* cpu = nullptr, uint32_t cpu_m = 0,
+              CapturedStep* cpu_list = nullptr);
   // a snapshot run's device bytes (the GDN state's live slot with the MTP head).
   uint8_t* snap_ptr(const SnapRun& r) const;
   void settle_all(const char* what);
@@ -708,6 +709,8 @@ class Qwen4ExpEngine {
     std::unique_ptr<Stage> st;
     std::map<std::vector<uint32_t>, CapturedStep> lists, lists8, lists2;
     std::map<std::pair<std::vector<uint32_t>, uint32_t>, CapturedStep> lists84;
+    std::map<std::vector<uint32_t>, CapturedStep> cpu_lists, cpu_lists8, cpu_lists2;
+    std::map<std::pair<std::vector<uint32_t>, uint32_t>, CapturedStep> cpu_lists84;
   };
   // up to 4 requests one group; past 4 two, requests group1_.. the second's; past 4 beside the drafter all_: the 32-row
   // list's stage and its one list under every request (request r's rows at r x 4)
@@ -730,6 +733,8 @@ class Qwen4ExpEngine {
     std::vector<uint32_t> per, row0;   // each run's rows and its first row in the list (call order)
     l0::CmdList* list = nullptr;
     uint32_t g = 0;   // the row group whose stage runs the list
+    uint32_t list_m = 0;
+    CpuExperts* cpu = nullptr;
     // the 32-row list's requests that do not step, and their Controls' n_active / gdn_pend while it runs (no rows,
     // nothing replayed), put back after it
     std::vector<uint32_t> idle;

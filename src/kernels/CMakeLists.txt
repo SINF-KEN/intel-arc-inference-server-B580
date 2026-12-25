@@ -2741,6 +2741,8 @@ if(B70_Q4EXP AND B70_MTP AND B70_VERIFY_M8)
                      DEFINES ${_ud} UNION_PLAN=1 PL_ROWS=1)
     add_ocloc_kernel(q4_moe_M${MR}_E512_T10_D2560_I640_SH4_TBL_U_PLR SOURCE ${Q4_CL}/q4_moe_union.cl
                      DEFINES ${_ud} Q4_EXPERT_TABLE=1 UNION_PLAN=1 PL_ROWS=1)
+    add_ocloc_kernel(q4_moe_M${MR}_E512_T10_D2560_I640_SH4_TBL_U_PLR_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
+                     DEFINES ${_ud} Q4_EXPERT_TABLE=1 UNION_PLAN=1 PL_ROWS=1 CPU_ROUTE=1)
   endforeach()
   set(_ud M=16 MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=640 UP_KS=4 DN_KS=2 SHARED_BF16=0)
   add_ocloc_kernel(q4_ple_gather_M16_BF16_PF SOURCE ${Q4_CL}/q4_ple.cl
@@ -3109,6 +3111,8 @@ if(B70_Q4EXP AND B70_TP AND B70_MTP AND B70_VERIFY_M8)
   endforeach()
   add_ocloc_kernel(q4_route_M32_E512_T10_N528_L256 SOURCE ${Q4_CL}/q4_moe.cl
                    DEFINES M=32 ROUTE_E=512 ROUTE_K=10 ROUTE_WG=256 ROUTE_LN=528)
+  add_ocloc_kernel(q4_route_M32_E512_T10_N528_L256_HO SOURCE ${Q4_CL}/q4_moe.cl
+                   DEFINES M=32 ROUTE_E=512 ROUTE_K=10 ROUTE_WG=256 ROUTE_LN=528 ROUTE_HANDOFF=1 ROUTE_HID=2560)
 endif()
 # ==== Qwen3.8-Flash-Next: the 32-row verify list under tensor parallel (five to eight requests) ==== (end) ====
 
@@ -5392,6 +5396,9 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
                         DEFINES M=${MM} ${_md} SHARED_BF16=0 UNION_PLAN=1 PL_ROWS=1 PL_DPAS=1)
           q4_set_kernel(q4_moe_M${MM}_${_moe}_SH4_TBL_U_PLR SOURCE ${Q4_CL}/q4_moe_union.cl
                         DEFINES M=${MM} ${_md} SHARED_BF16=0 Q4_EXPERT_TABLE=1 UNION_PLAN=1 PL_ROWS=1 PL_DPAS=1)
+          q4_set_kernel(q4_moe_M${MM}_${_moe}_SH4_TBL_U_PLR_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
+                        DEFINES M=${MM} ${_md} SHARED_BF16=0 Q4_EXPERT_TABLE=1 UNION_PLAN=1 PL_ROWS=1 PL_DPAS=1
+                                CPU_ROUTE=1)
         endif()
       else()
         # the verify's 2..4 rows with the gate||up on the DPAS (U_DPAS: each row's sums whatever rows share the
@@ -5479,10 +5486,16 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
     q4_set_kernel(q4_route_M32_E${E}_T${K}_N${_rn}_L${_lanes} SOURCE ${Q4_CL}/q4_moe.cl
                   DEFINES M=32 ROUTE_E=${E} ROUTE_K=${K} ROUTE_WG=${_lanes} ROUTE_LN=${_rn} ${_epl}
                   INTERNAL_OPTIONS -cl-intel-no-prera-scheduling)
+    q4_set_kernel(q4_route_M32_E${E}_T${K}_N${_rn}_L${_lanes}_HO SOURCE ${Q4_CL}/q4_moe.cl
+                  DEFINES M=32 ROUTE_E=${E} ROUTE_K=${K} ROUTE_WG=${_lanes} ROUTE_LN=${_rn} ${_epl}
+                          ROUTE_HANDOFF=1 ROUTE_HID=${HIDDEN}
+                  INTERNAL_OPTIONS -cl-intel-no-prera-scheduling)
     q4_set_kernel(q4_moe_M32_${_moe}_SH4_U_PLR SOURCE ${Q4_CL}/q4_moe_union.cl
                   DEFINES M=32 ${_md} SHARED_BF16=0 UNION_PLAN=1 PL_ROWS=1 PL_DPAS=1)
     q4_set_kernel(q4_moe_M32_${_moe}_SH4_TBL_U_PLR SOURCE ${Q4_CL}/q4_moe_union.cl
                   DEFINES M=32 ${_md} SHARED_BF16=0 Q4_EXPERT_TABLE=1 UNION_PLAN=1 PL_ROWS=1 PL_DPAS=1)
+    q4_set_kernel(q4_moe_M32_${_moe}_SH4_TBL_U_PLR_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
+                  DEFINES M=32 ${_md} SHARED_BF16=0 Q4_EXPERT_TABLE=1 UNION_PLAN=1 PL_ROWS=1 PL_DPAS=1 CPU_ROUTE=1)
     q4_set_bind(argmax_stage1_M32)
   endif()
   q4_set_bind(argmax_stage1_M1)
@@ -6036,6 +6049,8 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU MR)
                   MOE_TP_FIN=1 PL_ROWS=1 PL_DPAS=1)
         q4_tp_kernel(q4_moe_M32_${_moe}_SH4_U_PLR SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES ${_ud32})
         q4_tp_kernel(q4_moe_M32_${_moe}_SH4_TBL_U_PLR SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES ${_ud32} Q4_EXPERT_TABLE=1)
+        q4_tp_kernel(q4_moe_M32_${_moe}_SH4_TBL_U_PLR_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
+                     DEFINES ${_ud32} Q4_EXPERT_TABLE=1 CPU_ROUTE=1)
         q4_set_test_kernel(q4_moe_M16_${_moe}_SH4_TBL_U_PLR SOURCE ${Q4_CL}/q4_moe_union.cl   # the test's 16-row arm
                            DEFINES ${_ud} PL_ROWS=1 PL_DPAS=1 Q4_EXPERT_TABLE=1)
       endif()
@@ -6151,6 +6166,10 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU MR)
       endif()
       q4_tp_kernel(q4_route_M32_E${E}_T${K}_N${_rn}_L${_lanes} SOURCE ${Q4_CL}/q4_moe.cl
                    DEFINES M=32 ROUTE_E=${E} ROUTE_K=${K} ROUTE_WG=${_lanes} ROUTE_LN=${_rn} ${_epl}
+                   INTERNAL_OPTIONS -cl-intel-no-prera-scheduling)
+      q4_tp_kernel(q4_route_M32_E${E}_T${K}_N${_rn}_L${_lanes}_HO SOURCE ${Q4_CL}/q4_moe.cl
+                   DEFINES M=32 ROUTE_E=${E} ROUTE_K=${K} ROUTE_WG=${_lanes} ROUTE_LN=${_rn} ${_epl}
+                           ROUTE_HANDOFF=1 ROUTE_HID=${HIDDEN}
                    INTERNAL_OPTIONS -cl-intel-no-prera-scheduling)
     endif()
   endif()

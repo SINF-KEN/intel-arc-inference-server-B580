@@ -105,8 +105,10 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
     }
   add(kq::pf_int8_variants(d, sh));
   if (!d.dense())   // the lists over several requests' verifies (Qwen4ExpEngine::verify_rows): 16 rows, and 8 for two
-    for (unsigned M : {kq::kDfRows, kq::kWideRows})   // requests at 4 rows beside the drafter
+    for (unsigned M : {kq::kDfRows, kq::kWideRows}) {   // requests at 4 rows beside the drafter
       for (bool table : {false, true}) b.insert(kq::rows_moe_variant(M, table, sh));
+      b.insert(kq::rows_moe_variant(M, true, sh, true));
+    }
   if (!d.dense()) {   // the CPU route's hand-off route and MoE binaries (host-RAM experts on one card and tp)
     for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) {
       b.insert(kq::route_variant(M, sh, true));
@@ -124,6 +126,8 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
     const unsigned M = kq::kTpRows;
     const kernels::LinearKind k = kernels::LinearKind::SmallM;
     for (bool table : {false, true}) b.insert(kq::rows_moe_variant(M, table, sh));
+    b.insert(kq::rows_moe_variant(M, true, sh, true));
+    b.insert(kq::route_variant(M, sh, true));
     b.insert(kq::gdn_defer_runs_variant(kq::kMtpVerifyRows, M / kq::kMtpVerifyRows, sh));
     add({kq::embed_variant(M, sh), kq::route_variant(M, sh), kq::gated_head_q4_variant(M, sh), kq::argmax1_variant(M),
          kq::qkvz_m_variant(M, k, sh), kq::out_m_variant(M, k, sh), kq::qkvg_m_variant(M, true, k, sh),
@@ -195,6 +199,8 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
       for (unsigned rank : {0u, 1u})                                            // requests (q4m's, Flash-Next's)
         for (bool table : {false, true})
           add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, kq::kTpRows, sh), d.kv8));
+      b.insert(kq::tp_rows_moe_variant(kq::kTpRows, true, sh, true));
+      b.insert(kq::route_variant(kq::kTpRows, sh, true));
       add(kq::tp_rows_variants(sh));
     }
   }

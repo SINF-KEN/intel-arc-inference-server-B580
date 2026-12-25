@@ -56,7 +56,7 @@ class CpuExperts {
     Off [[=common::Name("gpu", "read over PCIe into the card")]],
     All [[=common::Name("cpu", "computed on the CPU")]],
   };
-  static constexpr uint32_t kRows = kWideRows;      // the most rows a hand-off carries (the 16-row list's)
+  static constexpr uint32_t kRows = kTpRows;        // the most rows a hand-off carries (up to the 32-row rows list)
   static constexpr uint32_t kMaxN = kRows * 10;     // distinct experts a layer at most (top 10 a row)
 
   // `cards`: one context per part of `m` (views of one Level Zero context). Measures, decides, logs one line and
@@ -90,8 +90,8 @@ class CpuExperts {
   bool on(uint32_t M) const { return on_[M]; }
   // Between steps, before lists at M rows run (every card's list at M, each through all its host-RAM layers): re-decide
   // on drift (one line when the route changes), then let the host thread poll M's events (when the CPU-route list runs
-  // at M).
-  void before_step(uint32_t M);
+  // at M). `cut_rows`: Control::cut_rows bitmask of rows excluded by q4_moe_plan (0 for single-request lists).
+  void before_step(uint32_t M, uint32_t cut_rows = 0);
   // The rows the card's table now holds (the prefill's lend / reclaim; between steps).
   void set_rows(uint32_t card, const std::vector<uint64_t>& rows);
   // After a failed or abandoned step: every event reset, every card back at its first layer.
@@ -148,6 +148,7 @@ class CpuExperts {
   std::array<uint32_t, kRows + 1> obs_n_{};
   std::array<bool, kRows + 1> on_{};
   std::atomic<uint32_t> poll_m_{0};             // the M whose events the host thread polls (0: none)
+  std::atomic<uint32_t> cut_rows_{0};           // Control::cut_rows mask for the running step
   std::atomic<uint32_t> pending_{0};            // hand-offs of the running step not yet served
   std::atomic<uint64_t> wake_{0};
   std::atomic<bool> quit_{false};

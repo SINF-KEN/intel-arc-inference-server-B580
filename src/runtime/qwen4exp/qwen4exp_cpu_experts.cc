@@ -266,7 +266,10 @@ bool CpuExperts::route() {
       uint32_t best = 0;
       double bt = 1e300;
       for (uint32_t k = 0; k <= n; ++k) {
-        const double t = std::max(h + k * cc, (n - k) * p * 2.0 / 3.0) + (n - k) * p / 3.0;
+        // Wide/rows lists wait on ch.done AFTER q4_moe_down (overlapping both gate||up and down on the card),
+        // while narrow lists (M <= kVerifyRows) wait before q4_moe_down (overlapping gate||up's 2/3).
+        const double t = M > kVerifyRows ? std::max(h + k * cc, (n - k) * p)
+                                         : std::max(h + k * cc, (n - k) * p * 2.0 / 3.0) + (n - k) * p / 3.0;
         if (t < bt) {
           bt = t;
           best = k;
@@ -334,7 +337,7 @@ CpuExperts::Channel CpuExperts::channel(uint32_t card, uint32_t M, uint32_t li) 
   return ch;
 }
 
-void CpuExperts::before_step(uint32_t M) {
+void CpuExperts::before_step(uint32_t M, uint32_t cut_rows) {
   if (mode_ == Mode::Adaptive && M >= 1 && M <= kRows && obs_n_[M] >= kMinObs) {
     bool redo = false;
     if (obs_cpu_[M] > 0.0 && std::abs(obs_cpu_[M] - cpu_us_[M]) > kDrift * cpu_us_[M]) {
@@ -347,6 +350,7 @@ void CpuExperts::before_step(uint32_t M) {
   const uint32_t pm = M >= 1 && M <= kRows && on_[M] ? M : 0;
   uint32_t n = 0;
   for (const Card& c : cards_) n += pm ? uint32_t(c.host_layers.size()) : 0;
+  cut_rows_.store(cut_rows, std::memory_order_release);
   pending_.store(n, std::memory_order_release);
   poll_m_.store(pm, std::memory_order_release);
   wake_.fetch_add(1, std::memory_order_release);
@@ -381,9 +385,11 @@ uint32_t CpuExperts::collect(const Card& c, uint32_t M, uint32_t li, std::vector
   const uint16_t* x = c.x->as<uint16_t>();
   float* y = c.y->as<float>();
   const uint64_t* row = c.rows.data() + size_t(li) * 2 * e_;
+  const uint32_t skip = cut_rows_.load(std::memory_order_acquire) & (M < 32 ? (1u << M) - 1u : ~0u);
   uint32_t ids[kMaxN], nd = 0, n = 0;
   bool host[kMaxN];
-  for (uint32_t r = 0; r < M; ++r)
+  for (uint32_t r = 0; r < M; ++r) {
+    if ((skip >> r) & 1u) continue;
     for (uint32_t k = 0; k < top_k_; ++k) {
       const uint32_t e = std::min(rt[r * kRw + k], e_ - 1);
       if (std::find(ids, ids + nd, e) != ids + nd) continue;
@@ -391,6 +397,7 @@ uint32_t CpuExperts::collect(const Card& c, uint32_t M, uint32_t li, std::vector
       n += host[nd];
       ids[nd++] = e;
     }
+  }
   const uint32_t lim = dec_->as<uint32_t>()[size_t(M) * (max_n_ + 1) + n];
   uint32_t taken = 0;
   for (uint32_t d = 0; d < nd && taken < lim; ++d) {
@@ -400,7 +407,8 @@ uint32_t CpuExperts::collect(const Card& c, uint32_t M, uint32_t li, std::vector
     cpu::Q4Job j;
     j.gu = reinterpret_cast<const uint32_t*>(row[ids[d]]);
     j.dn = reinterpret_cast<const uint32_t*>(row[e_ + ids[d]]);
-    for (uint32_t r = 0; r < M; ++r)
+    for (uint32_t r = 0; r < M; ++r) {
+      if ((skip >> r) & 1u) continue;
       for (uint32_t k = 0; k < top_k_; ++k)
         if (std::min(rt[r * kRw + k], e_ - 1) == ids[d]) {
           if (j.n == cpu::kMaxRows) {
@@ -410,6 +418,7 @@ uint32_t CpuExperts::collect(const Card& c, uint32_t M, uint32_t li, std::vector
           j.x[j.n] = x + size_t(r) * hidden_;
           j.out[j.n++] = y + (size_t(r) * slots_ + k) * hidden_;
         }
+    }
     jobs.push_back(j);
   }
   return taken;
