@@ -61,6 +61,13 @@ struct LookupInDFlashOptions {
   // context yields >= cascade_min_draft continuation drafts, skip the GPU draft pass (backed off on low acceptance).
   bool in_window_cascade = false;
   uint32_t cascade_min_draft = 4;
+  // Confidence-scored suffix continuation pruning (empirical branch ratio across all occurrences).
+  bool confidence_scoring = true;
+  double min_token_prob = 0.15;
+  double spec_factor = 1.5;
+  uint32_t spec_offset = 2;
+  // Jacobi carry: reuse already-verified unaccepted target tail tokens when suffix lookup misses.
+  bool jacobi_carry = false;
 };
 
 // lookup inside MTP: the head's round a lookup verify would replace, in plain steps of the server's round costs
@@ -103,6 +110,9 @@ class LookupInDFlash {
     cascade_ema_ = 0.0;
     cascade_n_ = 0;
     cascade_cooldown_ = 0;
+    jacobi_count_ = 0;
+    jacobi_head_ = 0;
+    jacobi_active_ = false;
     session_counts = {};
   }
 
@@ -117,6 +127,11 @@ class LookupInDFlash {
   void observe(uint32_t proposed, uint32_t accepted);
   // an MTP iteration: `accepted` of the head's `drafted` drafts kept (HeadRound's acceptance).
   void observe_head(uint32_t made, uint32_t accepted);
+  // Record the unaccepted verified target tail from any verify round (`drafts` of size k, `verified` of size k + 1,
+  // `kept` < k accepted) so a later lookup miss on a carried trigger can propose the verified continuation at zero cost.
+  void observe_verify_tail(std::span<const uint32_t> drafts, std::span<const uint32_t> verified, uint32_t kept);
+  // Propose a zero-cost Jacobi carry continuation for `pending` (empty if no cached entry matches).
+  std::vector<uint32_t> propose_jacobi(uint32_t pending, uint32_t cap_k) const;
   // outside lookup, the continuation a drafter may confirm (empty below kWideMin drafts or without
   // wide_k); confirmed() enters lookup hot - the iteration's observe() follows as for any lookup verify.
   std::vector<uint32_t> candidate(const PromptLookup& m);
@@ -136,8 +151,18 @@ class LookupInDFlash {
   uint64_t yielded = 0;              // lookup verifies not taken: the head's round expected more ids a plain step
   uint64_t cascade_hits = 0;         // in-window suffix-cascade bypasses taken
   uint64_t cascade_standdowns = 0;   // backoff cooldowns triggered by low in-window cascade acceptance
+  uint64_t jacobi_hits = 0;          // zero-cost Jacobi carry proposals taken
+  uint64_t confidence_pruned = 0;    // ambiguous suffix continuations shortened or skipped by branch probability
 
  private:
+  struct JacobiEntry {
+    uint32_t trigger = 0;
+    uint32_t len = 0;
+    uint32_t tokens[8] = {};
+  };
+  static constexpr size_t kJacobiSlots = 16;
+  static constexpr uint32_t kJacobiMaxLen = 8;
+
   bool step_store(const PromptLookup& m, uint32_t source_before);
   std::span<const uint32_t> store_drafts() const;
 
@@ -155,6 +180,9 @@ class LookupInDFlash {
   bool cascade_active_ = false;
   double cascade_ema_ = 0.0;
   uint32_t cascade_n_ = 0, cascade_cooldown_ = 0;
+  JacobiEntry jacobi_[kJacobiSlots] = {};
+  size_t jacobi_count_ = 0, jacobi_head_ = 0;
+  bool jacobi_active_ = false;
   static constexpr double kCascadeAlpha = 0.25, kCascadeMinAccept = 0.45;
   static constexpr uint32_t kCascadeCooldown = 32;
   // A proposer's draft acceptance this request: kept drafts over checked ones (a verify's checks end at its first

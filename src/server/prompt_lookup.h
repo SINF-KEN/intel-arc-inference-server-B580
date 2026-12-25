@@ -90,6 +90,20 @@ class PromptLookup {
   std::vector<uint32_t> propose(uint32_t max_k, uint32_t min_n, Match* info = nullptr,
                                 uint32_t source_before = kNone) const;
 
+  // Confidence-scored multi-occurrence suffix draft: aggregates all historical matches at the
+  // longest matched suffix, picks the highest-frequency next token at each step (most recent on
+  // ties), scales the draft budget by match_len * spec_factor + spec_offset, stops once cumulative
+  // empirical continuation probability drops below min_prob, and reports expected_accept = sum(p_j).
+  struct ScoredDraft {
+    std::vector<uint32_t> ids;
+    double expected_accept = 0.0;
+    uint32_t match_len = 0;
+    uint32_t match_count = 0;
+  };
+  ScoredDraft propose_scored(uint32_t max_k, uint32_t min_n, uint32_t source_before = kNone,
+                             double min_prob = 0.15, double spec_factor = 1.5,
+                             uint32_t spec_offset = 2) const;
+
   size_t size() const { return ids_.size(); }
   const std::vector<uint32_t>& ids() const { return ids_; }
   const PromptLookupOptions& options() const { return o_; }

@@ -404,6 +404,56 @@ void source_window() {
               "found at max_steps 16\n", static_cast<unsigned long long>(checks));
 }
 
+void scored_drafting() {
+  // Majority branch beats a single recent outlier, and cumulative probability prunes ambiguous tails.
+  {
+    PromptLookup lk;
+    // Pattern [10, 20, 30] appears 4 times: 3x followed by [100, 101, 102], 1x (most recent) followed by [200, 201, 202].
+    for (int i = 0; i < 3; ++i) lk.append(ids({10, 20, 30, 100, 101, 102, uint32_t(500 + i)}));
+    lk.append(ids({10, 20, 30, 200, 201, 202, 599}));
+    lk.append(ids({10, 20, 30}));
+    const auto sc = lk.propose_scored(8, 3, PromptLookup::kNone, 0.15, 1.5, 2);
+    CHECK_EQ(sc.match_len, 3u);
+    CHECK_EQ(sc.match_count, 4u);
+    CHECK(sc.ids.size() >= 3u);
+    CHECK_EQ(sc.ids[0], 100u);
+    CHECK_EQ(sc.ids[1], 101u);
+    CHECK_EQ(sc.ids[2], 102u);
+    // Expected accept for 3 tokens at P = 3/4 each (after picking 100, all 3 agree on 101, 102 -> 0.75 * 3 = 2.25).
+    CHECK(sc.expected_accept > 2.2 && sc.expected_accept < 3.1);
+  }
+  // Equal-frequency tie breaks toward the most recent occurrence.
+  {
+    PromptLookup lk;
+    lk.append(ids({1, 2, 3, 70, 71, 900, 1, 2, 3, 80, 81, 901, 1, 2, 3}));
+    const auto sc = lk.propose_scored(4, 3, PromptLookup::kNone, 0.15, 1.5, 2);
+    CHECK_EQ(sc.match_count, 2u);
+    CHECK(sc.ids.size() >= 2u);
+    CHECK_EQ(sc.ids[0], 80u);
+    CHECK_EQ(sc.ids[1], 81u);
+  }
+  // High ambiguity (8 distinct continuations -> p = 1/8 = 0.125 < min_prob 0.15) prunes completely.
+  {
+    PromptLookup lk;
+    for (uint32_t i = 0; i < 8; ++i) lk.append(ids({5, 6, 7, 100 + i, 200 + i}));
+    lk.append(ids({5, 6, 7}));
+    const auto sc = lk.propose_scored(6, 3, PromptLookup::kNone, 0.15, 1.5, 2);
+    CHECK_EQ(sc.match_count, 8u);
+    CHECK(sc.ids.empty());
+    CHECK_EQ(sc.expected_accept, 0.0);
+  }
+  // Unique match keeps full max_k (no spec_factor truncation).
+  {
+    PromptLookup lk;
+    lk.append(ids({1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 999, 1, 2, 3}));
+    const auto sc = lk.propose_scored(10, 3, PromptLookup::kNone, 0.15, 1.5, 2);
+    CHECK_EQ(sc.match_count, 1u);
+    CHECK_EQ(sc.ids.size(), size_t(10));
+    CHECK(sc.expected_accept > 9.99);
+  }
+  std::printf("scored drafting: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -411,6 +461,7 @@ int main() {
   random_and_repetitive();
   truncate_equals_rebuild();
   source_window();
+  scored_drafting();
   cost_262144();
   std::printf("prompt_lookup_test: ok\n");
   return 0;

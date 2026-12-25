@@ -464,6 +464,107 @@ void in_window_suffix_cascade() {
   std::printf("in-window suffix cascade: >= 8 match with >= 4 drafts bypasses drafter, backs off on low acceptance\n");
 }
 
+void confidence_and_jacobi_carry() {
+  // Ambiguous in-window match (8 branches -> p = 0.125) is pruned instead of bypassing the drafter.
+  {
+    LookupInDFlashOptions o = opts(2048, 7);
+    o.in_window_cascade = true;
+    o.cascade_min_draft = 4;
+    o.confidence_scoring = true;
+    PromptLookup m;
+    for (uint32_t b = 0; b < 8; ++b) {
+      for (uint32_t i = 0; i < 8; ++i) m.append(500 + i);
+      for (uint32_t j = 0; j < 6; ++j) m.append(2000 + b * 100 + j);
+    }
+    for (uint32_t i = 0; i < 8; ++i) m.append(500 + i);
+    LookupInDFlash p(o);
+    CHECK(p.propose(m).empty());
+    CHECK_EQ(p.cascade_hits, uint64_t(0));
+    CHECK_EQ(p.confidence_pruned, uint64_t(1));
+  }
+  // Jacobi carry caches unaccepted verified target tails and proposes them when suffix lookup misses.
+  {
+    LookupInDFlashOptions o = opts(2048, 7);
+    o.jacobi_carry = true;
+    LookupInDFlash p(o);
+    const std::vector<uint32_t> drafts = {10, 20, 30, 40};
+    // Suppose draft[0]=10 matched, draft[1]=20 was rejected (verified[1]=99), and verified[2..4] = {201, 202, 203}.
+    const std::vector<uint32_t> verified = {10, 99, 201, 202, 203};
+    p.observe_verify_tail(drafts, verified, /*kept=*/1);
+
+    PromptLookup m;
+    m.append(std::vector<uint32_t>{1, 2, 3, 20});  // pending == 20 (the rejected draft trigger), no suffix match
+    const std::vector<uint32_t> carried = p.propose(m);
+    CHECK(carried == (std::vector<uint32_t>{201, 202, 203}));
+    CHECK_EQ(p.jacobi_hits, uint64_t(1));
+
+    // Update in place for the same trigger overwrites with the newest verified continuation.
+    const std::vector<uint32_t> verified2 = {10, 88, 301, 302, 303};
+    p.observe_verify_tail(drafts, verified2, /*kept=*/1);
+    CHECK(p.propose_jacobi(20, 7) == (std::vector<uint32_t>{301, 302, 303}));
+    CHECK(p.propose_jacobi(20, 2) == (std::vector<uint32_t>{301, 302}));
+
+    // Fill 16 distinct triggers to exercise ring eviction of trigger 20.
+    for (uint32_t t = 500; t < 516; ++t) {
+      const std::vector<uint32_t> dr = {t, t + 1};
+      const std::vector<uint32_t> vr = {999, 800 + t, 900 + t};
+      p.observe_verify_tail(dr, vr, /*kept=*/0);
+    }
+    CHECK(p.propose_jacobi(20, 7).empty());
+    CHECK(p.propose_jacobi(515, 7) == (std::vector<uint32_t>{800 + 515, 900 + 515}));
+
+    // Jacobi carry does not enter sticky lookup or increment jacobi_hits when HeadRound yields.
+    p.reset();
+    p.observe_verify_tail(drafts, verified, /*kept=*/1);
+    server::HeadRound head;
+    head.k = 3;
+    head.cost = 1.0;
+    head.verify = [](uint32_t) { return 2.0; };
+    for (int i = 0; i < 30; ++i) p.observe_head(3, 3);
+    const uint64_t hits_before = p.jacobi_hits;
+    CHECK(p.propose(m, 0, &head).empty());
+    CHECK_EQ(p.jacobi_hits, hits_before);
+    CHECK(!p.in_lookup());
+
+    // Without HeadRound, taking a Jacobi carry does not enter sticky lookup.
+    CHECK(p.propose(m) == (std::vector<uint32_t>{201, 202, 203}));
+    CHECK_EQ(p.jacobi_hits, hits_before + 1);
+    CHECK(!p.in_lookup());
+    p.observe(3, 1);
+    CHECK(!p.in_lookup());
+  }
+  // Wide proposal (d.size() > k) with low empirical branch confidence must also tighten exp_n against HeadRound.
+  {
+    LookupInDFlashOptions o = opts(0, 3);
+    o.wide_k = 15;
+    o.confidence_scoring = true;
+    LookupInDFlash p(o);
+    // Enter and become hot on an unambiguous far copy first.
+    const PromptLookup clean = context(200, 64, 8);
+    CHECK_EQ(p.propose(clean).size(), size_t(3));
+    p.observe(3, 3);
+
+    // Now build an ambiguous context with 6 equal branches (p = 1/6 >= 0.15) of 9 tokens after an 8-id suffix,
+    // yielding 9 > k drafts with empirical_expected = 9/6 = 1.5 < expected_ids(0.97, 3) - 1.
+    PromptLookup amb;
+    for (uint32_t b = 0; b < 6; ++b) {
+      for (uint32_t i = 0; i < 8; ++i) amb.append(700 + i);
+      for (uint32_t j = 0; j < 9; ++j) amb.append(5000 + b * 100 + j);
+      amb.boundary();
+    }
+    for (uint32_t i = 0; i < 8; ++i) amb.append(700 + i);
+    server::HeadRound head;
+    head.k = 3;
+    head.cost = 1.6;
+    head.verify = [](uint32_t rows) { return rows <= 4 ? 1.2 : 4.2; };
+    for (int i = 0; i < 20; ++i) p.observe_head(3, 3);
+    // Head expects ~4.0 / 1.6 = 2.5 ids/step; ambiguous narrow expects <= (1 + ~1.5)/1.2 = 2.08 -> must yield.
+    CHECK(p.propose(amb, 0, &head).empty());
+    CHECK_EQ(p.yielded, uint64_t(1));
+  }
+  std::printf("confidence pruning and Jacobi carry: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -476,6 +577,7 @@ int main() {
   deep64_runs();
   head_round();
   in_window_suffix_cascade();
+  confidence_and_jacobi_carry();
   std::printf("lookup_in_dflash_test: ok\n");
   return 0;
 }

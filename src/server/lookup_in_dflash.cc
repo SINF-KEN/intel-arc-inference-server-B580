@@ -30,23 +30,41 @@ std::vector<uint32_t> LookupInDFlash::propose(const PromptLookup& m, uint32_t ca
   if (cap_k > 0) k = std::min(k, cap_k);
   const uint32_t min_n = std::min(lookup_ ? kStayMatch : kEnterMatch, m.options().max_match);
   std::vector<uint32_t> d;
+  double empirical_expected = -1.0;
+  const auto fetch = [&](uint32_t ask_k, uint32_t req_n, uint32_t before) {
+    if (!o_.confidence_scoring) return m.propose(ask_k, req_n, nullptr, before);
+    auto sc = m.propose_scored(ask_k, req_n, before, o_.min_token_prob, o_.spec_factor, o_.spec_offset);
+    if (sc.match_count > 1 && sc.ids.size() < ask_k) ++confidence_pruned;
+    if (!sc.ids.empty()) empirical_expected = sc.expected_accept;
+    return std::move(sc.ids);
+  };
   if (lookup_ && hot_ && o_.wide_k > k && source_before > 0) {   // a hot run goes wide where it can
-    d = m.propose(width_, min_n, nullptr, source_before);   // the width the run has earned
+    d = fetch(width_, min_n, source_before);   // the width the run has earned
     if (d.size() < o_.wide_keep && d.size() > k) d.resize(k);
   } else if (source_before > 0) {
-    d = m.propose(k, min_n, nullptr, source_before);
+    d = fetch(k, min_n, source_before);
   }
   const bool was_store = store_active_;
   bool continued = false;
-  store_candidate_ = store_active_ = cascade_active_ = false;
+  store_candidate_ = store_active_ = cascade_active_ = jacobi_active_ = false;
   if (d.empty() && o_.in_window_cascade && cascade_cooldown_ == 0 && k > 0) {
     const uint32_t need = std::min(o_.cascade_min_draft, k);
     const uint32_t cmin = std::min(kEnterMatch, m.options().max_match);
-    std::vector<uint32_t> cd = m.propose(k, cmin, nullptr, PromptLookup::kNone);
-    if (cd.size() >= need) {
-      d = std::move(cd);
-      cascade_active_ = true;
-      ++cascade_hits;
+    if (o_.confidence_scoring) {
+      auto cd = m.propose_scored(k, cmin, PromptLookup::kNone, o_.min_token_prob, o_.spec_factor, o_.spec_offset);
+      if (cd.ids.size() >= need && cd.expected_accept >= 0.65 * double(need)) {
+        empirical_expected = cd.expected_accept;
+        d = std::move(cd.ids);
+        cascade_active_ = true;
+      } else if (cd.match_count > 1) {
+        ++confidence_pruned;
+      }
+    } else {
+      std::vector<uint32_t> cd = m.propose(k, cmin, nullptr, PromptLookup::kNone);
+      if (cd.size() >= need) {
+        d = std::move(cd);
+        cascade_active_ = true;
+      }
     }
   }
   if (store_.enabled()) {
@@ -57,19 +75,29 @@ std::vector<uint32_t> LookupInDFlash::propose(const PromptLookup& m, uint32_t ca
       const auto draft = ids.first(std::min<size_t>(width, ids.size()));
       d.assign(draft.begin(), draft.end());
       store_active_ = !d.empty();
+      empirical_expected = -1.0;
     }
   } else {
     store_run_.reset();
   }
+  if (d.empty() && o_.jacobi_carry && k > 0 && m.size() > 0) {
+    d = propose_jacobi(m.ids().back(), k);
+    if (!d.empty()) jacobi_active_ = true;
+  }
   if (!d.empty() && head != nullptr && head->cost > 0) {
     // the narrow verify (up to k drafts) or, past k, the wide one (wide_k + 1 rows whatever the source holds), the
-    // better of them against the head's round
+    // better of them against the head's round; when empirical branch confidence is lower than look_.alpha(), tighten
+    // the expected-accepted estimate so ambiguous suffixes yield to the neural drafter
     const double a = look_.alpha();
     const uint32_t n = std::min<uint32_t>(static_cast<uint32_t>(d.size()), k);
-    double best = expected_ids(a, n) / head->verify(n + 1);
+    double exp_n = expected_ids(a, n);
+    if (empirical_expected >= 0.0) exp_n = std::min(exp_n, 1.0 + empirical_expected);
+    double best = exp_n / head->verify(n + 1);
     uint32_t take = n;
     if (d.size() > k) {
-      const double w = expected_ids(a, static_cast<uint32_t>(d.size())) / head->verify(o_.wide_k + 1);
+      double exp_w = expected_ids(a, static_cast<uint32_t>(d.size()));
+      if (empirical_expected >= 0.0) exp_w = std::min(exp_w, 1.0 + empirical_expected);
+      const double w = exp_w / head->verify(o_.wide_k + 1);
       if (w > best) best = w, take = static_cast<uint32_t>(d.size());
     }
     if (best <= expected_ids(head_.alpha(), head->k) / head->cost) {
@@ -82,11 +110,22 @@ std::vector<uint32_t> LookupInDFlash::propose(const PromptLookup& m, uint32_t ca
     }
   }
   if (d.empty()) {
-    store_active_ = cascade_active_ = false;
+    store_active_ = cascade_active_ = jacobi_active_ = false;
     if (lookup_) ++exits;   // the match is gone (or the head's round wins): back to DFlash
     lookup_ = false;
     return d;
   }
+  if (jacobi_active_) {
+    ++jacobi_hits;
+    if (lookup_) {
+      ++exits;
+      lookup_ = hot_ = false;
+      streak_ = 0;
+      width_ = o_.wide_k;
+    }
+    return d;
+  }
+  if (cascade_active_) ++cascade_hits;
   if (!lookup_) ++enters;
   if (store_active_ && !(was_store && continued)) ++session_counts.entries;
   lookup_ = true;
@@ -97,6 +136,13 @@ void LookupInDFlash::observe(uint32_t proposed, uint32_t kept) {
   if (proposed == 0 || kept > proposed)
     throw std::invalid_argument("LookupInDFlash::observe: " + std::to_string(kept) + " kept of " +
                                 std::to_string(proposed) + " lookup drafts");
+  if (jacobi_active_) {
+    jacobi_active_ = false;
+    ++iterations;
+    drafted += proposed;
+    accepted += kept;
+    return;
+  }
   if (store_active_) {
     session_counts.drafted += proposed;
     session_counts.accepted += kept;
@@ -151,6 +197,48 @@ void LookupInDFlash::observe_head(uint32_t made, uint32_t kept) {
   kept = std::min(kept, made);
   head_.add(kept, kept + (kept < made), kDecay);
   look_.fade(kLookFade, kLookPrior);
+}
+
+void LookupInDFlash::observe_verify_tail(std::span<const uint32_t> drafts, std::span<const uint32_t> verified,
+                                         uint32_t kept) {
+  if (!o_.jacobi_carry || drafts.empty() || verified.size() <= drafts.size()) return;
+  const uint32_t k = static_cast<uint32_t>(drafts.size());
+  if (kept >= k) return;
+  const uint32_t tail_len = std::min<uint32_t>(kJacobiMaxLen, k - kept);
+  if (tail_len == 0) return;
+  // Cache the target's already-verified continuation following the rejected draft token drafts[kept]:
+  // verified[kept + 1 .. kept + tail_len]. Update in place if this trigger already exists.
+  const uint32_t trigger = drafts[kept];
+  size_t slot = kJacobiSlots;
+  for (size_t i = 0; i < jacobi_count_; ++i) {
+    if (jacobi_[i].trigger == trigger) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot == kJacobiSlots) {
+    slot = jacobi_head_;
+    jacobi_head_ = (jacobi_head_ + 1) % kJacobiSlots;
+    if (jacobi_count_ < kJacobiSlots) ++jacobi_count_;
+  }
+  JacobiEntry& e = jacobi_[slot];
+  e.trigger = trigger;
+  e.len = tail_len;
+  for (uint32_t i = 0; i < tail_len; ++i) e.tokens[i] = verified[kept + 1 + i];
+}
+
+std::vector<uint32_t> LookupInDFlash::propose_jacobi(uint32_t pending, uint32_t cap_k) const {
+  if (!o_.jacobi_carry || cap_k == 0 || jacobi_count_ == 0) return {};
+  // Search newest-first so the most recent verified continuation wins.
+  for (size_t step = 0; step < jacobi_count_; ++step) {
+    const size_t idx = (jacobi_head_ + kJacobiSlots - 1 - step) % kJacobiSlots;
+    const JacobiEntry& e = jacobi_[idx];
+    if (e.trigger == pending && e.len > 0) {
+      const uint32_t take = std::min(cap_k, e.len);
+      return std::vector<uint32_t>(e.tokens, e.tokens + take);
+    }
+  }
+  return {};
 }
 
 bool LookupInDFlash::step_store(const PromptLookup& m, uint32_t source_before) {

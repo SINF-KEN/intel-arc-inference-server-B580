@@ -1,8 +1,10 @@
 #include "server/prompt_lookup.h"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace server {
 namespace {
@@ -179,6 +181,113 @@ std::vector<uint32_t> PromptLookup::propose(uint32_t max_k, uint32_t min_n, Matc
     const uint32_t id = at < t ? ids_[at] : out[at - t];
     if (id >= kBoundaryFloor) break;
     out.push_back(id);
+  }
+  return out;
+}
+
+PromptLookup::ScoredDraft PromptLookup::propose_scored(uint32_t max_k, uint32_t min_n, uint32_t source_before,
+                                                       double min_prob, double spec_factor,
+                                                       uint32_t spec_offset) const {
+  if (min_n < kMinMatch || min_n > o_.max_match)
+    throw std::invalid_argument("PromptLookup::propose_scored: n must be in [2, max_match " +
+                                std::to_string(o_.max_match) + "], got " + std::to_string(min_n));
+  ScoredDraft out;
+  const uint32_t t = static_cast<uint32_t>(ids_.size());
+  if (t < 2 || max_k == 0) return out;
+  const uint32_t last = t - 1;
+  const uint32_t* s = ids_.data();
+
+  // Walk from longest key length down, collecting all verified occurrences at the best match length.
+  uint32_t best_m = 0;
+  std::vector<std::pair<uint32_t, uint32_t>> cands;   // (end, match_len), most recent first
+  for (int l = static_cast<int>(levels_) - 1; l >= 0; --l) {
+    const uint32_t k = kLevels[l];
+    if (k > last) continue;
+    if (static_cast<uint32_t>(l) + 1 < levels_ && kLevels[l + 1] <= min_n) break;
+    const uint64_t h = hash(static_cast<uint32_t>(l), last);
+    uint32_t found = 0, steps = 0;
+    cands.clear();
+    best_m = 0;
+    for (uint32_t c = prev_[l][last]; c != kNone; c = prev_[l][c]) {
+      if (c + 1 >= source_before) continue;
+      if (steps == o_.max_steps || found == o_.max_candidates) break;
+      ++steps;
+      if (hash(static_cast<uint32_t>(l), c) != h) continue;
+      bool equal = true;
+      for (uint32_t i = 0; i < k && equal; ++i) equal = s[c - i] == s[last - i];
+      if (!equal) continue;
+      ++found;
+      uint32_t m = k;
+      while (m < o_.max_match && m <= c && s[c - m] == s[last - m]) ++m;
+      if (m > best_m) best_m = m;
+      cands.emplace_back(c, m);
+    }
+    if (found > 0) break;
+  }
+  if (best_m < min_n || cands.empty()) return out;
+
+  // Retain all occurrences achieving the longest match length (preserving recency order).
+  std::vector<uint32_t> active;
+  active.reserve(cands.size());
+  for (const auto& [end, m] : cands)
+    if (m == best_m) active.push_back(end);
+
+  out.match_len = best_m;
+  out.match_count = static_cast<uint32_t>(active.size());
+
+  // Scale draft horizon with match length when multiple occurrences exist; a unique match keeps full max_k.
+  uint32_t budget = max_k;
+  if (active.size() > 1 && spec_factor > 0.0) {
+    const double cap = std::floor(double(best_m) * spec_factor + 1e-6) + double(spec_offset);
+    if (cap < double(budget)) budget = static_cast<uint32_t>(std::max(1.0, cap));
+  }
+  out.ids.reserve(budget);
+
+  double cum_prob = 1.0;
+  std::vector<std::pair<uint32_t, uint32_t>> freq;   // (token, count), first-seen = most-recent order
+  std::vector<uint32_t> next_active;
+  for (uint32_t j = 1; j <= budget && !active.empty(); ++j) {
+    freq.clear();
+    uint32_t total = 0;
+    for (const uint32_t e : active) {
+      const size_t at = size_t(e) + j;
+      const uint32_t id = at < t ? s[at] : out.ids[at - t];
+      if (id >= kBoundaryFloor) continue;
+      ++total;
+      bool seen = false;
+      for (auto& [tok, cnt] : freq) {
+        if (tok == id) {
+          ++cnt;
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) freq.emplace_back(id, 1u);
+    }
+    if (total == 0 || freq.empty()) break;
+
+    uint32_t best_tok = freq[0].first;
+    uint32_t best_cnt = freq[0].second;
+    for (size_t i = 1; i < freq.size(); ++i) {
+      if (freq[i].second > best_cnt) {
+        best_tok = freq[i].first;
+        best_cnt = freq[i].second;
+      }
+    }
+    const double step_p = double(best_cnt) / double(total);
+    cum_prob *= step_p;
+    if (cum_prob < min_prob) break;
+
+    out.ids.push_back(best_tok);
+    out.expected_accept += cum_prob;
+
+    next_active.clear();
+    for (const uint32_t e : active) {
+      const size_t at = size_t(e) + j;
+      const uint32_t id = at < t ? s[at] : out.ids[at - t];
+      if (id == best_tok) next_active.push_back(e);
+    }
+    active.swap(next_active);
   }
   return out;
 }
