@@ -111,7 +111,7 @@ class Mistral5Engine {
   uint32_t max_len_ = 0;
   uint32_t pos_ = 0;
   uint32_t pending_ = 0;
-  uint32_t capacity_ = 0, verify_start_ = 0, logit_row_ = 0, last_drafts_ = 0;
+  uint32_t capacity_ = 0, idx_batch_cap_ = 1, verify_start_ = 0, logit_row_ = 0, last_drafts_ = 0;
   bool dpas_ = false, verifying_ = false;
   size_t conv_bytes_ = 0, rec_bytes_ = 0;
   uint64_t drafted_ = 0, accepted_ = 0;

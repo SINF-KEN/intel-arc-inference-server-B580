@@ -138,7 +138,8 @@ void Mistral5Engine::alloc_state() {
   mk(d_idx_q_f32_, size_t(d.idx_heads) * d.idx_dim * sizeof(float));
   mk(d_idx_k_f32_, size_t(d.idx_dim) * sizeof(float));
   mk(d_idx_w_f32_, size_t(d.idx_heads) * sizeof(float));
-  l0::Mem scores = dev_alloc(ctx_, size_t(max_len_) * sizeof(float));
+  idx_batch_cap_ = std::max(1u, std::min(capacity_, uint32_t((16ULL << 20) / (size_t(max_len_) * sizeof(float)))));
+  l0::Mem scores = dev_alloc(ctx_, size_t(idx_batch_cap_) * max_len_ * sizeof(float));
   scores.swap(d_idx_scores_f32_);
   mk(d_topk_idx_, size_t(d.idx_topk) * sizeof(int32_t));
   mk(d_ffn_h_f32_, size_t(d.hidden_dim) * sizeof(float));
@@ -179,8 +180,8 @@ void Mistral5Engine::alloc_state() {
     l0::Mem hn(ctx_, l0::MemKind::Host, 64, 64);
     h_next_id_usm_.swap(hn);
   }
-  h_idx_scores_.resize(max_len_);
-  h_topk_idx_.resize(d.idx_topk);
+  h_idx_scores_.resize(size_t(idx_batch_cap_) * max_len_);
+  h_topk_idx_.resize(size_t(idx_batch_cap_) * d.idx_topk);
   route_counts_.assign(d.total_routed_experts(), 0);
 }
 
@@ -318,40 +319,58 @@ void Mistral5Engine::run_mixer(const loader::M5BlockWeights& bw, uint32_t pos, u
       cl.launch(*k_dsa_attn_, d.dsa_q_heads, n);
     };
     if (dense) attention(0, dense, false);
-    for (uint32_t row = dense; row < rows; ++row) {
-      const uint32_t seq_len = first + row;
-      // q_input_norm -> wq_b, weights_proj -> scores -> top-2048
-      k_dsa_ln_->arg_ptr(0, d_h_attn_.as<uint16_t>() + row * d.dim);
+    for (uint32_t row0 = dense; row0 < rows; row0 += idx_batch_cap_) {
+      const uint32_t nb = std::min(idx_batch_cap_, rows - row0);
+      const uint32_t seq0 = first + row0;
+      const uint32_t stride = seq0 + nb - 1;
+      // Batch q_input_norm -> wq_b, weights_proj -> scores across all `nb` sparse rows (1 GPU sync instead of nb).
+      k_dsa_ln_->arg_ptr(0, d_h_attn_.as<uint16_t>() + size_t(row0) * d.dim);
       k_dsa_ln_->arg_ptr(1, bw.dsa.idx_q_norm_w.ptr());
       k_dsa_ln_->arg_ptr(2, bw.dsa.idx_q_norm_b.ptr());
       k_dsa_ln_->arg_ptr(3, d_idx_q_in_.ptr());
       k_dsa_ln_->arg(4, d.dim);
       k_dsa_ln_->arg(5, d.idx_norm_eps);
-      cl.launch(*k_dsa_ln_, 1);
+      cl.launch(*k_dsa_ln_, 1, nb);
 
-      bf16_linear(bw.dsa.idx_wq_b, d_idx_q_in_.ptr(), d_idx_q_f32_.ptr(), 1);
-      bf16_linear(bw.dsa.idx_wproj, d_h_attn_.as<uint16_t>() + row * d.dim, d_idx_w_f32_.ptr(), 1);
+      bf16_linear(bw.dsa.idx_wq_b, d_idx_q_in_.ptr(), d_idx_q_f32_.ptr(), nb);
+      bf16_linear(bw.dsa.idx_wproj, d_h_attn_.as<uint16_t>() + size_t(row0) * d.dim, d_idx_w_f32_.ptr(), nb);
 
       k_dsa_idx_score_->arg_ptr(0, d_idx_q_f32_.ptr());
       k_dsa_idx_score_->arg_ptr(1, d_idx_w_f32_.ptr());
       k_dsa_idx_score_->arg_ptr(2, keys);
       k_dsa_idx_score_->arg_ptr(3, d_idx_scores_f32_.ptr());
-      k_dsa_idx_score_->arg(4, seq_len);
-      cl.launch(*k_dsa_idx_score_, cdiv(seq_len, 16));
+      k_dsa_idx_score_->arg(4, seq0);
+      k_dsa_idx_score_->arg(5, stride);
+      cl.launch(*k_dsa_idx_score_, cdiv(stride, 16), nb);
 
-      cl.copy(h_idx_scores_.data(), d_idx_scores_f32_.ptr(), size_t(seq_len) * sizeof(float));
+      cl.copy(h_idx_scores_.data(), d_idx_scores_f32_.ptr(), size_t(nb) * stride * sizeof(float));
       cl.host_synchronize();
 
-      // Exact top-2048 positions by score on host
-      std::vector<int32_t> idx(seq_len);
-      std::iota(idx.begin(), idx.end(), 0);
-      std::nth_element(idx.begin(), idx.begin() + d.idx_topk, idx.end(), [&](int32_t a, int32_t b) {
-        if (h_idx_scores_[a] != h_idx_scores_[b]) return h_idx_scores_[a] > h_idx_scores_[b];
-        return a < b;
-      });
-      std::memcpy(h_topk_idx_.data(), idx.data(), size_t(d.idx_topk) * sizeof(int32_t));
-      cl.copy(d_topk_idx_.ptr(), h_topk_idx_.data(), size_t(d.idx_topk) * sizeof(int32_t));
-      attention(row, 1, true);
+      // Exact top-2048 positions per row (parallelized across CPU pool when nb > 1).
+      auto select_row = [&](uint32_t r) {
+        const uint32_t seq_len = seq0 + r;
+        const float* sc = h_idx_scores_.data() + size_t(r) * stride;
+        thread_local std::vector<int32_t> idx;
+        idx.resize(seq_len);
+        std::iota(idx.begin(), idx.end(), 0);
+        std::nth_element(idx.begin(), idx.begin() + d.idx_topk, idx.end(), [&](int32_t a, int32_t b) {
+          if (sc[a] != sc[b]) return sc[a] > sc[b];
+          return a < b;
+        });
+        std::memcpy(h_topk_idx_.data() + size_t(r) * d.idx_topk, idx.data(), size_t(d.idx_topk) * sizeof(int32_t));
+      };
+      if (nb == 1) {
+        select_row(0);
+      } else {
+        std::atomic<uint32_t> next_r{0};
+        auto job = [&](unsigned) {
+          for (uint32_t r; (r = next_r.fetch_add(1, std::memory_order_relaxed)) < nb;) select_row(r);
+        };
+        const auto wfn = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(job)*>(p))(t); };
+        cpu_pool_->run(wfn, &job);
+      }
+      cl.copy(d_topk_idx_.ptr(), h_topk_idx_.data(), size_t(nb) * d.idx_topk * sizeof(int32_t));
+      attention(row0, nb, true);
     }
 
     // 4) wo [4096 -> 3072]

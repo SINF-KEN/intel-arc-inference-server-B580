@@ -25,6 +25,8 @@ __kernel void m5_dsa_layernorm(__global const ushort* restrict x_in,
                                __global ushort* restrict out,
                                uint D,
                                float eps) {
+  x_in += get_group_id(1) * D;
+  out += get_group_id(1) * D;
   const uint lid = get_local_id(0);
   const uint sgid = lid >> 4;
   const uint lane = lid & 15;
@@ -113,20 +115,26 @@ __kernel void m5_dsa_kv_store(__global const float* restrict qkv,
   dst[256 + i] = rne_bf16(qkv[4352 + i]);
 }
 
-// Compute indexer scores for all causal positions s in [0, seq_len):
+// Compute indexer scores for all causal positions s in [0, seq_len + row):
 //   score[s] = sum_{h=0..3} (w_idx[h] * weights_scale) * max(0, dot(q_idx[h], k_cache[s]))
-// Grid: (ceil(seq_len / 16), 1, 1), WG: (256, 1, 1) -> 16 subgroups, 1 position per subgroup!
+// Grid: (ceil((seq_len + rows - 1) / 16), rows, 1), WG: (256, 1, 1) -> 16 subgroups, 1 position per subgroup!
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __kernel void m5_dsa_idx_score(__global const float* restrict q_idx,
                                __global const float* restrict w_idx,
                                __global const ushort* restrict k_cache,
                                __global float* restrict scores,
-                               uint seq_len) {
+                               uint seq_len,
+                               uint score_stride) {
+  const uint row = get_group_id(1);
+  const uint row_len = seq_len + row;
+  q_idx += (size_t)row * (DSA_IDX_HEADS * DSA_IDX_DIM);
+  w_idx += (size_t)row * DSA_IDX_HEADS;
+  scores += (size_t)row * score_stride;
   const uint sgid = get_local_id(0) >> 4;
   const uint lane = get_local_id(0) & 15;
   const uint pos = get_group_id(0) * 16 + sgid;
-  if (pos >= seq_len) return;
+  if (pos >= row_len) return;
 
   // weights_scale = 128^-0.5 * 4^-0.5 = 1 / sqrt(512)
   const float wscale = 0.04419417382415922f;
@@ -166,7 +174,8 @@ __kernel void m5_dsa_attn(__global const float* restrict qkv,
                           uint use_sparse) {
   qkv += get_group_id(1) * 4608;
   out += get_group_id(1) * 4096;
-  count += get_group_id(1);
+  if (use_sparse) topk_ids += (size_t)get_group_id(1) * count;
+  else count += get_group_id(1);
   const uint h = get_group_id(0);
   const uint lid = get_local_id(0);
   const uint sgid = lid >> 4;

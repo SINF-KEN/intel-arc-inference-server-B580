@@ -11,6 +11,7 @@
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <memory>
 #include <numeric>
 #include <print>
 #include <stdexcept>
@@ -24,6 +25,10 @@
 
 namespace loader {
 namespace {
+
+constexpr size_t kPage = 4096;
+
+inline size_t align_up_page(size_t n) { return (n + kPage - 1u) & ~(kPage - 1u); }
 
 void pread_all(int fd, void* dst, size_t n, uint64_t off) {
   auto* p = static_cast<uint8_t*>(dst);
@@ -193,7 +198,8 @@ std::vector<uint16_t> read_bf16_concat(const SafetensorsSet& set, const std::vec
   for (const auto& n : names) {
     const TensorInfo& t = *req_tensor(set, n);
     const size_t nb = set.bytes(t);
-    set.read_bytes(t, 0, nb, buf.data() + off);
+    if (nb >= (8ULL << 20)) set.read_into(t, buf.data() + off, 4);
+    else set.read_bytes(t, 0, nb, buf.data() + off);
     off += nb / 2;
   }
   return buf;
@@ -210,7 +216,7 @@ size_t detect_safe_host_ram_budget() {
   struct sysinfo si{};
   if (::sysinfo(&si) != 0) return 16ULL << 30;
   const size_t total = size_t(si.totalram) * size_t(si.mem_unit);
-  // Leave ~6.5 GiB for OS, Level Zero driver, and Linux page cache for cold NVMe misses.
+  // Leave ~6.5 GiB for OS, Level Zero driver, and headroom beside the O_DIRECT expert slab.
   const size_t reserve = 6500ULL << 20;
   return total > reserve ? (total - reserve) : (4ULL << 30);
 }
@@ -251,15 +257,25 @@ M5HostExpertStore::M5HostExpertStore(M5HostExpertStore&& o) noexcept
       w2_q_bytes_(o.w2_q_bytes_),
       w2_s_bytes_(o.w2_s_bytes_),
       exp_bytes_(o.exp_bytes_),
+      slot_stride_(o.slot_stride_),
       ram_slots_(o.ram_slots_),
       slab_(o.slab_),
+      slot_lead_(std::move(o.slot_lead_)),
       fds_(std::move(o.fds_)),
+      uring_(std::move(o.uring_)),
       disk_(std::move(o.disk_)),
       free_slots_(std::move(o.free_slots_)),
       warm_(std::move(o.warm_)),
       probation_(std::move(o.probation_)),
       lru_(std::move(o.lru_)),
       cache_map_(std::move(o.cache_map_)),
+      eval_index_(std::move(o.eval_index_)),
+      eval_cold_(std::move(o.eval_cold_)),
+      eval_views_(std::move(o.eval_views_)),
+      eval_slots_(std::move(o.eval_slots_)),
+      eval_reqs_(std::move(o.eval_reqs_)),
+      eval_fallback_(std::move(o.eval_fallback_)),
+      promote_tmp_(std::move(o.promote_tmp_)),
       ram_hits_(o.ram_hits_),
       nvme_misses_(o.nvme_misses_) {
   o.slab_ = nullptr;
@@ -284,11 +300,17 @@ void M5HostExpertStore::init(uint32_t moe_layers, uint32_t num_experts, uint32_t
   w2_q_bytes_ = w2_q_bytes;
   w2_s_bytes_ = w2_s_bytes;
   exp_bytes_ = w1_q_bytes + w1_s_bytes + w2_q_bytes + w2_s_bytes;
+  // Each slot reserves one extra page so an unaligned safetensors expert offset (lead < 4096)
+  // can DMA straight into slab_ + slot * slot_stride_ with O_DIRECT and zero bounce copy.
+  slot_stride_ = align_up_page(exp_bytes_ + (kPage - 1u));
   ram_slots_ = std::max<uint32_t>(ram_slots, 40u);
   warm_.resize(ram_slots_);
+  slot_lead_.assign(ram_slots_, 0);
+  eval_index_.assign(num_experts_, -1);
+  promote_tmp_.resize(w2_q_bytes_ + w2_s_bytes_);
 
-  const size_t slab_bytes = ((size_t(ram_slots_) * exp_bytes_ + 63u) & ~size_t(63u));
-  slab_ = static_cast<uint8_t*>(std::aligned_alloc(64, slab_bytes));
+  const size_t slab_bytes = size_t(ram_slots_) * slot_stride_;
+  slab_ = static_cast<uint8_t*>(std::aligned_alloc(kPage, slab_bytes));
   if (!slab_) throw std::runtime_error("failed to allocate host RAM slab for MXFP4 experts");
 
   free_slots_.resize(ram_slots_);
@@ -299,7 +321,11 @@ void M5HostExpertStore::init(uint32_t moe_layers, uint32_t num_experts, uint32_t
   for (const auto& sp : shard_paths) {
     int fd = ::open(sp.c_str(), O_RDONLY);
     if (fd < 0) throw std::runtime_error("cannot open shard for Tier-3 NVMe backing: " + sp);
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
     fds_.push_back(fd);
+  }
+  if (!shard_paths.empty()) {
+    uring_ = std::make_unique<NvmeUringReader>(shard_paths, 64, true);
   }
 }
 
@@ -307,10 +333,13 @@ void M5HostExpertStore::register_disk(uint32_t moe_layer, uint32_t exp_id, uint3
                                       uint64_t w1_q_off, uint64_t w1_s_off, uint64_t w2_q_off, uint64_t w2_s_off) {
   M5DiskExpert& d = disk_[size_t(moe_layer) * num_experts_ + exp_id];
   d.fd = fds_[file_idx];
+  d.file_idx = file_idx;
   d.w1_q_off = w1_q_off;
   d.w1_s_off = w1_s_off;
   d.w2_q_off = w2_q_off;
   d.w2_s_off = w2_s_off;
+  d.contiguous = (w1_q_off + w1_q_bytes_ == w1_s_off && w1_s_off + w1_s_bytes_ == w2_q_off &&
+                  w2_q_off + w2_q_bytes_ == w2_s_off);
 }
 
 void M5HostExpertStore::preload_ram(uint32_t moe_layer, uint32_t exp_id, const uint8_t* w1_q, const uint8_t* w1_s,
@@ -318,6 +347,7 @@ void M5HostExpertStore::preload_ram(uint32_t moe_layer, uint32_t exp_id, const u
   if (free_slots_.empty()) return;
   const uint32_t slot = free_slots_.back();
   free_slots_.pop_back();
+  slot_lead_[slot] = 0;
   uint8_t* dst = slot_ptr(slot);
   std::memcpy(dst, w1_q, w1_q_bytes_);
   std::memcpy(dst + w1_q_bytes_, w1_s, w1_s_bytes_);
@@ -329,8 +359,72 @@ void M5HostExpertStore::preload_ram(uint32_t moe_layer, uint32_t exp_id, const u
   cache_map_[k] = lru_.begin();
 }
 
+void M5HostExpertStore::preload_ram_batch(uint32_t moe_layer, const std::vector<PreloadEntry>& entries,
+                                          NvmeUringReader& reader, const SafetensorsSet& set,
+                                          const std::vector<const TensorInfo*>& t_w1q,
+                                          const std::vector<const TensorInfo*>& t_w1s,
+                                          const std::vector<const TensorInfo*>& t_w2q,
+                                          const std::vector<const TensorInfo*>& t_w2s) {
+  const size_t n = std::min(entries.size(), free_slots_.size());
+  if (n == 0) return;
+
+  std::vector<uint32_t> slots(n);
+  std::vector<NvmeReadReq> reqs;
+  reqs.reserve(n);
+  std::vector<size_t> non_contig;
+
+  for (size_t i = 0; i < n; ++i) {
+    const uint32_t slot = free_slots_.back();
+    free_slots_.pop_back();
+    slots[i] = slot;
+    const PreloadEntry& e = entries[i];
+    if (e.contiguous && reader.o_direct_active(e.file_idx)) {
+      const uint64_t off_a = e.w1_q_off & ~(uint64_t(kPage) - 1u);
+      const uint16_t lead = uint16_t(e.w1_q_off - off_a);
+      const uint32_t len_a = uint32_t(align_up_page(size_t(lead) + exp_bytes_));
+      slot_lead_[slot] = lead;
+      reqs.push_back({off_a, len_a, 0, slot_raw(slot), e.file_idx, uint32_t(size_t(lead) + exp_bytes_)});
+    } else if (e.contiguous) {
+      slot_lead_[slot] = 0;
+      reqs.push_back({e.w1_q_off, uint32_t(exp_bytes_), 0, slot_raw(slot), e.file_idx, uint32_t(exp_bytes_)});
+    } else {
+      slot_lead_[slot] = 0;
+      non_contig.push_back(i);
+    }
+  }
+
+  if (!reqs.empty()) reader.read_batch(reqs.data(), reqs.size());
+  for (size_t i : non_contig) {
+    uint8_t* dst = slot_ptr(slots[i]);
+    set.read_bytes(*t_w1q[i], 0, w1_q_bytes_, dst);
+    set.read_bytes(*t_w1s[i], 0, w1_s_bytes_, dst + w1_q_bytes_);
+    set.read_bytes(*t_w2q[i], 0, w2_q_bytes_, dst + w1_q_bytes_ + w1_s_bytes_);
+    set.read_bytes(*t_w2s[i], 0, w2_s_bytes_, dst + w1_q_bytes_ + w1_s_bytes_ + w2_q_bytes_);
+  }
+
+  // Transpose w2 in-place across all CPU cores in parallel (SIMD 16x16 tiles).
+  const size_t w2_off = w1_q_bytes_ + w1_s_bytes_;
+  const size_t w2_bytes = w2_q_bytes_ + w2_s_bytes_;
+  common::parallel_for(n, 0, [&](size_t i) {
+    thread_local std::vector<uint8_t> tmp;
+    if (tmp.size() < w2_bytes) tmp.resize(w2_bytes);
+    uint8_t* w2 = slot_ptr(slots[i]) + w2_off;
+    std::memcpy(tmp.data(), w2, w2_bytes);
+    cpu::transpose_w2_mxfp4(tmp.data(), tmp.data() + w2_q_bytes_, w2, w2 + w2_q_bytes_, latent_, inter_);
+  });
+
+  // Preserve exact initial LRU order (entries ordered by ascending exp_id).
+  for (size_t i = 0; i < n; ++i) {
+    const uint64_t k = key_of(moe_layer, entries[i].exp_id);
+    const uint32_t slot = slots[i];
+    warm_[slot] = true;
+    lru_.emplace_front(k, slot);
+    cache_map_[k] = lru_.begin();
+  }
+}
+
 cpu::Mxfp4ExpertView M5HostExpertStore::make_view(uint32_t slot, float weight) const {
-  const uint8_t* base = slab_ + size_t(slot) * exp_bytes_;
+  const uint8_t* base = slot_ptr(slot);
   cpu::Mxfp4ExpertView v;
   v.w1_q = base;
   v.w1_s = base + w1_q_bytes_;
@@ -341,10 +435,9 @@ cpu::Mxfp4ExpertView M5HostExpertStore::make_view(uint32_t slot, float weight) c
   return v;
 }
 
-void M5HostExpertStore::read_from_disk(const M5DiskExpert& d, uint8_t* dst) const {
+void M5HostExpertStore::read_from_disk_fallback(const M5DiskExpert& d, uint8_t* dst) const {
   const size_t w1 = w1_q_bytes_ + w1_s_bytes_;
-  if (d.w1_q_off + w1_q_bytes_ == d.w1_s_off && d.w1_s_off + w1_s_bytes_ == d.w2_q_off &&
-      d.w2_q_off + w2_q_bytes_ == d.w2_s_off) {
+  if (d.contiguous) {
     pread_all(d.fd, dst, exp_bytes_, d.w1_q_off);
   } else {
     pread_all(d.fd, dst, w1_q_bytes_, d.w1_q_off);
@@ -358,35 +451,42 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
                                    std::vector<float>& scratch, cpu::Pool& pool, cpu::Isa isa) {
   // Pin the whole working set before eviction. A miss at the start of a
   // chunk must never overwrite a later row's hit.
-  std::vector<int32_t> index(num_experts_, -1);
-  std::vector<uint32_t> cold;
-  std::vector<cpu::Mxfp4ExpertView> views;
+  std::fill(eval_index_.begin(), eval_index_.end(), -1);
+  eval_cold_.clear();
+  eval_views_.clear();
+  eval_slots_.clear();
+  eval_reqs_.clear();
+  eval_fallback_.clear();
+
   for (const auto& row : rows) {
     for (uint32_t j = 0; j < row.count; ++j) {
       const auto id = row.index[j];
-      if (index[id] != -1) continue;
+      if (eval_index_[id] != -1) continue;
       auto it = cache_map_.find(key_of(layer, id));
       if (it == cache_map_.end()) {
-        index[id] = -2;
-        cold.push_back(id);
+        eval_index_[id] = -2;
+        eval_cold_.push_back(id);
         continue;
       }
       const uint32_t slot = it->second->second;
       if (!warm_[slot]) {
         auto* q = slot_ptr(slot) + w1_q_bytes_ + w1_s_bytes_;
-        std::vector<uint8_t> tmp(q, q + w2_q_bytes_ + w2_s_bytes_);
-        cpu::transpose_w2_mxfp4(tmp.data(), tmp.data() + w2_q_bytes_, q, q + w2_q_bytes_, latent_, inter_);
+        std::memcpy(promote_tmp_.data(), q, w2_q_bytes_ + w2_s_bytes_);
+        cpu::transpose_w2_mxfp4(promote_tmp_.data(), promote_tmp_.data() + w2_q_bytes_, q, q + w2_q_bytes_,
+                                latent_, inter_);
         warm_[slot] = true;
         lru_.splice(lru_.begin(), probation_, it->second);
-      } else lru_.splice(lru_.begin(), lru_, it->second);
-      index[id] = int32_t(views.size());
-      views.push_back(make_view(slot, 1));
+      } else {
+        lru_.splice(lru_.begin(), lru_, it->second);
+      }
+      eval_index_[id] = int32_t(eval_views_.size());
+      eval_views_.push_back(make_view(slot, 1));
       ++ram_hits_;
     }
   }
-  const uint32_t ready = views.size();
-  std::vector<uint32_t> slots;
-  for (auto id : cold) {
+  const uint32_t ready = uint32_t(eval_views_.size());
+  for (uint32_t ci = 0; ci < eval_cold_.size(); ++ci) {
+    const uint32_t id = eval_cold_[ci];
     uint32_t slot;
     if (!free_slots_.empty()) {
       slot = free_slots_.back();
@@ -395,36 +495,72 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
       // Keep at most a quarter of the slab for one-off reads. Only evict
       // entries older than this batch from either queue.
       const bool evict_cold = !probation_.empty() &&
-                              (probation_.size() + slots.size() >= ram_slots_ / 4 || lru_.size() == ready);
+                              (probation_.size() + eval_slots_.size() >= ram_slots_ / 4 || lru_.size() == ready);
       auto& queue = evict_cold ? probation_ : lru_;
       slot = queue.back().second;
       cache_map_.erase(queue.back().first);
       queue.pop_back();
     }
     warm_[slot] = false;
-    slots.push_back(slot);
-    index[id] = int32_t(views.size());
-    views.push_back(make_view(slot, 1));
+    const M5DiskExpert& d = disk_[size_t(layer) * num_experts_ + id];
+    if (uring_ && d.contiguous) {
+      if (uring_->o_direct_active(d.file_idx)) {
+        const uint64_t off_a = d.w1_q_off & ~(uint64_t(kPage) - 1u);
+        const uint16_t lead = uint16_t(d.w1_q_off - off_a);
+        const uint32_t len_a = uint32_t(align_up_page(size_t(lead) + exp_bytes_));
+        slot_lead_[slot] = lead;
+        eval_reqs_.push_back({off_a, len_a, 0, slot_raw(slot), d.file_idx, uint32_t(size_t(lead) + exp_bytes_)});
+      } else {
+        slot_lead_[slot] = 0;
+        eval_reqs_.push_back({d.w1_q_off, uint32_t(exp_bytes_), 0, slot_raw(slot), d.file_idx, uint32_t(exp_bytes_)});
+      }
+    } else {
+      slot_lead_[slot] = 0;
+      eval_fallback_.push_back(ci);
+    }
+    eval_slots_.push_back(slot);
+    eval_index_[id] = int32_t(eval_views_.size());
+    eval_views_.push_back(make_view(slot, 1));
   }
   for (auto& row : rows)
-    for (uint32_t j = 0; j < row.count; ++j) row.index[j] = index[row.index[j]];
-  auto fetch = [&](uint32_t i) {
-    const auto& d = disk_[size_t(layer) * num_experts_ + cold[i - ready]];
-    read_from_disk(d, slot_ptr(slots[i - ready]));
+    for (uint32_t j = 0; j < row.count; ++j) row.index[j] = uint32_t(eval_index_[row.index[j]]);
+
+  bool submitted = false;
+  auto wait_io = [&]() {
+    if (submitted) {
+      submitted = false;
+      uring_->wait_async(eval_reqs_.data(), eval_reqs_.size());
+    }
+    for (uint32_t ci : eval_fallback_) {
+      const M5DiskExpert& d = disk_[size_t(layer) * num_experts_ + eval_cold_[ci]];
+      read_from_disk_fallback(d, slot_ptr(eval_slots_[ci]));
+    }
   };
-  double ms;
+
+  double ms = 0.0;
   try {
-    ms = cpu::mxfp4_rows(rows, views, ready, fetch, latent_, inter_, clamp, scratch, pool, isa);
+    if (!eval_reqs_.empty()) {
+      uring_->submit_async(eval_reqs_.data(), eval_reqs_.size());
+      submitted = true;
+    }
+    ms = cpu::mxfp4_rows_async(rows, eval_views_, ready, wait_io, latent_, inter_, clamp, scratch, pool, isa);
   } catch (...) {
-    free_slots_.insert(free_slots_.end(), slots.begin(), slots.end());
+    const uint32_t inflight = uring_ ? uring_->inflight() : 0u;
+    if (inflight > 0) {
+      try {
+        uring_->wait_async(eval_reqs_.data(), inflight);
+      } catch (...) {
+      }
+    }
+    free_slots_.insert(free_slots_.end(), eval_slots_.begin(), eval_slots_.end());
     throw;
   }
-  for (uint32_t i = 0; i < cold.size(); ++i) {
-    const auto key = key_of(layer, cold[i]);
-    probation_.emplace_front(key, slots[i]);
+  for (uint32_t i = 0; i < eval_cold_.size(); ++i) {
+    const auto key = key_of(layer, eval_cold_[i]);
+    probation_.emplace_front(key, eval_slots_[i]);
     cache_map_[key] = probation_.begin();
   }
-  nvme_misses_ += cold.size();
+  nvme_misses_ += eval_cold_.size();
   return ms;
 }
 
@@ -449,6 +585,7 @@ M5EmbedReader& M5EmbedReader::operator=(M5EmbedReader&& o) noexcept {
 void M5EmbedReader::init(const std::string& shard_path, uint64_t base_offset, uint32_t vocab, uint32_t dim) {
   fd_ = ::open(shard_path.c_str(), O_RDONLY);
   if (fd_ < 0) throw std::runtime_error("cannot open shard for tok_embeddings: " + shard_path);
+  ::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
   base_off_ = base_offset;
   vocab_ = vocab;
   dim_ = dim;
@@ -524,6 +661,11 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
   };
   SafetensorsSet set(snapshot_dir, std::function_ref<bool(const std::string&)>(skip_fn));
 
+  std::vector<std::string> shard_paths;
+  shard_paths.reserve(set.file_names().size());
+  for (const auto& fn : set.file_names()) shard_paths.push_back(snapshot_dir + fn);
+  NvmeUringReader load_reader(shard_paths, 64, true);
+
   // Lazy embedding reader (saves 1.61 GB RAM for ~480 extra warm experts)
   {
     const TensorInfo& emb = *req_tensor(set, "tok_embeddings.weight");
@@ -537,7 +679,7 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
     const TensorInfo& lm = *req_tensor(set, "output.weight");
     const size_t nb = set.bytes(lm);
     std::vector<uint16_t> lm_bf16(nb / 2);
-    set.read_bytes(lm, 0, nb, lm_bf16.data());
+    set.read_into(lm, lm_bf16.data(), 4);
     upload_linear(ctx, cl, lm_bf16.data(), out.desc.dim, out.desc.vocab,
                   options.int4_head ? model::M5DenseWeights::Int4 : model::M5DenseWeights::Int8, out.lm_head);
   }
@@ -557,12 +699,9 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
     out.draft.spec.ffn = model::M5FfnKind::Moe;
   }
   if (out.desc.moe_layers > 0) {
-    std::vector<std::string> shard_paths;
-    shard_paths.reserve(set.file_names().size());
-    for (const auto& fn : set.file_names()) shard_paths.push_back(snapshot_dir + fn);
     out.host_experts.init(out.desc.moe_layers, out.desc.num_experts, out.desc.expert_latent, out.desc.expert_inter,
                           out.desc.mxfp4_w1_q_bytes(), out.desc.mxfp4_w1_s_bytes(), out.desc.mxfp4_w2_q_bytes(),
-                          out.desc.mxfp4_w2_s_bytes(), out.plan.ram_experts_total, std::move(shard_paths));
+                          out.desc.mxfp4_w2_s_bytes(), out.plan.ram_experts_total, shard_paths);
   }
 
   const size_t exp_bytes = out.desc.mxfp4_expert_bytes();
@@ -570,7 +709,15 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
   const size_t w1_s_b = out.desc.mxfp4_w1_s_bytes();
   const size_t w2_q_b = out.desc.mxfp4_w2_q_bytes();
   const size_t w2_s_b = out.desc.mxfp4_w2_s_bytes();
-  std::vector<uint8_t> exp_stage(exp_bytes);
+  const size_t vram_slot_stride = align_up_page(exp_bytes + (kPage - 1u));
+
+  // Reusable 4096-aligned staging buffers for batched O_DIRECT VRAM expert upload (32 experts/wave = ~214 MiB).
+  constexpr uint32_t kVramWave = 32;
+  const uint32_t wave_cap = std::min(kVramWave, out.plan.vram_experts_per_layer);
+  std::unique_ptr<uint8_t, decltype(&std::free)> vram_raw(
+      wave_cap ? static_cast<uint8_t*>(std::aligned_alloc(kPage, size_t(wave_cap) * vram_slot_stride)) : nullptr,
+      &std::free);
+  std::vector<uint8_t> vram_swiz(size_t(wave_cap) * exp_bytes);
 
   out.blocks.resize(out.desc.blocks.size());
   for (size_t bi = 0; bi < out.blocks.size() + (options.drafts != 0); ++bi) {
@@ -681,7 +828,6 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
         const uint32_t* cnt = profile_counts.data() + size_t(spec.moe_idx) * out.desc.num_experts;
         std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return cnt[a] > cnt[b]; });
       }
-      // Assign tier per expert id: 0 = VRAM, 1 = RAM, 2 = NVMe
       std::vector<int32_t> vram_slot_of(out.desc.num_experts, -1);
       std::vector<uint8_t> preload_ram_flag(out.desc.num_experts, 0);
       for (uint32_t rank = 0; rank < out.desc.num_experts; ++rank) {
@@ -690,37 +836,93 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
         else if (rank < n_vram + n_ram) preload_ram_flag[eid] = 1;
       }
 
-      std::vector<uint8_t> vram_swiz(exp_bytes);
+      struct VramLoadItem {
+        uint32_t exp_id;
+        uint32_t vslot;
+        uint32_t file_idx;
+        uint64_t w1_q_off;
+        bool contiguous;
+        const TensorInfo *t_w1q, *t_w1s, *t_w2q, *t_w2s;
+      };
+      std::vector<VramLoadItem> vram_items;
+      vram_items.reserve(n_vram);
+      std::vector<M5HostExpertStore::PreloadEntry> ram_entries;
+      ram_entries.reserve(n_ram);
+      std::vector<const TensorInfo*> ram_w1q, ram_w1s, ram_w2q, ram_w2s;
+      ram_w1q.reserve(n_ram);
+      ram_w1s.reserve(n_ram);
+      ram_w2q.reserve(n_ram);
+      ram_w2s.reserve(n_ram);
+
       for (uint32_t e = 0; e < out.desc.num_experts; ++e) {
         const std::string ep = mp + "experts." + std::to_string(e) + ".";
-        const TensorInfo& t_w1q = *req_tensor(set, ep + "w1.weight");
-        const TensorInfo& t_w1s = *req_tensor(set, ep + "w1.weight_scale");
-        const TensorInfo& t_w2q = *req_tensor(set, ep + "w2.weight");
-        const TensorInfo& t_w2s = *req_tensor(set, ep + "w2.weight_scale");
+        const TensorInfo* t_w1q = req_tensor(set, ep + "w1.weight");
+        const TensorInfo* t_w1s = req_tensor(set, ep + "w1.weight_scale");
+        const TensorInfo* t_w2q = req_tensor(set, ep + "w2.weight");
+        const TensorInfo* t_w2s = req_tensor(set, ep + "w2.weight_scale");
+        const uint64_t o1q = set.file_offset(*t_w1q);
+        const uint64_t o1s = set.file_offset(*t_w1s);
+        const uint64_t o2q = set.file_offset(*t_w2q);
+        const uint64_t o2s = set.file_offset(*t_w2s);
+        const bool contig = (t_w1q->file == t_w1s->file && t_w1q->file == t_w2q->file && t_w1q->file == t_w2s->file &&
+                             o1q + w1_q_b == o1s && o1s + w1_s_b == o2q && o2q + w2_q_b == o2s);
 
-        if (!draft) out.host_experts.register_disk(spec.moe_idx, e, t_w1q.file, set.file_offset(t_w1q),
-                                       set.file_offset(t_w1s), set.file_offset(t_w2q), set.file_offset(t_w2s));
+        if (!draft) out.host_experts.register_disk(spec.moe_idx, e, t_w1q->file, o1q, o1s, o2q, o2s);
 
         if (vram_slot_of[e] >= 0) {
-          set.read_bytes(t_w1q, 0, w1_q_b, exp_stage.data());
-          set.read_bytes(t_w1s, 0, w1_s_b, exp_stage.data() + w1_q_b);
-          set.read_bytes(t_w2q, 0, w2_q_b, exp_stage.data() + w1_q_b + w1_s_b);
-          set.read_bytes(t_w2s, 0, w2_s_b, exp_stage.data() + w1_q_b + w1_s_b + w2_q_b);
-          cpu::swizzle_vram_mxfp4_expert(exp_stage.data(), vram_swiz.data(), out.desc.expert_latent,
-                                         out.desc.expert_inter);
-          cl.copy(static_cast<uint8_t*>(bw.moe.vram_pool.ptr()) + size_t(vram_slot_of[e]) * exp_bytes,
-                  vram_swiz.data(), exp_bytes);
           bw.moe.host_vram_slot_map[e] = vram_slot_of[e];
+          vram_items.push_back({e, uint32_t(vram_slot_of[e]), t_w1q->file, o1q, contig, t_w1q, t_w1s, t_w2q, t_w2s});
         } else if (preload_ram_flag[e]) {
-          set.read_bytes(t_w1q, 0, w1_q_b, exp_stage.data());
-          set.read_bytes(t_w1s, 0, w1_s_b, exp_stage.data() + w1_q_b);
-          set.read_bytes(t_w2q, 0, w2_q_b, exp_stage.data() + w1_q_b + w1_s_b);
-          set.read_bytes(t_w2s, 0, w2_s_b, exp_stage.data() + w1_q_b + w1_s_b + w2_q_b);
-          (draft ? out.draft_experts : out.host_experts).preload_ram(spec.moe_idx, e, exp_stage.data(), exp_stage.data() + w1_q_b,
-                                       exp_stage.data() + w1_q_b + w1_s_b,
-                                       exp_stage.data() + w1_q_b + w1_s_b + w2_q_b);
+          ram_entries.push_back({e, t_w1q->file, o1q, o1s, o2q, o2s, contig});
+          ram_w1q.push_back(t_w1q);
+          ram_w1s.push_back(t_w1s);
+          ram_w2q.push_back(t_w2q);
+          ram_w2s.push_back(t_w2s);
         }
       }
+
+      // Sort VRAM items by vslot so each wave uploads one contiguous DMA span into vram_pool.
+      std::sort(vram_items.begin(), vram_items.end(),
+                [](const VramLoadItem& a, const VramLoadItem& b) { return a.vslot < b.vslot; });
+      for (size_t base = 0; base < vram_items.size(); base += wave_cap) {
+        const size_t cnt = std::min<size_t>(wave_cap, vram_items.size() - base);
+        std::vector<NvmeReadReq> reqs;
+        reqs.reserve(cnt);
+        std::vector<uint16_t> leads(cnt, 0);
+        for (size_t i = 0; i < cnt; ++i) {
+          const auto& it = vram_items[base + i];
+          uint8_t* raw = vram_raw.get() + i * vram_slot_stride;
+          if (it.contiguous && load_reader.o_direct_active(it.file_idx)) {
+            const uint64_t off_a = it.w1_q_off & ~(uint64_t(kPage) - 1u);
+            const uint16_t lead = uint16_t(it.w1_q_off - off_a);
+            const uint32_t len_a = uint32_t(align_up_page(size_t(lead) + exp_bytes));
+            leads[i] = lead;
+            reqs.push_back({off_a, len_a, 0, raw, it.file_idx, uint32_t(size_t(lead) + exp_bytes)});
+          } else if (it.contiguous) {
+            reqs.push_back({it.w1_q_off, uint32_t(exp_bytes), 0, raw, it.file_idx, uint32_t(exp_bytes)});
+          } else {
+            set.read_bytes(*it.t_w1q, 0, w1_q_b, raw);
+            set.read_bytes(*it.t_w1s, 0, w1_s_b, raw + w1_q_b);
+            set.read_bytes(*it.t_w2q, 0, w2_q_b, raw + w1_q_b + w1_s_b);
+            set.read_bytes(*it.t_w2s, 0, w2_s_b, raw + w1_q_b + w1_s_b + w2_q_b);
+          }
+        }
+        if (!reqs.empty()) load_reader.read_batch(reqs.data(), reqs.size());
+        common::parallel_for(cnt, 0, [&](size_t i) {
+          const uint8_t* src = vram_raw.get() + i * vram_slot_stride + leads[i];
+          uint8_t* dst = vram_swiz.data() + i * exp_bytes;
+          cpu::swizzle_vram_mxfp4_expert(src, dst, out.desc.expert_latent, out.desc.expert_inter);
+        });
+        const uint32_t first_slot = vram_items[base].vslot;
+        cl.copy(static_cast<uint8_t*>(bw.moe.vram_pool.ptr()) + size_t(first_slot) * exp_bytes,
+                vram_swiz.data(), cnt * exp_bytes);
+      }
+
+      if (!ram_entries.empty()) {
+        (draft ? out.draft_experts : out.host_experts)
+            .preload_ram_batch(spec.moe_idx, ram_entries, load_reader, set, ram_w1q, ram_w1s, ram_w2q, ram_w2s);
+      }
+
       l0::Mem sm = make_dev_upload(ctx, cl, bw.moe.host_vram_slot_map.data(), out.desc.num_experts * sizeof(int32_t));
       bw.moe.vram_slot_map.swap(sm);
     }

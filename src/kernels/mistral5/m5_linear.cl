@@ -40,13 +40,15 @@ __kernel void m5_linear(__global const uchar* w, __global const float* scales,
   if (rows == 1 && int4_w) {
     for (uint g = first; g < end; ++g) {
       __global const uint* blk = (__global const uint*)w + (nt * groups + g) * 136;
+      const uint8 q8 = intel_sub_group_block_read8(blk);
+      const uint qs[8] = {q8.s0, q8.s1, q8.s2, q8.s3, q8.s4, q8.s5, q8.s6, q8.s7};
       float sum = 0;
 #pragma unroll
       for (uint t = 0; t < 4; ++t) {
         const float v = bf16f(x[g * 64 + t * 16 + lane]);
 #pragma unroll
         for (uint i = 0; i < 2; ++i) {
-          const uint q = blk[(t * 2 + i) * 16 + lane];
+          const uint q = qs[t * 2 + i];
 #pragma unroll
           for (uint j = 0; j < 8; ++j) {
             const float a = (float)((int)((q >> (4 * j)) & 15) - 8);
@@ -66,12 +68,14 @@ __kernel void m5_linear(__global const uchar* w, __global const float* scales,
   } else if (int4_w) {
     for (uint g = first; g < end; ++g) {
       __global const uint* blk = (__global const uint*)w + (nt * groups + g) * 136;
+      const uint8 q8 = intel_sub_group_block_read8(blk);
+      const uint qs[8] = {q8.s0, q8.s1, q8.s2, q8.s3, q8.s4, q8.s5, q8.s6, q8.s7};
       float4 sum = 0.0f;
       for (uint t = 0; t < 4; ++t) {
         const float4 v = load_x(x, g * 64 + t * 16 + lane, K, rows);
 #pragma unroll
         for (uint i = 0; i < 2; ++i) {
-          const uint q = blk[(t * 2 + i) * 16 + lane];
+          const uint q = qs[t * 2 + i];
 #pragma unroll
           for (uint j = 0; j < 8; ++j) {
             const float a = (float)((int)((q >> (4 * j)) & 15) - 8);
@@ -116,6 +120,12 @@ __kernel void m5_dpas(__global const uchar* w, __global const float* scales,
   float8 acc = 0.0f;
   for (uint g = 0; g < K / 64; ++g) {
     __global const uint* blk = (__global const uint*)w + (nt * (K / 64) + g) * 136;
+    uint qs[8];
+    if (int4_w) {
+      const uint8 q8 = intel_sub_group_block_read8(blk);
+      qs[0] = q8.s0; qs[1] = q8.s1; qs[2] = q8.s2; qs[3] = q8.s3;
+      qs[4] = q8.s4; qs[5] = q8.s5; qs[6] = q8.s6; qs[7] = q8.s7;
+    }
     float8 sum = 0.0f;
     for (uint t = 0; t < 4; ++t) {
       short8 a;
@@ -126,7 +136,7 @@ __kernel void m5_dpas(__global const uchar* w, __global const float* scales,
       if (int4_w) {
 #pragma unroll
         for (uint j = 0; j < 2; ++j) {
-          uint q = blk[(t * 2 + j) * 16 + lane];
+          uint q = qs[t * 2 + j];
 #pragma unroll
           for (uint i = 0; i < 4; ++i) {
             float lo = (float)((int)(q & 15) - 8);

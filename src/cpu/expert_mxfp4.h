@@ -64,6 +64,13 @@ double mxfp4_rows(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertVie
                   uint32_t ready, std::function_ref<void(uint32_t)> fetch, uint32_t latent, uint32_t inter,
                   float clamp, std::vector<float>& scratch, Pool& pool, Isa isa);
 
+// Async-batch variant: caller has already submitted async I/O for views[ready..views.size()).
+// All worker threads compute RAM hits while I/O runs in the background, then one thread reaps
+// completions via `wait_io()` and all workers evaluate the cold misses in the same pool dispatch.
+double mxfp4_rows_async(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
+                        uint32_t ready, std::function_ref<void()> wait_io, uint32_t latent, uint32_t inter,
+                        float clamp, std::vector<float>& scratch, Pool& pool, Isa isa);
+
 // Scalar reference for unit testing against AVX-512 / AVX2 / GPU kernels.
 void mxfp4_latent_expert_ref(const Mxfp4ExpertView& e, const float* x_f32, uint32_t latent, uint32_t inter,
                              float clamp_scale, float* y_accum);

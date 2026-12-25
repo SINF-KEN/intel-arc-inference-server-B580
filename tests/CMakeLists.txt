@@ -6551,6 +6551,13 @@ if(TARGET b70-serve AND COMMAND b70_serve_reject)
 endif()
 # ==== --limit-mm-per-prompt (vLLM's flag) ==== (end) ====
 
+add_executable(nvme_uring_test loader/nvme_uring_test.cc)
+target_include_directories(nvme_uring_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(nvme_uring_test PRIVATE b70_loader)
+add_test(NAME nvme_uring_test COMMAND nvme_uring_test)
+set_tests_properties(nvme_uring_test PROPERTIES LABELS "host")
+add_dependencies(host_tests nvme_uring_test)
+
 # ==== Mistral 5 (NemoChonk) host & GPU tests ====
 add_executable(mistral5_test mistral5_test.cc)
 target_include_directories(mistral5_test PRIVATE ${CMAKE_SOURCE_DIR}/src)

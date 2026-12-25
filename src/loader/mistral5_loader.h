@@ -10,6 +10,7 @@
 #include "cpu/expert_mxfp4.h"
 #include "l0/context.h"
 #include "l0/memory.h"
+#include "loader/nvme_uring.h"
 #include "loader/safetensors.h"
 #include "model/mistral5.h"
 
@@ -100,9 +101,11 @@ struct M5BlockWeights {
   M5MoeWeights moe;
 };
 
-// On-disk location of one native MXFP4 expert (zero extra disk copy!).
+// On-disk location of one native MXFP4 expert (zero extra disk copy).
 struct M5DiskExpert {
   int fd = -1;
+  uint32_t file_idx = 0;
+  bool contiguous = false;
   uint64_t w1_q_off = 0;
   uint64_t w1_s_off = 0;
   uint64_t w2_q_off = 0;
@@ -111,6 +114,8 @@ struct M5DiskExpert {
 
 // A probationary queue for first touches and a protected queue for reused
 // experts. Only promoted and preloaded experts have transposed w2.
+// Cold reads stream directly into 4096-byte aligned slots via Linux io_uring + O_DIRECT
+// so cold NVMe misses never pollute the page cache or force warm slots into swap.
 class M5HostExpertStore {
  public:
   M5HostExpertStore() = default;
@@ -131,8 +136,24 @@ class M5HostExpertStore {
   void preload_ram(uint32_t moe_layer, uint32_t exp_id, const uint8_t* w1_q, const uint8_t* w1_s,
                    const uint8_t* w2_q, const uint8_t* w2_s);
 
+  // Batch-preloads `exp_ids` for one layer directly into RAM slots using parallel O_DIRECT io_uring
+  // reads and multi-threaded SIMD w2 transposition (preserving initial LRU order).
+  struct PreloadEntry {
+    uint32_t exp_id = 0;
+    uint32_t file_idx = 0;
+    uint64_t w1_q_off = 0;
+    uint64_t w1_s_off = 0;
+    uint64_t w2_q_off = 0;
+    uint64_t w2_s_off = 0;
+    bool contiguous = false;
+  };
+  void preload_ram_batch(uint32_t moe_layer, const std::vector<PreloadEntry>& entries,
+                         NvmeUringReader& reader, const SafetensorsSet& set,
+                         const std::vector<const TensorInfo*>& t_w1q, const std::vector<const TensorInfo*>& t_w1s,
+                         const std::vector<const TensorInfo*>& t_w2q, const std::vector<const TensorInfo*>& t_w2s);
+
   // Input rows carry checkpoint expert IDs. Resolve each distinct ID once and
-  // evaluate all its rows while loading the cold part of the batch.
+  // evaluate all its rows while loading the cold part of the batch asynchronously.
   double evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows, float clamp, std::vector<float>& scratch,
                   cpu::Pool& pool, cpu::Isa isa);
   void reset_stats() { ram_hits_ = nvme_misses_ = 0; }
@@ -144,15 +165,20 @@ class M5HostExpertStore {
 
  private:
   uint64_t key_of(uint32_t ml, uint32_t e) const { return (uint64_t(ml) << 32) | e; }
-  uint8_t* slot_ptr(uint32_t slot) { return slab_ + size_t(slot) * exp_bytes_; }
+  uint8_t* slot_raw(uint32_t slot) { return slab_ + size_t(slot) * slot_stride_; }
+  uint8_t* slot_ptr(uint32_t slot) { return slab_ + size_t(slot) * slot_stride_ + slot_lead_[slot]; }
+  const uint8_t* slot_ptr(uint32_t slot) const { return slab_ + size_t(slot) * slot_stride_ + slot_lead_[slot]; }
   cpu::Mxfp4ExpertView make_view(uint32_t slot, float weight) const;
-  void read_from_disk(const M5DiskExpert& d, uint8_t* dst) const;
+  void read_from_disk_fallback(const M5DiskExpert& d, uint8_t* dst) const;
 
   uint32_t moe_layers_ = 0, num_experts_ = 0, latent_ = 0, inter_ = 0;
   size_t w1_q_bytes_ = 0, w1_s_bytes_ = 0, w2_q_bytes_ = 0, w2_s_bytes_ = 0, exp_bytes_ = 0;
+  size_t slot_stride_ = 0;
   uint32_t ram_slots_ = 0;
   uint8_t* slab_ = nullptr;
+  std::vector<uint16_t> slot_lead_;
   std::vector<int> fds_;
+  std::unique_ptr<NvmeUringReader> uring_;
   std::vector<M5DiskExpert> disk_;   // [moe_layers * num_experts]
 
   std::vector<uint32_t> free_slots_;
@@ -160,12 +186,22 @@ class M5HostExpertStore {
   std::list<std::pair<uint64_t, uint32_t>> probation_;
   std::list<std::pair<uint64_t, uint32_t>> lru_;
   std::unordered_map<uint64_t, std::list<std::pair<uint64_t, uint32_t>>::iterator> cache_map_;
+
+  // Reusable per-evaluate scratch to avoid heap allocations on every MoE layer.
+  std::vector<int32_t> eval_index_;
+  std::vector<uint32_t> eval_cold_;
+  std::vector<cpu::Mxfp4ExpertView> eval_views_;
+  std::vector<uint32_t> eval_slots_;
+  std::vector<NvmeReadReq> eval_reqs_;
+  std::vector<uint32_t> eval_fallback_;
+  std::vector<uint8_t> promote_tmp_;
+
   uint64_t ram_hits_ = 0;
   uint64_t nvme_misses_ = 0;
 };
 
 // Lazy embedding table reader backed by safetensors shard pread() + small LRU cache
-// (saves 1.61 GB of host RAM for ~480 extra warm MoE experts!).
+// (saves 1.61 GB of host RAM for ~480 extra warm MoE experts).
 class M5EmbedReader {
  public:
   M5EmbedReader() = default;

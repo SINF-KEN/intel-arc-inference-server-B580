@@ -146,13 +146,7 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
       k_ss = sub_group_reduce_add(k_ss);
       if (lane == 0) sm_norm[sgid] = k_ss;
       barrier(CLK_LOCAL_MEM_FENCE);
-
-      if (sgid == 0) {
-        float tot = sub_group_reduce_add(sm_norm[lane]);
-        if (lane == 0) sm_norm[0] = rsqrt(tot + 1e-6f);
-      }
-      barrier(CLK_LOCAL_MEM_FENCE);
-      const float inv_kn = sm_norm[0];
+      const float inv_kn = rsqrt(sub_group_reduce_add(sm_norm[lane]) + 1e-6f);
 
       float kf[8];
   #pragma unroll
@@ -174,16 +168,21 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
       sm_red[sgid][lane + 48] = acc3;
       barrier(CLK_LOCAL_MEM_FENCE);
 
-      // Pairwise reduction across the 16 k-bands for each of the 64 v-cols
-      for (uint st = 8; st > 0; st >>= 1) {
-        if (sgid < st) {
-          sm_red[sgid][lane] += sm_red[sgid + st][lane];
-          sm_red[sgid][lane + 16] += sm_red[sgid + st][lane + 16];
-          sm_red[sgid][lane + 32] += sm_red[sgid + st][lane + 32];
-          sm_red[sgid][lane + 48] += sm_red[sgid + st][lane + 48];
+      // Exact pairwise reduction across the 16 k-bands in registers (1 barrier instead of 4).
+      // Subgroup `sgid` owns 4 disjoint v-columns [4*sgid .. 4*sgid+3]; lane l loads band l.
+      {
+        const uint v0 = sgid * 4;
+  #pragma unroll
+        for (uint c = 0; c < 4; ++c) {
+          float rv = sm_red[lane][v0 + c];
+          rv += intel_sub_group_shuffle_xor(rv, 8);
+          rv += intel_sub_group_shuffle_xor(rv, 4);
+          rv += intel_sub_group_shuffle_xor(rv, 2);
+          rv += intel_sub_group_shuffle_xor(rv, 1);
+          if (lane == 0) sm_red[0][v0 + c] = rv;
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
       }
+      barrier(CLK_LOCAL_MEM_FENCE);
 
       // beta = sigmoid(beta_logit) in FP32
       const float beta_logit = bf16f(rne_bf16(decay_beta[beta_base_h + m]));
@@ -228,13 +227,7 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
     q_ss = sub_group_reduce_add(q_ss);
     if (lane == 0) sm_norm[sgid] = q_ss;
     barrier(CLK_LOCAL_MEM_FENCE);
-
-    if (sgid == 0) {
-      float tot = sub_group_reduce_add(sm_norm[lane]);
-      if (lane == 0) sm_norm[0] = rsqrt(tot + 1e-6f) * 0.08838834764831845f;  // 1 / sqrt(128)
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    const float inv_qn = sm_norm[0];
+    const float inv_qn = rsqrt(sub_group_reduce_add(sm_norm[lane]) + 1e-6f) * 0.08838834764831845f;
 
     // o[v] = sum_k S[k][v] * q_scaled[k]
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
@@ -252,15 +245,19 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
     sm_red[sgid][lane + 48] = o3;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    for (uint st = 8; st > 0; st >>= 1) {
-      if (sgid < st) {
-        sm_red[sgid][lane] += sm_red[sgid + st][lane];
-        sm_red[sgid][lane + 16] += sm_red[sgid + st][lane + 16];
-        sm_red[sgid][lane + 32] += sm_red[sgid + st][lane + 32];
-        sm_red[sgid][lane + 48] += sm_red[sgid + st][lane + 48];
+    {
+      const uint v0 = sgid * 4;
+  #pragma unroll
+      for (uint c = 0; c < 4; ++c) {
+        float rv = sm_red[lane][v0 + c];
+        rv += intel_sub_group_shuffle_xor(rv, 8);
+        rv += intel_sub_group_shuffle_xor(rv, 4);
+        rv += intel_sub_group_shuffle_xor(rv, 2);
+        rv += intel_sub_group_shuffle_xor(rv, 1);
+        if (lane == 0) sm_red[0][v0 + c] = rv;
       }
-      barrier(CLK_LOCAL_MEM_FENCE);
     }
+    barrier(CLK_LOCAL_MEM_FENCE);
 
     // Fused RMSNormGated with norm_before_gate=False, activation="silu":
     //   y[v] = o[v] * silu(gate[h*64 + v])

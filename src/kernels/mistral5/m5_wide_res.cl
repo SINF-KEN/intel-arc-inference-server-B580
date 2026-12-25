@@ -268,9 +268,12 @@ __kernel void m5_shortcut(__global ushort* streams, __global const float* read,
   if (bits == 4) {
     for (uint g = part * (width / 64); g < (part + 1) * (width / 64); ++g) {
       __global const uint* tile = (__global const uint*)w + (nt * (K / 64) + g) * 136;
+      const uint8 q8 = intel_sub_group_block_read8(tile);
+      const uint qs[8] = {q8.s0, q8.s1, q8.s2, q8.s3, q8.s4, q8.s5, q8.s6, q8.s7};
       float sum = 0;
+#pragma unroll
       for (uint i = 0; i < 8; ++i) {
-        const uint q = tile[i * 16 + lane];
+        const uint q = qs[i];
 #pragma unroll
         for (uint j = 0; j < 8; ++j)
           sum = fma((float)((int)((q >> (4 * j)) & 15) - 8), x[g * 64 + i * 8 + j], sum);

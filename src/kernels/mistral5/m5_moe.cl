@@ -139,6 +139,7 @@ __kernel void m5_mxfp4_expert_w1(__global const ushort* restrict x_lat,
   __global const uchar* q_tile = base + (size_t)nt * 24 * 256;
   __global const uchar* s_tile = base + M5_W1_Q_BYTES + (size_t)nt * 24 * 16;
 
+  const float lut_val = kE2m1Lut[lane];
   float sum = 0.0f;
   for (uint b = 0; b < 24; ++b) {
     const uchar16 q = intel_sub_group_block_read_uc16(q_tile + (size_t)b * 256);
@@ -147,9 +148,9 @@ __kernel void m5_mxfp4_expert_w1(__global const ushort* restrict x_lat,
     const float xo = sm_x[b * 32 + 2 * lane + 1];
 
     float blk = 0.0f;
-#define M5_W1_STEP(BY, J)                                                            \
-  blk = fma(kE2m1Lut[(BY) & 0x0Fu], sub_group_broadcast(xe, J), blk);                \
-  blk = fma(kE2m1Lut[(BY) >> 4], sub_group_broadcast(xo, J), blk)
+#define M5_W1_STEP(BY, J)                                                                           \
+  blk = fma(intel_sub_group_shuffle(lut_val, (BY) & 0x0Fu), sub_group_broadcast(xe, J), blk);       \
+  blk = fma(intel_sub_group_shuffle(lut_val, (BY) >> 4), sub_group_broadcast(xo, J), blk)
     M5_W1_STEP(q.s0, 0);
     M5_W1_STEP(q.s1, 1);
     M5_W1_STEP(q.s2, 2);
@@ -206,6 +207,7 @@ __kernel void m5_mxfp4_expert_w2(__global const ushort* restrict h_buf,
   const size_t w2_q_off = (size_t)M5_W1_Q_BYTES + M5_W1_S_BYTES;
   const size_t w2_s_off = w2_q_off + M5_W2_Q_BYTES;
 
+  const float lut_val = kE2m1Lut[lane];
   float total = 0.0f;
   for (uint slot = 0; slot < M5_TOPK; ++slot) {
     const uint exp_id = topk_ids[slot];
@@ -233,8 +235,8 @@ __kernel void m5_mxfp4_expert_w2(__global const ushort* restrict h_buf,
         if (h0 != 0.0f || h1 != 0.0f) {
           // Uniform branch across all 16 lanes -> skips ~65-80% of w2 DRAM reads with zero divergence!
           const uchar byte = qb[j * 16 + lane];
-          blk = fma(kE2m1Lut[byte & 0x0Fu], h0, blk);
-          blk = fma(kE2m1Lut[byte >> 4], h1, blk);
+          blk = fma(intel_sub_group_shuffle(lut_val, byte & 0x0Fu), h0, blk);
+          blk = fma(intel_sub_group_shuffle(lut_val, byte >> 4), h1, blk);
         }
       }
       part = fma(blk, sc, part);

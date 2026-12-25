@@ -1,7 +1,7 @@
 # The loader turns a checkpoint into the canonical device buffers the measured
 # kernels expect. It links b70_model because the model description (what linears
 # exist, their fusion and shape) is the table it walks - docs/13-loader.md.
-add_library(b70_loader STATIC snapshot.cc safetensors.cc quant.cc loader.cc lm_head_int8.cc
+add_library(b70_loader STATIC snapshot.cc safetensors.cc quant.cc loader.cc lm_head_int8.cc nvme_uring.cc
             trained_context.cc expert_fp.cc ab.cc weights_cache.cc)
 find_package(Threads REQUIRED)
 target_include_directories(b70_loader PUBLIC ${CMAKE_SOURCE_DIR}/src)
