@@ -2285,3 +2285,20 @@ target_include_directories(probe_funnel_lmhead PRIVATE ${CMAKE_SOURCE_DIR}/src $
 target_link_libraries(probe_funnel_lmhead PRIVATE b70_l0 b70_loader b70_cpu)
 b70_target_kernel_dir(probe_funnel_lmhead)
 add_dependencies(probe_funnel_lmhead ${PFH_TARGETS})
+
+# --- probe_k8v4: asymmetric K8/V4 rotated PolarQuant KV accuracy, spill check & decode bandwidth ---
+if(B70_KV8)
+  set(KV4_CL ${CMAKE_SOURCE_DIR}/src/kernels/kv4_polar.cl)
+  set(KV8_HDR ${CMAKE_SOURCE_DIR}/src/kernels/kv8_scheme.h)
+  add_ocloc_kernel(kv4_polar_pack_ols SOURCE ${KV4_CL} DEPENDS ${KV8_HDR} DEFINES KV4_PACK=1 KV4_SCALE_NORM=0)
+  add_ocloc_kernel(kv4_polar_pack_norm SOURCE ${KV4_CL} DEPENDS ${KV8_HDR} DEFINES KV4_PACK=1 KV4_SCALE_NORM=1)
+  add_ocloc_kernel(attn_v2_M1_T32_K8V4 SOURCE ${KV4_CL} DEPENDS ${KV8_HDR} DEFINES CTRL_POS=0 CTRL_NACT=1 KV4_DEC=1 M=1 TGT=32 SPARSE_V=0)
+  add_ocloc_kernel(attn_v2_M1_T32_K8V4_SPARSE SOURCE ${KV4_CL} DEPENDS ${KV8_HDR} DEFINES CTRL_POS=0 CTRL_NACT=1 KV4_DEC=1 M=1 TGT=32 SPARSE_V=1)
+  add_executable(probe_k8v4 probe_k8v4.cc)
+  target_include_directories(probe_k8v4 PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(probe_k8v4 PRIVATE b70_l0)
+  b70_target_kernel_dir(probe_k8v4)
+  add_dependencies(probe_k8v4 kernel_kv4_polar_pack_ols kernel_kv4_polar_pack_norm
+                   kernel_attn_v2_M1_T32_K8V4 kernel_attn_v2_M1_T32_K8V4_SPARSE
+                   kernel_attn_v2_M1_T32 kernel_attn_v2_M1_T32_KV8)
+endif()
