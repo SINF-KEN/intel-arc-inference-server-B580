@@ -27,6 +27,7 @@ These switches can change the generated tokens. Speculative verification always 
 - `--prefill-backend l0-int8` uses XMX matrix operations for the prompt's tiled projections. Integer weights and BF16 activations feed BF16 DPAS. Its reduction order can differ from the default `l0`
 - `--m5-int8-gate` packs router weights as INT8 with one scale per expert. It can change which experts run.
 - `--m5-int4-head` uses symmetric INT4 weights with one scale per 64 input channels for both target and draft logits. The head takes 408 MiB, down from 769 MiB.
+- `--m5-funnel-head` uses a two-stage Lloyd-Max 2-bit output projection (193 MiB VRAM, freeing 576 MiB for extra GPU-resident experts) with AVX-512/AVX2 exact INT8 rescoring of the top-512 candidates in host RAM (769 MiB RAM). Cannot be combined with `--m5-int4-head`
 
 ## Check a checkpoint
 

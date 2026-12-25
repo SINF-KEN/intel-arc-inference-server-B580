@@ -40,11 +40,13 @@ inline std::vector<uint32_t> read_ids_file(const std::string& path) {
 }
 
 inline model::M5Options options(const std::string& spec, uint32_t k, uint32_t chunk, bool dpas,
-                                bool int8_gate, bool int4_head, uint32_t threads) {
+                                bool int8_gate, bool int4_head, uint32_t threads, bool funnel_head = false) {
   if (spec != "off" && spec != "auto" && spec != "mtp")
     throw std::invalid_argument("Mistral 5 supports --spec off, auto or mtp");
   if (spec == "mtp" && (k < 1 || k > 3)) throw std::invalid_argument("Mistral 5 --spec-max must be 1..3");
-  return {chunk ? chunk : 32, spec == "mtp" ? k : 0, dpas, int8_gate, int4_head, threads};
+  if (int4_head && funnel_head)
+    throw std::invalid_argument("Mistral 5 cannot combine --m5-int4-head and --m5-funnel-head");
+  return {chunk ? chunk : 32, spec == "mtp" ? k : 0, dpas, int8_gate, int4_head, threads, 0, funnel_head};
 }
 
 inline int run_plan(const std::string& path, MaxLenArg max_len_arg, model::M5DenseWeights dense_w,

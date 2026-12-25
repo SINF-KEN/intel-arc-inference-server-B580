@@ -77,7 +77,8 @@ if(TARGET b70-serve)
   target_include_directories(b70-mistral5 PRIVATE ${CMAKE_SOURCE_DIR}/src)
   target_link_libraries(b70-mistral5 PRIVATE b70_mistral5_runtime b70_tokenizer b70_l0)
   b70_target_kernel_dir(b70-mistral5)
-  add_dependencies(b70-mistral5 kernel_m5_wide_res kernel_m5_gdp kernel_m5_dsa kernel_m5_moe kernel_m5_linear)
+  add_dependencies(b70-mistral5 kernel_m5_wide_res kernel_m5_gdp kernel_m5_dsa kernel_m5_moe kernel_m5_linear
+                   kernel_m5_funnel_q2_M1 kernel_m5_funnel_q2_M2 kernel_m5_funnel_q2_M3 kernel_m5_funnel_q2_M4)
 endif()
 
 # and image input (src/cli/vision_side.h, inkling_vision_side.h): the host preprocess (b70_vision) and the tower on

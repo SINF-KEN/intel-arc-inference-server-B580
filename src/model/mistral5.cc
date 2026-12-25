@@ -161,6 +161,10 @@ Mistral5Plan plan_mistral5(const Mistral5Desc& d, uint32_t max_len, size_t vram_
                            size_t host_ram_budget, M5DenseWeights dense_weights, M5Options options) {
   Mistral5Plan p;
   if (options.chunk < 1 || options.chunk > 64) throw std::invalid_argument("Mistral 5 needs a chunk of 1..64 rows");
+  if (options.int4_head && options.funnel_head)
+    throw std::invalid_argument("Mistral 5 cannot combine --m5-int4-head and --m5-funnel-head");
+  if (options.funnel_head && (d.dim % 256 != 0 || d.vocab % 16 != 0))
+    throw std::invalid_argument("Mistral 5 --m5-funnel-head requires dim % 256 == 0 and vocab % 16 == 0");
   if (options.drafts && (d.mtp_layers != 1 || !d.mtp_is_moe || !d.mtp_shortcut_moe ||
                          options.drafts > std::min(3u, d.mtp_depth)))
     throw std::invalid_argument("Mistral 5 needs a shortcut MoE prediction head and 1..3 drafts");
@@ -170,11 +174,18 @@ Mistral5Plan plan_mistral5(const Mistral5Desc& d, uint32_t max_len, size_t vram_
   p.vram_budget = vram_total > vram_reserve ? (vram_total - vram_reserve) : 0;
   // Keep the draft experts resident. They have no target routing profile.
   p.ram_draft = options.drafts ? d.num_experts * d.mxfp4_expert_bytes() : 0;
-  if (options.prefix_bytes > host_ram_budget || p.ram_draft > host_ram_budget - options.prefix_bytes)
-    return p;
-  p.ram_budget = host_ram_budget - options.prefix_bytes - p.ram_draft;
+  // Funnel head stores exact row-major INT8 weights in host RAM for CPU Stage-2 rescore.
+  p.ram_funnel_head = options.funnel_head ? linear_bytes(d.dim, d.vocab, M5DenseWeights::Int8) : 0;
+  const size_t ram_fixed = options.prefix_bytes + p.ram_draft + p.ram_funnel_head;
+  if (ram_fixed > host_ram_budget) return p;
+  p.ram_budget = host_ram_budget - ram_fixed;
 
-  p.vram_lm_head = linear_bytes(d.dim, d.vocab, options.int4_head ? M5DenseWeights::Int4 : M5DenseWeights::Int8);
+  if (options.funnel_head) {
+    // 2-bit Lloyd-Max weights (K/4 bytes/row) + fp32 scale/row
+    p.vram_lm_head = size_t(d.vocab) * (d.dim / 4) + size_t(d.vocab) * sizeof(float);
+  } else {
+    p.vram_lm_head = linear_bytes(d.dim, d.vocab, options.int4_head ? M5DenseWeights::Int4 : M5DenseWeights::Int8);
+  }
 
   // Dense linears in VRAM (INT8 or INT4)
   size_t dense = 0;

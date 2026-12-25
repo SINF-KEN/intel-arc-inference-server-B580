@@ -2270,3 +2270,18 @@ target_include_directories(probe_queues PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_
 target_link_libraries(probe_queues PRIVATE b70_l0)
 b70_target_kernel_dir(probe_queues)
 add_dependencies(probe_queues kernel_pq_busy)
+
+# --- probe_funnel_lmhead: 2-bit Lloyd-Max Funnel lm_head (128 MB VRAM) + CPU Stage-2 vs full int8 (509 MB VRAM) ---
+set(PFH_TARGETS "")
+foreach(MM 1 4 8)
+  add_ocloc_kernel(probe_i8w_M${MM}_K2048_N248320 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/gemv_i8w.cl
+                   DEFINES M=${MM} K=2048 N=248320 GEMV_KMAJOR=1 GEMV_KMAJOR_B=8)
+  add_ocloc_kernel(probe_q2_funnel_M${MM}_K2048_N248320 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/gemv_q2_funnel.cl
+                   DEFINES M=${MM} K=2048 N=248320 GEMV_KMAJOR=1 GEMV_KMAJOR_B=4 GEMV_AHEAD=2)
+  list(APPEND PFH_TARGETS kernel_probe_i8w_M${MM}_K2048_N248320 kernel_probe_q2_funnel_M${MM}_K2048_N248320)
+endforeach()
+add_executable(probe_funnel_lmhead probe_funnel_lmhead.cc)
+target_include_directories(probe_funnel_lmhead PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(probe_funnel_lmhead PRIVATE b70_l0 b70_loader b70_cpu)
+b70_target_kernel_dir(probe_funnel_lmhead)
+add_dependencies(probe_funnel_lmhead ${PFH_TARGETS})

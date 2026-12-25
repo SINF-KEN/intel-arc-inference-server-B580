@@ -122,11 +122,13 @@ class Mistral5Engine {
 
   // Compiled GPU modules & kernels
   std::unique_ptr<l0::Module> mod_wide_, mod_gdp_, mod_dsa_, mod_moe_, mod_lin_;
+  std::unique_ptr<l0::Module> mod_funnel_q2_[4];
   std::unique_ptr<l0::Kernel> k_wide_init_, k_wide_read_, k_wide_write_, k_shortcut_, k_rmsnorm_add_, k_clamped_relu2_, k_f32_to_bf16_;
   std::unique_ptr<l0::Kernel> k_gdp_conv_, k_gdp_step_;
   std::unique_ptr<l0::Kernel> k_dsa_ln_, k_dsa_idx_k_, k_dsa_kv_store_, k_dsa_idx_score_, k_dsa_attn_;
   std::unique_ptr<l0::Kernel> k_route_, k_exp_w1_, k_exp_w2_;
-  std::unique_ptr<l0::Kernel> k_linear_, k_dpas_, k_mtp_input_, k_gemv_bf16_, k_argmax_s1_, k_argmax_s2_;
+  std::unique_ptr<l0::Kernel> k_linear_, k_dpas_, k_mtp_input_, k_gemv_bf16_, k_argmax_s1_, k_argmax_s2_, k_funnel_topk_;
+  std::unique_ptr<l0::Kernel> k_funnel_q2_[4];
 
   // Persistent model state (GDP conv + recurrent state, DSA KV + indexer K cache)
   std::vector<l0::Mem> gdp_conv_state_;   // [32]: bf16 [3][16896]
@@ -168,12 +170,20 @@ class Mistral5Engine {
   l0::Mem d_arg_ids_;          // u32 [256]
   l0::Mem d_arg_vals_;         // fp32 [256]
   l0::Mem d_arg_out_;          // u32 [1]
+  l0::Mem d_funnel_ids_;       // u32 [verify * 1024]
+  l0::Mem d_funnel_vals_;      // fp32 [verify * 1024]
 
   // Host buffers + CPU AVX-512 pool for cold experts
   l0::Mem h_embed_usm_;   // Pinned Host USM: bf16 [3072]
   l0::Mem h_stepA_usm_;   // Pinned Host USM: [top_k u32 | top_k f32 | expert_latent f32]
   l0::Mem h_cpu_y_usm_;   // Pinned Host USM: fp32 [moe_layers][768] (zero-race per-layer handoff)
   l0::Mem h_next_id_usm_; // Pinned Host USM: u32 [1]
+  l0::Mem h_funnel_x_usm_;     // Pinned Host USM: bf16 [verify * dim]
+  l0::Mem h_funnel_ids_usm_;   // Pinned Host USM: u32 [verify * 1024]
+  l0::Mem h_funnel_vals_usm_;  // Pinned Host USM: fp32 [verify * 1024]
+  std::vector<uint32_t> funnel_cand_ids_;
+  std::vector<float> funnel_exact_scores_;
+  bool funnel_scores_valid_ = false;
   std::vector<float> h_cpu_scratch_;
   std::vector<cpu::Mxfp4Row> cpu_rows_;
   std::vector<float> h_idx_scores_;

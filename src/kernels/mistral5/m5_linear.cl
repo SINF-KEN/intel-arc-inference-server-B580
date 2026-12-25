@@ -280,3 +280,78 @@ __kernel void m5_argmax_s2(__global const uint* restrict part_ids,
     if (lane == 0) out_id[0] = bi;
   }
 }
+
+// Stage-1b candidate extractor for the 2-bit funnel lm_head:
+// Grid = (256, rows, 1), WG = (256, 1, 1). Each WG scans 16-wide coalesced slices interleaved
+// across the entire vocabulary so frequent low-ID tokens spread evenly across all 256 buckets,
+// then emits the top-4 (id, score) pairs per WG (1,024 candidates/row = 8 KB D2H).
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void m5_funnel_topk(__global const float* restrict logits,
+                             __global uint* restrict out_ids,
+                             __global float* restrict out_vals,
+                             uint V) {
+  const uint row = get_group_id(1);
+  logits += (size_t)row * V;
+  out_ids += (size_t)row * 1024;
+  out_vals += (size_t)row * 1024;
+
+  const uint gid = get_group_id(0);
+  const uint lid = get_local_id(0);
+  const uint sgid = lid >> 4;
+  const uint lane = lid & 15;
+
+  // For V <= 262144 each thread inspects at most 4 elements; cache them in registers.
+  float rv[4];
+  uint ri[4];
+#pragma unroll
+  for (uint s = 0; s < 4; ++s) {
+    const uint idx = ((s * 16u + sgid) * 256u + gid) * 16u + lane;
+    ri[s] = idx;
+    rv[s] = idx < V ? logits[idx] : -INFINITY;
+  }
+
+  __local float sm_v[16];
+  __local uint sm_i[16];
+  __local uint win_id_sm;
+
+  for (uint k = 0; k < 4; ++k) {
+    float bv = -INFINITY;
+    uint bi = V;
+#pragma unroll
+    for (uint s = 0; s < 4; ++s) {
+      if (rv[s] > bv || (rv[s] == bv && ri[s] < bi)) {
+        bv = rv[s];
+        bi = ri[s];
+      }
+    }
+    for (uint st = 8; st > 0; st >>= 1) {
+      const float ov = intel_sub_group_shuffle_xor(bv, st);
+      const uint oi = intel_sub_group_shuffle_xor(bi, st);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { sm_v[sgid] = bv; sm_i[sgid] = bi; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sgid == 0) {
+      bv = sm_v[lane];
+      bi = sm_i[lane];
+      for (uint st = 8; st > 0; st >>= 1) {
+        const float ov = intel_sub_group_shuffle_xor(bv, st);
+        const uint oi = intel_sub_group_shuffle_xor(bi, st);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+      }
+      if (lane == 0) {
+        out_ids[gid * 4 + k] = bi;
+        out_vals[gid * 4 + k] = bv;
+        win_id_sm = bi;
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint win = win_id_sm;
+#pragma unroll
+    for (uint s = 0; s < 4; ++s) {
+      if (ri[s] == win) { rv[s] = -INFINITY; ri[s] = V; }
+    }
+  }
+}

@@ -134,11 +134,13 @@ struct M5Options {
   bool int4_head = false;
   uint32_t cpu_threads = 0;
   size_t prefix_bytes = 0;
+  bool funnel_head = false;
 };
 
 struct Mistral5Plan {
   M5Options options;
   size_t ram_draft = 0;
+  size_t ram_funnel_head = 0;
   bool fits = false;
   uint32_t max_len = 0;
   M5DenseWeights dense_weights = M5DenseWeights::Int8;

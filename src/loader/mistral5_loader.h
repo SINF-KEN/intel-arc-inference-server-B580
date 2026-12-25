@@ -221,6 +221,16 @@ class M5EmbedReader {
   std::unordered_map<uint32_t, std::vector<uint16_t>> cache_;
 };
 
+// Two-stage Lloyd-Max 2-bit funnel lm_head: 2-bit weights on GPU (Stage 1),
+// exact row-major symmetric INT8 weights in host RAM for AVX-512/AVX2 Stage-2 rescore.
+struct M5FunnelHead {
+  uint32_t K = 0, N = 0;
+  l0::Mem q2_weight;
+  l0::Mem q2_scales;
+  std::vector<int8_t> i8_weight;
+  std::vector<float> i8_scales;
+};
+
 struct Mistral5LoadedModel {
   model::Mistral5Desc desc;
   model::Mistral5Plan plan;
@@ -229,6 +239,7 @@ struct Mistral5LoadedModel {
   l0::Mem final_read_logit;   // fp32 [3]
   l0::Mem final_norm_w;       // bf16 [3072]
   M5Linear lm_head;
+  M5FunnelHead funnel_head;
   M5Linear mtp_linear;
   l0::Mem mtp_norm_e, mtp_norm_h, mtp_norm;
   M5BlockWeights draft;

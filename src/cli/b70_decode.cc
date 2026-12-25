@@ -115,6 +115,8 @@ using cli::flags::Section;
 struct Flags {
   [[=Help("", "Mistral 5: quantize the output projection to INT4 g64 (changes logits).")]]
   bool m5_int4_head = false;
+  [[=Help("", "Mistral 5: two-stage 2-bit Lloyd-Max funnel output projection with CPU INT8 Stage-2 rescore (193 MiB VRAM, 769 MiB RAM).")]]
+  bool m5_funnel_head = false;
   [[=Help("", "Mistral 5: quantize the router to INT8 (can change expert choices).")]]
   bool m5_int8_gate = false;
   [[=Help("N", "Mistral 5: pin N expert workers, physical cores first (0 leaves scheduling to the OS).")]]
@@ -1208,7 +1210,7 @@ int run(int argc, char** argv) {
     const auto opt = cli::mistral5::options(f.spec.value, f.spec_max.given ? f.spec_max.value : 3,
                                             cli::prefill_chunk_asked(f.prefill_chunk),
                                             f.prefill_backend.value == runtime::PrefillBackend::L0Int8,
-                                            f.m5_int8_gate, f.m5_int4_head, f.m5_cpu_threads);
+                                            f.m5_int8_gate, f.m5_int4_head, f.m5_cpu_threads, f.m5_funnel_head);
     if (f.plan) {
       return cli::mistral5::run_plan(path, cli::parse_max_len(f.max_len.given ? f.max_len.value : "auto"),
                                      dw, blocks_lim, opt);

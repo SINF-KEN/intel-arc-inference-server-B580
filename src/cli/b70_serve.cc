@@ -245,6 +245,8 @@ using cli::flags::Section;
 struct Flags {
   [[=Help("", "Mistral 5: quantize the output projection to INT4 g64 (changes logits).")]]
   bool m5_int4_head = false;
+  [[=Help("", "Mistral 5: two-stage 2-bit Lloyd-Max funnel output projection with CPU INT8 Stage-2 rescore (193 MiB VRAM, 769 MiB RAM).")]]
+  bool m5_funnel_head = false;
   [[=Help("", "Mistral 5: quantize the router to INT8 (can change expert choices).")]]
   bool m5_int8_gate = false;
   [[=Help("N", "Mistral 5: pin N expert workers, physical cores first (0 leaves scheduling to the OS).")]]
@@ -2776,7 +2778,7 @@ int run(int argc, char** argv) {
                           desc.mtp_is_moe && desc.mtp_shortcut_moe;
     auto opt = cli::mistral5::options(auto_mtp ? "mtp" : f.spec, have_spec_max ? spec_max : 3, pp_asked,
                                      f.prefill_backend.value == runtime::PrefillBackend::L0Int8,
-                                     f.m5_int8_gate, f.m5_int4_head, f.m5_cpu_threads);
+                                     f.m5_int8_gate, f.m5_int4_head, f.m5_cpu_threads, f.m5_funnel_head);
     const uint32_t cache_gb = prefix_auto ? 1u : prefix_cache_gb;
     opt.prefix_bytes = size_t(cache_gb) << 30;
     if (auto_mtp && !model::plan_mistral5(desc, max_len, ctx.memory_bytes(), 1500ULL << 20,
@@ -2784,8 +2786,8 @@ int run(int argc, char** argv) {
       opt.drafts = 0;
     options.mtp_auto = false;
     options.prefix_split_last = f.prefix_split_last;
-    options.prefix_disk.model += std::format(" mistral5:{}:{}:{}:{}:{}", model::m5_dense_weights_name(dw),
-                                             opt.int4_head, opt.int8_gate, opt.cpu_threads, opt.drafts);
+    options.prefix_disk.model += std::format(" mistral5:{}:{}:{}:{}:{}:{}", model::m5_dense_weights_name(dw),
+                                             opt.int4_head, opt.funnel_head, opt.int8_gate, opt.cpu_threads, opt.drafts);
     loader::Mistral5LoadedModel model = [&] {
       StdoutToStderr redirect;
       return loader::load_mistral5(ctx, snap, max_len, dw, 0, 0, prof_path, opt);

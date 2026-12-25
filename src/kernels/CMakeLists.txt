@@ -8144,6 +8144,10 @@ add_ocloc_kernel(m5_gdp SOURCE ${M5_CL}/m5_gdp.cl OPTIONS -cl-intel-256-GRF-per-
 add_ocloc_kernel(m5_dsa SOURCE ${M5_CL}/m5_dsa.cl OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(m5_moe SOURCE ${M5_CL}/m5_moe.cl)
 add_ocloc_kernel(m5_linear SOURCE ${M5_CL}/m5_linear.cl)
+foreach(MM 1 2 3 4)
+  add_ocloc_kernel(m5_funnel_q2_M${MM} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q2_funnel.cl
+                   DEFINES M=${MM} K=3072 N=262144 GEMV_KMAJOR=1 GEMV_KMAJOR_B=4 GEMV_AHEAD=2)
+endforeach()
 # ==== Mistral 5 (NemoChonk) ========================================= (end) ====
 
 # ==== Extra kernel forms ====

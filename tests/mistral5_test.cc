@@ -65,6 +65,21 @@ void test_params_and_plan() {
           check(spec.vram_fixed + spec.vram_experts <= spec.vram_budget, "VRAM overcommit");
           check(spec.ram_experts + spec.ram_draft + opt.prefix_bytes <= (24ULL << 30), "RAM overcommit");
         }
+        // Also cover the two-stage 2-bit funnel lm_head across all dense/context/dpas/draft modes.
+        {
+          const size_t vram = len == desc.trained_max_len ? (32ULL << 30) : 12553216000ULL;
+          model::M5Options fopt{64, 0, dpas, false, false, 0, 1ULL << 30, true};
+          auto fplain = model::plan_mistral5(desc, len, vram, 1500ULL << 20, 24ULL << 30, dense, fopt);
+          fopt.drafts = 3;
+          auto fspec = model::plan_mistral5(desc, len, vram, 1500ULL << 20, 24ULL << 30, dense, fopt);
+          check(fplain.fits && fspec.fits, "Mistral 5 funnel head plan must fit");
+          check(fplain.vram_experts_total == fspec.vram_experts_total, "MTP moved target experts under funnel head");
+          check(fspec.vram_lm_head == 202375168u, "funnel output projection VRAM budget");
+          check(fspec.ram_funnel_head == 806354944u, "funnel output projection RAM budget");
+          check(fspec.vram_fixed + fspec.vram_experts <= fspec.vram_budget, "funnel VRAM overcommit");
+          check(fspec.ram_experts + fspec.ram_draft + fspec.ram_funnel_head + fopt.prefix_bytes <= (24ULL << 30),
+                "funnel RAM overcommit");
+        }
       }
     }
   }

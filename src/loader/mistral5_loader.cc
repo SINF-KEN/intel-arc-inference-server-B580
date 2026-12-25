@@ -20,6 +20,7 @@
 #include "common/bf16.h"
 #include "common/parallel_for.h"
 #include "l0/cmdlist.h"
+#include "loader/lm_head_funnel.h"
 #include "loader/lm_head_int8.h"
 #include "loader/snapshot.h"
 
@@ -631,8 +632,10 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
 
   const size_t reserve = 1500ULL << 20;   // 1.5 GB VRAM reserve
   out.plan = model::plan_mistral5(out.desc, max_len, ctx.memory_bytes(), reserve, host_ram_budget, dense_weights, options);
-  if (out.plan.ram_draft + options.prefix_bytes > host_ram_budget)
-    throw std::runtime_error("Mistral 5 prefix cache and draft experts exceed the host RAM budget");
+  if (out.plan.ram_draft + out.plan.ram_funnel_head + options.prefix_bytes > host_ram_budget)
+    throw std::runtime_error("Mistral 5 prefix cache, draft experts and funnel head exceed the host RAM budget");
+  if (options.funnel_head && (out.desc.dim != 3072 || out.desc.vocab != 262144))
+    throw std::runtime_error("Mistral 5 --m5-funnel-head requires dim=3072 and vocab=262144");
   if (!out.plan.fits) {
     throw std::runtime_error(std::format(
         "Mistral 5 does not fit on this card (fixed {:.2f} GB > budget {:.2f} GB; try --dense-weights int4 or smaller --max-len)",
@@ -649,8 +652,9 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
              out.plan.vram_experts / 1e9, out.plan.vram_budget / 1e9, out.plan.ram_experts_total,
              out.plan.ram_experts_per_layer, out.plan.ram_experts / 1e9, out.plan.nvme_experts_total);
 
+  const char* head_name = options.funnel_head ? "funnel-q2" : (options.int4_head ? "int4" : "int8");
   std::print(stderr, "  prompt chunk {}, backend {}, output {}, gate {}, MTP {} ({} MiB RAM)\n",
-             options.chunk, options.dpas ? "l0-int8" : "l0", options.int4_head ? "int4" : "int8",
+             options.chunk, options.dpas ? "l0-int8" : "l0", head_name,
              options.int8_gate ? "int8" : "bf16", options.drafts, out.plan.ram_draft >> 20);
   l0::CmdList cl = l0::CmdList::immediate(ctx);
 
@@ -680,8 +684,24 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
     const size_t nb = set.bytes(lm);
     std::vector<uint16_t> lm_bf16(nb / 2);
     set.read_into(lm, lm_bf16.data(), 4);
-    upload_linear(ctx, cl, lm_bf16.data(), out.desc.dim, out.desc.vocab,
-                  options.int4_head ? model::M5DenseWeights::Int4 : model::M5DenseWeights::Int8, out.lm_head);
+    if (options.funnel_head) {
+      out.funnel_head.K = out.desc.dim;
+      out.funnel_head.N = out.desc.vocab;
+      out.funnel_head.i8_weight.resize(size_t(out.desc.vocab) * out.desc.dim);
+      out.funnel_head.i8_scales.resize(out.desc.vocab);
+      std::vector<uint32_t> q2(funnel_q2_weight_u32(out.desc.dim, out.desc.vocab));
+      std::vector<float> s2(out.desc.vocab);
+      quantise_funnel_lm_head(lm_bf16.data(), out.desc.dim, out.desc.vocab,
+                              out.funnel_head.i8_weight.data(), out.funnel_head.i8_scales.data(),
+                              q2.data(), s2.data(), true, 0);
+      l0::Mem dq = make_dev_upload(ctx, cl, q2.data(), q2.size() * sizeof(uint32_t));
+      l0::Mem ds = make_dev_upload(ctx, cl, s2.data(), s2.size() * sizeof(float));
+      out.funnel_head.q2_weight.swap(dq);
+      out.funnel_head.q2_scales.swap(ds);
+    } else {
+      upload_linear(ctx, cl, lm_bf16.data(), out.desc.dim, out.desc.vocab,
+                    options.int4_head ? model::M5DenseWeights::Int4 : model::M5DenseWeights::Int8, out.lm_head);
+    }
   }
   set.drop_page_cache();
 

@@ -16,14 +16,14 @@ int main(int argc, char** argv) {
                  "usage: b70-mistral5 <model-dir> [--plan] [--bench] [--prompt <text>] [--n <N>]\n"
                  "                    [--dense-weights int8|int4] [--max-len <L>] [--layers <B>]\n"
                  "                    [--spec off|mtp] [--spec-max K] [--prefill-chunk 1..64] [--prefill-backend l0|l0-int8]\n"
-                 "                    [--m5-int4-head] [--m5-int8-gate] [--m5-cpu-threads N]\n"
+                 "                    [--m5-int4-head] [--m5-funnel-head] [--m5-int8-gate] [--m5-cpu-threads N]\n"
                  "                    [--effort low|high|max] [--ram-gb <G>]\n"
                  "                    [--profile <file>] [--dump-profile <file>] [--ignore-eos]\n");
       return 1;
     }
     std::string path = argv[1];
     std::string spec = "off", backend = "l0";
-    bool int4_head = false, int8_gate = false;
+    bool int4_head = false, funnel_head = false, int8_gate = false;
     uint32_t drafts = 3, chunk = 32, threads = 0;
     bool plan = false, bench = false, ignore_eos = false, calibrate = false;
     std::string prompt_text = "Write a concise Python implementation of quicksort and explain its time complexity.";
@@ -48,6 +48,7 @@ int main(int argc, char** argv) {
       else if (a == "--prefill-backend") backend = next("--prefill-backend");
       else if (a == "--m5-cpu-threads") threads = uint32_t(std::stoul(next("--m5-cpu-threads")));
       else if (a == "--m5-int4-head") int4_head = true;
+      else if (a == "--m5-funnel-head") funnel_head = true;
       else if (a == "--m5-int8-gate") int8_gate = true;
       else if (a == "--bench") bench = true;
       else if (a == "--ignore-eos") ignore_eos = true;
@@ -71,7 +72,7 @@ int main(int argc, char** argv) {
     }
 
     if (backend != "l0" && backend != "l0-int8") throw std::invalid_argument("invalid --prefill-backend");
-    const auto opt = cli::mistral5::options(spec, drafts, chunk, backend == "l0-int8", int8_gate, int4_head, threads);
+    const auto opt = cli::mistral5::options(spec, drafts, chunk, backend == "l0-int8", int8_gate, int4_head, threads, funnel_head);
     if (plan) {
       return cli::mistral5::run_plan(path, cli::MaxLenArg{false, max_len}, dw, blocks_lim, opt);
     }
