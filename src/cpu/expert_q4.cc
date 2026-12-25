@@ -58,6 +58,16 @@ using u8 = std::simd::vec<uint32_t, 8>;
 // std::simd has no fma, and -ffp-contract=off keeps a * b + c two roundings: the intrinsic, on the same ymm.
 inline f8 fmadd(f8 a, f8 b, f8 c) { return _mm256_fmadd_ps(a, b, c); }
 
+inline void bf16_to_f32_avx2(const uint16_t* src, float* dst, size_t n) {
+  size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    const __m256i u = _mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16);
+    _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(u));
+  }
+  for (; i < n; ++i) dst[i] = common::bf16_to_f32(src[i]);
+}
+
 // One n-tile's 16 columns over k-groups [0, ng) from `tile` (its group g0), R rows of fp32 x (row stride ld, at
 // k = 64 g0): res[r][lane]. Lanes 0..7 then 8..15, a ymm each. The first product of a word is a multiply where the
 // card adds it to 0: equal except for the sign of a zero, which the group sum (from +0) absorbs.
@@ -68,76 +78,137 @@ inline void tile_dot(const uint32_t* tile, uint32_t ng, const float* x, size_t l
     for (int r = 0; r < R; ++r) acc[r] = f8(0.0f);
     const uint32_t* t = tile;
     for (uint32_t g = 0; g < ng; ++g, t += kTile) {
-      // the 8 f16 scales sit in the uint32 tile: vcvtph2ps reads them where a float16_t load would alias them
-      const f8 sc = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(t + 128 + h * 4)));
+      if (g + 2 < ng) _mm_prefetch(reinterpret_cast<const char*>(t + 2 * kTile), _MM_HINT_T0);
       f8 gacc[R];
       for (int r = 0; r < R; ++r) gacc[r] = f8(0.0f);
       for (int j = 0; j < 8; ++j) {
         u8 w = std::simd::unchecked_load<u8>(t + j * 16 + h * 8, 8);
-        f8 c[8];
-        for (int i = 0; i < 8; ++i) {
-          c[i] = f8(i8(w & 0xFu) - 8);
+        f8 a[R];
+        {
+          const f8 c0 = f8(i8(w & 0xFu) - 8);
+          for (int r = 0; r < R; ++r) a[r] = c0 * f8(x[size_t(r) * ld + size_t(g) * 64 + j * 8]);
+        }
+        for (int i = 1; i < 8; ++i) {
           w >>= 4;
+          const f8 ci = f8(i8(w & 0xFu) - 8);
+          for (int r = 0; r < R; ++r) a[r] = fmadd(ci, f8(x[size_t(r) * ld + size_t(g) * 64 + j * 8 + i]), a[r]);
         }
-        for (int r = 0; r < R; ++r) {
-          const float* xv = x + size_t(r) * ld + size_t(g) * 64 + j * 8;
-          f8 a = c[0] * f8(xv[0]);
-          for (int i = 1; i < 8; ++i) a = fmadd(c[i], f8(xv[i]), a);
-          gacc[r] = gacc[r] + a;
-        }
+        for (int r = 0; r < R; ++r) gacc[r] = gacc[r] + a[r];
       }
+      // the 8 f16 scales sit in the uint32 tile: vcvtph2ps reads them where a float16_t load would alias them
+      const f8 sc = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(t + 128 + h * 4)));
       for (int r = 0; r < R; ++r) acc[r] = acc[r] + gacc[r] * sc;
     }
     for (int r = 0; r < R; ++r) std::simd::unchecked_store(acc[r], res + r * 16 + h * 8, 8);
   }
 }
 
-#define B70_AVX512 __attribute__((target("avx512f")))
+#define B70_AVX512 __attribute__((target("avx512f,avx512bw")))
+
+B70_AVX512 inline void bf16_to_f32_avx512(const uint16_t* src, float* dst, size_t n) {
+  size_t i = 0;
+  for (; i + 16 <= n; i += 16) {
+    const __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    const __m512i u = _mm512_slli_epi32(_mm512_cvtepu16_epi32(h), 16);
+    _mm512_storeu_ps(dst + i, _mm512_castsi512_ps(u));
+  }
+  for (; i < n; ++i) dst[i] = common::bf16_to_f32(src[i]);
+}
+
+B70_AVX512 inline __m512 rf512(__m512 f) {
+  const __m512i u = _mm512_castps_si512(f);
+  const __m512i bias =
+      _mm512_add_epi32(_mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1)), _mm512_set1_epi32(0x7FFF));
+  return _mm512_castsi512_ps(_mm512_and_si512(_mm512_add_epi32(u, bias), _mm512_set1_epi32(int(0xFFFF0000u))));
+}
+
+B70_AVX512 inline __m256i f32_to_bf16_512(__m512 f) {
+  const __m512i u = _mm512_castps_si512(f);
+  const __m512i bias =
+      _mm512_add_epi32(_mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1)), _mm512_set1_epi32(0x7FFF));
+  return _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_add_epi32(u, bias), 16));
+}
+
+// 16-lane AVX-512 twin of exp_torch, bitwise for every finite input.
+B70_AVX512 inline __m512 exp_torch512(__m512 d) {
+  const __m512 log2e = _mm512_set1_ps(1.442695040888963407359924681001892137426645954152985934135449406931f);
+  const __m512 qf = _mm512_roundscale_ps(_mm512_mul_ps(d, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m512i q = _mm512_cvtps_epi32(qf);
+  __m512 s = _mm512_fmadd_ps(qf, _mm512_set1_ps(-0.693145751953125f), d);
+  s = _mm512_fmadd_ps(qf, _mm512_set1_ps(-1.428606765330187045e-06f), s);
+  __m512 u = _mm512_set1_ps(0.000198527617612853646278381f);
+  u = _mm512_fmadd_ps(u, s, _mm512_set1_ps(0.00139304355252534151077271f));
+  u = _mm512_fmadd_ps(u, s, _mm512_set1_ps(0.00833336077630519866943359f));
+  u = _mm512_fmadd_ps(u, s, _mm512_set1_ps(0.0416664853692054748535156f));
+  u = _mm512_fmadd_ps(u, s, _mm512_set1_ps(0.166666671633720397949219f));
+  u = _mm512_fmadd_ps(u, s, _mm512_set1_ps(0.5f));
+  const __m512 ss = _mm512_mul_ps(s, s);
+  u = _mm512_add_ps(_mm512_set1_ps(1.0f), _mm512_fmadd_ps(ss, u, s));
+  const __m512i qh = _mm512_srai_epi32(q, 1);
+  const __m512i qr = _mm512_sub_epi32(q, qh);
+  const __m512i c127 = _mm512_set1_epi32(127);
+  const __m512 p1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(qh, c127), 23));
+  const __m512 p2 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(qr, c127), 23));
+  u = _mm512_mul_ps(_mm512_mul_ps(u, p1), p2);
+  const __mmask16 lo = _mm512_cmp_ps_mask(d, _mm512_set1_ps(-104.0f), _CMP_LT_OQ);
+  const __mmask16 hi = _mm512_cmp_ps_mask(_mm512_set1_ps(100.0f), d, _CMP_LT_OQ);
+  u = _mm512_mask_blend_ps(lo, u, _mm512_setzero_ps());
+  u = _mm512_mask_blend_ps(hi, u, _mm512_set1_ps(INFINITY));
+  return u;
+}
+
+B70_AVX512 inline __m256i silu_up512(__m512 gate, __m512 up) {
+  const __m512 g = rf512(gate);
+  const __m512 u = rf512(up);
+  const __m512 ng = _mm512_castsi512_ps(_mm512_xor_epi32(_mm512_castps_si512(g), _mm512_set1_epi32(int(0x80000000u))));
+  const __m512 sig = _mm512_div_ps(g, _mm512_add_ps(_mm512_set1_ps(1.0f), exp_torch512(ng)));
+  return f32_to_bf16_512(_mm512_mul_ps(rf512(sig), u));
+}
+
 // Intrinsics, not std::simd: a vec takes its registers from -march, so 16 floats under this target attribute are two ymm.
 // The same, the 16 lanes in one zmm: each lane's operations in the same order, so the same bits. A code becomes its
 // float (c - 8) by a 16-entry table lookup (vpermps reads an index's low 4 bits: a shift, no mask, sub or convert).
+// Interchanging the nibble loop outside the row loop keeps one unpacked weight vector live instead of eight, avoiding
+// register spills at R = 5..8 while running all R FMA chains in parallel.
 // VNNI / AVX512-BF16 dot products are not used: they take int8 or bf16-pair inputs and sum in another order.
 template <int R>
-B70_AVX512 inline void tile_dot512(const uint32_t* tile, uint32_t ng, const float* x, size_t ld, float* res) {
+B70_AVX512 inline void tile_dot512_zmm(const uint32_t* tile, uint32_t ng, const float* x, size_t ld, __m512 acc[R]) {
   const __m512 lut = _mm512_setr_ps(-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7);
-  __m512 acc[R];
   for (int r = 0; r < R; ++r) acc[r] = _mm512_setzero_ps();
   const uint32_t* t = tile;
   for (uint32_t g = 0; g < ng; ++g, t += kTile) {
-    const __m512 sc = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + 128)));
+    if (g + 2 < ng) _mm_prefetch(reinterpret_cast<const char*>(t + 2 * kTile), _MM_HINT_T0);
     __m512 gacc[R];
     for (int r = 0; r < R; ++r) gacc[r] = _mm512_setzero_ps();
+    const float* xg = x + size_t(g) * 64;
     for (int j = 0; j < 8; ++j) {
       const __m512i w = _mm512_loadu_si512(t + j * 16);
-      __m512 c[8];
-      for (int i = 0; i < 8; ++i) c[i] = _mm512_permutexvar_ps(_mm512_srli_epi32(w, 4 * i), lut);
-      for (int r = 0; r < R; ++r) {
-        const float* xv = x + size_t(r) * ld + size_t(g) * 64 + j * 8;
-        __m512 a = _mm512_mul_ps(c[0], _mm512_set1_ps(xv[0]));
-        for (int i = 1; i < 8; ++i) a = _mm512_fmadd_ps(c[i], _mm512_set1_ps(xv[i]), a);
-        gacc[r] = _mm512_add_ps(gacc[r], a);
+      __m512 a[R];
+      {
+        const __m512 c0 = _mm512_permutexvar_ps(w, lut);
+        for (int r = 0; r < R; ++r) a[r] = _mm512_mul_ps(c0, _mm512_set1_ps(xg[size_t(r) * ld + j * 8]));
       }
+      for (int i = 1; i < 8; ++i) {
+        const __m512 ci = _mm512_permutexvar_ps(_mm512_srli_epi32(w, 4 * i), lut);
+        for (int r = 0; r < R; ++r) a[r] = _mm512_fmadd_ps(ci, _mm512_set1_ps(xg[size_t(r) * ld + j * 8 + i]), a[r]);
+      }
+      for (int r = 0; r < R; ++r) gacc[r] = _mm512_add_ps(gacc[r], a[r]);
     }
+    const __m512 sc = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + 128)));
     for (int r = 0; r < R; ++r) acc[r] = _mm512_add_ps(acc[r], _mm512_mul_ps(gacc[r], sc));
   }
-  for (int r = 0; r < R; ++r) _mm512_storeu_ps(res + r * 16, acc[r]);
-}
-template <int R, bool W>
-inline void tile(const uint32_t* t, uint32_t ng, const float* x, size_t ld, float* res) {
-  if constexpr (W) tile_dot512<R>(t, ng, x, ld, res);
-  else tile_dot<R>(t, ng, x, ld, res);
 }
 
 // gate||up unit p (intermediate columns [16 p, 16 p + 16)): work-group blk = p / 2 of q4_moe_gate_up, its gate tile
 // 4 blk + 2 (p % 2) and the up tile after it; the up_ks K slices merged by the kernels' pairwise tree.
-template <int R, bool W>
-void gate_up_unit(const uint32_t* gu, uint32_t p, const float* x, uint16_t* h, const Q4Shape& sh) {
+template <int R>
+void gate_up_unit_avx2(const uint32_t* gu, uint32_t p, const float* x, uint16_t* h, const Q4Shape& sh) {
   const uint32_t ng = sh.hidden / 64, ks = sh.up_ks, gt = (p / 2) * 4 + 2 * (p % 2);
-  float s[2][kMaxUpKs][R * 16];
+  float s[2][kMaxUpKs][R * 16]{};
   for (uint32_t u = 0; u < 2; ++u)
     for (uint32_t q = 0; q < ks; ++q) {
       const uint32_t g0 = q * (ng / ks);
-      tile<R, W>(gu + (size_t(gt + u) * ng + g0) * kTile, ng / ks, x + size_t(g0) * 64, sh.hidden, s[u][q]);
+      tile_dot<R>(gu + (size_t(gt + u) * ng + g0) * kTile, ng / ks, x + size_t(g0) * 64, sh.hidden, s[u][q]);
     }
   for (int r = 0; r < R; ++r)
     for (uint32_t l = 0; l < 16; ++l) {
@@ -152,14 +223,43 @@ void gate_up_unit(const uint32_t* gu, uint32_t p, const float* x, uint16_t* h, c
       h[size_t(r) * sh.inter + p * 16 + l] = silu_up(v[0], v[1]);
     }
 }
+
+template <int R>
+B70_AVX512 void gate_up_unit_avx512(const uint32_t* gu, uint32_t p, const float* x, uint16_t* h, const Q4Shape& sh) {
+  const uint32_t ng = sh.hidden / 64, ks = sh.up_ks, gt = (p / 2) * 4 + 2 * (p % 2);
+  const uint32_t sg = ng / ks;
+  __m512 v[2][R];
+  for (uint32_t u = 0; u < 2; ++u) {
+    const uint32_t* base = gu + size_t(gt + u) * ng * kTile;
+    if (ks == 1) {
+      tile_dot512_zmm<R>(base, sg, x, sh.hidden, v[u]);
+    } else if (ks == 2) {
+      __m512 s0[R], s1[R];
+      tile_dot512_zmm<R>(base, sg, x, sh.hidden, s0);
+      tile_dot512_zmm<R>(base + size_t(sg) * kTile, sg, x + size_t(sg) * 64, sh.hidden, s1);
+      for (int r = 0; r < R; ++r) v[u][r] = _mm512_add_ps(s0[r], s1[r]);
+    } else {
+      __m512 s0[R], s1[R], s2[R], s3[R];
+      tile_dot512_zmm<R>(base, sg, x, sh.hidden, s0);
+      tile_dot512_zmm<R>(base + size_t(sg) * kTile, sg, x + size_t(sg) * 64, sh.hidden, s1);
+      tile_dot512_zmm<R>(base + size_t(2 * sg) * kTile, sg, x + size_t(2 * sg) * 64, sh.hidden, s2);
+      tile_dot512_zmm<R>(base + size_t(3 * sg) * kTile, sg, x + size_t(3 * sg) * 64, sh.hidden, s3);
+      for (int r = 0; r < R; ++r)
+        v[u][r] = _mm512_add_ps(_mm512_add_ps(s0[r], s2[r]), _mm512_add_ps(s1[r], s3[r]));
+    }
+  }
+  for (int r = 0; r < R; ++r)
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(h + size_t(r) * sh.inter + p * 16), silu_up512(v[0][r], v[1][r]));
+}
+
 // down n-tile nt: the dn_ks K slices merged by the kernels' pairwise tree.
-template <int R, bool W>
-void down_unit(const uint32_t* dn, uint32_t nt, const float* h, float* const* out, const Q4Shape& sh) {
+template <int R>
+void down_unit_avx2(const uint32_t* dn, uint32_t nt, const float* h, float* const* out, const Q4Shape& sh) {
   const uint32_t ng = sh.inter / 64, ks = sh.dn_ks;
-  float s[kMaxDnKs][R * 16];
+  float s[kMaxDnKs][R * 16]{};
   for (uint32_t q = 0; q < ks; ++q) {
     const uint32_t g0 = q * (ng / ks);
-    tile<R, W>(dn + (size_t(nt) * ng + g0) * kTile, ng / ks, h + size_t(g0) * 64, sh.inter, s[q]);
+    tile_dot<R>(dn + (size_t(nt) * ng + g0) * kTile, ng / ks, h + size_t(g0) * 64, sh.inter, s[q]);
   }
   for (int r = 0; r < R; ++r)
     for (uint32_t l = 0; l < 16; ++l) {
@@ -171,59 +271,113 @@ void down_unit(const uint32_t* dn, uint32_t nt, const float* h, float* const* ou
     }
 }
 
-// A phase's units go out from a shared counter (the box's cores are shared: no static split), over every expert of the
-// batch (expert-major). A thread copies an expert's activations into its own buffer when it takes a unit of another
-// expert than its last (expert_int4.cc's lesson: reading lines another core wrote cost 2-4x at 22 threads).
+template <int R>
+B70_AVX512 void down_unit_avx512(const uint32_t* dn, uint32_t nt, const float* h, float* const* out, const Q4Shape& sh) {
+  const uint32_t ng = sh.inter / 64, ks = sh.dn_ks;
+  const uint32_t* base = dn + size_t(nt) * ng * kTile;
+  if (ks == 1) {
+    __m512 a[R];
+    tile_dot512_zmm<R>(base, ng, h, sh.inter, a);
+    for (int r = 0; r < R; ++r) _mm512_storeu_ps(out[r] + nt * 16, a[r]);
+    return;
+  }
+  const uint32_t sg = ng / 2;
+  __m512 s0[R], s1[R];
+  tile_dot512_zmm<R>(base, sg, h, sh.inter, s0);
+  tile_dot512_zmm<R>(base + size_t(sg) * kTile, sg, h + size_t(sg) * 64, sh.inter, s1);
+  for (int r = 0; r < R; ++r) _mm512_storeu_ps(out[r] + nt * 16, _mm512_add_ps(s0[r], s1[r]));
+}
+
+// Both phases run inside one Pool::run call with an atomic barrier between gate||up and down, cutting thread-pool
+// dispatches in half per layer. Units go out from shared counters (the box's cores are shared: no static split), over
+// every expert of the batch (expert-major). Each thread caches its own fp32 copy of the active rows (comparing row
+// pointers in phase 1 so experts sharing the layer's activation rows convert each row once per thread).
 constexpr uint32_t kChunk = 4;   // down n-tiles a unit
-struct Phase {
+struct Batch {
   const Q4Job* jobs;
   uint32_t count = 0;
   Q4Shape sh;
   uint16_t* h;   // bf16 [count][kMaxRows][sh.inter]: phase 1 writes it, phase 2 reads it
-  bool down = false;
-  alignas(64) std::atomic<uint32_t> next{0};
+  alignas(64) std::atomic<uint32_t> next_gu{0};
+  alignas(64) std::atomic<uint32_t> gu_done{0};
+  alignas(64) std::atomic<uint32_t> next_dn{0};
 };
+
 template <bool W, int R>
-void unit(const Phase& ph, const Q4Job& j, uint16_t* h, uint32_t u, const float* mine) {
-  if (!ph.down) {
-    gate_up_unit<R, W>(j.gu, u, mine, h, ph.sh);
-  } else {
-    const uint32_t dn_tiles = ph.sh.hidden / 16;
-    for (uint32_t t = u * kChunk; t < std::min(u * kChunk + kChunk, dn_tiles); ++t)
-      down_unit<R, W>(j.dn, t, mine, j.out, ph.sh);
+void gu_unit(const Batch& b, const Q4Job& j, uint16_t* h, uint32_t u, const float* mine) {
+  if constexpr (W) gate_up_unit_avx512<R>(j.gu, u, mine, h, b.sh);
+  else gate_up_unit_avx2<R>(j.gu, u, mine, h, b.sh);
+}
+template <bool W, int R>
+void dn_unit(const Batch& b, const Q4Job& j, uint32_t u, const float* mine) {
+  const uint32_t dn_tiles = b.sh.hidden / 16;
+  const uint32_t end = std::min(u * kChunk + kChunk, dn_tiles);
+  for (uint32_t t = u * kChunk; t < end; ++t) {
+    if constexpr (W) down_unit_avx512<R>(j.dn, t, mine, j.out, b.sh);
+    else down_unit_avx2<R>(j.dn, t, mine, j.out, b.sh);
   }
 }
+
 template <bool W>
-void run_phase(void* p, unsigned, unsigned) {
-  Phase& ph = *static_cast<Phase*>(p);
+void run_both(void* p, unsigned, unsigned nt) {
+  Batch& b = *static_cast<Batch*>(p);
   thread_local std::vector<float> mine;
-  const uint32_t dn_tiles = ph.sh.hidden / 16;
-  const uint32_t per = ph.down ? (dn_tiles + kChunk - 1) / kChunk : ph.sh.inter / 16;   // 16 columns a gate||up unit
-  uint32_t have = ~0u;
-  for (uint32_t g; (g = ph.next.fetch_add(1, std::memory_order_relaxed)) < ph.count * per;) {
-    const uint32_t e = g / per, u = g % per;
-    const Q4Job& j = ph.jobs[e];
-    uint16_t* h = ph.h + size_t(e) * kMaxRows * ph.sh.inter;
-    if (e != have) {
-      have = e;
-      if (!ph.down) {
-        mine.resize(size_t(j.n) * ph.sh.hidden);
-        for (uint32_t r = 0; r < j.n; ++r)
-          for (uint32_t k = 0; k < ph.sh.hidden; ++k) mine[size_t(r) * ph.sh.hidden + k] = common::bf16_to_f32(j.x[r][k]);
-      } else {
-        mine.resize(size_t(j.n) * ph.sh.inter);
-        for (size_t i = 0; i < size_t(j.n) * ph.sh.inter; ++i) mine[i] = common::bf16_to_f32(h[i]);
+  const uint32_t per_gu = b.sh.inter / 16;
+  const uint32_t total_gu = b.count * per_gu;
+  const uint16_t* have_x[kMaxRows]{};
+  uint32_t have_n = 0;
+  for (uint32_t g; (g = b.next_gu.fetch_add(1, std::memory_order_relaxed)) < total_gu;) {
+    const uint32_t e = g / per_gu, u = g % per_gu;
+    const Q4Job& j = b.jobs[e];
+    uint16_t* h = b.h + size_t(e) * kMaxRows * b.sh.inter;
+    if (mine.size() < size_t(j.n) * b.sh.hidden) mine.resize(size_t(j.n) * b.sh.hidden);
+    for (uint32_t r = 0; r < j.n; ++r) {
+      if (r >= have_n || have_x[r] != j.x[r]) {
+        have_x[r] = j.x[r];
+        if constexpr (W) bf16_to_f32_avx512(j.x[r], mine.data() + size_t(r) * b.sh.hidden, b.sh.hidden);
+        else bf16_to_f32_avx2(j.x[r], mine.data() + size_t(r) * b.sh.hidden, b.sh.hidden);
       }
     }
+    have_n = j.n;
     switch (j.n) {
-      case 1: unit<W, 1>(ph, j, h, u, mine.data()); break;
-      case 2: unit<W, 2>(ph, j, h, u, mine.data()); break;
-      case 3: unit<W, 3>(ph, j, h, u, mine.data()); break;
-      case 4: unit<W, 4>(ph, j, h, u, mine.data()); break;
-      case 5: unit<W, 5>(ph, j, h, u, mine.data()); break;
-      case 6: unit<W, 6>(ph, j, h, u, mine.data()); break;
-      case 7: unit<W, 7>(ph, j, h, u, mine.data()); break;
-      default: unit<W, 8>(ph, j, h, u, mine.data()); break;
+      case 1: gu_unit<W, 1>(b, j, h, u, mine.data()); break;
+      case 2: gu_unit<W, 2>(b, j, h, u, mine.data()); break;
+      case 3: gu_unit<W, 3>(b, j, h, u, mine.data()); break;
+      case 4: gu_unit<W, 4>(b, j, h, u, mine.data()); break;
+      case 5: gu_unit<W, 5>(b, j, h, u, mine.data()); break;
+      case 6: gu_unit<W, 6>(b, j, h, u, mine.data()); break;
+      case 7: gu_unit<W, 7>(b, j, h, u, mine.data()); break;
+      default: gu_unit<W, 8>(b, j, h, u, mine.data()); break;
+    }
+  }
+  if (nt > 1) {
+    b.gu_done.fetch_add(1, std::memory_order_acq_rel);
+    while (b.gu_done.load(std::memory_order_acquire) < nt) _mm_pause();
+  }
+  const uint32_t dn_tiles = b.sh.hidden / 16;
+  const uint32_t per_dn = (dn_tiles + kChunk - 1) / kChunk;
+  const uint32_t total_dn = b.count * per_dn;
+  uint32_t have = ~0u;
+  for (uint32_t g; (g = b.next_dn.fetch_add(1, std::memory_order_relaxed)) < total_dn;) {
+    const uint32_t e = g / per_dn, u = g % per_dn;
+    const Q4Job& j = b.jobs[e];
+    if (e != have) {
+      have = e;
+      const uint16_t* h = b.h + size_t(e) * kMaxRows * b.sh.inter;
+      const size_t n_el = size_t(j.n) * b.sh.inter;
+      if (mine.size() < n_el) mine.resize(n_el);
+      if constexpr (W) bf16_to_f32_avx512(h, mine.data(), n_el);
+      else bf16_to_f32_avx2(h, mine.data(), n_el);
+    }
+    switch (j.n) {
+      case 1: dn_unit<W, 1>(b, j, u, mine.data()); break;
+      case 2: dn_unit<W, 2>(b, j, u, mine.data()); break;
+      case 3: dn_unit<W, 3>(b, j, u, mine.data()); break;
+      case 4: dn_unit<W, 4>(b, j, u, mine.data()); break;
+      case 5: dn_unit<W, 5>(b, j, u, mine.data()); break;
+      case 6: dn_unit<W, 6>(b, j, u, mine.data()); break;
+      case 7: dn_unit<W, 7>(b, j, u, mine.data()); break;
+      default: dn_unit<W, 8>(b, j, u, mine.data()); break;
     }
   }
 }
@@ -242,25 +396,14 @@ void q4_experts(const Q4Job* jobs, uint32_t count, Pool* pool, Isa isa, const Q4
   if (count == 0) return;
   thread_local std::vector<uint16_t> h;
   h.resize(size_t(count) * kMaxRows * sh.inter);
-  const auto fn = isa == Isa::Avx512 ? run_phase<true> : run_phase<false>;
-  Phase p1;
-  p1.jobs = jobs;
-  p1.count = count;
-  p1.sh = sh;
-  p1.h = h.data();
-  Phase p2;
-  p2.jobs = jobs;
-  p2.count = count;
-  p2.sh = sh;
-  p2.h = h.data();
-  p2.down = true;
-  if (pool) {
-    pool->run(fn, &p1);
-    pool->run(fn, &p2);
-  } else {
-    fn(&p1, 0, 1);
-    fn(&p2, 0, 1);
-  }
+  const auto fn = isa == Isa::Avx512 ? run_both<true> : run_both<false>;
+  Batch b;
+  b.jobs = jobs;
+  b.count = count;
+  b.sh = sh;
+  b.h = h.data();
+  if (pool) pool->run(fn, &b);
+  else fn(&b, 0, 1);
 }
 
 void q4_experts(const Q4Job* jobs, uint32_t count, Pool* pool, Isa isa, uint32_t inter) {
