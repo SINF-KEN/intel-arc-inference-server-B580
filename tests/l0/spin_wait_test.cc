@@ -17,7 +17,11 @@ struct FakeClock {
   using time_point = std::chrono::time_point<FakeClock>;
   static constexpr bool is_steady = true;
   static inline int64_t now_ns = 0;
-  static time_point now() noexcept { return time_point(duration(now_ns)); }
+  static inline int64_t calls = 0;
+  static time_point now() noexcept {
+    ++calls;
+    return time_point(duration(now_ns));
+  }
 };
 
 }  // namespace
@@ -201,6 +205,29 @@ int main() {
     CHECK_EQ(r, 1);
     CHECK_EQ(polls, 1);
     CHECK_EQ(blocks, 0);
+  }
+
+  // Batched spin phase checks the clock once per kSpinSyncBatch polls and still returns immediately when ready.
+  {
+    FakeClock::now_ns = 0;
+    FakeClock::calls = 0;
+    int polls = 0, blocks = 0;
+    const int r = l0::spin_then_block_batched<FakeClock>(
+        /*busy=*/1, UINT64_MAX, 200'000, 20'000'000,
+        [&] {
+          ++polls;
+          FakeClock::now_ns += 1'000;
+          return polls >= 70 ? 0 : 1;
+        },
+        [&](uint64_t) {
+          ++blocks;
+          return 99;
+        });
+    CHECK_EQ(r, 0);
+    CHECK_EQ(polls, 70);
+    CHECK_EQ(blocks, 0);
+    // 1 initial now() + 2 batch-boundary now() calls (at poll 32 and poll 64); poll 70 returns before checking clock.
+    CHECK_EQ(FakeClock::calls, int64_t{3});
   }
 
   std::printf("spin_wait_test OK\n");

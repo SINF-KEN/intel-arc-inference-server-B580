@@ -1,6 +1,7 @@
 #include "server/scheduler.h"
 
 #include "runtime/prefill_chunks.h"
+#include "server/grammar.h"
 #include "server/prompt_lookup.h"
 
 #include <algorithm>
@@ -682,6 +683,11 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
       raw->head_indexed = true;
       std::vector<uint32_t> d =
           raw->iter_k > 0 ? m.propose(raw->iter_k, opts_.lookup_min_match) : std::vector<uint32_t>{};
+      if (raw->iter_k > 0 && raw->req.sampling.grammar && !raw->req.sampling.grammar->off()) {
+        const uint32_t p[1] = {pending};
+        std::vector<uint32_t> fp = raw->req.sampling.grammar->forced_prefix(p, raw->iter_k);
+        if (fp.size() > d.size()) d = std::move(fp);
+      }
       raw->proposed = static_cast<uint32_t>(d.size());
       return d;
     };
@@ -702,7 +708,19 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
       PromptLookup& m = *impl_->matchers[static_cast<uint32_t>(raw->slot)];
       m.append(pending);
       raw->head_indexed = true;
+      raw->grammar_proposed = false;
       std::vector<uint32_t> d = raw->inside->propose(m);
+      if (d.empty() && raw->req.sampling.grammar && !raw->req.sampling.grammar->off()) {
+        const uint32_t gcap = std::min(raw->lookup_cap, raw->inside->options().max_k);
+        if (gcap >= 2) {
+          const uint32_t p[1] = {pending};
+          std::vector<uint32_t> fp = raw->req.sampling.grammar->forced_prefix(p, gcap);
+          if (fp.size() >= 2) {
+            d = std::move(fp);
+            raw->grammar_proposed = true;
+          }
+        }
+      }
       if (d.size() > raw->lookup_cap) d.resize(raw->lookup_cap);   // the serial loop's cut
       raw->proposed = static_cast<uint32_t>(d.size());
       return d;
@@ -1351,6 +1369,7 @@ void Scheduler::spec_rows(std::function_ref<bool(uint32_t card)> take, std::vect
       j->iter_k = row.k;
       j->proposed = 0;
       j->head_indexed = false;
+      j->grammar_proposed = false;
       row.propose = &j->propose;
     }
     if (impl_->mtp_lookup) {   // the iteration is lookup's when the request's policy proposes
@@ -1429,7 +1448,7 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
       if (impl_->lookup) {
         if (j->policy) j->policy->observe(j->proposed, kept_drafts);   // server.cc's next_lookup
       } else if (own) {
-        j->inside->observe(j->proposed, kept_drafts);
+        if (!j->grammar_proposed) j->inside->observe(j->proposed, kept_drafts);
       } else if (j->step_k) {
         j->step_k->observe(kept_drafts, k);
         if (j->inside) j->inside->observe_head(std::min(k, j->drafted), kept_drafts);

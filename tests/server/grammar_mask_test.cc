@@ -83,7 +83,8 @@ int main(int argc, char** argv) {
                           {"a key", "{\"name\": \"Paris\", "},
                           {"in a string", "{\"name\": \"Par"},
                           {"an enum", "{\"name\": \"Paris\", \"kind\": "},
-                          {"a number", "{\"name\": \"Paris\", \"kind\": \"city\", \"tags\": [], \"population\": 21"}};
+                          {"a number", "{\"name\": \"Paris\", \"kind\": \"city\", \"tags\": [], \"population\": 21"},
+                          {"forced key", "{\"name\": \"Paris\", \"ki"}};
   for (const Place& p : places) {
     server::grammar::Constraint c(g, table);
     for (const uint32_t id : t.encode(p.prefix)) c.advance(id);

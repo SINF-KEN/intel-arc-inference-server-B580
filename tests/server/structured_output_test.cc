@@ -422,6 +422,75 @@ void refusal_cases() {
   CHECK(mr.structured.strict);
 }
 
+void forced_prefix_and_single_cases() {
+  const Vocab& v = vocab();
+  // Strict object with required keys "name" and "kind" (optional whitespace allows single-space/no-space, so test
+  // an exact literal rule for forced_bytes + forced_single and schema grammar for forced_single at EOS/marker).
+  {
+    auto g = std::make_shared<server::grammar::Grammar>();
+    const uint32_t root = g->add_rule();
+    std::vector<server::grammar::Elem> seq = g->lit(R"({"name":")");
+    seq.push_back(g->marker({v.eos}));
+    g->alt(root, std::move(seq));
+    g->set_root(root);
+    g->finish();
+
+    server::grammar::Matcher m(g);
+    CHECK_EQ(m.forced_byte(m.start()), int('{'));
+    CHECK_EQ(m.forced_bytes(m.start()), std::string(R"({"name":")"));
+
+    Constraint c(g, v.table);
+    const std::vector<uint32_t> fp = c.forced_prefix({}, 16);
+    CHECK(!fp.empty());
+    // Decoded bytes of forced_prefix (excluding final EOS marker) must equal {"name":", followed by EOS!
+    CHECK_EQ(fp.back(), v.eos);
+    std::string decoded;
+    for (size_t i = 0; i + 1 < fp.size(); ++i) decoded += v.table->bytes[fp[i]];
+    CHECK_EQ(decoded, std::string(R"({"name":")"));
+
+    // After advancing through {"name":", the only allowed token in the entire vocabulary is v.eos -> forced_single!
+    for (size_t i = 0; i + 1 < fp.size(); ++i) c.advance(fp[i]);
+    const auto only = c.row().forced_single();
+    CHECK(only.has_value());
+    CHECK_EQ(*only, v.eos);
+
+    // filter_probs AND filter_top_penalised return {v.eos, prob 1.0} even when v.eos is NOT in the GPU top-16!
+    std::mt19937 rng(123);
+    std::vector<float> row = logits_row(rng);
+    row[v.eos] = -100.0f;  // deliberately excluded from raw top-16
+    server::Sampling s;
+    s.greedy = false;
+    s.temperature = 0.8f;
+    s.top_k = 5;
+    s.constrain(c);
+    const server::FilteredProbs whole = server::filter_probs(row.data(), v.table->size(), s);
+    CHECK_EQ(whole.ids.size(), size_t(1));
+    CHECK_EQ(whole.ids[0], v.eos);
+    CHECK_EQ(whole.probs[0], 1.0);
+
+    std::vector<uint32_t> cids;
+    std::vector<float> clg;
+    const server::TopRows top = top_of(row, 16, cids, clg);
+    CHECK(std::ranges::find(cids, v.eos) == cids.end());  // confirmed absent from GPU top-16
+    const auto fast = server::filter_top_penalised(top, 0, v.table->size(), s, {});
+    CHECK(fast.has_value());  // zero-D2H fast path succeeds without reading full row!
+    CHECK_EQ(fast->ids.size(), size_t(1));
+    CHECK_EQ(fast->ids[0], v.eos);
+    CHECK_EQ(fast->probs[0], 1.0);
+  }
+  // On the full JSON schema, forced_prefix at `{"name":"x",` covers `"kind"` boilerplate cleanly.
+  {
+    const auto g = schema_grammar(kSchema);
+    Constraint c(g, v.table);
+    for (uint32_t id : v.encode(R"({"name":"x","ki)")) c.advance(id);
+    const std::vector<uint32_t> fp = c.forced_prefix({}, 8);
+    CHECK(!fp.empty());
+    std::string dec;
+    for (uint32_t id : fp) dec += v.table->bytes[id];
+    CHECK(dec.starts_with("nd\""));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -430,6 +499,7 @@ int main() {
   output_cases();
   sampler_cases();
   refusal_cases();
+  forced_prefix_and_single_cases();
   std::printf("structured_output_test: ok\n");
   return 0;
 }

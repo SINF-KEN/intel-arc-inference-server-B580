@@ -110,7 +110,7 @@ void CmdList::close() {
 void CmdList::host_synchronize() {
   const ze_result_t r =
       spin_sync_enabled()
-          ? spin_then_block(
+          ? spin_then_block_batched(
                 ZE_RESULT_NOT_READY, UINT64_MAX, kSpinSyncPauseNs, kSpinSyncLimitNs,
                 [this] { return zeCommandListHostSynchronize(l_, 0); },
                 [this](uint64_t rem) { return zeCommandListHostSynchronize(l_, rem); })
@@ -120,7 +120,7 @@ void CmdList::host_synchronize() {
 bool CmdList::host_synchronize(uint64_t timeout_ns) {
   const ze_result_t r =
       spin_sync_enabled() && timeout_ns > 0
-          ? spin_then_block(
+          ? spin_then_block_batched(
                 ZE_RESULT_NOT_READY, timeout_ns, kSpinSyncPauseNs, kSpinSyncLimitNs,
                 [this] { return zeCommandListHostSynchronize(l_, 0); },
                 [this](uint64_t rem) { return zeCommandListHostSynchronize(l_, rem); })

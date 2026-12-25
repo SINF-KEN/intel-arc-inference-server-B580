@@ -28,7 +28,7 @@ void Queue::execute(uint32_t count, ze_command_list_handle_t* lists, Fence* fenc
 void Queue::synchronize() {
   const ze_result_t r =
       spin_sync_enabled()
-          ? spin_then_block(
+          ? spin_then_block_batched(
                 ZE_RESULT_NOT_READY, UINT64_MAX, kSpinSyncPauseNs, kSpinSyncLimitNs,
                 [this] { return zeCommandQueueSynchronize(q_, 0); },
                 [this](uint64_t rem) { return zeCommandQueueSynchronize(q_, rem); })

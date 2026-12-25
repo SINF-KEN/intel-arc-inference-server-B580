@@ -246,6 +246,7 @@ class Job {
   BatchEngineIface::Proposer propose;
   uint32_t iter_k = 0, proposed = 0;
   bool head_indexed = false;
+  bool grammar_proposed = false;
   std::vector<uint32_t> out;
   // under replica: the request's lookup inside MTP - its policy, its per-step choice (greedy), the row's
   // callbacks and the candidate an MTP iteration may confirm.

@@ -46,7 +46,7 @@ void SyncEvent::host_signal() { ZE_CHECK(zeEventHostSignal(e_)); }
 bool SyncEvent::host_wait(uint64_t timeout_ns) const {
   const ze_result_t r =
       spin_sync_enabled() && timeout_ns > 0
-          ? spin_then_block(
+          ? spin_then_block_batched(
                 ZE_RESULT_NOT_READY, timeout_ns, kSpinSyncPauseNs, kSpinSyncLimitNs,
                 [this] { return zeEventQueryStatus(e_); },
                 [this](uint64_t rem) { return zeEventHostSynchronize(e_, rem); })
@@ -99,7 +99,7 @@ bool SyncEventPool::host_wait(uint32_t i, uint64_t timeout_ns) const {
   const ze_event_handle_t h = e_.at(i);
   const ze_result_t r =
       spin_sync_enabled() && timeout_ns > 0
-          ? spin_then_block(
+          ? spin_then_block_batched(
                 ZE_RESULT_NOT_READY, timeout_ns, kSpinSyncPauseNs, kSpinSyncLimitNs,
                 [h] { return zeEventQueryStatus(h); },
                 [h](uint64_t rem) { return zeEventHostSynchronize(h, rem); })

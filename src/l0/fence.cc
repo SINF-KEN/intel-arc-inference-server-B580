@@ -14,7 +14,7 @@ Fence::~Fence() {
 bool Fence::wait_for(uint64_t timeout_ns) {
   const ze_result_t r =
       spin_sync_enabled() && timeout_ns > 0
-          ? spin_then_block(
+          ? spin_then_block_batched(
                 ZE_RESULT_NOT_READY, timeout_ns, kSpinSyncPauseNs, kSpinSyncLimitNs,
                 [this] { return zeFenceQueryStatus(f_); },
                 [this](uint64_t rem) { return zeFenceHostSynchronize(f_, rem); })
@@ -28,7 +28,7 @@ bool Fence::wait_for(uint64_t timeout_ns) {
 void Fence::wait() {
   const ze_result_t r =
       spin_sync_enabled()
-          ? spin_then_block(
+          ? spin_then_block_batched(
                 ZE_RESULT_NOT_READY, UINT64_MAX, kSpinSyncPauseNs, kSpinSyncLimitNs,
                 [this] { return zeFenceQueryStatus(f_); },
                 [this](uint64_t rem) { return zeFenceHostSynchronize(f_, rem); })

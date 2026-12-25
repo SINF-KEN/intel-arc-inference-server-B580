@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -86,6 +87,12 @@ class Matcher {
   uint32_t marker(uint32_t state, uint32_t id);
   // Some stack is in a Free element: any bytes continue the state.
   bool free(uint32_t state) const { return states_[state].free; }
+  // True when the state has no live Bytes or Free stacks (only Marker/Accept).
+  bool only_markers(uint32_t state) const;
+  // Unique forced next byte [0, 255] when every live stack accepts only that byte (no Free/Marker/Accept); else -1.
+  int forced_byte(uint32_t state) const;
+  // Longest deterministic sequence of forced bytes starting from `state` (up to `max_bytes`).
+  std::string forced_bytes(uint32_t state, size_t max_bytes = 64);
   size_t states() const { return states_.size(); }
 
  private:
@@ -136,6 +143,9 @@ class Row {
   // No id is refused (the grammar is in a free part and refuses no marker, or it is off): nothing to mask.
   bool all() const;
   bool allows(uint32_t id) const;
+  // When the grammar allows exactly one vocabulary id at this row, returns that id (allowing the sampler to skip
+  // full-vocabulary logit scans and D2H readbacks); otherwise std::nullopt.
+  std::optional<uint32_t> forced_single() const;
   // allows() over [0, TokenTable::size()), one bit an id: built once a state and kept by the constraint (~0.2 ms where
   // the grammar allows a few ids, ~6 ms inside a string, on a 248k vocabulary).
   const std::vector<uint64_t>& bits() const;
@@ -161,14 +171,19 @@ class Constraint {
   Row row(std::span<const uint32_t> tail = {}) const;
   // The state after `id` from `state` (Matcher::kDead: refused).
   uint32_t step(uint32_t state, uint32_t id) const;
+  // Zero-cost speculative draft tokens covering deterministic grammar boilerplate (forced_single steps and minimal
+  // tokenizations of forced_bytes) after the consumed ids and `tail`. Safe to verify against the target model.
+  std::vector<uint32_t> forced_prefix(std::span<const uint32_t> tail = {}, uint32_t max_tokens = 16) const;
 
  private:
   friend class Row;
   bool all(uint32_t state) const;
+  std::optional<uint32_t> forced_single(uint32_t state) const;
   mutable Matcher m_;
   std::shared_ptr<const TokenTable> tok_;
   uint32_t state_;
-  mutable std::vector<int8_t> all_;   // per state: -1 not yet known
+  mutable std::vector<int8_t> all_;      // per state: -1 not yet known
+  mutable std::vector<int64_t> single_;  // per state: -2 unknown, -1 none/multiple, >= 0 unique id
   // Row::bits by state, at most kBitsKept of them (then started again)
   static constexpr size_t kBitsKept = 256;
   mutable std::unordered_map<uint32_t, std::shared_ptr<const std::vector<uint64_t>>> bits_;

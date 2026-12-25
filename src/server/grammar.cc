@@ -1,6 +1,7 @@
 #include "server/grammar.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <stdexcept>
 
@@ -171,6 +172,52 @@ uint32_t Matcher::marker(uint32_t from, uint32_t id) {
   return to;
 }
 
+bool Matcher::only_markers(uint32_t from) const {
+  if (from == kDead || states_[from].free) return false;
+  bool has_marker = false;
+  const std::vector<Elem>& elems = g_->elems();
+  for (const uint32_t n : states_[from].stacks) {
+    if (n == kAccept) continue;
+    const Elem::Kind k = elems[nodes_[n].pos].kind;
+    if (k == Elem::Bytes || k == Elem::Free) return false;
+    if (k == Elem::Marker) has_marker = true;
+  }
+  return has_marker;
+}
+
+int Matcher::forced_byte(uint32_t from) const {
+  if (from == kDead || states_[from].free) return -1;
+  const std::vector<uint32_t>& stacks = states_[from].stacks;
+  if (stacks.empty()) return -1;
+  ByteSet allowed;
+  const std::vector<Elem>& elems = g_->elems();
+  for (const uint32_t n : stacks) {
+    if (n == kAccept) return -1;
+    const Elem e = elems[nodes_[n].pos];
+    if (e.kind != Elem::Bytes) return -1;
+    allowed |= g_->byte_set(e.arg);
+    if (allowed.count() > 1) return -1;
+  }
+  if (allowed.count() != 1) return -1;
+  for (int b = 0; b < 256; ++b)
+    if (allowed.test(static_cast<size_t>(b))) return b;
+  return -1;
+}
+
+std::string Matcher::forced_bytes(uint32_t from, size_t max_bytes) {
+  std::string out;
+  uint32_t s = from;
+  while (out.size() < max_bytes) {
+    const int b = forced_byte(s);
+    if (b < 0) break;
+    const uint32_t next = byte(s, static_cast<unsigned char>(b));
+    if (next == kDead) break;
+    out.push_back(static_cast<char>(b));
+    s = next;
+  }
+  return out;
+}
+
 // ---- the token table ----
 
 std::shared_ptr<const TokenTable> TokenTable::make(std::vector<std::string> bytes, std::vector<uint8_t> marker) {
@@ -284,6 +331,172 @@ bool Constraint::all(uint32_t state) const {
 bool Row::all() const { return c_->all(state_); }
 
 bool Row::allows(uint32_t id) const { return state_ == Matcher::kDead || c_->step(state_, id) != Matcher::kDead; }
+
+std::optional<uint32_t> Row::forced_single() const { return c_->forced_single(state_); }
+
+std::optional<uint32_t> Constraint::forced_single(uint32_t state) const {
+  if (state == Matcher::kDead || tok_->size() == 0) return std::nullopt;
+  if (single_.size() <= state) single_.resize(state + 1, -2);
+  if (single_[state] != -2)
+    return single_[state] >= 0 ? std::optional<uint32_t>(static_cast<uint32_t>(single_[state])) : std::nullopt;
+
+  const TokenTable& t = *tok_;
+  if (t.size() == 1) {
+    const bool ok = step(state, 0) != Matcher::kDead;
+    single_[state] = ok ? 0 : -1;
+    return ok ? std::optional<uint32_t>(0u) : std::nullopt;
+  }
+  if (m_.free(state) || all(state)) {
+    single_[state] = -1;
+    return std::nullopt;
+  }
+
+  int64_t found = -1;
+  uint32_t count = 0;
+
+  if (const auto bit_it = bits_.find(state); bit_it != bits_.end()) {
+    const std::vector<uint64_t>& bits = *bit_it->second;
+    for (size_t w = 0; w < bits.size(); ++w) {
+      const uint64_t word = bits[w];
+      if (word == 0) continue;
+      count += static_cast<uint32_t>(std::popcount(word));
+      if (count > 1) break;
+      found = static_cast<int64_t>(w * 64 + static_cast<size_t>(std::countr_zero(word)));
+    }
+    single_[state] = count == 1 ? found : -1;
+    return count == 1 ? std::optional<uint32_t>(static_cast<uint32_t>(found)) : std::nullopt;
+  }
+
+  const int fb = m_.forced_byte(state);
+  if (fb >= 0) {
+    // Only non-marker tokens starting with byte `fb` can be valid.
+    const char target = static_cast<char>(fb);
+    auto it = std::lower_bound(t.sorted.begin(), t.sorted.end(), target, [&](uint32_t id, char c) {
+      return t.bytes[id].empty() || static_cast<unsigned char>(t.bytes[id][0]) < static_cast<unsigned char>(c);
+    });
+    for (; it != t.sorted.end(); ++it) {
+      const uint32_t id = *it;
+      if (t.bytes[id].empty() || t.bytes[id][0] != target) break;
+      if (step(state, id) != Matcher::kDead) {
+        found = static_cast<int64_t>(id);
+        if (++count > 1) break;
+      }
+    }
+    single_[state] = count == 1 ? found : -1;
+    return count == 1 ? std::optional<uint32_t>(static_cast<uint32_t>(found)) : std::nullopt;
+  }
+
+  for (const uint32_t id : t.markers) {
+    if (m_.marker(state, id) != Matcher::kDead) {
+      found = static_cast<int64_t>(id);
+      if (++count > 1) break;
+    }
+  }
+  if (count <= 1 && !m_.only_markers(state)) {
+    std::vector<uint32_t> at{state};
+    size_t dead = SIZE_MAX;
+    for (size_t i = 0; i < t.sorted.size() && count <= 1; ++i) {
+      const uint32_t id = t.sorted[i];
+      const std::string& b = t.bytes[id];
+      const size_t common = t.lcp[i];
+      if (dead != SIZE_MAX && common > dead) continue;
+      dead = SIZE_MAX;
+      if (b.empty()) continue;
+      if (at.size() < b.size() + 1) at.resize(b.size() + 1);
+      size_t d = std::min(common, b.size());
+      for (; d < b.size(); ++d) {
+        at[d + 1] = m_.byte(at[d], static_cast<unsigned char>(b[d]));
+        if (at[d + 1] == Matcher::kDead) break;
+      }
+      if (d == b.size()) {
+        found = static_cast<int64_t>(id);
+        ++count;
+      } else {
+        dead = d;
+      }
+    }
+  }
+  single_[state] = count == 1 ? found : -1;
+  return count == 1 ? std::optional<uint32_t>(static_cast<uint32_t>(found)) : std::nullopt;
+}
+
+std::vector<uint32_t> Constraint::forced_prefix(std::span<const uint32_t> tail, uint32_t max_tokens) const {
+  std::vector<uint32_t> out;
+  if (max_tokens == 0 || tok_->size() == 0) return out;
+  uint32_t s = state_;
+  for (const uint32_t id : tail) s = step(s, id);
+  if (s == Matcher::kDead) return out;
+
+  const TokenTable& t = *tok_;
+  while (out.size() < max_tokens) {
+    if (const auto only = forced_single(s)) {
+      const uint32_t ns = step(s, *only);
+      if (ns == Matcher::kDead) break;
+      out.push_back(*only);
+      s = ns;
+      continue;
+    }
+    const std::string fb = m_.forced_bytes(s, 64);
+    if (fb.empty()) break;
+
+    // Minimal-token cover of `fb` over `tok_->sorted` (preferring longer merges on ties), matching BPE greedily.
+    const size_t n = fb.size();
+    constexpr uint32_t kInf = UINT32_MAX;
+    std::vector<uint32_t> dp(n + 1, kInf);
+    std::vector<size_t> prev_pos(n + 1, 0);
+    std::vector<size_t> prev_len(n + 1, 0);
+    std::vector<uint32_t> prev_tok(n + 1, 0);
+    dp[0] = 0;
+
+    for (size_t p = 0; p < n; ++p) {
+      if (dp[p] == kInf) continue;
+      const size_t max_l = std::min<size_t>(32, n - p);
+      for (size_t l = 1; l <= max_l; ++l) {
+        const std::string_view sub(fb.data() + p, l);
+        const auto it = std::lower_bound(t.sorted.begin(), t.sorted.end(), sub,
+                                         [&](uint32_t id, std::string_view key) { return t.bytes[id] < key; });
+        if (it == t.sorted.end() || !std::string_view(t.bytes[*it]).starts_with(sub)) break;
+        if (t.bytes[*it] == sub) {
+          const size_t q = p + l;
+          const uint32_t cand = dp[p] + 1;
+          if (cand < dp[q] || (cand == dp[q] && l > prev_len[q])) {
+            dp[q] = cand;
+            prev_pos[q] = p;
+            prev_len[q] = l;
+            prev_tok[q] = *it;
+          }
+        }
+      }
+    }
+
+    const uint32_t room = max_tokens - static_cast<uint32_t>(out.size());
+    size_t best_end = 0;
+    for (size_t q = n; q > 0; --q) {
+      if (dp[q] <= room) {
+        best_end = q;
+        break;
+      }
+    }
+    if (best_end == 0) break;
+
+    std::vector<uint32_t> seg;
+    for (size_t q = best_end; q > 0; q = prev_pos[q]) seg.push_back(prev_tok[q]);
+    std::reverse(seg.begin(), seg.end());
+
+    bool ok = true;
+    for (const uint32_t tok : seg) {
+      const uint32_t ns = step(s, tok);
+      if (ns == Matcher::kDead) {
+        ok = false;
+        break;
+      }
+      out.push_back(tok);
+      s = ns;
+    }
+    if (!ok || best_end < n) break;
+  }
+  return out;
+}
 
 const std::vector<uint64_t>& Row::bits() const {
   if (bits_) return *bits_;

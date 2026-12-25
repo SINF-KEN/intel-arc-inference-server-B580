@@ -95,6 +95,12 @@ std::optional<grammar::Row> grammar_row(const Sampling& s, std::span<const uint3
 
 FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampling& s,
                            std::span<const uint32_t> tail) {
+  std::optional<grammar::Row> mask = grammar_row(s, tail);
+  if (mask && !s.banning()) {
+    if (const auto only = mask->forced_single(); only && *only < vocab_used) {
+      return FilteredProbs{{*only}, {1.0}, 1.0};
+    }
+  }
   std::vector<float> penalised;
   const bool penalty = s.penalised() && (s.seen || !tail.empty());
   if (penalty || s.banning()) penalised.assign(logits, logits + vocab_used);
@@ -120,7 +126,6 @@ FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampl
   // descending logit, equal logits by id: one order whatever the pass
   const auto before = [logits](uint32_t a, uint32_t b) { return logits[a] > logits[b] || (logits[a] == logits[b] && a < b); };
   // the grammar's mask: an id it refuses is never a candidate
-  std::optional<grammar::Row> mask = grammar_row(s, tail);
   const auto select = [&] {
     idx.clear();
     if (uint64_t(k) * 64 <= vocab_used) {
@@ -394,9 +399,14 @@ std::optional<FilteredProbs> filter_top_penalised(const TopRows& p, uint32_t i, 
                            std::to_string(s.top_k) + " past " + std::to_string(p.cover) + " candidates");
   const uint32_t* ids = p.ids + size_t(i) * p.c;
   const float* logits = p.logits + size_t(i) * p.c;
+  const std::optional<grammar::Row> mask = grammar_row(s, tail);
+  if (mask) {
+    if (const auto only = mask->forced_single(); only && *only < vocab_used) {
+      return FilteredProbs{{*only}, {1.0}, 1.0};
+    }
+  }
   std::vector<float> pen;
   const bool penalised = penalise_top(ids, logits, p.c, s, tail, pen);
-  const std::optional<grammar::Row> mask = grammar_row(s, tail);
   if (!penalised && !mask) return filter_values(ids, logits, p.c, vocab_used, s);
   const float* values = penalised ? pen.data() : logits;
   std::vector<float> raw;
