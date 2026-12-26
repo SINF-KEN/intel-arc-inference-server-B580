@@ -73,6 +73,10 @@ function(add_gemv_variant M K N S L)
                                       (K EQUAL 12288 AND N EQUAL 4096)))
     list(APPEND extra_defs GEMV_DEQ_SHIFT=1 GEMV_AHEAD=2)
   endif()
+  # Qwen3-8B down projection, every batch width.
+  if(L EQUAL 1 AND K EQUAL 12288 AND N EQUAL 4096 AND S EQUAL 8)
+    list(APPEND extra_defs GEMV_SLICE_FIRST=1)
+  endif()
   # every one-row cell takes its activations by sub_group_broadcast (GEMV_XBCAST, bitwise; probe_gemv's pgvx0 / pgvx1
   # cells, card 0): Qwen4-35B-A3B qkv||z 24.4 -> 24.0 us, q||gate||k||v 19.1 -> 18.4, out_proj 8.9 -> 8.5, its tp
   # card's 12.9 -> 12.5 / 11.5 -> 10.5 / 6.3 -> 5.7; Flash-Next 40.5 -> 39.0 / 32.8 -> 32.2 / 15.9 -> 15.3, its tp
