@@ -880,7 +880,10 @@ size_t Qwen4ExpEngine::injected_launches() const {
   return decode_launches(model_.desc, model_.placement, true);
 }
 
-size_t Qwen4ExpEngine::launches() const { return active().kernel_count; }
+size_t Qwen4ExpEngine::launches() const {
+  if (!injected_ && q().cpu && st().step_cpu && q().cpu->on(1)) return st().step_cpu->kernel_count;
+  return active().kernel_count;
+}
 const CapturedStep& Qwen4ExpEngine::step() const { return *st().step; }
 
 std::vector<double> Qwen4ExpEngine::profile_decode(uint32_t replays) {
@@ -2598,7 +2601,9 @@ size_t Qwen4ExpEngine::verify_list_launches(uint32_t M) const {
   require_spec("verify_list_launches");
   if (M == 0 || M > (eight_ ? kDfRows : kVerifyRows))
     throw std::out_of_range("verify_list_launches: M " + std::to_string(M));
-  return (M <= kVerifyRows ? st().verify[M - 1] : st().eight[M - kVerifyRows - 1]).kernel_count;
+  const bool cpu_on = q().cpu && q().cpu->on(M);
+  if (M <= kVerifyRows) return (cpu_on ? st().verify_cpu[M - 1] : st().verify[M - 1]).kernel_count;
+  return (cpu_on ? st().eight_cpu[M - kVerifyRows - 1] : st().eight[M - kVerifyRows - 1]).kernel_count;
 }
 size_t Qwen4ExpEngine::draft_list_launches(uint32_t i) const {
   require_mtp("draft_list_launches");

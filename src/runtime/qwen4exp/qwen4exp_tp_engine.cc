@@ -735,7 +735,11 @@ std::vector<uint32_t> Qwen4ExpTpEngine::generate(uint32_t n,
 
 uint32_t Qwen4ExpTpEngine::pending() const { return q().cards[0]->ctl->cur_token[0]; }
 uint32_t Qwen4ExpTpEngine::pos() const { return q().cards[0]->ctl->pos; }
-size_t Qwen4ExpTpEngine::launches(uint32_t card) const { return q().cards.at(card)->step->kernel_count; }
+size_t Qwen4ExpTpEngine::launches(uint32_t card) const {
+  const Card& c = *q().cards.at(card);
+  if (q().cpu && c.step_cpu && q().cpu->on(1)) return c.step_cpu->kernel_count;
+  return c.step->kernel_count;
+}
 const CapturedStep& Qwen4ExpTpEngine::step(uint32_t card) const { return *q().cards.at(card)->step; }
 
 std::vector<uint16_t> Qwen4ExpTpEngine::read_H(uint32_t card) {

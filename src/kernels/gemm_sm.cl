@@ -496,6 +496,17 @@ __kernel void gemm_sm(__global const uint* restrict w,
     wns[t] = intel_sub_group_block_read_us((__global const ushort*)(tile + 128));
   }
 #endif
+#if LAYOUT == 0 && BLK2D && SPLITK != 2 && NT == 1 && !defined(QKV_NKV)
+#define L0_WPF 1
+#else
+#define L0_WPF 0
+#endif
+#if L0_WPF
+  uint wn0[8];
+  intel_sub_group_2d_block_read_32b_8r16x1c((__global void*)w, (int)(N * 4u), (int)(K / 8u),
+                                            (int)(N * 4u), (int2)((int)n0, (int)(gbase * 8u)), wn0);
+  float wns0 = (float)scales[(size_t)gbase * N + n];
+#endif
 
   for (uint i = 0; i < G_PER_SG; ++i) {
     const uint g = gbase + i * KSL;
@@ -609,6 +620,16 @@ __kernel void gemm_sm(__global const uint* restrict w,
       uint wv[8];
       float scale;
 #if LAYOUT == 0
+#if L0_WPF
+      for (int j = 0; j < 8; ++j) wv[j] = wn0[j];
+      scale = wns0;
+      if (i + 1 < G_PER_SG) {
+        const uint gn = g + KSL;
+        intel_sub_group_2d_block_read_32b_8r16x1c((__global void*)w, (int)(N * 4u), (int)(K / 8u),
+                                                  (int)(N * 4u), (int2)((int)n0, (int)(gn * 8u)), wn0);
+        wns0 = (float)scales[(size_t)gn * N + n];
+      }
+#else
 #if BLK2D
       intel_sub_group_2d_block_read_32b_8r16x1c((__global void*)w, (int)(N * 4u), (int)(K / 8u),
                                                 (int)(N * 4u), (int2)((int)(n0 + t * SG), (int)(g * 8u)), wv);
@@ -616,6 +637,7 @@ __kernel void gemm_sm(__global const uint* restrict w,
       for (int j = 0; j < 8; ++j) wv[j] = w[(size_t)(g * 8 + j) * N + n + t * SG];
 #endif
       scale = (float)scales[(size_t)g * N + n + t * SG];
+#endif
 #else
 #if WPF
       const uint8 blk = wnb[t];

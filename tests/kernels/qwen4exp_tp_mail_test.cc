@@ -26,6 +26,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "kernels/kernels.h"
@@ -601,6 +602,138 @@ void narrow(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
   }
 }
 
+// Narrow tp post-down CPU_ROUTE (M 1..4): verifies q4_moe_finish_mail with CPU_ROUTE=1 on BOTH mailbox ranks
+// (rank 0 and rank 1), independently poisoning GPU slots for CPU-assigned experts and cpu_y for GPU-assigned experts.
+void narrow_cpu(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
+  const bool un = M > 1 || qk::moe_union_one_row(sh);
+  const std::string ref_v = qk::tp_moe_mail_variant(false, M, false, false, sh);
+  const std::string cpu_v = qk::tp_moe_mail_variant(true, M, un, true, sh);
+  if (!std::ifstream(kernels::path(ref_v)).good() || !std::ifstream(kernels::path(cpu_v)).good()) {
+    report(std::string(sh.name) + " narrow_cpu M " + std::to_string(M) + ": missing binary", false);
+    return;
+  }
+  std::printf("%s narrow_cpu M %u (dual-poison, both ranks)\n", sh.name, M);
+  const uint32_t S = sh.top_k + 1, H = sh.hidden;
+  std::mt19937 rng(177 + M);
+  // Build routes with distinct expert IDs per row across [0, sh.experts) and bf16-clean weights.
+  std::vector<uint32_t> rv(size_t(M) * kRw, 0u);
+  std::vector<uint32_t> perm(sh.experts);
+  for (uint32_t e = 0; e < sh.experts; ++e) perm[e] = e;
+  std::uniform_real_distribution<float> ud(0.01f, 0.3f);
+  for (uint32_t m = 0; m < M; ++m) {
+    std::shuffle(perm.begin(), perm.end(), rng);
+    for (uint32_t k = 0; k < sh.top_k; ++k) {
+      rv[m * kRw + qk::route::kIds + k] = perm[k];
+      const float w = ud(rng);
+      std::memcpy(&rv[m * kRw + kRwW + k], &w, 4);
+    }
+    const float g = ud(rng) * 3.f;
+    std::memcpy(&rv[m * kRw + kRwSg], &g, 4);
+  }
+  // Synthetic address table: even expert IDs in [mlo, mlo + msz) (host mirror), odd IDs outside (VRAM).
+  const uint64_t mlo = 0x100000000ull, msz = uint64_t(sh.experts) * 4096ull;
+  std::vector<uint64_t> tbl_host(size_t(2) * sh.experts, 0ull);
+  for (uint32_t e = 0; e < sh.experts; ++e) {
+    tbl_host[e] = (e % 2 == 0) ? (mlo + uint64_t(e) * 4096ull) : (mlo + msz + uint64_t(e) * 4096ull);
+  }
+  std::vector<uint32_t> dec_v(size_t(32) * sh.top_k + 1, 0u);
+  for (size_t n = 0; n < dec_v.size(); ++n) dec_v[n] = uint32_t((n + 1) / 2);
+
+  std::vector<uint32_t> host_order;
+  std::unordered_map<uint32_t, uint32_t> host_rank;
+  for (uint32_t m = 0; m < M; ++m) {
+    for (uint32_t k = 0; k < sh.top_k; ++k) {
+      const uint32_t eid = rv[m * kRw + qk::route::kIds + k];
+      if (tbl_host[eid] - mlo < msz && !host_rank.contains(eid)) {
+        host_rank[eid] = uint32_t(host_order.size());
+        host_order.push_back(eid);
+      }
+    }
+  }
+  const uint32_t cpu_lim = dec_v[host_order.size()];
+  auto is_cpu = [&](uint32_t m, uint32_t k) -> bool {
+    if (k >= sh.top_k) return false;
+    auto it = host_rank.find(rv[m * kRw + qk::route::kIds + k]);
+    return it != host_rank.end() && it->second < cpu_lim;
+  };
+
+  const uint32_t kNan = 0x7FC00000u;
+  float nan_f = 0.0f;
+  std::memcpy(&nan_f, &kNan, 4);
+
+  std::unique_ptr<l0::Mem> d_rt[2], d_tbl[2], d_dec[2], d_box[2], d_st[2];
+  std::unique_ptr<l0::Mem> d_slots_ref[2], d_slots_cpu[2], d_cpu_y[2], d_y_ref[2], d_y_cpu[2];
+  for (uint32_t r = 0; r < 2; ++r) {
+    const std::vector<float> part = Bufs::rand_part(sh, M, rng);
+    std::vector<float> sm_ref(size_t(S) * M * H), sm_cpu(size_t(S) * M * H, nan_f);
+    std::vector<float> cy(size_t(M) * S * H, nan_f);
+    for (uint32_t m = 0; m < M; ++m) {
+      for (uint32_t k = 0; k < S; ++k) {
+        const float* src = &part[(size_t(m) * S + k) * H];
+        std::copy_n(src, H, &sm_ref[(size_t(k) * M + m) * H]);
+        if (is_cpu(m, k)) {
+          std::copy_n(src, H, &cy[(size_t(m) * S + k) * H]);
+        } else {
+          std::copy_n(src, H, &sm_cpu[(size_t(k) * M + m) * H]);
+        }
+      }
+    }
+    d_rt[r] = std::make_unique<l0::Mem>(c[r]->up(rv));
+    d_tbl[r] = std::make_unique<l0::Mem>(c[r]->up(tbl_host));
+    d_dec[r] = std::make_unique<l0::Mem>(c[r]->up(dec_v));
+    d_box[r] = std::make_unique<l0::Mem>(c[r]->zeros(size_t(2) * kRows * 2 * H * 4));
+    d_st[r] = std::make_unique<l0::Mem>(c[r]->zeros(tp::kStateWords * 4, l0::MemKind::Shared));
+    d_slots_ref[r] = std::make_unique<l0::Mem>(c[r]->up(sm_ref));
+    d_slots_cpu[r] = std::make_unique<l0::Mem>(c[r]->up(sm_cpu));
+    d_cpu_y[r] = std::make_unique<l0::Mem>(c[r]->up(cy));
+    d_y_ref[r] = std::make_unique<l0::Mem>(c[r]->zeros(size_t(M) * H * 2));
+    d_y_cpu[r] = std::make_unique<l0::Mem>(c[r]->zeros(size_t(M) * H * 2));
+  }
+
+  l0::CmdList lref[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
+  l0::CmdList lcpu[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
+  for (uint32_t r = 0; r < 2; ++r) {
+    l0::Kernel& kr = c[r]->kernel(ref_v, "q4_moe_finish_mail", qk::kTpFinishWg);
+    kr.arg_ptr(0, d_rt[r]->ptr());
+    kr.arg_ptr(1, d_slots_ref[r]->ptr());
+    kr.arg_ptr(2, d_box[1 - r]->ptr());
+    kr.arg_ptr(3, d_box[r]->ptr());
+    kr.arg_ptr(4, d_st[r]->ptr());
+    kr.arg<uint32_t>(5, kSpin);
+    kr.arg<uint32_t>(6, r);
+    kr.arg_ptr(7, d_y_ref[r]->ptr());
+    lref[r].launch(kr, H / qk::kTpFinishWg, M);
+    lref[r].close();
+
+    l0::Kernel& kc = c[r]->kernel(cpu_v, "q4_moe_finish_mail", qk::kTpFinishWg);
+    kc.indirect_host();
+    kc.arg_ptr(0, d_rt[r]->ptr());
+    kc.arg_ptr(1, d_slots_cpu[r]->ptr());
+    kc.arg_ptr(2, d_box[1 - r]->ptr());
+    kc.arg_ptr(3, d_box[r]->ptr());
+    kc.arg_ptr(4, d_st[r]->ptr());
+    kc.arg<uint32_t>(5, kSpin);
+    kc.arg<uint32_t>(6, r);
+    kc.arg_ptr(7, d_y_cpu[r]->ptr());
+    kc.arg_ptr(8, d_tbl[r]->ptr());
+    kc.arg<uint64_t>(9, mlo);
+    kc.arg<uint64_t>(10, msz);
+    kc.arg_ptr(11, d_dec[r]->ptr());
+    kc.arg_ptr(12, d_cpu_y[r]->ptr());
+    lcpu[r].launch(kc, H / qk::kTpFinishWg, M);
+    lcpu[r].close();
+  }
+  l0::CmdList* lrp[2] = {&lref[0], &lref[1]};
+  l0::CmdList* lcp[2] = {&lcpu[0], &lcpu[1]};
+  report("narrow_cpu ref finished", run_both(c, lrp));
+  report("narrow_cpu cpu_route finished", run_both(c, lcp));
+  for (uint32_t r = 0; r < 2; ++r) {
+    const std::vector<uint16_t> yr = c[r]->read<uint16_t>(*d_y_ref[r]), yc = c[r]->read<uint16_t>(*d_y_cpu[r]);
+    report("card " + std::to_string(r) + ": narrow_cpu bitwise ref (dual-poisoned)", yr == yc);
+    report("card " + std::to_string(r) + ": narrow_cpu state clear", d_st[r]->as<uint32_t>()[tp::kStatus] == 0u);
+  }
+}
+
 void bench(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
   if (!std::ifstream(kernels::path(qk::tp_wide_moe_variant(M, false, false, sh))).good()) return;
   std::mt19937 rng(99);
@@ -723,7 +856,10 @@ int main(int argc, char** argv) {
     }
     for (uint32_t M : {5u, 8u, 16u}) check(c, *sh, M);
     for (uint32_t M : {5u, 8u, 16u}) check_tail(c, *sh, M, false);
-    for (uint32_t M : {1u, 4u}) narrow(c, *sh, M);
+    for (uint32_t M : {1u, 4u}) {
+      narrow(c, *sh, M);
+      narrow_cpu(c, *sh, M);
+    }
   }
   if (!do_bench) {
     for (uint32_t M : {1u, 4u, 16u, 0u}) rot_tp(c, M);   // 0: the prompt pass's form

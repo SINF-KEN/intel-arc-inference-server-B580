@@ -68,6 +68,10 @@ function(add_gemv_variant M K N S L)
   elseif(L EQUAL 0 AND M EQUAL 1 AND K EQUAL 2048 AND ((N EQUAL 9216 AND S EQUAL 2) OR (N EQUAL 4608 AND S EQUAL 2) OR
                                                       (N EQUAL 2048 AND S EQUAL 4)))
     list(APPEND extra_defs GEMV_BLOCK2D=8 GEMV_DEQ_SHIFT=1 GEMV_AHEAD=2)
+  # Qwen3-8B layout-1 M=1 linears (bitwise identical): shift-dequant + 2 k-groups in flight.
+  elseif(L EQUAL 1 AND M EQUAL 1 AND ((K EQUAL 4096 AND (N EQUAL 6144 OR N EQUAL 4096 OR N EQUAL 24576 OR N EQUAL 151936)) OR
+                                      (K EQUAL 12288 AND N EQUAL 4096)))
+    list(APPEND extra_defs GEMV_DEQ_SHIFT=1 GEMV_AHEAD=2)
   endif()
   # every one-row cell takes its activations by sub_group_broadcast (GEMV_XBCAST, bitwise; probe_gemv's pgvx0 / pgvx1
   # cells, card 0): Qwen4-35B-A3B qkv||z 24.4 -> 24.0 us, q||gate||k||v 19.1 -> 18.4, out_proj 8.9 -> 8.5, its tp

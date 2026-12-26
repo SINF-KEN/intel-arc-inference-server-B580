@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "common/bf16.h"
+#include "common/chrome_trace.h"
 
 namespace cpu {
 namespace {
@@ -177,22 +178,59 @@ B70_AVX512 inline void tile_dot512_zmm(const uint32_t* tile, uint32_t ng, const 
   for (int r = 0; r < R; ++r) acc[r] = _mm512_setzero_ps();
   const uint32_t* t = tile;
   for (uint32_t g = 0; g < ng; ++g, t += kTile) {
-    if (g + 2 < ng) _mm_prefetch(reinterpret_cast<const char*>(t + 2 * kTile), _MM_HINT_T0);
+    if (g + 2 < ng) {
+      const char* pf = reinterpret_cast<const char*>(t + 2 * kTile);
+      _mm_prefetch(pf + 0, _MM_HINT_T0);
+      _mm_prefetch(pf + 256, _MM_HINT_T0);
+      _mm_prefetch(pf + 512, _MM_HINT_T0);
+    }
     __m512 gacc[R];
     for (int r = 0; r < R; ++r) gacc[r] = _mm512_setzero_ps();
     const float* xg = x + size_t(g) * 64;
-    for (int j = 0; j < 8; ++j) {
-      const __m512i w = _mm512_loadu_si512(t + j * 16);
-      __m512 a[R];
-      {
-        const __m512 c0 = _mm512_permutexvar_ps(w, lut);
-        for (int r = 0; r < R; ++r) a[r] = _mm512_mul_ps(c0, _mm512_set1_ps(xg[size_t(r) * ld + j * 8]));
+    if constexpr (R <= 2) {
+      // Unroll j by 2 so two independent FMA chains hide Zen 4's 4-cycle FMA latency while
+      // summing gacc = (gacc + a0) + a1 in exact ascending j order (bitwise identical).
+      for (int j = 0; j < 8; j += 2) {
+        if (g + 1 < ng) {
+          _mm_prefetch(reinterpret_cast<const char*>(t + kTile + j * 16), _MM_HINT_T0);
+          _mm_prefetch(reinterpret_cast<const char*>(t + kTile + (j + 1) * 16), _MM_HINT_T0);
+        }
+        const __m512i w0 = _mm512_loadu_si512(t + j * 16);
+        const __m512i w1 = _mm512_loadu_si512(t + (j + 1) * 16);
+        __m512 a0[R], a1[R];
+        {
+          const __m512 c0 = _mm512_permutexvar_ps(w0, lut);
+          const __m512 c1 = _mm512_permutexvar_ps(w1, lut);
+          for (int r = 0; r < R; ++r) {
+            a0[r] = _mm512_mul_ps(c0, _mm512_set1_ps(xg[size_t(r) * ld + j * 8]));
+            a1[r] = _mm512_mul_ps(c1, _mm512_set1_ps(xg[size_t(r) * ld + (j + 1) * 8]));
+          }
+        }
+        for (int i = 1; i < 8; ++i) {
+          const __m512 c0 = _mm512_permutexvar_ps(_mm512_srli_epi32(w0, 4 * i), lut);
+          const __m512 c1 = _mm512_permutexvar_ps(_mm512_srli_epi32(w1, 4 * i), lut);
+          for (int r = 0; r < R; ++r) {
+            a0[r] = _mm512_fmadd_ps(c0, _mm512_set1_ps(xg[size_t(r) * ld + j * 8 + i]), a0[r]);
+            a1[r] = _mm512_fmadd_ps(c1, _mm512_set1_ps(xg[size_t(r) * ld + (j + 1) * 8 + i]), a1[r]);
+          }
+        }
+        for (int r = 0; r < R; ++r) gacc[r] = _mm512_add_ps(_mm512_add_ps(gacc[r], a0[r]), a1[r]);
       }
-      for (int i = 1; i < 8; ++i) {
-        const __m512 ci = _mm512_permutexvar_ps(_mm512_srli_epi32(w, 4 * i), lut);
-        for (int r = 0; r < R; ++r) a[r] = _mm512_fmadd_ps(ci, _mm512_set1_ps(xg[size_t(r) * ld + j * 8 + i]), a[r]);
+    } else {
+      for (int j = 0; j < 8; ++j) {
+        if (g + 1 < ng) _mm_prefetch(reinterpret_cast<const char*>(t + kTile + j * 16), _MM_HINT_T0);
+        const __m512i w = _mm512_loadu_si512(t + j * 16);
+        __m512 a[R];
+        {
+          const __m512 c0 = _mm512_permutexvar_ps(w, lut);
+          for (int r = 0; r < R; ++r) a[r] = _mm512_mul_ps(c0, _mm512_set1_ps(xg[size_t(r) * ld + j * 8]));
+        }
+        for (int i = 1; i < 8; ++i) {
+          const __m512 ci = _mm512_permutexvar_ps(_mm512_srli_epi32(w, 4 * i), lut);
+          for (int r = 0; r < R; ++r) a[r] = _mm512_fmadd_ps(ci, _mm512_set1_ps(xg[size_t(r) * ld + j * 8 + i]), a[r]);
+        }
+        for (int r = 0; r < R; ++r) gacc[r] = _mm512_add_ps(gacc[r], a[r]);
       }
-      for (int r = 0; r < R; ++r) gacc[r] = _mm512_add_ps(gacc[r], a[r]);
     }
     const __m512 sc = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + 128)));
     for (int r = 0; r < R; ++r) acc[r] = _mm512_add_ps(acc[r], _mm512_mul_ps(gacc[r], sc));
@@ -289,10 +327,10 @@ B70_AVX512 void down_unit_avx512(const uint32_t* dn, uint32_t nt, const float* h
 }
 
 // Both phases run inside one Pool::run call with an atomic barrier between gate||up and down, cutting thread-pool
-// dispatches in half per layer. Units go out from shared counters (the box's cores are shared: no static split), over
-// every expert of the batch (expert-major). Each thread caches its own fp32 copy of the active rows (comparing row
-// pointers in phase 1 so experts sharing the layer's activation rows convert each row once per thread).
-constexpr uint32_t kChunk = 4;   // down n-tiles a unit
+// dispatches in half per layer. Chunking gate||up by kGuChunk = 2 halves atomic counter contention across cores
+// while preserving fine dynamic load balance.
+constexpr uint32_t kGuChunk = 2;   // gate||up n-tiles a unit
+constexpr uint32_t kChunk = 4;     // down n-tiles a unit
 struct Batch {
   const Q4Job* jobs;
   uint32_t count = 0;
@@ -305,8 +343,12 @@ struct Batch {
 
 template <bool W, int R>
 void gu_unit(const Batch& b, const Q4Job& j, uint16_t* h, uint32_t u, const float* mine) {
-  if constexpr (W) gate_up_unit_avx512<R>(j.gu, u, mine, h, b.sh);
-  else gate_up_unit_avx2<R>(j.gu, u, mine, h, b.sh);
+  const uint32_t gu_tiles = b.sh.inter / 16;
+  const uint32_t end = std::min(u * kGuChunk + kGuChunk, gu_tiles);
+  for (uint32_t t = u * kGuChunk; t < end; ++t) {
+    if constexpr (W) gate_up_unit_avx512<R>(j.gu, t, mine, h, b.sh);
+    else gate_up_unit_avx2<R>(j.gu, t, mine, h, b.sh);
+  }
 }
 template <bool W, int R>
 void dn_unit(const Batch& b, const Q4Job& j, uint32_t u, const float* mine) {
@@ -319,38 +361,44 @@ void dn_unit(const Batch& b, const Q4Job& j, uint32_t u, const float* mine) {
 }
 
 template <bool W>
-void run_both(void* p, unsigned, unsigned nt) {
+void run_both(void* p, unsigned tid, unsigned nt) {
   Batch& b = *static_cast<Batch*>(p);
+  const uint32_t wtid = common::chrome_trace::kTidWorkerBase + tid;
   thread_local std::vector<float> mine;
-  const uint32_t per_gu = b.sh.inter / 16;
+  const uint32_t gu_tiles = b.sh.inter / 16;
+  const uint32_t per_gu = (gu_tiles + kGuChunk - 1) / kGuChunk;
   const uint32_t total_gu = b.count * per_gu;
   const uint16_t* have_x[kMaxRows]{};
   uint32_t have_n = 0;
-  for (uint32_t g; (g = b.next_gu.fetch_add(1, std::memory_order_relaxed)) < total_gu;) {
-    const uint32_t e = g / per_gu, u = g % per_gu;
-    const Q4Job& j = b.jobs[e];
-    uint16_t* h = b.h + size_t(e) * kMaxRows * b.sh.inter;
-    if (mine.size() < size_t(j.n) * b.sh.hidden) mine.resize(size_t(j.n) * b.sh.hidden);
-    for (uint32_t r = 0; r < j.n; ++r) {
-      if (r >= have_n || have_x[r] != j.x[r]) {
-        have_x[r] = j.x[r];
-        if constexpr (W) bf16_to_f32_avx512(j.x[r], mine.data() + size_t(r) * b.sh.hidden, b.sh.hidden);
-        else bf16_to_f32_avx2(j.x[r], mine.data() + size_t(r) * b.sh.hidden, b.sh.hidden);
+  {
+    common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_q4", "q4_gate_up");
+    for (uint32_t g; (g = b.next_gu.fetch_add(1, std::memory_order_relaxed)) < total_gu;) {
+      const uint32_t e = g / per_gu, u = g % per_gu;
+      const Q4Job& j = b.jobs[e];
+      uint16_t* h = b.h + size_t(e) * kMaxRows * b.sh.inter;
+      if (mine.size() < size_t(j.n) * b.sh.hidden) mine.resize(size_t(j.n) * b.sh.hidden);
+      for (uint32_t r = 0; r < j.n; ++r) {
+        if (r >= have_n || have_x[r] != j.x[r]) {
+          have_x[r] = j.x[r];
+          if constexpr (W) bf16_to_f32_avx512(j.x[r], mine.data() + size_t(r) * b.sh.hidden, b.sh.hidden);
+          else bf16_to_f32_avx2(j.x[r], mine.data() + size_t(r) * b.sh.hidden, b.sh.hidden);
+        }
       }
-    }
-    have_n = j.n;
-    switch (j.n) {
-      case 1: gu_unit<W, 1>(b, j, h, u, mine.data()); break;
-      case 2: gu_unit<W, 2>(b, j, h, u, mine.data()); break;
-      case 3: gu_unit<W, 3>(b, j, h, u, mine.data()); break;
-      case 4: gu_unit<W, 4>(b, j, h, u, mine.data()); break;
-      case 5: gu_unit<W, 5>(b, j, h, u, mine.data()); break;
-      case 6: gu_unit<W, 6>(b, j, h, u, mine.data()); break;
-      case 7: gu_unit<W, 7>(b, j, h, u, mine.data()); break;
-      default: gu_unit<W, 8>(b, j, h, u, mine.data()); break;
+      have_n = j.n;
+      switch (j.n) {
+        case 1: gu_unit<W, 1>(b, j, h, u, mine.data()); break;
+        case 2: gu_unit<W, 2>(b, j, h, u, mine.data()); break;
+        case 3: gu_unit<W, 3>(b, j, h, u, mine.data()); break;
+        case 4: gu_unit<W, 4>(b, j, h, u, mine.data()); break;
+        case 5: gu_unit<W, 5>(b, j, h, u, mine.data()); break;
+        case 6: gu_unit<W, 6>(b, j, h, u, mine.data()); break;
+        case 7: gu_unit<W, 7>(b, j, h, u, mine.data()); break;
+        default: gu_unit<W, 8>(b, j, h, u, mine.data()); break;
+      }
     }
   }
   if (nt > 1) {
+    common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "sync", "q4_barrier");
     b.gu_done.fetch_add(1, std::memory_order_acq_rel);
     while (b.gu_done.load(std::memory_order_acquire) < nt) _mm_pause();
   }
@@ -358,26 +406,29 @@ void run_both(void* p, unsigned, unsigned nt) {
   const uint32_t per_dn = (dn_tiles + kChunk - 1) / kChunk;
   const uint32_t total_dn = b.count * per_dn;
   uint32_t have = ~0u;
-  for (uint32_t g; (g = b.next_dn.fetch_add(1, std::memory_order_relaxed)) < total_dn;) {
-    const uint32_t e = g / per_dn, u = g % per_dn;
-    const Q4Job& j = b.jobs[e];
-    if (e != have) {
-      have = e;
-      const uint16_t* h = b.h + size_t(e) * kMaxRows * b.sh.inter;
-      const size_t n_el = size_t(j.n) * b.sh.inter;
-      if (mine.size() < n_el) mine.resize(n_el);
-      if constexpr (W) bf16_to_f32_avx512(h, mine.data(), n_el);
-      else bf16_to_f32_avx2(h, mine.data(), n_el);
-    }
-    switch (j.n) {
-      case 1: dn_unit<W, 1>(b, j, u, mine.data()); break;
-      case 2: dn_unit<W, 2>(b, j, u, mine.data()); break;
-      case 3: dn_unit<W, 3>(b, j, u, mine.data()); break;
-      case 4: dn_unit<W, 4>(b, j, u, mine.data()); break;
-      case 5: dn_unit<W, 5>(b, j, u, mine.data()); break;
-      case 6: dn_unit<W, 6>(b, j, u, mine.data()); break;
-      case 7: dn_unit<W, 7>(b, j, u, mine.data()); break;
-      default: dn_unit<W, 8>(b, j, u, mine.data()); break;
+  {
+    common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_q4", "q4_down");
+    for (uint32_t g; (g = b.next_dn.fetch_add(1, std::memory_order_relaxed)) < total_dn;) {
+      const uint32_t e = g / per_dn, u = g % per_dn;
+      const Q4Job& j = b.jobs[e];
+      if (e != have) {
+        have = e;
+        const uint16_t* h = b.h + size_t(e) * kMaxRows * b.sh.inter;
+        const size_t n_el = size_t(j.n) * b.sh.inter;
+        if (mine.size() < n_el) mine.resize(n_el);
+        if constexpr (W) bf16_to_f32_avx512(h, mine.data(), n_el);
+        else bf16_to_f32_avx2(h, mine.data(), n_el);
+      }
+      switch (j.n) {
+        case 1: dn_unit<W, 1>(b, j, u, mine.data()); break;
+        case 2: dn_unit<W, 2>(b, j, u, mine.data()); break;
+        case 3: dn_unit<W, 3>(b, j, u, mine.data()); break;
+        case 4: dn_unit<W, 4>(b, j, u, mine.data()); break;
+        case 5: dn_unit<W, 5>(b, j, u, mine.data()); break;
+        case 6: dn_unit<W, 6>(b, j, u, mine.data()); break;
+        case 7: dn_unit<W, 7>(b, j, u, mine.data()); break;
+        default: dn_unit<W, 8>(b, j, u, mine.data()); break;
+      }
     }
   }
 }

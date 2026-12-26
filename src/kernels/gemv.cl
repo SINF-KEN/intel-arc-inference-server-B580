@@ -144,34 +144,31 @@
 inline float bf16f(ushort h) { return as_float(((uint)h) << 16); }
 
 // 8 nibbles of one u32 word times 8 consecutive activations.
+// Each weight is an exact int in [-8, 7] (4 bits) and each activation is bf16 (8 bits), so
+// the product is exact in fp32 and fma(f, x, a) is bitwise identical to a += f * x.
 inline float dot8(uint word, ushort8 xv) {
 #if GEMV_DEQ_SHIFT
-  // OpenCL C defines right shift of a signed integer as arithmetic sign-fill.
-  // For every q in [0,16), signext4(q ^ 8) == q - 8. One word-wide xor plus
-  // the shift pair per nibble therefore preserves the exact integer values and
-  // the dot-product order while removing mask/subtract work. gemv_test drives
-  // all 16 nibbles through this path and requires bit-identity with the control.
   const uint u = word ^ 0x88888888u;
   float a = 0.f;
-  a += (float)(((int)(u << 28)) >> 28) * bf16f(xv.s0);
-  a += (float)(((int)(u << 24)) >> 28) * bf16f(xv.s1);
-  a += (float)(((int)(u << 20)) >> 28) * bf16f(xv.s2);
-  a += (float)(((int)(u << 16)) >> 28) * bf16f(xv.s3);
-  a += (float)(((int)(u << 12)) >> 28) * bf16f(xv.s4);
-  a += (float)(((int)(u <<  8)) >> 28) * bf16f(xv.s5);
-  a += (float)(((int)(u <<  4)) >> 28) * bf16f(xv.s6);
-  a += (float)(((int)(u      )) >> 28) * bf16f(xv.s7);
+  a = fma((float)(((int)(u << 28)) >> 28), bf16f(xv.s0), a);
+  a = fma((float)(((int)(u << 24)) >> 28), bf16f(xv.s1), a);
+  a = fma((float)(((int)(u << 20)) >> 28), bf16f(xv.s2), a);
+  a = fma((float)(((int)(u << 16)) >> 28), bf16f(xv.s3), a);
+  a = fma((float)(((int)(u << 12)) >> 28), bf16f(xv.s4), a);
+  a = fma((float)(((int)(u <<  8)) >> 28), bf16f(xv.s5), a);
+  a = fma((float)(((int)(u <<  4)) >> 28), bf16f(xv.s6), a);
+  a = fma((float)(((int)(u      )) >> 28), bf16f(xv.s7), a);
   return a;
 #else
   float a = 0.f;
-  a += (float)((int)((word      ) & 0xFu) - 8) * bf16f(xv.s0);
-  a += (float)((int)((word >>  4) & 0xFu) - 8) * bf16f(xv.s1);
-  a += (float)((int)((word >>  8) & 0xFu) - 8) * bf16f(xv.s2);
-  a += (float)((int)((word >> 12) & 0xFu) - 8) * bf16f(xv.s3);
-  a += (float)((int)((word >> 16) & 0xFu) - 8) * bf16f(xv.s4);
-  a += (float)((int)((word >> 20) & 0xFu) - 8) * bf16f(xv.s5);
-  a += (float)((int)((word >> 24) & 0xFu) - 8) * bf16f(xv.s6);
-  a += (float)((int)((word >> 28) & 0xFu) - 8) * bf16f(xv.s7);
+  a = fma((float)((int)((word      ) & 0xFu) - 8), bf16f(xv.s0), a);
+  a = fma((float)((int)((word >>  4) & 0xFu) - 8), bf16f(xv.s1), a);
+  a = fma((float)((int)((word >>  8) & 0xFu) - 8), bf16f(xv.s2), a);
+  a = fma((float)((int)((word >> 12) & 0xFu) - 8), bf16f(xv.s3), a);
+  a = fma((float)((int)((word >> 16) & 0xFu) - 8), bf16f(xv.s4), a);
+  a = fma((float)((int)((word >> 20) & 0xFu) - 8), bf16f(xv.s5), a);
+  a = fma((float)((int)((word >> 24) & 0xFu) - 8), bf16f(xv.s6), a);
+  a = fma((float)((int)((word >> 28) & 0xFu) - 8), bf16f(xv.s7), a);
   return a;
 #endif
 }
@@ -184,25 +181,25 @@ inline float dot8_xb(uint word, const float* xf, const int j) {
 #if GEMV_DEQ_SHIFT
   const uint u = word ^ 0x88888888u;
   float a = 0.f;
-  a += (float)(((int)(u << 28)) >> 28) * XB(0);
-  a += (float)(((int)(u << 24)) >> 28) * XB(1);
-  a += (float)(((int)(u << 20)) >> 28) * XB(2);
-  a += (float)(((int)(u << 16)) >> 28) * XB(3);
-  a += (float)(((int)(u << 12)) >> 28) * XB(4);
-  a += (float)(((int)(u <<  8)) >> 28) * XB(5);
-  a += (float)(((int)(u <<  4)) >> 28) * XB(6);
-  a += (float)(((int)(u      )) >> 28) * XB(7);
+  a = fma((float)(((int)(u << 28)) >> 28), XB(0), a);
+  a = fma((float)(((int)(u << 24)) >> 28), XB(1), a);
+  a = fma((float)(((int)(u << 20)) >> 28), XB(2), a);
+  a = fma((float)(((int)(u << 16)) >> 28), XB(3), a);
+  a = fma((float)(((int)(u << 12)) >> 28), XB(4), a);
+  a = fma((float)(((int)(u <<  8)) >> 28), XB(5), a);
+  a = fma((float)(((int)(u <<  4)) >> 28), XB(6), a);
+  a = fma((float)(((int)(u      )) >> 28), XB(7), a);
   return a;
 #else
   float a = 0.f;
-  a += (float)((int)((word      ) & 0xFu) - 8) * XB(0);
-  a += (float)((int)((word >>  4) & 0xFu) - 8) * XB(1);
-  a += (float)((int)((word >>  8) & 0xFu) - 8) * XB(2);
-  a += (float)((int)((word >> 12) & 0xFu) - 8) * XB(3);
-  a += (float)((int)((word >> 16) & 0xFu) - 8) * XB(4);
-  a += (float)((int)((word >> 20) & 0xFu) - 8) * XB(5);
-  a += (float)((int)((word >> 24) & 0xFu) - 8) * XB(6);
-  a += (float)((int)((word >> 28) & 0xFu) - 8) * XB(7);
+  a = fma((float)((int)((word      ) & 0xFu) - 8), XB(0), a);
+  a = fma((float)((int)((word >>  4) & 0xFu) - 8), XB(1), a);
+  a = fma((float)((int)((word >>  8) & 0xFu) - 8), XB(2), a);
+  a = fma((float)((int)((word >> 12) & 0xFu) - 8), XB(3), a);
+  a = fma((float)((int)((word >> 16) & 0xFu) - 8), XB(4), a);
+  a = fma((float)((int)((word >> 20) & 0xFu) - 8), XB(5), a);
+  a = fma((float)((int)((word >> 24) & 0xFu) - 8), XB(6), a);
+  a = fma((float)((int)((word >> 28) & 0xFu) - 8), XB(7), a);
   return a;
 #endif
 }

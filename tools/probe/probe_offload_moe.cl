@@ -2,7 +2,7 @@
 // checks the committed copy). Offload probe: src/kernels/qwen4exp/q4_moe.cl with exactly its two expert-address lines
 // (Q4_EXPERT_GU / Q4_EXPERT_DN) replaced by a u64 pointer-table read - `w` is the layer's table: gate||up
 // pointers [0, 512), down pointers [512, 1024); the down launch is bound at table + 512 entries.
-// source sha256 6a3e6f7f70469f81e43dfdc312558fdc206681cd5a410b26892e5dc9c41179ef
+// source sha256 93498492d4122bb90b52cc9d5c7471d4e0c484f7db3059bab97343bd7cb7a206
 // q4_moe.cl - Qwen3.8-Flash-Next's MoE block at 512 experts / top-10 / 640 - the
 // router's softmax route and the 11-slot block (10 routed + the shared expert). Two families, each compiled only
 // when its defines are given (kol_moe.cl's arrangement; moe.cl's semantics - Qwen3.5-MoE's softmax router - at
@@ -369,11 +369,9 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
 // CPU_ROUTE (_TBL at M 1 only; runtime/qwen4exp/qwen4exp_cpu_experts.h): the host-RAM experts the
 // CPU computes. An expert is in host RAM when its gate||up table address lies in the layer's mirror [mlo, mlo + msz);
 // in slot order (the union's first-occurrence order at M 1) the first dec[n] of the n such experts go to the CPU, the
-// host thread deciding the same from the same table and route. gate||up skips those slots; the list waits for the
-// host before the down, which takes each CPU slot's fp32 down sum from cpu_y [M][SLOTS][HIDDEN] (host memory) in
-// place of its K slices (the other slices -0: an exact identity in the tree) - the CPU's sums are this file's, bit
-// for bit (src/cpu/expert_q4.cc). Under MOE_TP_PART (a tp card's half experts, DN_KS 1) the CPU's sum is the card's
-// partial for that slot, sent to the peer like the card's own.
+// host thread deciding the same from the same table and route. Both gate||up and down skip those slots so the CPU
+// overlaps both GPU phases; the list waits on `done` after down, and q4_moe_finish (or q4_moe_finish_mail under tp)
+// combines the GPU partials with the CPU's fp32 down sums from cpu_y [M][SLOTS][HIDDEN] - bitwise GPU-only.
 #if CPU_ROUTE
 #if !Q4_EXPERT_TABLE || M != 1
 #error "q4_moe CPU_ROUTE: the table form at M 1 (q4_moe_union.cl takes M >= 2)"
@@ -400,24 +398,45 @@ inline bool q4_cpu_slot(__global const uint* restrict rr, __global const uint* r
   }
   return mine && idx < dec[n];
 }
+// Bitmask of routed slots [0..MOE_K) assigned to the CPU for route row rr.
+inline uint q4_cpu_mask(__global const uint* restrict rr, __global const uint* restrict w_gu, ulong mlo, ulong msz,
+                        __global const uint* restrict dec) {
+  uint n = 0;
+  uint hidx[MOE_K];
+  uint hflag = 0u;
+  for (uint k = 0; k < MOE_K; ++k) {
+    const bool h = q4_on_host(w_gu, min(rr[R_IDS + k], (uint)(MOE_E - 1)), mlo, msz);
+    hidx[k] = n;
+    if (h) {
+      hflag |= (1u << k);
+      ++n;
+    }
+  }
+  const uint lim = dec[n];
+  uint mask = 0u;
+  for (uint k = 0; k < MOE_K; ++k) {
+    if (((hflag >> k) & 1u) && hidx[k] < lim) mask |= (1u << k);
+  }
+  return mask;
+}
 #else
 #define CPU_ARGS
 #endif
 
-// moe.cl's dot8 / tile_dot, the nibbles decoded as gemv.cl's GEMV_DEQ_SHIFT: signext4(q ^ 8) == q - 8 for every q in
-// [0, 16), so one xor a word and a shift pair a nibble give the same integers and the same products in the same order
-// (bitwise; Qwen4-35B-A3B's 1-row gate||up + down 33.60 -> 29.41 us, Flash-Next's one-card form 68.47 -> 60.66 us).
-inline float dot8(uint word, ushort8 xv) {
+// moe.cl's dot8 / tile_dot, upgraded to subgroup-broadcast activation loads (16x fewer L1
+// loads & bf16 conversions), exact fma (int4 * bf16 has <=12 significant bits, so fma(f, x, a)
+// is bitwise identical to a += f * x), and software-pipelined double-buffered tile + scale loads.
+inline float dot8_xb(uint word, float xc, uint l0) {
   const uint u = word ^ 0x88888888u;
   float a = 0.f;
-  a += (float)(((int)(u << 28)) >> 28) * bf16f(xv.s0);
-  a += (float)(((int)(u << 24)) >> 28) * bf16f(xv.s1);
-  a += (float)(((int)(u << 20)) >> 28) * bf16f(xv.s2);
-  a += (float)(((int)(u << 16)) >> 28) * bf16f(xv.s3);
-  a += (float)(((int)(u << 12)) >> 28) * bf16f(xv.s4);
-  a += (float)(((int)(u <<  8)) >> 28) * bf16f(xv.s5);
-  a += (float)(((int)(u <<  4)) >> 28) * bf16f(xv.s6);
-  a += (float)(((int)(u      )) >> 28) * bf16f(xv.s7);
+  a = fma((float)(((int)(u << 28)) >> 28), sub_group_broadcast(xc, l0 + 0u), a);
+  a = fma((float)(((int)(u << 24)) >> 28), sub_group_broadcast(xc, l0 + 1u), a);
+  a = fma((float)(((int)(u << 20)) >> 28), sub_group_broadcast(xc, l0 + 2u), a);
+  a = fma((float)(((int)(u << 16)) >> 28), sub_group_broadcast(xc, l0 + 3u), a);
+  a = fma((float)(((int)(u << 12)) >> 28), sub_group_broadcast(xc, l0 + 4u), a);
+  a = fma((float)(((int)(u <<  8)) >> 28), sub_group_broadcast(xc, l0 + 5u), a);
+  a = fma((float)(((int)(u <<  4)) >> 28), sub_group_broadcast(xc, l0 + 6u), a);
+  a = fma((float)(((int)(u      )) >> 28), sub_group_broadcast(xc, l0 + 7u), a);
   return a;
 }
 inline void load_tile8(const __global uint* restrict tile, uint lane, uint* wv) {
@@ -429,12 +448,30 @@ inline void load_tile8(const __global uint* restrict tile, uint lane, uint* wv) 
 inline float tile_dot(const __global uint* restrict tile, const __global ushort* restrict xr,
                       uint g0, uint g1, uint lane) {
   float acc = 0.f;
+  if (g0 >= g1) return acc;
+  uint wv_cur[8];
+  load_tile8(tile, lane, wv_cur);
+  float sc_cur = vload_half(lane, (const __global half*)(tile + 128));
   for (uint g = g0; g < g1; ++g, tile += TILE_U32) {
     uint wv[8];
-    load_tile8(tile, lane, wv);
-    const float scale = vload_half(lane, (const __global half*)(tile + 128));
+#pragma unroll
+    for (uint i = 0; i < 8; ++i) wv[i] = wv_cur[i];
+    const float scale = sc_cur;
+    if (g + 1 < g1) {
+      load_tile8(tile + TILE_U32, lane, wv_cur);
+      sc_cur = vload_half(lane, (const __global half*)(tile + TILE_U32 + 128));
+    }
+    const ushort4 x4 = intel_sub_group_block_read_us4(xr + g * GROUP);
+    const float4 xf = (float4)(bf16f(x4.s0), bf16f(x4.s1), bf16f(x4.s2), bf16f(x4.s3));
     float gacc = 0.f;
-    for (uint j = 0; j < 8; ++j) gacc += dot8(wv[j], vload8(0, xr + g * GROUP + j * 8));
+    gacc += dot8_xb(wv[0], xf.s0, 0u);
+    gacc += dot8_xb(wv[1], xf.s0, 8u);
+    gacc += dot8_xb(wv[2], xf.s1, 0u);
+    gacc += dot8_xb(wv[3], xf.s1, 8u);
+    gacc += dot8_xb(wv[4], xf.s2, 0u);
+    gacc += dot8_xb(wv[5], xf.s2, 8u);
+    gacc += dot8_xb(wv[6], xf.s3, 0u);
+    gacc += dot8_xb(wv[7], xf.s3, 8u);
     acc += gacc * scale;
   }
   return acc;
@@ -444,12 +481,30 @@ inline float tile_dot(const __global uint* restrict tile, const __global ushort*
 inline float tile_dot3(const __global uint* restrict tile, const __global ushort* restrict xr,
                        uint g0, uint g1, uint lane) {
   float acc = 0.f;
+  if (g0 >= g1) return acc;
+  uint wv_cur[8];
+  load_tile3(tile, wv_cur);
+  float sc_cur = vload_half(lane, (const __global half*)(tile + TILE3_SCALES));
   for (uint g = g0; g < g1; ++g, tile += TILE3_U32) {
     uint wv[8];
-    load_tile3(tile, wv);
-    const float scale = vload_half(lane, (const __global half*)(tile + TILE3_SCALES));
+#pragma unroll
+    for (uint i = 0; i < 8; ++i) wv[i] = wv_cur[i];
+    const float scale = sc_cur;
+    if (g + 1 < g1) {
+      load_tile3(tile + TILE3_U32, wv_cur);
+      sc_cur = vload_half(lane, (const __global half*)(tile + TILE3_U32 + TILE3_SCALES));
+    }
+    const ushort4 x4 = intel_sub_group_block_read_us4(xr + g * GROUP);
+    const float4 xf = (float4)(bf16f(x4.s0), bf16f(x4.s1), bf16f(x4.s2), bf16f(x4.s3));
     float gacc = 0.f;
-    for (uint j = 0; j < 8; ++j) gacc += dot8(wv[j], vload8(0, xr + g * GROUP + j * 8));
+    gacc += dot8_xb(wv[0], xf.s0, 0u);
+    gacc += dot8_xb(wv[1], xf.s0, 8u);
+    gacc += dot8_xb(wv[2], xf.s1, 0u);
+    gacc += dot8_xb(wv[3], xf.s1, 8u);
+    gacc += dot8_xb(wv[4], xf.s2, 0u);
+    gacc += dot8_xb(wv[5], xf.s2, 8u);
+    gacc += dot8_xb(wv[6], xf.s3, 0u);
+    gacc += dot8_xb(wv[7], xf.s3, 8u);
     acc += gacc * scale;
   }
   return acc;
@@ -544,17 +599,21 @@ __kernel void q4_moe_gate_up(__global const uint* restrict route, __global const
 #if MOE_TP_PART
 #define TP_MROWS 8   /* tp_wire.h's counters: unused here (tp_mail.h has no call numbers) */
 #include "tp_wire.h"
+#endif
+#if MOE_TP_PART || CPU_ROUTE
 #define Y_T __global float* restrict
 #else
 #define Y_T __global ushort* restrict
 #endif
 // down + the combine, one 16-column n-tile of the hidden row per work-group; sub-group (slot, q).
+// Under CPU_ROUTE, CPU-assigned slots are skipped and non-CPU slots write fp32 partials so the GPU overlaps
+// both gate||up and down with the CPU before q4_moe_finish / q4_moe_finish_mail merges cpu_y.
 __attribute__((reqd_work_group_size(WG_DN, 1, 1)))
 Q4_SG16
 __kernel void q4_moe_down(__global const uint* restrict route, __global const ushort* restrict h,
                           __global const uint* restrict w, SH_T restrict w_sh, Y_T y
 #if CPU_ROUTE
-                          CPU_ARGS, __global const uint* restrict w_gu, __global const float* restrict cpu_y
+                          CPU_ARGS, __global const uint* restrict w_gu
 #endif
                           ) {
   __local float red[SLOTS * DN_KS][SG];
@@ -569,8 +628,9 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
   const __global ushort* restrict hr = h + ((size_t)m * SLOTS + slot) * INTER;
   float acc;
 #if CPU_ROUTE
-  if (slot < MOE_K && q4_cpu_slot(rr, w_gu, slot, mlo, msz, dec)) {   // uniform across the sub-group
-    acc = q == 0 ? cpu_y[((size_t)m * SLOTS + slot) * HIDDEN + n_tile * SG + lane] : -0.0f;
+  const bool is_cpu = slot < MOE_K && q4_cpu_slot(rr, w_gu, slot, mlo, msz, dec);
+  if (is_cpu) {   // uniform across the sub-group
+    acc = 0.0f;
   } else
 #endif
   if (slot < MOE_K) {   // uniform across the sub-group
@@ -603,7 +663,12 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
 #if DN_KS != 1
 #error "q4_moe MOE_TP_PART: DN_KS 1 (a card's 5 groups in one partial)"
 #endif
-  y[((size_t)slot * M + m) * HIDDEN + n_tile * SG + lane] = red[sg][lane];
+#if CPU_ROUTE
+  if (!is_cpu)
+#endif
+    y[((size_t)slot * M + m) * HIDDEN + n_tile * SG + lane] = red[sg][lane];
+#elif CPU_ROUTE
+  if (q == 0 && !is_cpu) y[(size_t)(m * SLOTS + slot) * HIDDEN + n_tile * SG + lane] = red[sg][lane];
 #else
   if (sg == 0) {
     float sum = 0.0f;
@@ -617,24 +682,69 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
   }
 #endif
 }
+#if CPU_ROUTE && !MOE_TP_PART
+#if HIDDEN % 256 != 0
+#error "q4_moe_finish: HIDDEN must be whole 256-column work-groups"
+#endif
+// Post-down combine under CPU_ROUTE (one card): merges GPU partials [M][SLOTS][HIDDEN] with cpu_y after ch.done.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void q4_moe_finish(__global const uint* restrict route, __global const float* restrict part,
+                            __global ushort* restrict y, __global const uint* restrict w_gu, ulong mlo, ulong msz,
+                            __global const uint* restrict dec, __global const float* restrict cpu_y) {
+  __local uint s_cmask;
+  const uint m = get_group_id(1);
+  const size_t col = get_global_id(0);
+  const __global uint* restrict rr = route + (size_t)m * RW;
+  if (get_local_id(0) == 0) s_cmask = q4_cpu_mask(rr, w_gu, mlo, msz, dec);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint cmask = s_cmask;
+  const size_t base = (size_t)m * SLOTS * HIDDEN + col;
+  float sum = 0.0f;
+  for (uint k = 0; k < MOE_K; ++k) {
+    const float pv = ((cmask >> k) & 1u) ? cpu_y[base + (size_t)k * HIDDEN] : part[base + (size_t)k * HIDDEN];
+    const float t = rf(rf(pv) * as_float(rr[R_W + k]));
+    sum = sum + t;
+  }
+  const ushort r_b = rne_bf16(sum);
+  const ushort sh_b = rne_bf16(rf(part[base + (size_t)SHARED_SLOT * HIDDEN]) * as_float(rr[R_SG]));
+  y[(size_t)m * HIDDEN + col] = rne_bf16(bf16f(r_b) + bf16f(sh_b));
+}
+#endif
 #if MOE_TP_PART
 #if HIDDEN % 256 != 0
 #error "q4_moe_finish_mail: HIDDEN must be whole 256-column work-groups (its grid is HIDDEN / 256)"
 #endif
-// q4_moe_finish_mail(route, slots, peer_box, box, state, spin_limit, rank, y) - grid (HIDDEN / 256, M), WG 256:
-// q4_moe_union.cl's wide-list crossing over the down's slots fp32 [SLOTS][M][HIDDEN] - the card's routed sum (each
-// slot's partial times its weight, in slot order) and shared partial into the peer's box (tp_mail.h, [M][2][HIDDEN]),
-// the peer's two from this card's box, added card 0's first from 0, then rounded as q4_moe_finish_sum does.
+// q4_moe_finish_mail(route, slots, peer_box, box, state, spin_limit, rank, y [, w_gu, mlo, msz, dec, cpu_y]) -
+// grid (HIDDEN / 256, M), WG 256: q4_moe_union.cl's wide-list crossing over the down's slots fp32 [SLOTS][M][HIDDEN].
 #include "tp_mail.h"
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __kernel void q4_moe_finish_mail(__global const uint* restrict route, __global const float* restrict slots,
                                  __global uint* peer_box, __global uint* box, __global uint* state, uint spin_limit,
-                                 uint rank, __global ushort* restrict y) {
+                                 uint rank, __global ushort* restrict y
+#if CPU_ROUTE
+                                 , __global const uint* restrict w_gu, ulong mlo, ulong msz,
+                                 __global const uint* restrict dec, __global const float* restrict cpu_y
+#endif
+                                 ) {
   const uint m = get_group_id(1);
   const size_t col = get_global_id(0);
   const __global uint* restrict rr = route + (size_t)m * RW;
+#if CPU_ROUTE
+  __local uint s_cmask;
+  if (get_local_id(0) == 0) s_cmask = q4_cpu_mask(rr, w_gu, mlo, msz, dec);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint cmask = s_cmask;
+#endif
   float sum = 0.0f;
-  for (uint k = 0; k < MOE_K; ++k) sum = sum + slots[((size_t)k * M + m) * HIDDEN + col] * as_float(rr[R_W + k]);
+  for (uint k = 0; k < MOE_K; ++k) {
+#if CPU_ROUTE
+    const float pv = ((cmask >> k) & 1u) ? cpu_y[(size_t)(m * SLOTS + k) * HIDDEN + col]
+                                         : slots[((size_t)k * M + m) * HIDDEN + col];
+#else
+    const float pv = slots[((size_t)k * M + m) * HIDDEN + col];
+#endif
+    sum = sum + pv * as_float(rr[R_W + k]);
+  }
   const float sh = slots[((size_t)SHARED_SLOT * M + m) * HIDDEN + col];
   const size_t at = (size_t)m * 2 * HIDDEN + col;
   mail_put(peer_box + at, sum);

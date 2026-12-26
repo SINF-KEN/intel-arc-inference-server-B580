@@ -145,19 +145,30 @@ __kernel void gemv_i8w(__global const uchar* restrict w,
   float acc[M];
   for (int m = 0; m < M; ++m) acc[m] = 0.f;
 
-#define I8W_STEP(wf, k16)                                         \
-  for (int m = 0; m < M; ++m) {                                   \
-    const ushort16 xv = vload16(0, x + (size_t)m * K + k16 * 16); \
-    float a = acc[m];                                             \
-    a += wf.s0 * bf16f(xv.s0); a += wf.s1 * bf16f(xv.s1);         \
-    a += wf.s2 * bf16f(xv.s2); a += wf.s3 * bf16f(xv.s3);         \
-    a += wf.s4 * bf16f(xv.s4); a += wf.s5 * bf16f(xv.s5);         \
-    a += wf.s6 * bf16f(xv.s6); a += wf.s7 * bf16f(xv.s7);         \
-    a += wf.s8 * bf16f(xv.s8); a += wf.s9 * bf16f(xv.s9);         \
-    a += wf.sa * bf16f(xv.sa); a += wf.sb * bf16f(xv.sb);         \
-    a += wf.sc * bf16f(xv.sc); a += wf.sd * bf16f(xv.sd);         \
-    a += wf.se * bf16f(xv.se); a += wf.sf * bf16f(xv.sf);         \
-    acc[m] = a;                                                   \
+// Subgroup-broadcast activation load (16x fewer L1 loads & bf16 conversions) + exact fma:
+// int8 (7 sig bits) * bf16 (8 sig bits) has <=15 sig bits, so the product is exact in fp32
+// and fma(wf, x, a) is bitwise identical to a += wf * x at half the FP instruction count.
+#define I8W_STEP(wf, k16)                                                              \
+  for (int m = 0; m < M; ++m) {                                                        \
+    const float xm = bf16f(x[(size_t)m * K + (k16) * 16 + lane]);                      \
+    float a = acc[m];                                                                  \
+    a = fma(wf.s0, sub_group_broadcast(xm,  0), a);                                    \
+    a = fma(wf.s1, sub_group_broadcast(xm,  1), a);                                    \
+    a = fma(wf.s2, sub_group_broadcast(xm,  2), a);                                    \
+    a = fma(wf.s3, sub_group_broadcast(xm,  3), a);                                    \
+    a = fma(wf.s4, sub_group_broadcast(xm,  4), a);                                    \
+    a = fma(wf.s5, sub_group_broadcast(xm,  5), a);                                    \
+    a = fma(wf.s6, sub_group_broadcast(xm,  6), a);                                    \
+    a = fma(wf.s7, sub_group_broadcast(xm,  7), a);                                    \
+    a = fma(wf.s8, sub_group_broadcast(xm,  8), a);                                    \
+    a = fma(wf.s9, sub_group_broadcast(xm,  9), a);                                    \
+    a = fma(wf.sa, sub_group_broadcast(xm, 10), a);                                    \
+    a = fma(wf.sb, sub_group_broadcast(xm, 11), a);                                    \
+    a = fma(wf.sc, sub_group_broadcast(xm, 12), a);                                    \
+    a = fma(wf.sd, sub_group_broadcast(xm, 13), a);                                    \
+    a = fma(wf.se, sub_group_broadcast(xm, 14), a);                                    \
+    a = fma(wf.sf, sub_group_broadcast(xm, 15), a);                                    \
+    acc[m] = a;                                                                        \
   }
 #if GEMV_KMAJOR || GEMV_AHEAD > 1
 #if GEMV_KMAJOR

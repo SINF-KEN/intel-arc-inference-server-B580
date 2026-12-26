@@ -117,12 +117,14 @@ class Walk {
     switch (spec_.kind) {
       case ListKind::Decode:
         want = tp_ ? tp_device_launches(d_) : device_launches(d_, b_->placement, dev, injected_ != nullptr);
+        want += cpu_moe_finishes_;
         break;
       case ListKind::Verify:
         want = tp_ ? tp_verify_launches(d_, M_, part_.mtp != nullptr)
                    : verify_device_launches(d_, b_->placement, dev, M_);
         if (spec_.df_taps && last && !tp_) want -= 10 + M_;   // no head's KV pass beside the drafter
         want += df_taps_here();
+        want += cpu_moe_finishes_;
         break;
       case ListKind::Wide:
         want = tp_ ? tp_wide_launches(d_, M_, part_.mtp != nullptr)
@@ -1345,8 +1347,9 @@ class Walk {
     const bool un = (M_ > 1 || kq::moe_union_one_row(sh())) && !shb &&
                     !spec_.opt.force_per_row_moe;   // the bf16 shared expert: q4_moe.cl's rows
     // this layer's host-RAM experts to the CPU (qwen4exp_cpu_experts.h) - x and the route out (the route's _HO binary
-    // writes both host copies), `ready`; gate||up without the CPU's experts; the wait on `done` before the down, which
-    // reads the CPU's sums (tp: the card's half experts, the CPU's sums its partials, sent to the peer as its own)
+    // writes both host copies), `ready`; gate||up and down run without the CPU's experts while the CPU computes in
+    // parallel; the wait on `done` sits after down, before q4_moe_finish / q4_moe_finish_mail reads the CPU's sums
+    // (tp: the card's half experts, the CPU's sums its partials, sent to the peer as its own)
     const bool in_part = !part_.layers.empty() && std::less_equal<>()(&part_.layers.front(), &L) &&
                          std::less_equal<>()(&L, &part_.layers.back());   // not the head's layer
     const uint32_t li = in_part ? uint32_t(&L - part_.layers.data()) : 0;
@@ -1397,9 +1400,13 @@ class Walk {
       launch(k, tpm ? kq::tp_moe_gate_up_groups(sh()) : kq::moe_gate_up_groups(sh()), M_);
     }
     if (x3) rot_h();
-    if (cpu) step_.list.wait_event(ch.done);
     {
-      // q4_moe_down(route, h, w_dn, w_sh_dn, y), grid (2560 / 16, M) - y is NOT folded: the next combine does
+      // q4_moe_down(route, h, w_dn, w_sh_dn, y|part|slots), grid (HIDDEN / 16, M). Under CPU_ROUTE, CPU slots are
+      // skipped and GPU slots write fp32 partials (logits on one card, tp_->slots under tp) so the GPU overlaps both
+      // gate||up and down with the CPU before waiting on ch.done.
+      if (cpu && !tpm)
+        require(b_->logits.size() >= size_t(M_) * (d_.top_k + 1) * d_.hidden * 4,
+                "post-down CPU partials do not fit logits");
       l0::Kernel& k =
           kernel(mv, "q4_moe_down", un ? kq::moe_down_union_wg(sh()) : tpm ? kq::tp_moe_down_wg(sh()) : kq::moe_down_wg(sh()));
       if (tbl) k.indirect_host();
@@ -1407,22 +1414,24 @@ class Walk {
       k.arg_ptr(1, b_->moe_h.ptr());
       k.arg_ptr(2, tbl ? static_cast<uint8_t*>(L.expert_row) + size_t(d_.experts) * 8 : L.down->ptr());
       k.arg_ptr(3, at(*L.shared, L.shared_down_offset));
-      k.arg_ptr(4, tpm ? tp_->slots : b_->y.ptr());   // tp: each slot's partial, fp32 [11][M][2560]
+      k.arg_ptr(4, tpm ? tp_->slots : cpu ? b_->logits.ptr() : b_->y.ptr());
       if (cpu) {
         const uint32_t a = 5;
         k.arg<uint64_t>(a, ch.mlo);
         k.arg<uint64_t>(a + 1, ch.msz);
         k.arg_ptr(a + 2, ch.dec);
         k.arg_ptr(a + 3, L.expert_row);
-        k.arg_ptr(a + 4, ch.cpu_y);
       }
       launch(k, d_.hidden / 16, M_);
     }
+    if (cpu) step_.list.wait_event(ch.done);
     if (tpm) {
-      // q4_moe_finish_mail(route, slots, peer_box, box, state, spin_limit, rank, y), grid (2560 / 256, M): the card's
-      // combine of its slots into the peer's box (the MoE landing), the peer's from its own, the sum and the roundings
+      // q4_moe_finish_mail(route, slots, peer_box, box, state, spin_limit, rank, y [, w_gu, mlo, msz, dec, cpu_y]),
+      // grid (HIDDEN / 256, M): merges GPU partials and CPU down sums (under cpu) and crosses via the mailbox.
       const TpLink& t = *tp_->moe;
-      l0::Kernel& k = kernel(kq::tp_moe_mail_variant(tbl, M_, false, false, sh()), "q4_moe_finish_mail", kq::kTpFinishWg);
+      l0::Kernel& k =
+          kernel(cpu ? mv : kq::tp_moe_mail_variant(tbl, M_, false, false, sh()), "q4_moe_finish_mail", kq::kTpFinishWg);
+      if (cpu) k.indirect_host();
       k.arg_ptr(0, rt);
       k.arg_ptr(1, tp_->slots);
       k.arg_ptr(2, t.peer_land);
@@ -1431,7 +1440,28 @@ class Walk {
       k.arg<uint32_t>(5, t.spin_limit);
       k.arg<uint32_t>(6, t.rank);
       k.arg_ptr(7, b_->y.ptr());
+      if (cpu) {
+        k.arg_ptr(8, L.expert_row);
+        k.arg<uint64_t>(9, ch.mlo);
+        k.arg<uint64_t>(10, ch.msz);
+        k.arg_ptr(11, ch.dec);
+        k.arg_ptr(12, ch.cpu_y);
+      }
       launch(k, d_.hidden / kq::kTpFinishWg, M_);
+    } else if (cpu) {
+      // q4_moe_finish(route, part, y, w_gu, mlo, msz, dec, cpu_y), grid (HIDDEN / 256, M): merges GPU partials with cpu_y.
+      l0::Kernel& k = kernel(mv, "q4_moe_finish", kq::kWideMoeFinishWg);
+      k.indirect_host();
+      k.arg_ptr(0, rt);
+      k.arg_ptr(1, b_->logits.ptr());
+      k.arg_ptr(2, b_->y.ptr());
+      k.arg_ptr(3, L.expert_row);
+      k.arg<uint64_t>(4, ch.mlo);
+      k.arg<uint64_t>(5, ch.msz);
+      k.arg_ptr(6, ch.dec);
+      k.arg_ptr(7, ch.cpu_y);
+      launch(k, d_.hidden / kq::kWideMoeFinishWg, M_);
+      ++cpu_moe_finishes_;
     }
     src_ = HcSrc::Y;
   }
@@ -1940,6 +1970,7 @@ class Walk {
   std::function<void(const float*)> tail_;
   int tail_layer_ = -1;
   size_t folds_ = 0;           // the combines taken into a tail
+  size_t cpu_moe_finishes_ = 0;   // post-down CPU_ROUTE q4_moe_finish launches (one card, non-wide)
   uint32_t slices_ = 1;        // the pending mixer GEMV's split-K (HcSrc::Slices)
   int layer_ = -1, pending_layer_ = -1;
   bool alone_ = false;         // inside a draft run: the request's own step (rows() false)

@@ -323,9 +323,10 @@ inline uint q4_pair_at(uint lane, uint k, __private const uint* mf, __private co
 
 // CPU_ROUTE (_TBL only; q4_moe.cl's CPU_ROUTE at M >= 2): the distinct experts whose gate||up table
 // address lies in the layer's host mirror [mlo, mlo + msz), in first-occurrence order (the union's rank order) - the
-// first dec[n] of the n such go to the CPU. gate||up skips those sets; the down takes each of their pairs' fp32 down
-// sum from cpu_y [M][SLOTS][HIDDEN] (K slice 0; the other slices -0, an exact identity in the tree). Under MOE_TP_PART
-// (a tp card's half experts) that sum is the pair's partial, written and sent to the peer as the card's own.
+// first dec[n] of the n such go to the CPU. gate||up and down skip those sets while the CPU computes in parallel, and
+// q4_moe_finish / q4_moe_finish_mail / q4_moe_finish_part wait on ch.done after down and read each CPU pair's fp32
+// down sum from cpu_y [M][SLOTS][HIDDEN]. Under MOE_TP_PART (a tp card's half experts) that sum is the pair's partial,
+// folded and sent to the peer as the card's own.
 #if CPU_ROUTE
 #if !Q4_EXPERT_TABLE || defined(UNION_COUNT)
 #error "q4_moe_union CPU_ROUTE: the table form"
@@ -561,11 +562,16 @@ __kernel void q4_moe_gate_up(__global const uint* restrict route, __global const
 }
 
 // MOE_TP_PART: q4_moe.cl's tensor-parallel half (DN_KS 1, `_TP_L`) - y fp32 [SLOTS][M][HIDDEN], kept on the card
-// (q4_moe.cl's q4_moe_finish_mail crosses each card's combine).
+// (q4_moe.cl's q4_moe_finish_mail crosses each card's combine, or this binary's under CPU_ROUTE).
+// Under CPU_ROUTE, both gate||up and down skip CPU sets and down writes fp32 partials (part [M][SLOTS][HIDDEN] on
+// one card, slots [SLOTS][M][HIDDEN] under tp) so the GPU overlaps both phases with the CPU; q4_moe_finish /
+// q4_moe_finish_mail then merges cpu_y after ch.done.
 #if MOE_TP_PART
 #if DN_KS != 1
 #error "q4_moe_union MOE_TP_PART: DN_KS 1 (a card's 5 groups in one partial)"
 #endif
+#endif
+#if MOE_TP_PART || CPU_ROUTE
 #define Y_T __global float* restrict
 #else
 #define Y_T __global ushort* restrict
@@ -577,10 +583,10 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
                           __global const uint* restrict w, SH_T restrict w_sh, Y_T y
                           CNT_ARG
 #if CPU_ROUTE
-                          CPU_ARGS, __global const uint* restrict w_gu, __global const float* restrict cpu_y
+                          CPU_ARGS, __global const uint* restrict w_gu
 #endif
                           ) {
-#if !MOE_TP_PART
+#if !MOE_TP_PART && !CPU_ROUTE
   __local float red[M * SLOTS * DN_KS][SG];   // [row][slot][K slice]
 #endif
   if (get_group_id(1) != 0) return;   // uniform: work-group (n_tile, 0) does every row
@@ -595,22 +601,7 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
     uint e = 0;
     const uint n_all = shared ? M : q4_union_set(lane, set - 1, id, own, fl, rk, &e, mf, mpos);
 #if CPU_ROUTE
-    if (!shared && q4_union_cpu(lane, set - 1, id, fl, rk, w_gu, mlo, msz, dec)) {   // uniform across the sub-group
-      for (uint k = 0; k < n_all; ++k) {
-        const uint p = q4_pair_at(lane, k, mf, mpos);
-        const uint rs = (p / MOE_K) * SLOTS + p % MOE_K;
-#if MOE_TP_PART
-        const uint m = p / MOE_K, slot = p % MOE_K;
-        const float v = cpu_y[(size_t)rs * HIDDEN + n_tile * SG + lane];
-        const size_t ey = ((size_t)slot * M + m) * HIDDEN + n_tile * SG + lane;
-        y[ey] = v;
-#else
-        red[rs * DN_KS][lane] = cpu_y[(size_t)rs * HIDDEN + n_tile * SG + lane];
-        for (uint q = 1; q < DN_KS; ++q) red[rs * DN_KS + q][lane] = -0.0f;
-#endif
-      }
-      continue;
-    }
+    if (!shared && q4_union_cpu(lane, set - 1, id, fl, rk, w_gu, mlo, msz, dec)) continue;   // CPU computes this expert
 #endif
     for (uint base = 0; base < n_all; base += M) {
       const uint n = min((uint)M, n_all - base);
@@ -622,6 +613,9 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
         rs[r] = shared ? i * SLOTS + SHARED_SLOT : (p / MOE_K) * SLOTS + p % MOE_K;
         xo[r] = rs[r] * INTER;
       }
+#if !MOE_TP_PART && CPU_ROUTE
+      float v[DN_KS][M];
+#endif
       for (uint q = 0; q < DN_KS; ++q) {   // K slice q: q4_moe_down's sub-group (slot, q) chain
         const uint g0 = q * (G_DN / DN_KS);
 #ifdef UNION_COUNT
@@ -643,15 +637,27 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
             const size_t ey = ((size_t)slot * M + m) * HIDDEN + n_tile * SG + lane;
             y[ey] = acc[r];
           }
+#elif CPU_ROUTE
+        #pragma unroll
+        for (uint r = 0; r < M; ++r) v[q][r] = acc[r];
 #else
         #pragma unroll
         for (uint r = 0; r < M; ++r)   // a constant trip count: acc and rs stay in registers
           if (r < n) red[rs[r] * DN_KS + q][lane] = acc[r];
 #endif
       }
+#if !MOE_TP_PART && CPU_ROUTE
+      for (uint stride = DN_KS / 2; stride > 0; stride >>= 1)
+        for (uint k = 0; k < stride; ++k)
+          #pragma unroll
+          for (uint r = 0; r < M; ++r) v[k][r] += v[k + stride][r];
+      #pragma unroll
+      for (uint r = 0; r < M; ++r)
+        if (r < n) y[(size_t)rs[r] * HIDDEN + n_tile * SG + lane] = v[0][r];
+#endif
     }
   }
-#if !MOE_TP_PART
+#if !MOE_TP_PART && !CPU_ROUTE
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint i = lid; i < M * SLOTS * SG; i += WG_DN) {   // each (row, slot)'s K-slice tree, q4_moe_down's order
     const uint rs = i / SG, ln = i % SG;
@@ -659,8 +665,6 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
       for (uint k = 0; k < stride; ++k) red[rs * DN_KS + k][ln] += red[rs * DN_KS + k + stride][ln];
   }
   barrier(CLK_LOCAL_MEM_FENCE);
-#endif
-#if !MOE_TP_PART
   for (uint i = lid; i < M * SG; i += WG_DN) {
     const uint m = i / SG, ln = i % SG;
     const __global uint* restrict rr = route + (size_t)m * RW;
@@ -675,6 +679,105 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
   }
 #endif
 }
+
+#if CPU_ROUTE
+#if HIDDEN % 256 != 0
+#error "q4_moe_union CPU_ROUTE finish: HIDDEN must be whole 256-column work-groups"
+#endif
+// Sub-group 0 fills s_own[p] (first-occurrence owner of pair p) and s_own_cpu[p] (1 iff owner p is a CPU expert).
+inline void q4_union_cpu_tables(__global const uint* restrict route, __global const uint* restrict w_gu, ulong mlo,
+                                ulong msz, __global const uint* restrict dec, __local uint* s_own,
+                                __local uint* s_own_cpu) {
+  if (get_sub_group_id() == 0) {
+    const uint lane = get_sub_group_local_id();
+    uint id[PREG], own[PREG], fl[PREG], rk[PREG];
+    q4_union_sg(route, lane, id, own, fl, rk);
+    uint hf[PREG], hr[PREG], nh = 0;
+    #pragma unroll
+    for (uint i = 0; i < PREG; ++i) {
+      hf[i] = (fl[i] && q4_on_host(w_gu, id[i], mlo, msz)) ? 1u : 0u;
+      hr[i] = nh + sub_group_scan_exclusive_add(hf[i]);
+      nh += sub_group_reduce_add(hf[i]);
+    }
+    const uint lim = dec[nh];
+    #pragma unroll
+    for (uint i = 0; i < PREG; ++i) {
+      const uint p = lane + SG * i;
+      if (p < NPAIR) {
+        s_own[p] = own[i];
+        s_own_cpu[p] = (hf[i] && hr[i] < lim) ? 1u : 0u;
+      }
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+}
+#if !MOE_TP_PART
+__attribute__((reqd_work_group_size(256, 1, 1)))
+Q4_SG16
+__kernel void q4_moe_finish(__global const uint* restrict route, __global const float* restrict part,
+                            __global ushort* restrict y, __global const uint* restrict w_gu, ulong mlo, ulong msz,
+                            __global const uint* restrict dec, __global const float* restrict cpu_y) {
+  __local uint s_own[NPAIR], s_own_cpu[NPAIR];
+  q4_union_cpu_tables(route, w_gu, mlo, msz, dec, s_own, s_own_cpu);
+  const uint m = get_group_id(1);
+  const size_t col = get_global_id(0);
+  const __global uint* restrict rr = route + (size_t)m * RW;
+  const size_t base = (size_t)m * SLOTS * HIDDEN + col;
+  float sum = 0.0f;
+  for (uint k = 0; k < MOE_K; ++k) {
+    const float pv = s_own_cpu[s_own[m * MOE_K + k]] ? cpu_y[base + (size_t)k * HIDDEN]
+                                                     : part[base + (size_t)k * HIDDEN];
+    const float t = rf(rf(pv) * as_float(rr[R_W + k]));
+    sum = sum + t;
+  }
+  const ushort r_b = rne_bf16(sum);
+  const ushort sh_b = rne_bf16(rf(part[base + (size_t)SHARED_SLOT * HIDDEN]) * as_float(rr[R_SG]));
+  y[(size_t)m * HIDDEN + col] = rne_bf16(bf16f(r_b) + bf16f(sh_b));
+}
+#else
+#define TP_MROWS 8
+#include "tp_wire.h"
+#include "tp_mail.h"
+__attribute__((reqd_work_group_size(256, 1, 1)))
+Q4_SG16
+__kernel void q4_moe_finish_mail(__global const uint* restrict route, __global const float* restrict slots,
+                                 __global uint* peer_box, __global uint* box, __global uint* state, uint spin_limit,
+                                 uint rank, __global ushort* restrict y, __global const uint* restrict w_gu, ulong mlo,
+                                 ulong msz, __global const uint* restrict dec, __global const float* restrict cpu_y) {
+  __local uint s_own[NPAIR], s_own_cpu[NPAIR];
+  q4_union_cpu_tables(route, w_gu, mlo, msz, dec, s_own, s_own_cpu);
+  const uint m = get_group_id(1);
+  const size_t col = get_global_id(0);
+  const __global uint* restrict rr = route + (size_t)m * RW;
+  float sum = 0.0f;
+  for (uint k = 0; k < MOE_K; ++k) {
+    const float pv = s_own_cpu[s_own[m * MOE_K + k]] ? cpu_y[(size_t)(m * SLOTS + k) * HIDDEN + col]
+                                                     : slots[((size_t)k * M + m) * HIDDEN + col];
+    sum = sum + pv * as_float(rr[R_W + k]);
+  }
+  const float sh = slots[((size_t)SHARED_SLOT * M + m) * HIDDEN + col];
+  const size_t at = (size_t)m * 2 * HIDDEN + col;
+  mail_put(peer_box + at, sum);
+  mail_put(peer_box + at + HIDDEN, sh);
+  const float2 peer = mail_take2(box, at, at + HIDDEN, state, spin_limit, (uint)at);
+  float r = 0.f, s = 0.f;
+  if (rank == 0u) {
+    r += sum;
+    r += peer.x;
+    s += sh;
+    s += peer.y;
+  } else {
+    r += peer.x;
+    r += sum;
+    s += peer.y;
+    s += sh;
+  }
+  const ushort r_b = rne_bf16(r);
+  const ushort sh_b = rne_bf16(rf(s) * as_float(rr[R_SG]));
+  y[(size_t)m * HIDDEN + col] = rne_bf16(bf16f(r_b) + bf16f(sh_b));
+}
+#endif
+#endif
 
 #else  // UNION_PLAN
 // UNION_PLAN (the 16-row verify list, and the 8-row ones at M 5..8; `_PL`): at 16 rows every work-group (gate||up)

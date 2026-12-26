@@ -19,16 +19,20 @@
 // --set q4m (default) | flash-next. Needs a B70, no checkpoint; exit 77 (SKIP) without a GPU.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "check.h"
 #include "common/bf16.h"
+#include "cpu/expert_q4.h"
 #include "kernels/kernels.h"
 #include "kernels/qwen4exp_kernels.h"
 #include "l0/cmdlist.h"
@@ -665,6 +669,203 @@ int main(int argc, char** argv) {
     if (set == "q4m") {
       check_cpu(qk::rows_moe_variant(32, true, sh, false), qk::rows_moe_variant(32, true, sh, true), 32, false, true, 0xFF00A240u);
       check_cpu(qk::tp_rows_moe_variant(32, true, sh, false), qk::tp_rows_moe_variant(32, true, sh, true), 32, true, true, 0xFF00A240u);
+    }
+    // Narrow (M = 1..4) post-down CPU_ROUTE bit-exactness (one card, q4_moe.cl & q4_moe_union.cl):
+    // 1) Verify GPU-only ref_name matches cpu_name with dec = 0 (proves split down + finish is bitwise GPU-only).
+    // 2) Mixed CPU/GPU split: poison GPU part with NaN AND poison GPU/shared slots in cpu_y with NaN,
+    //    verify y is bitwise GPU-only AND CPU-assigned GPU part slots remain NaN (skipped by q4_moe_down).
+    // 3) Run real cpu::q4_experts on CPU-assigned experts and verify bitwise parity (scalar GPU) or tight numeric parity (DPAS GPU).
+    const l0::Mem dec_zero = d.zeros(size_t(32 * sh.top_k + 1) * 4);
+    const std::vector<uint32_t> dec_host = [&] {
+      std::vector<uint32_t> v(32 * sh.top_k + 1);
+      for (uint32_t n = 0; n < v.size(); ++n) v[n] = (n + 1) / 2;
+      return v;
+    }();
+    cpu::Pool cpu_pool(4);
+    const cpu::Isa cpu_isa = cpu::best_isa();
+    const auto check_narrow_cpu = [&](const std::string& ref_name, const std::string& cpu_name, uint32_t M, bool un) {
+      if (!std::ifstream(dir + "/" + ref_name + ".bin").good() || !std::ifstream(dir + "/" + cpu_name + ".bin").good()) {
+        report(cpu_name + ": required narrow CPU_ROUTE binary missing", false);
+        return;
+      }
+      const std::vector<uint32_t> rv = routes(sh, M, false, 901 + M);
+      std::vector<uint16_t> xv(size_t(M) * sh.hidden);
+      std::mt19937 rng(951 + M);
+      std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+      for (uint16_t& e : xv) e = common::f32_to_bf16(ud(rng));
+      const l0::Mem rbm = d.up(rv), xbm = d.up(xv);
+      const auto* tb = static_cast<const uint8_t*>(one.table.ptr());
+      const uint64_t mlo = reinterpret_cast<uint64_t>(one.gu.ptr()), msz = one.gu.size() / 2;
+
+      // Determine exact CPU-assigned experts matching the kernel's first-occurrence host-mirror rule.
+      std::vector<uint32_t> host_order;
+      std::unordered_map<uint32_t, uint32_t> host_rank;
+      for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t s = 0; s < sh.top_k; ++s) {
+          const uint32_t eid = rv[size_t(m) * kRw + qk::route::kIds + s];
+          const uint64_t addr = reinterpret_cast<uint64_t>(static_cast<const uint8_t*>(one.gu.ptr()) + one.gub * 4 * eid);
+          if (addr - mlo < msz && !host_rank.contains(eid)) {
+            host_rank[eid] = uint32_t(host_order.size());
+            host_order.push_back(eid);
+          }
+        }
+      }
+      const uint32_t cpu_lim = dec_host[host_order.size()];
+      auto is_cpu_slot = [&](uint32_t m, uint32_t s) -> bool {
+        if (s >= sh.top_k) return false;
+        const uint32_t eid = rv[size_t(m) * kRw + qk::route::kIds + s];
+        auto it = host_rank.find(eid);
+        return it != host_rank.end() && it->second < cpu_lim;
+      };
+
+      // Reference non-CPU binary.
+      l0::Mem ref_h = d.zeros(size_t(M) * sh.slots() * sh.inter * 2);
+      l0::Mem ref_y = d.zeros(size_t(M) * sh.hidden * 2);
+      {
+        l0::Module rmod(d.ctx, dir + "/" + ref_name + ".bin");
+        l0::Kernel rg(rmod, "q4_moe_gate_up"), rd(rmod, "q4_moe_down");
+        rg.indirect_host(); rd.indirect_host();
+        rg.group_size(qk::moe_gate_up_wg(sh));
+        rg.arg_ptr(0, rbm.ptr()); rg.arg_ptr(1, xbm.ptr()); rg.arg_ptr(2, tb); rg.arg_ptr(3, one.sh_gu.ptr());
+        rg.arg_ptr(4, ref_h.ptr());
+        rd.group_size(un ? qk::moe_down_union_wg(sh) : qk::moe_down_wg(sh));
+        rd.arg_ptr(0, rbm.ptr()); rd.arg_ptr(1, ref_h.ptr()); rd.arg_ptr(2, tb + size_t(sh.experts) * 8);
+        rd.arg_ptr(3, one.sh_dn.ptr()); rd.arg_ptr(4, ref_y.ptr());
+        l0::CmdList cl = l0::CmdList::regular(d.ctx);
+        cl.launch(rg, qk::moe_gate_up_groups(sh), M);
+        cl.launch(rd, sh.hidden / 16, M);
+        cl.close();
+        d.q.execute(cl, &d.f);
+        d.f.wait();
+      }
+      const std::vector<uint16_t> want_y = d.read<uint16_t>(ref_y);
+
+      l0::Module cmod(d.ctx, dir + "/" + cpu_name + ".bin");
+      l0::Kernel cg(cmod, "q4_moe_gate_up"), cd(cmod, "q4_moe_down"), cf(cmod, "q4_moe_finish");
+      for (l0::Kernel* kk : {&cg, &cd, &cf}) kk->indirect_host();
+      l0::Mem ch = d.zeros(size_t(M) * sh.slots() * sh.inter * 2);
+      l0::Mem part0 = d.zeros(size_t(M) * sh.slots() * sh.hidden * 4);
+      l0::Mem cy0 = d.zeros(size_t(M) * sh.hidden * 2);
+      const auto run_cpu = [&](const l0::Mem& dtab, l0::Mem& part_buf, const l0::Mem& cpu_y_buf, l0::Mem& out_y) {
+        cg.group_size(qk::moe_gate_up_wg(sh));
+        cg.arg_ptr(0, rbm.ptr()); cg.arg_ptr(1, xbm.ptr()); cg.arg_ptr(2, tb); cg.arg_ptr(3, one.sh_gu.ptr());
+        cg.arg_ptr(4, ch.ptr()); cg.arg<uint64_t>(5, mlo); cg.arg<uint64_t>(6, msz); cg.arg_ptr(7, dtab.ptr());
+        cd.group_size(un ? qk::moe_down_union_wg(sh) : qk::moe_down_wg(sh));
+        cd.arg_ptr(0, rbm.ptr()); cd.arg_ptr(1, ch.ptr()); cd.arg_ptr(2, tb + size_t(sh.experts) * 8);
+        cd.arg_ptr(3, one.sh_dn.ptr()); cd.arg_ptr(4, part_buf.ptr());
+        cd.arg<uint64_t>(5, mlo); cd.arg<uint64_t>(6, msz); cd.arg_ptr(7, dtab.ptr()); cd.arg_ptr(8, tb);
+        cf.group_size(qk::kWideMoeFinishWg);
+        cf.arg_ptr(0, rbm.ptr()); cf.arg_ptr(1, part_buf.ptr()); cf.arg_ptr(2, out_y.ptr());
+        cf.arg_ptr(3, tb); cf.arg<uint64_t>(4, mlo); cf.arg<uint64_t>(5, msz);
+        cf.arg_ptr(6, dtab.ptr()); cf.arg_ptr(7, cpu_y_buf.ptr());
+        l0::CmdList cl = l0::CmdList::regular(d.ctx);
+        cl.launch(cg, qk::moe_gate_up_groups(sh), M);
+        cl.launch(cd, sh.hidden / 16, M);
+        cl.launch(cf, sh.hidden / qk::kWideMoeFinishWg, M);
+        cl.close();
+        d.q.execute(cl, &d.f);
+        d.f.wait();
+      };
+      // Pass 1: dec = 0 gives exact GPU-only partials in part0 and must match ref_y.
+      run_cpu(dec_zero, part0, part0, cy0);
+      const bool ok0 = d.read<uint16_t>(cy0) == want_y;
+
+      // Pass 2: independently poison part1 (GPU output) AND unassigned entries of cpu_y with NaN.
+      const std::vector<uint32_t> part0_u32 = d.read<uint32_t>(part0);
+      std::vector<uint32_t> cpu_y_u32(part0_u32.size(), 0x7FC00000u);
+      uint32_t cpu_slots = 0, gpu_slots = 0;
+      for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t s = 0; s < sh.slots(); ++s) {
+          if (is_cpu_slot(m, s)) {
+            ++cpu_slots;
+            const size_t off = (size_t(m) * sh.slots() + s) * sh.hidden;
+            std::copy_n(part0_u32.data() + off, sh.hidden, cpu_y_u32.data() + off);
+          } else if (s < sh.top_k) {
+            ++gpu_slots;
+          }
+        }
+      }
+      const l0::Mem cpu_y_poisoned = d.up(cpu_y_u32);
+      l0::Mem part1(d.ctx, l0::MemKind::Device, part0.size());
+      d.imm.fill(part1.ptr(), 0x7FC00000u, part1.size());
+      l0::Mem cy1 = d.zeros(size_t(M) * sh.hidden * 2);
+      run_cpu(dec, part1, cpu_y_poisoned, cy1);
+      const bool ok1 = cpu_slots > 0 && gpu_slots > 0 && d.read<uint16_t>(cy1) == want_y;
+      // Verify q4_moe_down skipped every CPU-assigned slot (still NaN in part1).
+      const std::vector<uint32_t> part1_u32 = d.read<uint32_t>(part1);
+      bool ok_skip = true;
+      for (uint32_t m = 0; m < M && ok_skip; ++m) {
+        for (uint32_t s = 0; s < sh.top_k && ok_skip; ++s) {
+          if (!is_cpu_slot(m, s)) continue;
+          const size_t off = (size_t(m) * sh.slots() + s) * sh.hidden;
+          for (uint32_t c = 0; c < sh.hidden; ++c) {
+            if (part1_u32[off + c] != 0x7FC00000u) {
+              ok_skip = false;
+              break;
+            }
+          }
+        }
+      }
+
+      // Pass 3: compute real cpu::q4_experts partials for CPU-assigned experts (GPU/shared entries poisoned).
+      std::vector<std::vector<uint32_t>> h_gu(cpu_lim), h_dn(cpu_lim);
+      std::vector<uint32_t> real_cpu_y_u32(part0_u32.size(), 0x7FC00000u);
+      std::vector<float> real_cpu_y(part0_u32.size());
+      std::memcpy(real_cpu_y.data(), real_cpu_y_u32.data(), real_cpu_y_u32.size() * 4);
+      std::vector<cpu::Q4Job> jobs;
+      jobs.reserve(cpu_lim);
+      for (uint32_t rnk = 0; rnk < cpu_lim; ++rnk) {
+        const uint32_t eid = host_order[rnk];
+        h_gu[rnk].resize(one.gub);
+        h_dn[rnk].resize(one.dnb);
+        d.imm.copy(h_gu[rnk].data(), static_cast<const uint8_t*>(one.gu.ptr()) + one.gub * 4 * eid, one.gub * 4);
+        d.imm.copy(h_dn[rnk].data(), static_cast<const uint8_t*>(one.dn.ptr()) + one.dnb * 4 * eid, one.dnb * 4);
+        cpu::Q4Job jb{};
+        jb.gu = h_gu[rnk].data();
+        jb.dn = h_dn[rnk].data();
+        for (uint32_t m = 0; m < M; ++m) {
+          for (uint32_t s = 0; s < sh.top_k; ++s) {
+            if (rv[size_t(m) * kRw + qk::route::kIds + s] == eid) {
+              jb.x[jb.n] = xv.data() + size_t(m) * sh.hidden;
+              jb.out[jb.n] = real_cpu_y.data() + (size_t(m) * sh.slots() + s) * sh.hidden;
+              ++jb.n;
+            }
+          }
+        }
+        if (jb.n > 0) jobs.push_back(jb);
+      }
+      const cpu::Q4Shape csh{sh.hidden, sh.inter, sh.moe_up_ks, sh.moe_dn_ks};
+      if (!jobs.empty()) cpu::q4_experts(jobs.data(), uint32_t(jobs.size()), &cpu_pool, cpu_isa, csh);
+      const l0::Mem cpu_y_real = d.up(real_cpu_y);
+      l0::Mem part2(d.ctx, l0::MemKind::Device, part0.size());
+      d.imm.fill(part2.ptr(), 0x7FC00000u, part2.size());
+      l0::Mem cy2 = d.zeros(size_t(M) * sh.hidden * 2);
+      run_cpu(dec, part2, cpu_y_real, cy2);
+      const std::vector<uint16_t> got_real = d.read<uint16_t>(cy2);
+      bool ok_real = true;
+      float max_diff = 0.0f;
+      if (!qk::moe_union_one_row(sh)) {
+        // Scalar GPU gate||up (Flash-Next): real CPU partials must match GPU bitwise.
+        ok_real = (got_real == want_y);
+      } else {
+        // DPAS GPU gate||up (Qwen4-35B-A3B): check finite and tight numeric parity against GPU DPAS.
+        for (size_t i = 0; i < want_y.size(); ++i) {
+          const float a = common::bf16_to_f32(want_y[i]), b = common::bf16_to_f32(got_real[i]);
+          if (!std::isfinite(b)) {
+            ok_real = false;
+            break;
+          }
+          max_diff = std::max(max_diff, std::fabs(a - b));
+        }
+        ok_real = ok_real && max_diff < 5e-2f;
+      }
+      report(cpu_name + ": narrow post-down CPU_ROUTE (dec=0, dual-poison, skip, real CPU)",
+             ok0 && ok1 && ok_skip && ok_real);
+    };
+    const bool un1 = qk::moe_union_one_row(sh);
+    check_narrow_cpu(qk::moe_variant(1, false, true, un1, false, sh), qk::moe_variant(1, false, true, un1, true, sh), 1, un1);
+    for (uint32_t M = 2; M <= 4; ++M) {
+      check_narrow_cpu(qk::moe_variant(M, false, true, true, false, sh), qk::moe_variant(M, false, true, true, true, sh), M, true);
     }
   }
   if (failures) {
