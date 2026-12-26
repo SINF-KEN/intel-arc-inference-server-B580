@@ -49,10 +49,13 @@ __kernel void m5_wide_read_norm(__global const ushort* restrict streams,
   const float r2 = bf16f(rne_bf16(sigmoid_f32(read_logit[2])));
 
   __local float sg_sums[16];
+  float x_cache[16];
   float local_ss = 0.0f;
-  for (uint i = lid; i < D; i += 256) {
+  uint idx = 0;
+  for (uint i = lid; i < D; i += 256, ++idx) {
     float mix = r0 * bf16f(streams[i]) + r1 * bf16f(streams[D + i]) + r2 * bf16f(streams[2 * D + i]);
     float x = bf16f(rne_bf16(mix));
+    x_cache[idx] = x;
     local_ss += x * x;
   }
   local_ss = sub_group_reduce_add(local_ss);
@@ -67,10 +70,9 @@ __kernel void m5_wide_read_norm(__global const ushort* restrict streams,
   barrier(CLK_LOCAL_MEM_FENCE);
   const float inv_rms = sg_sums[0];
 
-  for (uint i = lid; i < D; i += 256) {
-    float mix = r0 * bf16f(streams[i]) + r1 * bf16f(streams[D + i]) + r2 * bf16f(streams[2 * D + i]);
-    float x = bf16f(rne_bf16(mix));
-    float y = x * inv_rms * bf16f(norm_w[i]);
+  idx = 0;
+  for (uint i = lid; i < D; i += 256, ++idx) {
+    float y = x_cache[idx] * inv_rms * bf16f(norm_w[i]);
     out[i] = rne_bf16(y);
   }
 }

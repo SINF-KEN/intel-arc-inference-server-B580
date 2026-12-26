@@ -29,8 +29,8 @@ class CmdList {
   CmdList(const CmdList&) = delete("owns a Level Zero handle it destroys; move it");
   CmdList& operator=(const CmdList&) = delete("owns a Level Zero handle it destroys; move it");
 
-  void copy(void* dst, const void* src, size_t bytes);
-  void fill(void* dst, uint32_t pattern, size_t bytes);
+  void copy(void* dst, const void* src, size_t bytes, ze_event_handle_t signal = nullptr);
+  void fill(void* dst, uint32_t pattern, size_t bytes, ze_event_handle_t signal = nullptr);
   // Appends a launch with gx*gy*gz work-groups; the kernel's group size must
   // already be set (Kernel::group_size). `signal`, when given, is signalled by
   // the device at this kernel's completion and carries its timestamps; it
@@ -38,6 +38,7 @@ class CmdList {
   // the same commands in the same order as an unprofiled one.
   void launch(Kernel& k, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1,
               Event* signal = nullptr);
+  void launch_ev(Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz, ze_event_handle_t signal);
   // (pipeline parallel), the cross-device hand-off on regular lists:
   // barrier_signal appends a barrier that signals `e` once every earlier command of this
   // list has completed; wait_event makes every later command of this list wait until `e`

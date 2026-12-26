@@ -142,6 +142,8 @@ void test_gdp_gpu(l0::Context& ctx) {
   k_step.arg(8, EPS);
   k_step.arg(9, 1u);
   k_step.arg(10, 0u);
+  k_step.arg(11, 0u);
+  k_step.arg(12, 1u);
   cl.launch(k_step, H);
 
   std::vector<uint16_t> out_gpu_u16(OUT_DIM);
@@ -159,6 +161,43 @@ void test_gdp_gpu(l0::Context& ctx) {
   }
   std::print("PASS test_gdp_gpu (max_out_err={:.2e}, max_state_err={:.2e})\n", max_out_err, max_st_err);
   check(max_out_err < 2e-2f && max_st_err < 1e-4f, "GDP GPU kernel mismatch vs FP32 ref");
+
+  // Also verify O(1) GDP state ring wraparound (4-slot ring: 0 -> 1 -> 2 -> 3 -> 0 -> 1) and rewind.
+  constexpr uint32_t kRingSlots = 4;
+  const size_t state_floats = state_init.size();
+  l0::Mem d_ring(ctx, l0::MemKind::Device, kRingSlots * state_floats * 4, 256);
+  cl.copy(d_ring.ptr(), state_init.data(), state_floats * 4);
+  for (uint32_t step = 0; step < 5; ++step) {
+    const uint32_t src_slot = step % kRingSlots;
+    k_step.arg_ptr(6, d_ring.ptr());
+    k_step.arg(9, 1u);
+    k_step.arg(10, 1u);   // save = 1 writes post-step state into (src_slot + 1) % n_slots
+    k_step.arg(11, src_slot);
+    k_step.arg(12, kRingSlots);
+    cl.launch(k_step, H);
+  }
+  // Compare ring slot 1 (step 5) and rewound ring slot 3 (step 3) against linear single-slot replay.
+  l0::Mem d_lin(ctx, l0::MemKind::Device, state_floats * 4, 256);
+  cl.copy(d_lin.ptr(), state_init.data(), state_floats * 4);
+  std::vector<float> lin_s3(state_floats), lin_s5(state_floats);
+  for (uint32_t step = 0; step < 5; ++step) {
+    k_step.arg_ptr(6, d_lin.ptr());
+    k_step.arg(9, 1u);
+    k_step.arg(10, 0u);
+    k_step.arg(11, 0u);
+    k_step.arg(12, 1u);
+    cl.launch(k_step, H);
+    if (step == 2) cl.copy(lin_s3.data(), d_lin.ptr(), state_floats * 4);
+  }
+  cl.copy(lin_s5.data(), d_lin.ptr(), state_floats * 4);
+  std::vector<float> ring_s1(state_floats), ring_s3(state_floats);
+  cl.copy(ring_s1.data(), static_cast<const uint8_t*>(d_ring.ptr()) + size_t(1) * state_floats * 4, state_floats * 4);
+  cl.copy(ring_s3.data(), static_cast<const uint8_t*>(d_ring.ptr()) + size_t(3) * state_floats * 4, state_floats * 4);
+  check(std::memcmp(ring_s1.data(), lin_s5.data(), state_floats * 4) == 0,
+        "GDP ring wraparound step-5 state differs from single-slot replay");
+  check(std::memcmp(ring_s3.data(), lin_s3.data(), state_floats * 4) == 0,
+        "GDP ring rewind step-3 slot differs from single-slot replay");
+  std::print("PASS test_gdp_gpu_ring_wraparound (bitwise 5-step 4-slot ring + rewind)\n");
 }
 
 // Verify GPU MXFP4 expert kernels (m5_mxfp4_expert_w1 + w2) against CPU AVX-512 & scalar ref.
@@ -260,6 +299,117 @@ void test_mxfp4_gpu(l0::Context& ctx) {
   }
   std::print("PASS test_mxfp4_gpu (max_rel={:.2e})\n", max_rel);
   check(max_rel < 5e-3f, "MXFP4 GPU kernel mismatch vs CPU scalar ref");
+
+  // Also verify union-batched VRAM kernels (m5_vram_union + w1_union + w2_union + w2_combine)
+  // are bitwise identical between M=1 and M=4 across ALL 4 rows with mixed 1/2/3/4-user sharing.
+  l0::Kernel kunion = mod.kernel("m5_vram_union");
+  l0::Kernel kw1u = mod.kernel("m5_mxfp4_expert_w1_union");
+  l0::Kernel kw2u = mod.kernel("m5_mxfp4_expert_w2_union");
+  l0::Kernel kw2c = mod.kernel("m5_mxfp4_expert_w2_combine");
+  kunion.group_size(256);
+  kw1u.group_size(64);
+  kw2u.group_size(64);
+  kw2c.group_size(64);
+
+  constexpr uint32_t R = 4;
+  std::vector<uint16_t> x4_bf16(R * LAT);
+  for (uint32_t r = 0; r < R; ++r) {
+    if (r == 0) std::memcpy(x4_bf16.data(), x_bf16.data(), LAT * 2);
+    else for (uint32_t i = 0; i < LAT; ++i) x4_bf16[r * LAT + i] = common::f32_to_bf16(xd(rng));
+  }
+  // Mixed expert sharing: exp 17 (4 users), exp 403 (3 users), plus 2-user and 1-user VRAM experts
+  // mapped into the 2-slot pool so row 0 has exact {17 (0.5), 403 (0.8)} matching ref_y while testing
+  // 1/2/3/4-user union batching across all 4 rows.
+  slot_map[42] = 0;
+  slot_map[100] = 1;
+  cl.copy(d_map.ptr(), slot_map.data(), E * 4);
+  const uint32_t mix_ids[R][TOPK] = {
+      {17, 5, 403, 1, 2, 3, 4, 6, 7, 8},
+      {17, 403, 42, 100, 8, 9, 10, 11, 12, 13},
+      {17, 403, 42, 202, 14, 15, 16, 18, 19, 20},
+      {17, 203, 204, 205, 21, 22, 23, 24, 25, 26},
+  };
+  std::vector<uint32_t> ids4(R * TOPK);
+  std::vector<float> w4(R * TOPK);
+  for (uint32_t r = 0; r < R; ++r) {
+    for (uint32_t s = 0; s < TOPK; ++s) {
+      ids4[r * TOPK + s] = mix_ids[r][s];
+      w4[r * TOPK + s] = (r == 0) ? topk_w[s] : (0.1f + 0.03f * float((r + s) % 7));
+    }
+  }
+  l0::Mem d_x4(ctx, l0::MemKind::Device, R * LAT * 2, 256);
+  l0::Mem d_ids4(ctx, l0::MemKind::Device, R * TOPK * 4, 256);
+  l0::Mem d_w4(ctx, l0::MemKind::Device, R * TOPK * 4, 256);
+  l0::Mem d_h4(ctx, l0::MemKind::Device, R * TOPK * INTER * 2, 256);
+  l0::Mem d_yp4(ctx, l0::MemKind::Device, R * TOPK * LAT * 4, 256);
+  l0::Mem d_y4(ctx, l0::MemKind::Device, R * LAT * 4, 256);
+  l0::Mem d_nb(ctx, l0::MemKind::Device, 256, 256);
+  l0::Mem d_bv(ctx, l0::MemKind::Device, R * TOPK * 4, 256);
+  l0::Mem d_bc(ctx, l0::MemKind::Device, R * TOPK * 4, 256);
+  l0::Mem d_brs(ctx, l0::MemKind::Device, R * TOPK * 4 * 4, 256);
+
+  auto run_union = [&](uint32_t rows, const uint16_t* xp, const uint32_t* idp, const float* wp,
+                       std::vector<float>& out) {
+    cl.copy(d_x4.ptr(), xp, rows * LAT * 2);
+    cl.copy(d_ids4.ptr(), idp, rows * TOPK * 4);
+    cl.copy(d_w4.ptr(), wp, rows * TOPK * 4);
+
+    kunion.arg_ptr(0, d_ids4.ptr());
+    kunion.arg_ptr(1, d_map.ptr());
+    kunion.arg(2, rows);
+    kunion.arg_ptr(3, d_nb.ptr());
+    kunion.arg_ptr(4, d_bv.ptr());
+    kunion.arg_ptr(5, d_bc.ptr());
+    kunion.arg_ptr(6, d_brs.ptr());
+    cl.launch(kunion, 1);
+
+    kw1u.arg_ptr(0, d_x4.ptr());
+    kw1u.arg_ptr(1, d_nb.ptr());
+    kw1u.arg_ptr(2, d_bv.ptr());
+    kw1u.arg_ptr(3, d_bc.ptr());
+    kw1u.arg_ptr(4, d_brs.ptr());
+    kw1u.arg_ptr(5, d_pool.ptr());
+    kw1u.arg_ptr(6, d_h4.ptr());
+    kw1u.arg(7, 16.0f);
+    cl.launch(kw1u, INTER / 64, rows * TOPK);
+
+    kw2u.arg_ptr(0, d_h4.ptr());
+    kw2u.arg_ptr(1, d_nb.ptr());
+    kw2u.arg_ptr(2, d_bv.ptr());
+    kw2u.arg_ptr(3, d_bc.ptr());
+    kw2u.arg_ptr(4, d_brs.ptr());
+    kw2u.arg_ptr(5, d_pool.ptr());
+    kw2u.arg_ptr(6, d_yp4.ptr());
+    cl.launch(kw2u, LAT / 16, rows * TOPK);
+
+    kw2c.arg_ptr(0, d_yp4.ptr());
+    kw2c.arg_ptr(1, d_ids4.ptr());
+    kw2c.arg_ptr(2, d_w4.ptr());
+    kw2c.arg_ptr(3, d_map.ptr());
+    kw2c.arg_ptr(4, d_y4.ptr());
+    cl.launch(kw2c, LAT / 64, rows);
+
+    out.resize(rows * LAT);
+    cl.copy(out.data(), d_y4.ptr(), rows * LAT * 4);
+  };
+
+  std::vector<float> y_u4;
+  run_union(R, x4_bf16.data(), ids4.data(), w4.data(), y_u4);
+  float max_rel_u = 0.0f;
+  for (uint32_t r = 0; r < R; ++r) {
+    std::vector<float> y_u1;
+    run_union(1, x4_bf16.data() + r * LAT, ids4.data() + r * TOPK, w4.data() + r * TOPK, y_u1);
+    check(std::memcmp(y_u1.data(), y_u4.data() + r * LAT, LAT * sizeof(float)) == 0,
+          "MXFP4 union GPU kernel row differs between M=1 and M=4 mixed sharing");
+    if (r == 0) {
+      for (uint32_t i = 0; i < LAT; ++i) {
+        max_rel_u = std::max(max_rel_u, std::fabs(y_u1[i] - ref_y[i]) / std::max(1.0f, std::fabs(ref_y[i])));
+      }
+    }
+  }
+  std::print("PASS test_mxfp4_gpu_union (M1==M4 bitwise all 4 rows mixed 1/2/3/4-user sharing, max_rel={:.2e})\n",
+             max_rel_u);
+  check(max_rel_u < 5e-3f, "MXFP4 union GPU kernel mismatch vs CPU scalar ref");
 }
 
 }  // namespace

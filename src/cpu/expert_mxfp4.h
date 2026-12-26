@@ -34,6 +34,9 @@ struct Mxfp4ExpertView {
 // sparse-friendly layout (exact same byte sizes). Requires latent % 32 == 0, inter % 32 == 0.
 void transpose_w2_mxfp4(const uint8_t* w2_q, const uint8_t* w2_s, uint8_t* w2_q_t, uint8_t* w2_s_t,
                         uint32_t latent, uint32_t inter);
+// Worker-slice variant: transposes k-blocks [b0, b1) of w2 (b0, b1 in 0..inter/32) in parallel.
+void transpose_w2_mxfp4_slice(const uint8_t* w2_q, const uint8_t* w2_s, uint8_t* w2_q_t, uint8_t* w2_s_t,
+                              uint32_t latent, uint32_t inter, uint32_t b0, uint32_t b1);
 
 // Swizzles one native MXFP4 expert [w1_q | w1_s | w2_q | w2_s] into the subgroup-16 coalesced
 // GPU VRAM layout (exact same 3,342,336 bytes for latent=768, inter=4096):
@@ -70,6 +73,19 @@ double mxfp4_rows(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertVie
 double mxfp4_rows_async(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
                         uint32_t ready, std::function_ref<void()> wait_io, uint32_t latent, uint32_t inter,
                         float clamp, std::vector<float>& scratch, Pool& pool, Isa isa);
+
+// Extended async variant supporting:
+//  - `promote_slice(tid, nthreads)`: optional parallel work (e.g., probation w2 transpose) executed by
+//    all workers at the start of the dispatch while NVMe DMA is already in flight.
+//  - `wait_some_io(out_view_indices, max_out)`: optional incremental CQE reaper returning newly ready
+//    cold view indices in [ready, views.size()) so workers compute finished cold experts while the
+//    remaining NVMe transfers are still in flight.
+double mxfp4_rows_async_pipelined(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
+                                  uint32_t ready, bool has_promote,
+                                  std::function_ref<void(unsigned, unsigned)> promote_slice, bool has_wait_some,
+                                  std::function_ref<uint32_t(uint32_t*, uint32_t)> wait_some_io,
+                                  std::function_ref<void()> wait_all_io, uint32_t latent, uint32_t inter,
+                                  float clamp, std::vector<float>& scratch, Pool& pool, Isa isa);
 
 // Scalar reference for unit testing against AVX-512 / AVX2 / GPU kernels.
 void mxfp4_latent_expert_ref(const Mxfp4ExpertView& e, const float* x_f32, uint32_t latent, uint32_t inter,

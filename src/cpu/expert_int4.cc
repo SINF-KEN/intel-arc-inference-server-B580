@@ -34,7 +34,7 @@ Int4Matrix pack_int4(const uint8_t* codes, const uint16_t* scales, uint32_t K, u
 }
 
 // ---- pool -------------------------------------------------------------------------------------------------------
-Pool::Pool(unsigned threads, std::vector<int> cpus) : n_(threads ? threads : 1) {
+Pool::Pool(unsigned threads, std::vector<int> cpus, bool pin_caller) : n_(threads ? threads : 1) {
   auto pin_to = [](int cpu) {
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -42,7 +42,7 @@ Pool::Pool(unsigned threads, std::vector<int> cpus) : n_(threads ? threads : 1) 
     pthread_setaffinity_np(pthread_self(), sizeof set, &set);
   };
   const bool pin = cpus.size() >= n_;
-  if (pin) pin_to(cpus[0]);
+  if (pin && pin_caller) pin_to(cpus[0]);
   for (unsigned t = 1; t < n_; ++t) workers_.emplace_back([this, t, pin, cpu = pin ? cpus[t] : 0, pin_to] {
     if (pin) pin_to(cpu);
     worker(t);

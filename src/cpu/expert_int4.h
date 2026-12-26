@@ -45,7 +45,9 @@ struct ExpertInt4 {
 // all are done. Not re-entrant; one caller at a time.
 class Pool {
  public:
-  explicit Pool(unsigned threads, std::vector<int> cpus = {});   // cpus: thread i runs on cpus[i] (none: the scheduler's)
+  // cpus: thread i runs on cpus[i] (none: the scheduler's); pin_caller=false leaves the constructing thread's
+  // affinity untouched so server threads spawned later do not inherit a single-core mask.
+  explicit Pool(unsigned threads, std::vector<int> cpus = {}, bool pin_caller = true);
   ~Pool();
   Pool(const Pool&) = delete("runs its own threads; pass it by reference");
   Pool& operator=(const Pool&) = delete("runs its own threads; pass it by reference");

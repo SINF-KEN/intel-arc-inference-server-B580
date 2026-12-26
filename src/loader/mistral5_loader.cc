@@ -1,6 +1,7 @@
 #include "loader/mistral5_loader.h"
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
 
@@ -18,6 +19,7 @@
 #include <thread>
 
 #include "common/bf16.h"
+#include "common/chrome_trace.h"
 #include "common/parallel_for.h"
 #include "l0/cmdlist.h"
 #include "loader/lm_head_funnel.h"
@@ -215,11 +217,30 @@ void load_wide_conn(l0::Context& ctx, l0::CmdList& cl, const SafetensorsSet& set
 
 size_t detect_safe_host_ram_budget() {
   struct sysinfo si{};
-  if (::sysinfo(&si) != 0) return 16ULL << 30;
-  const size_t total = size_t(si.totalram) * size_t(si.mem_unit);
-  // Leave ~6.5 GiB for OS, Level Zero driver, and headroom beside the O_DIRECT expert slab.
-  const size_t reserve = 6500ULL << 20;
-  return total > reserve ? (total - reserve) : (4ULL << 30);
+  const size_t total = (::sysinfo(&si) == 0) ? (size_t(si.totalram) * size_t(si.mem_unit)) : (24ULL << 30);
+  // Read MemAvailable so the host expert slab stays completely in physical RAM rather than
+  // spilling early layers and the funnel INT8 head into zram/disk swap during inference.
+  size_t avail = 0;
+  if (std::ifstream mi("/proc/meminfo"); mi) {
+    std::string key;
+    size_t kb = 0;
+    std::string unit;
+    while (mi >> key >> kb >> unit) {
+      if (key == "MemAvailable:") {
+        avail = kb << 10;
+        break;
+      }
+    }
+  }
+  // Reserve 5.5 GiB below MemAvailable (for Level Zero GTT/driver buffers, temporary load
+  // buffers, slab alignment, and OS headroom) and at least 6.5 GiB below total RAM.
+  const size_t by_total = total > (6500ULL << 20) ? (total - (6500ULL << 20)) : (4ULL << 30);
+  if (avail > 0) {
+    const size_t reserve = 5632ULL << 20;
+    const size_t by_avail = avail > reserve ? (avail - reserve) : (4ULL << 30);
+    return std::min(by_total, by_avail);
+  }
+  return by_total;
 }
 
 }  // namespace
@@ -275,7 +296,9 @@ M5HostExpertStore::M5HostExpertStore(M5HostExpertStore&& o) noexcept
       eval_views_(std::move(o.eval_views_)),
       eval_slots_(std::move(o.eval_slots_)),
       eval_reqs_(std::move(o.eval_reqs_)),
+      eval_req_views_(std::move(o.eval_req_views_)),
       eval_fallback_(std::move(o.eval_fallback_)),
+      eval_promote_(std::move(o.eval_promote_)),
       promote_tmp_(std::move(o.promote_tmp_)),
       ram_hits_(o.ram_hits_),
       nvme_misses_(o.nvme_misses_) {
@@ -457,7 +480,9 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
   eval_views_.clear();
   eval_slots_.clear();
   eval_reqs_.clear();
+  eval_req_views_.clear();
   eval_fallback_.clear();
+  eval_promote_.clear();
 
   for (const auto& row : rows) {
     for (uint32_t j = 0; j < row.count; ++j) {
@@ -470,18 +495,20 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
         continue;
       }
       const uint32_t slot = it->second->second;
+      bool promoted_now = false;
       if (!warm_[slot]) {
-        auto* q = slot_ptr(slot) + w1_q_bytes_ + w1_s_bytes_;
-        std::memcpy(promote_tmp_.data(), q, w2_q_bytes_ + w2_s_bytes_);
-        cpu::transpose_w2_mxfp4(promote_tmp_.data(), promote_tmp_.data() + w2_q_bytes_, q, q + w2_q_bytes_,
-                                latent_, inter_);
-        warm_[slot] = true;
-        lru_.splice(lru_.begin(), probation_, it->second);
+        // Defer w2 transpose until after io_uring submit so it runs in parallel across all
+        // workers overlapped with NVMe DMA instead of stalling a single core up front.
+        // Keep warm_[slot] false until the transpose completes so exceptions cannot corrupt layout.
+        eval_promote_.push_back({slot, it->second});
+        promoted_now = true;
       } else {
         lru_.splice(lru_.begin(), lru_, it->second);
       }
       eval_index_[id] = int32_t(eval_views_.size());
-      eval_views_.push_back(make_view(slot, 1));
+      cpu::Mxfp4ExpertView view = make_view(slot, 1);
+      if (promoted_now) view.w2_transposed = true;
+      eval_views_.push_back(view);
       ++ram_hits_;
     }
   }
@@ -504,6 +531,7 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
     }
     warm_[slot] = false;
     const M5DiskExpert& d = disk_[size_t(layer) * num_experts_ + id];
+    const uint32_t view_idx = uint32_t(eval_views_.size());
     if (uring_ && d.contiguous) {
       if (uring_->o_direct_active(d.file_idx)) {
         const uint64_t off_a = d.w1_q_off & ~(uint64_t(kPage) - 1u);
@@ -515,22 +543,104 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
         slot_lead_[slot] = 0;
         eval_reqs_.push_back({d.w1_q_off, uint32_t(exp_bytes_), 0, slot_raw(slot), d.file_idx, uint32_t(exp_bytes_)});
       }
+      eval_req_views_.push_back(view_idx);
     } else {
       slot_lead_[slot] = 0;
       eval_fallback_.push_back(ci);
     }
     eval_slots_.push_back(slot);
-    eval_index_[id] = int32_t(eval_views_.size());
+    eval_index_[id] = int32_t(view_idx);
     eval_views_.push_back(make_view(slot, 1));
   }
   for (auto& row : rows)
     for (uint32_t j = 0; j < row.count; ++j) row.index[j] = uint32_t(eval_index_[row.index[j]]);
 
+  // Bound promotion scratch to at most kPromoteChunk experts (~13 MiB) even on 64-row prompts.
+  constexpr size_t kPromoteChunk = 8;
+  const size_t w2_bytes = w2_q_bytes_ + w2_s_bytes_;
+  if (!eval_promote_.empty()) {
+    const size_t need = std::min(eval_promote_.size(), kPromoteChunk) * w2_bytes;
+    if (promote_tmp_.size() < need) promote_tmp_.resize(need);
+  }
+  std::atomic<unsigned> prom_arr{0}, prom_gen{0}, prom_done_threads{0};
+  std::atomic<bool> prom_started{false}, prom_finished{false};
+  auto sync_prom = [&](unsigned nthreads) {
+    if (nthreads <= 1) return;
+    const unsigned g = prom_gen.load(std::memory_order_relaxed);
+    if (prom_arr.fetch_add(1, std::memory_order_acq_rel) + 1 == nthreads) {
+      prom_arr.store(0, std::memory_order_relaxed);
+      prom_gen.store(g + 1, std::memory_order_release);
+    } else {
+      while (prom_gen.load(std::memory_order_acquire) == g) __builtin_ia32_pause();
+    }
+  };
+  auto promote_slice = [&](unsigned tid, unsigned nthreads) {
+    const size_t w1_off = w1_q_bytes_ + w1_s_bytes_;
+    const uint32_t nblocks = inter_ >> 5;
+    const uint32_t bchunk = (nblocks + nthreads - 1) / nthreads;
+    const uint32_t b0 = std::min(nblocks, tid * bchunk);
+    const uint32_t b1 = std::min(nblocks, b0 + bchunk);
+    const size_t chunk = (w2_bytes + nthreads - 1) / nthreads;
+    const size_t c0 = std::min(w2_bytes, size_t(tid) * chunk);
+    const size_t c1 = std::min(w2_bytes, c0 + chunk);
+    for (size_t base = 0; base < eval_promote_.size(); base += kPromoteChunk) {
+      const size_t cnt = std::min(kPromoteChunk, eval_promote_.size() - base);
+      for (size_t pi = 0; pi < cnt; ++pi) {
+        const uint8_t* src = slot_ptr(eval_promote_[base + pi].slot) + w1_off;
+        uint8_t* tmp = promote_tmp_.data() + pi * w2_bytes;
+        if (c1 > c0) std::memcpy(tmp + c0, src + c0, c1 - c0);
+      }
+      sync_prom(nthreads);
+      if (tid == 0) prom_started.store(true, std::memory_order_release);
+      sync_prom(nthreads);
+      for (size_t pi = 0; pi < cnt; ++pi) {
+        const uint8_t* tmp = promote_tmp_.data() + pi * w2_bytes;
+        uint8_t* dst = slot_ptr(eval_promote_[base + pi].slot) + w1_off;
+        cpu::transpose_w2_mxfp4_slice(tmp, tmp + w2_q_bytes_, dst, dst + w2_q_bytes_, latent_, inter_, b0, b1);
+      }
+      sync_prom(nthreads);
+    }
+    if (prom_done_threads.fetch_add(1, std::memory_order_acq_rel) + 1 == nthreads) {
+      prom_finished.store(true, std::memory_order_release);
+    }
+  };
+
   bool submitted = false;
+  double io_t0 = 0.0;
+  size_t io_bytes = 0;
+  uint64_t io_flow_in = 0;
+  const bool can_wait_some = uring_ && uring_->uring_active() && eval_fallback_.empty() &&
+                             eval_reqs_.size() <= uring_->queue_capacity();
+  auto wait_some_io = [&](uint32_t* out_views, uint32_t max_out) -> uint32_t {
+    if (!submitted || !uring_ || uring_->inflight() == 0) return 0;
+    uint32_t req_ids[32];
+    const uint32_t cap = std::min<uint32_t>(max_out, 32u);
+    const uint32_t n = uring_->wait_some_async(eval_reqs_.data(), eval_reqs_.size(), req_ids, cap);
+    for (uint32_t i = 0; i < n; ++i) out_views[i] = eval_req_views_[req_ids[i]];
+    return n;
+  };
   auto wait_io = [&]() {
     if (submitted) {
       submitted = false;
-      uring_->wait_async(eval_reqs_.data(), eval_reqs_.size());
+      {
+        common::chrome_trace::ScopedSpan wsp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "io_wait",
+                                             "nvme_wait_async");
+        // Always call wait_async when io_uring is inactive (executes pread fallback) or when CQEs remain in flight.
+        if (!uring_->uring_active() || uring_->inflight() > 0)
+          uring_->wait_async(eval_reqs_.data(), eval_reqs_.size());
+      }
+      if (common::chrome_trace::enabled()) {
+        const double io_t1 = common::chrome_trace::now_us();
+        char iargs[96];
+        std::snprintf(iargs, sizeof(iargs), "\"layer\":%u,\"experts\":%zu,\"bytes\":%zu", layer, eval_reqs_.size(),
+                      io_bytes);
+        common::chrome_trace::complete(common::chrome_trace::kPidIo, common::chrome_trace::kTidNvme, "nvme",
+                                       "io_uring_o_direct_read", io_t0, std::max(0.0, io_t1 - io_t0), iargs);
+        if (io_flow_in) {
+          common::chrome_trace::flow_end(io_flow_in, common::chrome_trace::kPidIo, common::chrome_trace::kTidNvme,
+                                         "nvme", "nvme_submit", io_t0);
+        }
+      }
     }
     for (uint32_t ci : eval_fallback_) {
       const M5DiskExpert& d = disk_[size_t(layer) * num_experts_ + eval_cold_[ci]];
@@ -538,24 +648,49 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
     }
   };
 
+  auto commit_promotions = [&]() {
+    for (const PromoteItem& p : eval_promote_) {
+      warm_[p.slot] = true;
+      lru_.splice(lru_.begin(), probation_, p.it);
+    }
+  };
+
   double ms = 0.0;
   try {
     if (!eval_reqs_.empty()) {
+      if (common::chrome_trace::enabled()) {
+        io_t0 = common::chrome_trace::now_us();
+        for (const auto& r : eval_reqs_) io_bytes += r.length;
+        io_flow_in = common::chrome_trace::next_flow_id();
+        common::chrome_trace::flow_start(io_flow_in, common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain,
+                                         "nvme", "nvme_submit", io_t0);
+      }
       uring_->submit_async(eval_reqs_.data(), eval_reqs_.size());
       submitted = true;
     }
-    ms = cpu::mxfp4_rows_async(rows, eval_views_, ready, wait_io, latent_, inter_, clamp, scratch, pool, isa);
+    ms = cpu::mxfp4_rows_async_pipelined(rows, eval_views_, ready, !eval_promote_.empty(), promote_slice,
+                                         can_wait_some && eval_reqs_.size() > 1, wait_some_io, wait_io, latent_, inter_,
+                                         clamp, scratch, pool, isa);
   } catch (...) {
-    const uint32_t inflight = uring_ ? uring_->inflight() : 0u;
-    if (inflight > 0) {
-      try {
-        uring_->wait_async(eval_reqs_.data(), inflight);
-      } catch (...) {
+    if (uring_ && uring_->uring_active() && uring_->inflight() > 0) {
+      uring_->drain_inflight(eval_reqs_.data(), eval_reqs_.size());
+    }
+    if (!eval_promote_.empty()) {
+      if (prom_finished.load(std::memory_order_acquire)) {
+        commit_promotions();
+      } else if (prom_started.load(std::memory_order_acquire)) {
+        for (const PromoteItem& p : eval_promote_) {
+          cache_map_.erase(p.it->first);
+          probation_.erase(p.it);
+          warm_[p.slot] = false;
+          free_slots_.push_back(p.slot);
+        }
       }
     }
     free_slots_.insert(free_slots_.end(), eval_slots_.begin(), eval_slots_.end());
     throw;
   }
+  if (!eval_promote_.empty()) commit_promotions();
   for (uint32_t i = 0; i < eval_cold_.size(); ++i) {
     const auto key = key_of(layer, eval_cold_[i]);
     probation_.emplace_front(key, eval_slots_[i]);
@@ -645,12 +780,14 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
   std::print(stderr,
              "mistral5: {} blocks ({} GDP, {} DSA, {} MoE, {} dense), dense={}, max_len={}\n"
              "  VRAM plan: fixed {:.2f} GB + {} hot experts ({}/layer, {:.2f} GB) / {:.2f} GB budget\n"
-             "  Host RAM:  {} warm experts ({}/layer, {:.2f} GB) + {} NVMe-backed cold experts\n",
+             "  Host RAM:  {} warm experts ({}, {:.2f} GB) + {} NVMe-backed cold experts\n",
              out.desc.blocks.size(), out.desc.gdp_layers, out.desc.dsa_layers, out.desc.moe_layers,
              out.desc.dense_layers, model::m5_dense_weights_name(dense_weights), max_len,
              out.plan.vram_fixed / 1e9, out.plan.vram_experts_total, out.plan.vram_experts_per_layer,
              out.plan.vram_experts / 1e9, out.plan.vram_budget / 1e9, out.plan.ram_experts_total,
-             out.plan.ram_experts_per_layer, out.plan.ram_experts / 1e9, out.plan.nvme_experts_total);
+             profile_counts.empty() ? (std::to_string(out.plan.ram_experts_per_layer) + "/layer")
+                                    : std::string("globally ranked"),
+             out.plan.ram_experts / 1e9, out.plan.nvme_experts_total);
 
   const char* head_name = options.funnel_head ? "funnel-q2" : (options.int4_head ? "int4" : "int8");
   std::print(stderr, "  prompt chunk {}, backend {}, output {}, gate {}, MTP {} ({} MiB RAM)\n",
@@ -738,6 +875,36 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
       wave_cap ? static_cast<uint8_t*>(std::aligned_alloc(kPage, size_t(wave_cap) * vram_slot_stride)) : nullptr,
       &std::free);
   std::vector<uint8_t> vram_swiz(size_t(wave_cap) * exp_bytes);
+
+  // Global frequency-ranked RAM preload across all MoE layers when a frequency profile is present:
+  // keeps VRAM uniform per layer, then allocates the shared host RAM slab to the highest-frequency
+  // remaining (layer, expert) pairs globally so wide early layers (L0..L5) are not starved by dead
+  // zero-count experts in concentrated middle layers.
+  std::vector<int32_t> global_vram_slot;
+  std::vector<uint8_t> global_ram_flag;
+  if (!profile_counts.empty() && out.desc.moe_layers > 0) {
+    const uint32_t E = out.desc.num_experts;
+    const uint32_t L = out.desc.moe_layers;
+    global_vram_slot.assign(size_t(L) * E, -1);
+    global_ram_flag.assign(size_t(L) * E, 0);
+    std::vector<uint32_t> ram_cands;
+    ram_cands.reserve(size_t(L) * (E - out.plan.vram_experts_per_layer));
+    std::vector<uint32_t> order(E);
+    for (uint32_t l = 0; l < L; ++l) {
+      std::iota(order.begin(), order.end(), 0u);
+      const uint32_t* cnt = profile_counts.data() + size_t(l) * E;
+      std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return cnt[a] > cnt[b]; });
+      for (uint32_t rank = 0; rank < E; ++rank) {
+        const uint32_t gid = l * E + order[rank];
+        if (rank < out.plan.vram_experts_per_layer) global_vram_slot[gid] = int32_t(rank);
+        else ram_cands.push_back(gid);
+      }
+    }
+    std::stable_sort(ram_cands.begin(), ram_cands.end(),
+                     [&](uint32_t a, uint32_t b) { return profile_counts[a] > profile_counts[b]; });
+    const size_t n_take = std::min<size_t>(ram_cands.size(), out.plan.ram_experts_total);
+    for (size_t i = 0; i < n_take; ++i) global_ram_flag[ram_cands[i]] = 1;
+  }
 
   out.blocks.resize(out.desc.blocks.size());
   for (size_t bi = 0; bi < out.blocks.size() + (options.drafts != 0); ++bi) {
@@ -841,19 +1008,23 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
         bw.moe.vram_pool.swap(vp);
       }
 
-      // Rank experts by frequency profile if available (hottest -> VRAM, next -> Host RAM, coldest -> NVMe)
-      std::vector<uint32_t> order(out.desc.num_experts);
-      std::iota(order.begin(), order.end(), 0);
-      if (!draft && !profile_counts.empty()) {
-        const uint32_t* cnt = profile_counts.data() + size_t(spec.moe_idx) * out.desc.num_experts;
-        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return cnt[a] > cnt[b]; });
-      }
+      // Rank experts by frequency profile if available (hottest -> VRAM, next -> global Host RAM, coldest -> NVMe)
       std::vector<int32_t> vram_slot_of(out.desc.num_experts, -1);
       std::vector<uint8_t> preload_ram_flag(out.desc.num_experts, 0);
-      for (uint32_t rank = 0; rank < out.desc.num_experts; ++rank) {
-        const uint32_t eid = order[rank];
-        if (rank < n_vram) vram_slot_of[eid] = int32_t(rank);
-        else if (rank < n_vram + n_ram) preload_ram_flag[eid] = 1;
+      if (!draft && !global_vram_slot.empty()) {
+        const size_t base_g = size_t(spec.moe_idx) * out.desc.num_experts;
+        for (uint32_t e = 0; e < out.desc.num_experts; ++e) {
+          vram_slot_of[e] = global_vram_slot[base_g + e];
+          preload_ram_flag[e] = global_ram_flag[base_g + e];
+        }
+      } else {
+        std::vector<uint32_t> order(out.desc.num_experts);
+        std::iota(order.begin(), order.end(), 0);
+        for (uint32_t rank = 0; rank < out.desc.num_experts; ++rank) {
+          const uint32_t eid = order[rank];
+          if (rank < n_vram) vram_slot_of[eid] = int32_t(rank);
+          else if (rank < n_vram + n_ram) preload_ram_flag[eid] = 1;
+        }
       }
 
       struct VramLoadItem {
@@ -949,6 +1120,18 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
 
     set.drop_page_cache();
   }
+
+  set.drop_page_cache();
+  // Release temporary staging buffers before warming the funnel head so early host pages
+  // pushed to zram during checkpoint loading are faulted back into RAM once at load time.
+  vram_raw.reset();
+  vram_swiz.clear();
+  vram_swiz.shrink_to_fit();
+#ifdef MADV_POPULATE_READ
+  if (!out.funnel_head.i8_weight.empty()) {
+    ::madvise(out.funnel_head.i8_weight.data(), out.funnel_head.i8_weight.size(), MADV_POPULATE_READ);
+  }
+#endif
 
   const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::print(stderr, "mistral5: loaded in {:.1f} s\n", load_s);

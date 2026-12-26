@@ -195,6 +195,129 @@ void test_mxfp4_cpu_kernel() {
   } else {
     std::print("PASS test_mxfp4_cpu_kernel (AVX2={:.2e}/{:.2e})\n", max_err2, max_err2_t);
   }
+
+  // Production latent=768 (nb == 8 AVX-512 branch), non-BF16 clamp parity, and injected incremental I/O error.
+  {
+    constexpr uint32_t kProdLat = 768;
+    constexpr uint32_t kProdInter = 128;
+    constexpr float kOddClamp = 16.0626f;
+    std::vector<float> px(kProdLat);
+    for (float& v : px) v = common::bf16_to_f32(common::f32_to_bf16(x_dist(rng) * 20.0f));
+    std::vector<uint8_t> pw1q(kProdInter * (kProdLat / 2)), pw1s(kProdInter * (kProdLat / 32));
+    std::vector<uint8_t> pw2q(kProdLat * (kProdInter / 2)), pw2s(kProdLat * (kProdInter / 32));
+    for (auto& b : pw1q) b = uint8_t(byte_dist(rng));
+    for (auto& b : pw1s) b = uint8_t(scale_dist(rng));
+    for (auto& b : pw2q) b = uint8_t(byte_dist(rng));
+    for (auto& b : pw2s) b = uint8_t(scale_dist(rng));
+    std::vector<uint8_t> pw2q_t(pw2q.size()), pw2s_t(pw2s.size());
+    cpu::transpose_w2_mxfp4(pw2q.data(), pw2s.data(), pw2q_t.data(), pw2s_t.data(), kProdLat, kProdInter);
+    cpu::Mxfp4ExpertView pv{pw1q.data(), pw1s.data(), pw2q.data(), pw2s.data(), 0.75f, false};
+    cpu::Mxfp4ExpertView pvt{pw1q.data(), pw1s.data(), pw2q_t.data(), pw2s_t.data(), 0.75f, true};
+    std::vector<float> pref(kProdLat, 0.0f), pgot(kProdLat, 0.0f), pgott(kProdLat, 0.0f);
+    cpu::mxfp4_latent_expert_ref(pv, px.data(), kProdLat, kProdInter, kOddClamp, pref.data());
+    const cpu::Isa best = cpu::best_isa();
+    cpu::mxfp4_latent_experts_add(&pv, 1, px.data(), kProdLat, kProdInter, kOddClamp, pgot.data(), scratch, &pool, best);
+    cpu::mxfp4_latent_experts_add(&pvt, 1, px.data(), kProdLat, kProdInter, kOddClamp, pgott.data(), scratch, &pool, best);
+    float max_p = 0.0f, max_pt = 0.0f;
+    for (uint32_t i = 0; i < kProdLat; ++i) {
+      max_p = std::max(max_p, std::fabs(pgot[i] - pref[i]) / std::max(1.0f, std::fabs(pref[i])));
+      max_pt = std::max(max_pt, std::fabs(pgott[i] - pref[i]) / std::max(1.0f, std::fabs(pref[i])));
+    }
+    check(max_p < 1e-4f && max_pt < 1e-4f, "latent=768 / non-BF16 clamp MXFP4 mismatch vs scalar ref");
+
+    // Injected incremental I/O failure must propagate cleanly without deadlocking workers or touching null buffers.
+    std::vector<cpu::Mxfp4ExpertView> bad_views = {pvt, {}, {}};
+    std::vector<float> out_err(kProdLat, 0.0f);
+    cpu::Mxfp4Row erow{px.data(), out_err.data(), 3, {0, 1, 2}, {0.5f, 0.25f, 0.25f}};
+    bool caught = false;
+    try {
+      auto nop_promote = [](unsigned, unsigned) {};
+      auto fail_some = [](uint32_t*, uint32_t) -> uint32_t { throw std::runtime_error("injected nvme error"); };
+      auto fail_wait = []() {};
+      cpu::mxfp4_rows_async_pipelined(std::span<const cpu::Mxfp4Row>(&erow, 1), bad_views, 1, false, nop_promote, true,
+                                      fail_some, fail_wait, kProdLat, kProdInter, kClamp, scratch, pool, best);
+    } catch (const std::runtime_error& e) {
+      caught = std::string(e.what()).find("injected nvme error") != std::string::npos;
+    }
+    check(caught, "injected incremental I/O failure must propagate cleanly");
+
+    // Multi-row union-batched fused W1+W2 bitwise parity across MR=1..4 and raw vs transposed w2
+    // at production latent=768 (covers kJbStep=8/4/2 and incremental CQE reaping).
+    if (cpu::cpu_has_avx512()) {
+      constexpr uint32_t kNumExp = 6;
+      constexpr uint32_t kUInter = 512;
+      std::vector<std::vector<uint8_t>> w1q(kNumExp), w1s(kNumExp), w2q(kNumExp), w2s(kNumExp), w2qt(kNumExp), w2st(kNumExp);
+      std::vector<cpu::Mxfp4ExpertView> uv_trans(kNumExp), uv_mix(kNumExp);
+      for (uint32_t e = 0; e < kNumExp; ++e) {
+        w1q[e].resize(kUInter * (kProdLat / 2));
+        w1s[e].resize(kUInter * (kProdLat / 32));
+        w2q[e].resize(kProdLat * (kUInter / 2));
+        w2s[e].resize(kProdLat * (kUInter / 32));
+        for (auto& b : w1q[e]) b = uint8_t(byte_dist(rng));
+        for (auto& b : w1s[e]) b = uint8_t(scale_dist(rng));
+        for (auto& b : w2q[e]) b = uint8_t(byte_dist(rng));
+        for (auto& b : w2s[e]) b = uint8_t(scale_dist(rng));
+        w2qt[e].resize(w2q[e].size());
+        w2st[e].resize(w2s[e].size());
+        cpu::transpose_w2_mxfp4(w2q[e].data(), w2s[e].data(), w2qt[e].data(), w2st[e].data(), kProdLat, kUInter);
+        uv_trans[e] = {w1q[e].data(), w1s[e].data(), w2qt[e].data(), w2st[e].data(), 1.0f, true};
+        // Mix transposed (0..3) and raw first-touch (4..5) views, including 4-way, 3-way, 2-way, 1-way sharing.
+        uv_mix[e] = (e < 4) ? uv_trans[e]
+                            : cpu::Mxfp4ExpertView{w1q[e].data(), w1s[e].data(), w2q[e].data(), w2s[e].data(), 1.0f, false};
+      }
+      std::vector<std::vector<float>> xs(4, std::vector<float>(kProdLat));
+      for (auto& xv : xs)
+        for (float& v : xv) v = common::bf16_to_f32(common::f32_to_bf16(x_dist(rng) * 1.5f));
+
+      // Row routing: e0 shared by 4 rows, e1 by 3 rows, e2 by 2 rows, e3 by 1 row,
+      // e4 (raw cold) shared by 4 rows, e5 (raw cold) shared by 2 rows.
+      const uint32_t r_cnt[4] = {5, 4, 4, 3};
+      const uint32_t r_idx[4][5] = {
+          {0, 1, 2, 3, 4},
+          {0, 1, 2, 4, 0},
+          {0, 1, 4, 5, 0},
+          {0, 4, 5, 0, 0},
+      };
+      const float r_wt[4][5] = {
+          {0.31f, 0.22f, 0.19f, 0.11f, 0.17f},
+          {0.40f, 0.25f, 0.15f, 0.20f, 0.0f},
+          {0.28f, 0.33f, 0.21f, 0.18f, 0.0f},
+          {0.50f, 0.30f, 0.20f, 0.0f, 0.0f},
+      };
+
+      std::vector<std::vector<float>> y_single(4, std::vector<float>(kProdLat, 0.0f));
+      std::vector<std::vector<float>> y_batch(4, std::vector<float>(kProdLat, 0.0f));
+      cpu::Mxfp4Row batch_rows[4];
+      for (uint32_t r = 0; r < 4; ++r) {
+        cpu::Mxfp4Row sr{xs[r].data(), y_single[r].data(), r_cnt[r], {}, {}};
+        batch_rows[r] = {xs[r].data(), y_batch[r].data(), r_cnt[r], {}, {}};
+        for (uint32_t s = 0; s < r_cnt[r]; ++s) {
+          sr.index[s] = r_idx[r][s];
+          sr.weight[s] = r_wt[r][s];
+          batch_rows[r].index[s] = r_idx[r][s];
+          batch_rows[r].weight[s] = r_wt[r][s];
+        }
+        auto nop_fetch = [](uint32_t) {};
+        cpu::mxfp4_rows(std::span<const cpu::Mxfp4Row>(&sr, 1), uv_trans, kNumExp, nop_fetch,
+                        kProdLat, kUInter, kClamp, scratch, pool, cpu::Isa::Avx512);
+      }
+
+      uint32_t next_cqe = 4;
+      auto nop_promote = [](unsigned, unsigned) {};
+      auto wait_some = [&](uint32_t* out_idx, uint32_t cap) -> uint32_t {
+        if (next_cqe >= kNumExp || cap == 0) return 0;
+        out_idx[0] = next_cqe++;
+        return 1;
+      };
+      auto wait_all = []() {};
+      cpu::mxfp4_rows_async_pipelined(batch_rows, uv_mix, 4, false, nop_promote, true, wait_some, wait_all,
+                                      kProdLat, kUInter, kClamp, scratch, pool, cpu::Isa::Avx512);
+      for (uint32_t r = 0; r < 4; ++r) {
+        check(y_batch[r] == y_single[r], "M=4 mixed raw/transposed union batch must be bitwise identical to M=1");
+      }
+    }
+    std::print("PASS test_mxfp4_prod768_and_error (raw={:.2e}, trans={:.2e})\n", max_p, max_pt);
+  }
 }
 
 }  // namespace

@@ -134,6 +134,38 @@ int main(int argc, char** argv) {
       std::free(b0);
       std::free(b1);
     }
+
+    // 3) Incremental wait_some_async reaping + drain_inflight safety
+    {
+      loader::NvmeUringReader rd(std::vector<std::string>{tmpl0, tmpl1}, 8, true);
+      void* b0 = nullptr;
+      if (::posix_memalign(&b0, 4096, 4 * kPage) != 0) return 2;
+      std::memset(b0, 0, 4 * kPage);
+      std::vector<loader::NvmeReadReq> reqs;
+      for (uint32_t i = 0; i < 4; ++i)
+        reqs.push_back({uint64_t(i) * kPage, kPage, 0, static_cast<uint8_t*>(b0) + size_t(i) * kPage, 0, 0});
+      rd.submit_async(reqs.data(), reqs.size());
+      uint32_t seen_mask = 0;
+      uint32_t out_idx[4];
+      for (;;) {
+        const uint32_t n = rd.wait_some_async(reqs.data(), reqs.size(), out_idx, 2);
+        if (n == 0) break;
+        for (uint32_t i = 0; i < n; ++i) seen_mask |= (1u << out_idx[i]);
+      }
+      if (!rd.uring_active() || rd.inflight() > 0) rd.wait_async(reqs.data(), reqs.size());
+      if (seen_mask != 0xFu || std::memcmp(b0, golden0.data(), 4 * kPage) != 0) {
+        std::fprintf(stderr, "FAIL: wait_some_async bytes/mask mismatch (mask=0x%X)\n", seen_mask);
+        rc = 1;
+      }
+      // Also verify drain_inflight drains without throwing when requests are outstanding.
+      rd.submit_async(reqs.data(), reqs.size());
+      rd.drain_inflight(reqs.data(), reqs.size());
+      if (rd.inflight() != 0) {
+        std::fprintf(stderr, "FAIL: drain_inflight left %u inflight\n", rd.inflight());
+        rc = 1;
+      }
+      std::free(b0);
+    }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL: %s\n", e.what());
     rc = 1;

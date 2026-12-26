@@ -32,40 +32,47 @@ __kernel void m5_gdp_conv1d(__global const float* restrict qkvg_in,
                             __global const ushort* restrict conv_w,
                             __global ushort* restrict conv_state,
                             __global ushort* restrict qkv_out,
-                            uint conv_dim, uint rows, uint save) {
+                            uint conv_dim, uint rows, uint save, uint src_slot, uint n_slots) {
   const uint c = get_global_id(0);
   if (c >= conv_dim) return;
 
+  __global ushort* st0 = conv_state + (size_t)src_slot * 3 * conv_dim;
+  ushort s0_u = st0[c];
+  ushort s1_u = st0[conv_dim + c];
+  ushort s2_u = st0[2 * conv_dim + c];
+
+  const float w0 = bf16f(conv_w[c * 4 + 0]);
+  const float w1 = bf16f(conv_w[c * 4 + 1]);
+  const float w2 = bf16f(conv_w[c * 4 + 2]);
+  const float w3 = bf16f(conv_w[c * 4 + 3]);
+
   for (uint r = 0; r < rows; ++r) {
-    const ushort s0_u = conv_state[c];
-    const ushort s1_u = conv_state[conv_dim + c];
-    const ushort s2_u = conv_state[2 * conv_dim + c];
     const ushort xv_u = rne_bf16(qkvg_in[c]);
-
-    conv_state[c] = s1_u;
-    conv_state[conv_dim + c] = s2_u;
-    conv_state[2 * conv_dim + c] = xv_u;
-
-    const float w0 = bf16f(conv_w[c * 4 + 0]);
-    const float w1 = bf16f(conv_w[c * 4 + 1]);
-    const float w2 = bf16f(conv_w[c * 4 + 2]);
-    const float w3 = bf16f(conv_w[c * 4 + 3]);
-
     float acc = 0.0f;
     acc += bf16f(s0_u) * w0;
     acc += bf16f(s1_u) * w1;
     acc += bf16f(s2_u) * w2;
     acc += bf16f(xv_u) * w3;
 
+    s0_u = s1_u;
+    s1_u = s2_u;
+    s2_u = xv_u;
+
     qkv_out[c] = rne_bf16(silu_f32(acc));
-    if (save && r + 1 < rows) {
-      __global ushort* dst = conv_state + (r + 1) * 3 * conv_dim;
-      dst[c] = s1_u;
-      dst[conv_dim + c] = s2_u;
-      dst[2 * conv_dim + c] = xv_u;
+    if (save) {
+      const uint dst_slot = (src_slot + r + 1) % n_slots;
+      __global ushort* dst = conv_state + (size_t)dst_slot * 3 * conv_dim;
+      dst[c] = s0_u;
+      dst[conv_dim + c] = s1_u;
+      dst[2 * conv_dim + c] = s2_u;
     }
     qkvg_in += GDP_CONV_DIM + GDP_H * GDP_DV;
     qkv_out += conv_dim;
+  }
+  if (!save) {
+    st0[c] = s0_u;
+    st0[conv_dim + c] = s1_u;
+    st0[2 * conv_dim + c] = s2_u;
   }
 }
 
@@ -87,7 +94,7 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
                           __global const ushort* restrict o_norm_w,
                           __global float* restrict state,
                           __global ushort* restrict out,
-                          float eps, uint rows, uint save) {
+                          float eps, uint rows, uint save, uint src_slot, uint n_slots) {
   const uint h = get_group_id(0);
   const uint lid = get_local_id(0);
   const uint sgid = lid >> 4;   // 0..15 (k band)
@@ -98,8 +105,10 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
   __local float sm_red[16][GDP_DV];
   __local float sm_norm[16];
 
-  // Load 8 x 4 state tile for head h: state[h][k][v]
-  __global float* restrict sh = state + (size_t)h * GDP_DK * GDP_DV;
+  const size_t slot_elems = (size_t)GDP_H * GDP_DK * GDP_DV;
+  // Load 8 x 4 state tile for head h from src_slot: state[src_slot][h][k][v]
+  __global float* restrict sh_base = state + (size_t)h * GDP_DK * GDP_DV;
+  __global float* restrict sh = sh_base + (size_t)src_slot * slot_elems;
   float S[8][4];
 #pragma unroll
   for (uint kk = 0; kk < 8; ++kk) {
@@ -205,16 +214,18 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
     }
 
     // Store updated FP32 state back to global memory
+    if (save || r + 1 == rows) {
+      const uint dst_slot = save ? ((src_slot + r + 1) % n_slots) : src_slot;
+      __global float* restrict dst_sh = sh_base + (size_t)dst_slot * slot_elems;
   #pragma unroll
-    for (uint kk = 0; kk < 8; ++kk) {
-      const uint k = sgid * 8 + kk;
-      __global float* row = sh + k * GDP_DV;
-      if (save && r + 1 < rows) row += (r + 1) * GDP_H * GDP_DK * GDP_DV;
-      else if (r + 1 < rows) continue;
-      row[lane] = S[kk][0];
-      row[lane + 16] = S[kk][1];
-      row[lane + 32] = S[kk][2];
-      row[lane + 48] = S[kk][3];
+      for (uint kk = 0; kk < 8; ++kk) {
+        const uint k = sgid * 8 + kk;
+        __global float* row = dst_sh + k * GDP_DV;
+        row[lane] = S[kk][0];
+        row[lane + 16] = S[kk][1];
+        row[lane + 32] = S[kk][2];
+        row[lane + 48] = S[kk][3];
+      }
     }
 
     // Load q[h, 0..127], L2-normalize (eps=1e-6), scale by 1/sqrt(128)

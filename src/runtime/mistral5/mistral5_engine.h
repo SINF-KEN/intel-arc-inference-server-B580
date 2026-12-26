@@ -11,6 +11,7 @@
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
+#include "l0/gpu_trace.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
@@ -94,10 +95,20 @@ class Mistral5Engine {
  private:
   void load_kernels();
   void alloc_state();
-  void linear(const loader::M5Linear& lin, const void* x, void* out, uint32_t rows, bool split);
-  void bf16_linear(const loader::M5Bf16Linear& lin, const void* x, void* out, uint32_t rows);
-  void read_norm(const l0::Mem& read, const l0::Mem& norm, void* dst, uint32_t rows);
-  void wide_write(const loader::M5WideConn& conn, const l0::Mem& update, bool extra, uint32_t rows);
+  void trace_launch(l0::Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz, const char* cat, const char* name,
+                    uint32_t rows = 1, uint64_t flow_in = 0, uint64_t flow_out = 0);
+  void trace_copy(void* dst, const void* src, size_t bytes, const char* name, uint64_t flow_in = 0,
+                  uint64_t flow_out = 0);
+  void trace_fill(void* dst, uint32_t pattern, size_t bytes, const char* name, uint64_t flow_out = 0);
+  void trace_drain();
+  void linear(const loader::M5Linear& lin, const void* x, void* out, uint32_t rows, bool split,
+              const char* label = "m5_linear");
+  void bf16_linear(const loader::M5Bf16Linear& lin, const void* x, void* out, uint32_t rows,
+                   const char* label = "m5_gemv_bf16");
+  void read_norm(const l0::Mem& read, const l0::Mem& norm, void* dst, uint32_t rows,
+                 const char* label = "m5_wide_read_norm");
+  void wide_write(const loader::M5WideConn& conn, const l0::Mem& update, bool extra, uint32_t rows,
+                  const char* label = "m5_wide_write");
   void run_mixer(const loader::M5BlockWeights& bw, uint32_t pos, uint32_t rows, bool kv_only = false);
   void run_block(const loader::M5BlockWeights& bw, uint32_t pos, uint32_t rows);
   void project_draft(const uint16_t* embedding, const uint16_t* hidden, uint32_t rows);
@@ -112,6 +123,7 @@ class Mistral5Engine {
   uint32_t pos_ = 0;
   uint32_t pending_ = 0;
   uint32_t capacity_ = 0, idx_batch_cap_ = 1, verify_start_ = 0, logit_row_ = 0, last_drafts_ = 0;
+  uint32_t gdp_slot_ = 0, verify_gdp_slot_ = 0, gdp_slots_ = 1;
   bool dpas_ = false, verifying_ = false;
   size_t conv_bytes_ = 0, rec_bytes_ = 0;
   uint64_t drafted_ = 0, accepted_ = 0;
@@ -119,6 +131,8 @@ class Mistral5Engine {
   l0::Queue queue_;
   l0::Fence fence_;
   l0::CmdList imm_;   // immediate command list for low-overhead per-block async overlap
+  std::unique_ptr<l0::GpuTraceRing> gpu_trace_;
+  int32_t trace_block_ = -1;
 
   // Compiled GPU modules & kernels
   std::unique_ptr<l0::Module> mod_wide_, mod_gdp_, mod_dsa_, mod_moe_, mod_lin_;
@@ -126,7 +140,7 @@ class Mistral5Engine {
   std::unique_ptr<l0::Kernel> k_wide_init_, k_wide_read_, k_wide_write_, k_shortcut_, k_rmsnorm_add_, k_clamped_relu2_, k_f32_to_bf16_;
   std::unique_ptr<l0::Kernel> k_gdp_conv_, k_gdp_step_;
   std::unique_ptr<l0::Kernel> k_dsa_ln_, k_dsa_idx_k_, k_dsa_kv_store_, k_dsa_idx_score_, k_dsa_attn_;
-  std::unique_ptr<l0::Kernel> k_route_, k_exp_w1_, k_exp_w2_;
+  std::unique_ptr<l0::Kernel> k_route_, k_vram_union_, k_exp_w1_, k_exp_w2_, k_exp_w2_combine_;
   std::unique_ptr<l0::Kernel> k_linear_, k_dpas_, k_mtp_input_, k_gemv_bf16_, k_argmax_s1_, k_argmax_s2_, k_funnel_topk_;
   std::unique_ptr<l0::Kernel> k_funnel_q2_[4];
 
@@ -182,6 +196,7 @@ class Mistral5Engine {
   l0::Mem h_funnel_ids_usm_;   // Pinned Host USM: u32 [verify * 1024]
   l0::Mem h_funnel_vals_usm_;  // Pinned Host USM: fp32 [verify * 1024]
   std::vector<uint32_t> funnel_cand_ids_;
+  std::vector<uint32_t> funnel_row_cands_;
   std::vector<float> funnel_exact_scores_;
   bool funnel_scores_valid_ = false;
   std::vector<float> h_cpu_scratch_;

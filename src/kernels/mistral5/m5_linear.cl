@@ -21,6 +21,11 @@ inline float4 broadcast_x(float4 v, uint j) {
                   sub_group_broadcast(v.s2, j), sub_group_broadcast(v.s3, j));
 }
 
+// Bit-exact signed 4-bit decode (nib in 0..15 -> -8.0f..+7.0f) via magic float 2^23.
+inline float i4_sym_f32(uint nib) {
+  return as_float(0x4B000000u | nib) - 8388616.0f;
+}
+
 __attribute__((intel_reqd_sub_group_size(SG)))
 __attribute__((reqd_work_group_size(64, 1, 1)))
 __kernel void m5_linear(__global const uchar* w, __global const float* scales,
@@ -38,25 +43,35 @@ __kernel void m5_linear(__global const uchar* w, __global const float* scales,
   const uint end = split && sg != 3 ? first + groups / 4 : groups;
   float4 acc = 0.0f;
   if (rows == 1 && int4_w) {
-    for (uint g = first; g < end; ++g) {
-      __global const uint* blk = (__global const uint*)w + (nt * groups + g) * 136;
-      const uint8 q8 = intel_sub_group_block_read8(blk);
-      const uint qs[8] = {q8.s0, q8.s1, q8.s2, q8.s3, q8.s4, q8.s5, q8.s6, q8.s7};
-      float sum = 0;
+    if (first < end) {
+      __global const uint* blk = (__global const uint*)w + (nt * groups + first) * 136;
+      uint8 q8_cur = intel_sub_group_block_read8(blk);
+      float sc_cur = vload_half(lane, (__global const half*)(blk + 128));
+      for (uint g = first; g < end; ++g) {
+        const uint8 q8 = q8_cur;
+        const float sc = sc_cur;
+        if (g + 1 < end) {
+          __global const uint* nblk = (__global const uint*)w + (nt * groups + g + 1) * 136;
+          q8_cur = intel_sub_group_block_read8(nblk);
+          sc_cur = vload_half(lane, (__global const half*)(nblk + 128));
+        }
+        const uint qs[8] = {q8.s0, q8.s1, q8.s2, q8.s3, q8.s4, q8.s5, q8.s6, q8.s7};
+        float sum = 0.0f;
 #pragma unroll
-      for (uint t = 0; t < 4; ++t) {
-        const float v = bf16f(x[g * 64 + t * 16 + lane]);
+        for (uint t = 0; t < 4; ++t) {
+          const float v = bf16f(x[g * 64 + t * 16 + lane]);
 #pragma unroll
-        for (uint i = 0; i < 2; ++i) {
-          const uint q = qs[t * 2 + i];
+          for (uint i = 0; i < 2; ++i) {
+            const uint q = qs[t * 2 + i];
 #pragma unroll
-          for (uint j = 0; j < 8; ++j) {
-            const float a = (float)((int)((q >> (4 * j)) & 15) - 8);
-            sum = fma(a, sub_group_broadcast(v, 8 * i + j), sum);
+            for (uint j = 0; j < 8; ++j) {
+              const float a = i4_sym_f32((q >> (4 * j)) & 15u);
+              sum = fma(a, sub_group_broadcast(v, 8 * i + j), sum);
+            }
           }
         }
+        acc.s0 = fma(sum, sc, acc.s0);
       }
-      acc.s0 = fma(sum, vload_half(lane, (__global const half*)(blk + 128)), acc.s0);
     }
   } else if (rows == 1) {
     for (uint g = first; g < end; ++g) {
@@ -65,26 +80,75 @@ __kernel void m5_linear(__global const uchar* w, __global const float* scales,
 #pragma unroll
       for (uint j = 0; j < 16; ++j) acc.s0 = fma((float)q[j], sub_group_broadcast(v, j), acc.s0);
     }
-  } else if (int4_w) {
-    for (uint g = first; g < end; ++g) {
-      __global const uint* blk = (__global const uint*)w + (nt * groups + g) * 136;
-      const uint8 q8 = intel_sub_group_block_read8(blk);
-      const uint qs[8] = {q8.s0, q8.s1, q8.s2, q8.s3, q8.s4, q8.s5, q8.s6, q8.s7};
-      float4 sum = 0.0f;
-      for (uint t = 0; t < 4; ++t) {
-        const float4 v = load_x(x, g * 64 + t * 16 + lane, K, rows);
+  } else if (rows == 4 && int4_w) {
+    if (first < end) {
+      __global const uint* blk = (__global const uint*)w + (nt * groups + first) * 136;
+      uint8 q8_cur = intel_sub_group_block_read8(blk);
+      float sc_cur = vload_half(lane, (__global const half*)(blk + 128));
+      for (uint g = first; g < end; ++g) {
+        const uint8 q8 = q8_cur;
+        const float sc = sc_cur;
+        if (g + 1 < end) {
+          __global const uint* nblk = (__global const uint*)w + (nt * groups + g + 1) * 136;
+          q8_cur = intel_sub_group_block_read8(nblk);
+          sc_cur = vload_half(lane, (__global const half*)(nblk + 128));
+        }
+        const uint qs[8] = {q8.s0, q8.s1, q8.s2, q8.s3, q8.s4, q8.s5, q8.s6, q8.s7};
+        float4 sum = 0.0f;
 #pragma unroll
-        for (uint i = 0; i < 2; ++i) {
-          const uint q = qs[t * 2 + i];
+        for (uint t = 0; t < 4; ++t) {
+          const uint xoff = g * 64 + t * 16 + lane;
+          const float v0 = bf16f(x[xoff]);
+          const float v1 = bf16f(x[K + xoff]);
+          const float v2 = bf16f(x[2 * K + xoff]);
+          const float v3 = bf16f(x[3 * K + xoff]);
 #pragma unroll
-          for (uint j = 0; j < 8; ++j) {
-            const float a = (float)((int)((q >> (4 * j)) & 15) - 8);
-            sum = fma((float4)a, broadcast_x(v, 8 * i + j), sum);
+          for (uint i = 0; i < 2; ++i) {
+            const uint q = qs[t * 2 + i];
+#pragma unroll
+            for (uint j = 0; j < 8; ++j) {
+              const uint bj = 8 * i + j;
+              const float a = i4_sym_f32((q >> (4 * j)) & 15u);
+              sum.s0 = fma(a, sub_group_broadcast(v0, bj), sum.s0);
+              sum.s1 = fma(a, sub_group_broadcast(v1, bj), sum.s1);
+              sum.s2 = fma(a, sub_group_broadcast(v2, bj), sum.s2);
+              sum.s3 = fma(a, sub_group_broadcast(v3, bj), sum.s3);
+            }
           }
         }
+        acc = fma(sum, (float4)sc, acc);
       }
-      const float sc = vload_half(lane, (__global const half*)(blk + 128));
-      acc = fma(sum, (float4)sc, acc);
+    }
+  } else if (int4_w) {
+    if (first < end) {
+      __global const uint* blk = (__global const uint*)w + (nt * groups + first) * 136;
+      uint8 q8_cur = intel_sub_group_block_read8(blk);
+      float sc_cur = vload_half(lane, (__global const half*)(blk + 128));
+      for (uint g = first; g < end; ++g) {
+        const uint8 q8 = q8_cur;
+        const float sc = sc_cur;
+        if (g + 1 < end) {
+          __global const uint* nblk = (__global const uint*)w + (nt * groups + g + 1) * 136;
+          q8_cur = intel_sub_group_block_read8(nblk);
+          sc_cur = vload_half(lane, (__global const half*)(nblk + 128));
+        }
+        const uint qs[8] = {q8.s0, q8.s1, q8.s2, q8.s3, q8.s4, q8.s5, q8.s6, q8.s7};
+        float4 sum = 0.0f;
+#pragma unroll
+        for (uint t = 0; t < 4; ++t) {
+          const float4 v = load_x(x, g * 64 + t * 16 + lane, K, rows);
+#pragma unroll
+          for (uint i = 0; i < 2; ++i) {
+            const uint q = qs[t * 2 + i];
+#pragma unroll
+            for (uint j = 0; j < 8; ++j) {
+              const float a = i4_sym_f32((q >> (4 * j)) & 15u);
+              sum = fma((float4)a, broadcast_x(v, 8 * i + j), sum);
+            }
+          }
+        }
+        acc = fma(sum, (float4)sc, acc);
+      }
     }
   } else {
     for (uint g = first; g < end; ++g) {

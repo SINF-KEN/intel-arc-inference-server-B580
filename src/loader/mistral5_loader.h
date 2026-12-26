@@ -193,7 +193,13 @@ class M5HostExpertStore {
   std::vector<cpu::Mxfp4ExpertView> eval_views_;
   std::vector<uint32_t> eval_slots_;
   std::vector<NvmeReadReq> eval_reqs_;
+  std::vector<uint32_t> eval_req_views_;
   std::vector<uint32_t> eval_fallback_;
+  struct PromoteItem {
+    uint32_t slot = 0;
+    std::list<std::pair<uint64_t, uint32_t>>::iterator it;
+  };
+  std::vector<PromoteItem> eval_promote_;
   std::vector<uint8_t> promote_tmp_;
 
   uint64_t ram_hits_ = 0;

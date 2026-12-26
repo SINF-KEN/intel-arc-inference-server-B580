@@ -11,6 +11,7 @@
 #include <mutex>
 
 #include "common/bf16.h"
+#include "common/chrome_trace.h"
 
 namespace cpu {
 namespace {
@@ -39,7 +40,15 @@ inline float ue8m0_to_f32(uint8_t s) {
 
 inline float clamped_relu2_pos_bf16(float x, float clamp_scale, float inv_clamp) {
   if (x <= 0.0f) return 0.0f;
-  const float c = clamp_scale * std::tanh(x * inv_clamp);
+  const float scaled = x * inv_clamp;
+  // tanh(5.5) = 0.9999666: within 3.3e-5 of 1.0, >100x below BF16 half-ULP (3.9e-3).
+  // Restrict the shortcut to BF16-representable clamp_scale values (e.g. default 16.0)
+  // so arbitrary non-BF16 checkpoint clamps preserve exact std::tanh rounding.
+  const float clamp_bf16 = common::bf16_to_f32(common::f32_to_bf16(clamp_scale));
+  if (scaled >= 5.5f && clamp_scale == clamp_bf16) {
+    return common::bf16_to_f32(common::f32_to_bf16(clamp_bf16 * clamp_bf16));
+  }
+  const float c = clamp_scale * std::tanh(scaled);
   const float cb = common::bf16_to_f32(common::f32_to_bf16(c));
   if (cb <= 0.0f) return 0.0f;
   return common::bf16_to_f32(common::f32_to_bf16(cb * cb));
@@ -180,6 +189,7 @@ void dot4_mxfp4_avx512_packed(const uint8_t* __restrict q, const uint8_t* __rest
 // pair at zero, then apply its block exponent with the same FP32 FMA as above.
 // Multi-row template shares each decoded w1 block across MR in {1..4} rows routed
 // to the same expert while preserving identical per-row floating-point order.
+// Because table[0..15] == table[16..31] and vpermw reads only bits [4:0], no & 15 mask is needed.
 template <uint32_t MR>
 __attribute__((target("avx512bf16,avx512bw,avx512vl")))
 void dot4_bf16_multi(const uint8_t* __restrict q, const uint8_t* __restrict s,
@@ -187,7 +197,6 @@ void dot4_bf16_multi(const uint8_t* __restrict q, const uint8_t* __restrict s,
   const __m512i table = _mm512_broadcast_i64x4(_mm256_setr_epi16(
       0, 0x3f80, 0x4000, 0x4040, 0x4080, 0x40c0, 0x4100, 0x4140,
       0, -0x4080, -0x4000, -0x3fc0, -0x3f80, -0x3f40, -0x3f00, -0x3ec0));
-  const __m512i mask15 = _mm512_set1_epi16(15);
   __m512 acc[MR][4];
 #pragma GCC unroll 4
   for (uint32_t m = 0; m < MR; ++m)
@@ -203,11 +212,14 @@ void dot4_bf16_multi(const uint8_t* __restrict q, const uint8_t* __restrict s,
       av[m] = (__m512bh)_mm512_loadu_si512(xs[m] + (b << 5));
 #pragma GCC unroll 4
     for (uint32_t r = 0; r < 4; ++r) {
-      const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + size_t(r) * qs + (b << 4)));
+      const uint8_t* qp = q + size_t(r) * qs + (b << 4);
+      if ((b & 3u) == 0u && (b << 4) + 128u < qs) {
+        _mm_prefetch(reinterpret_cast<const char*>(qp + 128), _MM_HINT_T0);
+      }
+      const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qp));
       const auto lo = _mm256_cvtepu8_epi16(bytes);
       const auto pairs = _mm256_or_si256(lo, _mm256_slli_epi16(lo, 4));
-      const auto ids = _mm512_and_si512(_mm512_cvtepu8_epi16(pairs), mask15);
-      const auto w = (__m512bh)_mm512_permutexvar_epi16(ids, table);
+      const auto w = (__m512bh)_mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(pairs), table);
       const __m512 vsc = _mm512_castsi512_ps(_mm512_set1_epi32(int(uint32_t(s[size_t(r) * kb + b]) << 23)));
 #pragma GCC unroll 4
       for (uint32_t m = 0; m < MR; ++m) {
@@ -222,12 +234,327 @@ void dot4_bf16_multi(const uint8_t* __restrict q, const uint8_t* __restrict s,
     for (uint32_t r = 0; r < 4; ++r) out[m][r] = _mm512_reduce_add_ps(acc[m][r]) * 0.5f;
 }
 
+// BF16 lookup table for doubled E2M1 values {0, ±1, ±2, ±3, ±4, ±6, ±8, ±12}.
+// Exact in BF16; paired with BF16-rounded clamped_relu2 activations via vdpbf16ps.
 __attribute__((target("avx512bf16,avx512bw,avx512vl")))
-void dot4_bf16(const uint8_t* q, const uint8_t* s, const uint16_t* x, uint32_t K, float out[4]) {
-  const uint16_t* xs[1] = {x};
-  float tmp[1][4];
-  dot4_bf16_multi<1>(q, s, xs, K, tmp);
-  for (uint32_t r = 0; r < 4; ++r) out[r] = tmp[0][r];
+inline __m512i e2m1_x2_bf16_table() {
+  return _mm512_broadcast_i64x4(_mm256_setr_epi16(
+      0, 0x3f80, 0x4000, 0x4040, 0x4080, 0x40c0, 0x4100, 0x4140,
+      0, -0x4080, -0x4000, -0x3fc0, -0x3f80, -0x3f40, -0x3f00, -0x3ec0));
+}
+
+// Multi-row gather-free AVX-512 BF16 sparse block kernel for first-touch row-major w2.
+// Pairs fixed even/odd neurons (2k, 2k+1) via vdpbf16ps (both nibbles live in byte k of each
+// 16-byte block), sharing loads, 16x16 transposes, and vpermw decodes across MR in {1..4} rows
+// while preserving bitwise identity across MR=1..4 and between raw and transposed w2.
+template <uint32_t MR>
+__attribute__((target("avx512bf16,avx512bw,avx512vl")))
+void raw_sparse_block_avx512_bf16_multi(const Mxfp4ExpertView& ex, uint32_t b,
+                                        const uint32_t h_pairs[MR][16], const uint16_t pair_mask[MR],
+                                        uint32_t any_mask, uint32_t even_mask, uint32_t odd_mask,
+                                        uint32_t latent, uint32_t inter, const float rw[MR],
+                                        float* __restrict const y_dst[MR]) {
+  const __m512i table = e2m1_x2_bf16_table();
+  const size_t q_stride = inter >> 1;
+  const size_t s_stride = inter >> 5;
+  const uint32_t n_active_pairs = uint32_t(__builtin_popcount(any_mask));
+  __m512 vrw[MR];
+#pragma GCC unroll 4
+  for (uint32_t m = 0; m < MR; ++m) vrw[m] = _mm512_set1_ps(rw[m] * 0.5f);
+
+  for (uint32_t j = 0; j < latent; j += 16) {
+    const uint8_t* base = ex.w2_q + size_t(j) * q_stride + (b << 4);
+    if (j + 16 < latent) {
+      const uint8_t* pnext = base + 16 * q_stride;
+      for (uint32_t k = 0; k < 16; ++k)
+        _mm_prefetch(reinterpret_cast<const char*>(pnext + size_t(k) * q_stride), _MM_HINT_T0);
+    }
+
+    __m512 acc[MR];
+#pragma GCC unroll 4
+    for (uint32_t m = 0; m < MR; ++m) acc[m] = _mm512_setzero_ps();
+
+    if (n_active_pairs <= 4) {
+      uint32_t msk = any_mask;
+      while (msk) {
+        const uint32_t k = uint32_t(__builtin_ctz(msk));
+        msk &= msk - 1u;
+        alignas(16) uint8_t b16[16];
+#pragma GCC unroll 16
+        for (uint32_t r = 0; r < 16; ++r) b16[r] = base[size_t(r) * q_stride + k];
+        const __m128i v = _mm_load_si128(reinterpret_cast<const __m128i*>(b16));
+        const __m128i n0 = ((even_mask >> k) & 1u) ? v : _mm_setzero_si128();
+        const __m128i n1 = ((odd_mask >> k) & 1u) ? _mm_srli_epi16(v, 4) : _mm_setzero_si128();
+        const __m256i paired = _mm256_set_m128i(_mm_unpackhi_epi8(n0, n1), _mm_unpacklo_epi8(n0, n1));
+        const __m512bh w = (__m512bh)_mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(paired), table);
+#pragma GCC unroll 4
+        for (uint32_t m = 0; m < MR; ++m) {
+          const __m512bh vhp = (__m512bh)_mm512_set1_epi32(int(h_pairs[m][k]));
+          acc[m] = _mm512_dpbf16_ps(acc[m], w, vhp);
+        }
+      }
+    } else {
+      __m128i rows[16], cols[16];
+#pragma GCC unroll 16
+      for (uint32_t r = 0; r < 16; ++r)
+        rows[r] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(base + size_t(r) * q_stride));
+      transpose_16x16_u8(rows, cols);
+      uint32_t msk = any_mask;
+      while (msk) {
+        const uint32_t k = uint32_t(__builtin_ctz(msk));
+        msk &= msk - 1u;
+        const __m128i v = cols[k];
+        const __m128i n0 = ((even_mask >> k) & 1u) ? v : _mm_setzero_si128();
+        const __m128i n1 = ((odd_mask >> k) & 1u) ? _mm_srli_epi16(v, 4) : _mm_setzero_si128();
+        const __m256i paired = _mm256_set_m128i(_mm_unpackhi_epi8(n0, n1), _mm_unpacklo_epi8(n0, n1));
+        const __m512bh w = (__m512bh)_mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(paired), table);
+#pragma GCC unroll 4
+        for (uint32_t m = 0; m < MR; ++m) {
+          const __m512bh vhp = (__m512bh)_mm512_set1_epi32(int(h_pairs[m][k]));
+          acc[m] = _mm512_dpbf16_ps(acc[m], w, vhp);
+        }
+      }
+    }
+
+    alignas(16) uint8_t s16[16];
+    const uint8_t* sb = ex.w2_s + size_t(j) * s_stride + b;
+#pragma GCC unroll 16
+    for (uint32_t r = 0; r < 16; ++r) s16[r] = sb[size_t(r) * s_stride];
+    const __m512i sv = _mm512_cvtepu8_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(s16)));
+    const __m512 sc_raw = _mm512_castsi512_ps(_mm512_slli_epi32(sv, 23));
+#pragma GCC unroll 4
+    for (uint32_t m = 0; m < MR; ++m) {
+      if (MR == 1 || pair_mask[m]) {
+        const __m512 sc = _mm512_mul_ps(sc_raw, vrw[m]);
+        _mm512_storeu_ps(y_dst[m] + j, _mm512_fmadd_ps(acc[m], sc, _mm512_loadu_ps(y_dst[m] + j)));
+      }
+    }
+  }
+}
+
+// Multi-row AVX-512 BF16 sparse K-outer w2 accumulation for transposed w2_q_t / w2_s_t.
+// Shares active w2_q_t row loads and vpermw E2M1 decodes across MR in {1..4} rows hitting
+// the same expert while keeping exact register-spill-free ZMM blocking (16..24 accumulators)
+// and bitwise identity across MR=1..4 and raw_sparse_block_avx512_bf16_multi.
+template <uint32_t MR>
+__attribute__((target("avx512bf16,avx512bw,avx512vl")))
+void sparse_w2_block_avx512_bf16_multi(const uint8_t* __restrict w2_q_t, const uint8_t* __restrict w2_s_t,
+                                       uint32_t b, const uint32_t h_pairs[MR][16], const uint16_t pair_mask[MR],
+                                       uint32_t any_mask, uint32_t even_mask, uint32_t odd_mask,
+                                       uint32_t latent, const float rw[MR], float* __restrict const y_dst[MR]) {
+  const __m512i table = e2m1_x2_bf16_table();
+  const uint32_t q_stride = latent >> 1;
+  const uint32_t jblocks = latent >> 5;
+  const uint32_t i_base = b << 5;
+  const uint8_t* s_row = w2_s_t + size_t(b) * latent;
+
+  __m512 vrw[MR];
+#pragma GCC unroll 4
+  for (uint32_t m = 0; m < MR; ++m) vrw[m] = _mm512_set1_ps(rw[m] * 0.5f);
+
+  constexpr uint32_t kJbStep = (MR == 1) ? 8u : (MR <= 3 ? 4u : 2u);
+  constexpr uint32_t kPairs = kJbStep >> 1;
+
+  for (uint32_t jb0 = 0; jb0 < jblocks; jb0 += kJbStep) {
+    const uint32_t nb = std::min<uint32_t>(kJbStep, jblocks - jb0);
+    const uint32_t col_byte_off = jb0 << 4;
+
+    if (nb == kJbStep) {
+      __m512 acc[MR][2 * kJbStep];
+#pragma GCC unroll 4
+      for (uint32_t m = 0; m < MR; ++m)
+        for (uint32_t u = 0; u < 2 * kJbStep; ++u) acc[m][u] = _mm512_setzero_ps();
+
+      uint32_t msk = any_mask;
+      while (msk) {
+        const uint32_t k = uint32_t(__builtin_ctz(msk));
+        msk &= msk - 1u;
+        const bool has0 = ((even_mask >> k) & 1u) != 0;
+        const bool has1 = ((odd_mask >> k) & 1u) != 0;
+        const uint8_t* rq0 = has0 ? (w2_q_t + size_t(i_base + (k << 1)) * q_stride + col_byte_off) : nullptr;
+        const uint8_t* rq1 = has1 ? (w2_q_t + size_t(i_base + (k << 1) + 1) * q_stride + col_byte_off) : nullptr;
+        if (msk) {
+          const uint32_t nk = uint32_t(__builtin_ctz(msk));
+          if ((even_mask >> nk) & 1u) {
+            const uint8_t* p0 = w2_q_t + size_t(i_base + (nk << 1)) * q_stride + col_byte_off;
+            _mm_prefetch(reinterpret_cast<const char*>(p0), _MM_HINT_T0);
+            if constexpr (kJbStep >= 8) _mm_prefetch(reinterpret_cast<const char*>(p0 + 64), _MM_HINT_T0);
+          }
+          if ((odd_mask >> nk) & 1u) {
+            const uint8_t* p1 = w2_q_t + size_t(i_base + (nk << 1) + 1) * q_stride + col_byte_off;
+            _mm_prefetch(reinterpret_cast<const char*>(p1), _MM_HINT_T0);
+            if constexpr (kJbStep >= 8) _mm_prefetch(reinterpret_cast<const char*>(p1 + 64), _MM_HINT_T0);
+          }
+        }
+
+        __m512bh vhp[MR];
+#pragma GCC unroll 4
+        for (uint32_t m = 0; m < MR; ++m) {
+          vhp[m] = (__m512bh)_mm512_set1_epi32(int(h_pairs[m][k]));
+        }
+
+#pragma GCC unroll 4
+        for (uint32_t p = 0; p < kPairs; ++p) {
+          const __m256i b0 = has0 ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(rq0 + (p << 5))) : _mm256_setzero_si256();
+          const __m256i b1 = has1 ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(rq1 + (p << 5))) : _mm256_setzero_si256();
+          const __m256i hi0 = _mm256_srli_epi16(b0, 4);
+          const __m256i hi1 = _mm256_srli_epi16(b1, 4);
+          const __m512bh w_lo0 = (__m512bh)_mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(_mm256_unpacklo_epi8(b0, b1)), table);
+          const __m512bh w_lo1 = (__m512bh)_mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(_mm256_unpackhi_epi8(b0, b1)), table);
+          const __m512bh w_hi0 = (__m512bh)_mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(_mm256_unpacklo_epi8(hi0, hi1)), table);
+          const __m512bh w_hi1 = (__m512bh)_mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(_mm256_unpackhi_epi8(hi0, hi1)), table);
+#pragma GCC unroll 4
+          for (uint32_t m = 0; m < MR; ++m) {
+            acc[m][4 * p + 0] = _mm512_dpbf16_ps(acc[m][4 * p + 0], w_lo0, vhp[m]);
+            acc[m][4 * p + 1] = _mm512_dpbf16_ps(acc[m][4 * p + 1], w_lo1, vhp[m]);
+            acc[m][4 * p + 2] = _mm512_dpbf16_ps(acc[m][4 * p + 2], w_hi0, vhp[m]);
+            acc[m][4 * p + 3] = _mm512_dpbf16_ps(acc[m][4 * p + 3], w_hi1, vhp[m]);
+          }
+        }
+      }
+
+#pragma GCC unroll 4
+      for (uint32_t p = 0; p < kPairs; ++p) {
+        const uint32_t ja = (jb0 + 2 * p) << 5;
+        const __m512i sva0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s_row + ja)));
+        const __m512i sva1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s_row + ja + 16)));
+        const __m512 sra0 = _mm512_castsi512_ps(_mm512_slli_epi32(sva0, 23));
+        const __m512 sra1 = _mm512_castsi512_ps(_mm512_slli_epi32(sva1, 23));
+
+        const uint32_t jb = (jb0 + 2 * p + 1) << 5;
+        const __m512i svb0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s_row + jb)));
+        const __m512i svb1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s_row + jb + 16)));
+        const __m512 srb0 = _mm512_castsi512_ps(_mm512_slli_epi32(svb0, 23));
+        const __m512 srb1 = _mm512_castsi512_ps(_mm512_slli_epi32(svb1, 23));
+
+#pragma GCC unroll 4
+        for (uint32_t m = 0; m < MR; ++m) {
+          if (MR == 1 || pair_mask[m]) {
+            const __m512 lo_a = _mm512_shuffle_f32x4(acc[m][4 * p + 0], acc[m][4 * p + 1], 0x44);
+            const __m512 lo_b = _mm512_shuffle_f32x4(acc[m][4 * p + 0], acc[m][4 * p + 1], 0xEE);
+            const __m512 hi_a = _mm512_shuffle_f32x4(acc[m][4 * p + 2], acc[m][4 * p + 3], 0x44);
+            const __m512 hi_b = _mm512_shuffle_f32x4(acc[m][4 * p + 2], acc[m][4 * p + 3], 0xEE);
+
+            float* ym = y_dst[m];
+            _mm512_storeu_ps(ym + ja, _mm512_fmadd_ps(lo_a, _mm512_mul_ps(sra0, vrw[m]), _mm512_loadu_ps(ym + ja)));
+            _mm512_storeu_ps(ym + ja + 16, _mm512_fmadd_ps(hi_a, _mm512_mul_ps(sra1, vrw[m]), _mm512_loadu_ps(ym + ja + 16)));
+            _mm512_storeu_ps(ym + jb, _mm512_fmadd_ps(lo_b, _mm512_mul_ps(srb0, vrw[m]), _mm512_loadu_ps(ym + jb)));
+            _mm512_storeu_ps(ym + jb + 16, _mm512_fmadd_ps(hi_b, _mm512_mul_ps(srb1, vrw[m]), _mm512_loadu_ps(ym + jb + 16)));
+          }
+        }
+      }
+    } else {
+      __m512 acc[MR][2 * kJbStep];
+      for (uint32_t m = 0; m < MR; ++m)
+        for (uint32_t u = 0; u < nb * 2; ++u) acc[m][u] = _mm512_setzero_ps();
+
+      uint32_t msk = any_mask;
+      while (msk) {
+        const uint32_t k = uint32_t(__builtin_ctz(msk));
+        msk &= msk - 1u;
+        const bool has0 = ((even_mask >> k) & 1u) != 0;
+        const bool has1 = ((odd_mask >> k) & 1u) != 0;
+        const uint8_t* rq0 = has0 ? (w2_q_t + size_t(i_base + (k << 1)) * q_stride + col_byte_off) : nullptr;
+        const uint8_t* rq1 = has1 ? (w2_q_t + size_t(i_base + (k << 1) + 1) * q_stride + col_byte_off) : nullptr;
+        for (uint32_t u = 0; u < nb; ++u) {
+          const __m128i b0 = has0 ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(rq0 + (u << 4))) : _mm_setzero_si128();
+          const __m128i b1 = has1 ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(rq1 + (u << 4))) : _mm_setzero_si128();
+          const __m128i hi0 = _mm_srli_epi16(b0, 4);
+          const __m128i hi1 = _mm_srli_epi16(b1, 4);
+          const __m256i plo = _mm256_set_m128i(_mm_unpackhi_epi8(b0, b1), _mm_unpacklo_epi8(b0, b1));
+          const __m256i phi = _mm256_set_m128i(_mm_unpackhi_epi8(hi0, hi1), _mm_unpacklo_epi8(hi0, hi1));
+          const __m512bh w_lo = (__m512bh)_mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(plo), table);
+          const __m512bh w_hi = (__m512bh)_mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(phi), table);
+          for (uint32_t m = 0; m < MR; ++m) {
+            const __m512bh vhp = (__m512bh)_mm512_set1_epi32(int(h_pairs[m][k]));
+            acc[m][2 * u + 0] = _mm512_dpbf16_ps(acc[m][2 * u + 0], w_lo, vhp);
+            acc[m][2 * u + 1] = _mm512_dpbf16_ps(acc[m][2 * u + 1], w_hi, vhp);
+          }
+        }
+      }
+      for (uint32_t u = 0; u < nb; ++u) {
+        const uint32_t j_off = (jb0 + u) << 5;
+        const __m512i sv0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s_row + j_off)));
+        const __m512i sv1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s_row + j_off + 16)));
+        const __m512 sr0 = _mm512_castsi512_ps(_mm512_slli_epi32(sv0, 23));
+        const __m512 sr1 = _mm512_castsi512_ps(_mm512_slli_epi32(sv1, 23));
+        for (uint32_t m = 0; m < MR; ++m) {
+          if (MR == 1 || pair_mask[m]) {
+            float* ym = y_dst[m];
+            _mm512_storeu_ps(ym + j_off, _mm512_fmadd_ps(acc[m][2 * u + 0], _mm512_mul_ps(sr0, vrw[m]), _mm512_loadu_ps(ym + j_off)));
+            _mm512_storeu_ps(ym + j_off + 16,
+                             _mm512_fmadd_ps(acc[m][2 * u + 1], _mm512_mul_ps(sr1, vrw[m]), _mm512_loadu_ps(ym + j_off + 16)));
+          }
+        }
+      }
+    }
+  }
+}
+
+// Fused W1 + sparse W2 for one distinct expert over block band [b0, b1), sharing both W1 and W2
+// weight loads and decodes across MR in {1..4} routed rows with zero intermediate barrier or cache.
+template <uint32_t MR>
+__attribute__((target("avx512bf16,avx512bw,avx512vl")))
+void fused_expert_band_bf16(const Mxfp4ExpertView& ex, uint32_t b0, uint32_t b1,
+                            const uint16_t* const xs[MR], const float rw[MR],
+                            float* __restrict const y_dst[MR], uint32_t latent, uint32_t inter,
+                            float clamp_scale, float inv_clamp) {
+#pragma GCC unroll 4
+  for (uint32_t m = 0; m < MR; ++m) std::memset(y_dst[m], 0, size_t(latent) * sizeof(float));
+
+  const uint32_t w1_q_stride = latent >> 1;
+  const uint32_t w1_s_stride = latent >> 5;
+
+  for (uint32_t b = b0; b < b1; ++b) {
+    const uint32_t r0 = b << 5;
+    uint32_t h_pairs[MR][16];
+    uint16_t pair_mask[MR];
+#pragma GCC unroll 4
+    for (uint32_t m = 0; m < MR; ++m) pair_mask[m] = 0;
+    uint32_t even_mask = 0u, odd_mask = 0u;
+
+    for (uint32_t t = 0; t < 32; t += 4) {
+      if (t + 4 < 32) {
+        const uint8_t* pf = ex.w1_q + size_t(r0 + t + 4) * w1_q_stride;
+        _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(pf + w1_q_stride), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(pf + 2 * w1_q_stride), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(pf + 3 * w1_q_stride), _MM_HINT_T0);
+      }
+      float o[MR][4];
+      dot4_bf16_multi<MR>(ex.w1_q + size_t(r0 + t) * w1_q_stride, ex.w1_s + size_t(r0 + t) * w1_s_stride,
+                          xs, latent, o);
+      const uint32_t p0 = t >> 1;
+#pragma GCC unroll 4
+      for (uint32_t m = 0; m < MR; ++m) {
+        for (uint32_t dp = 0; dp < 2; ++dp) {
+          const float h0f = o[m][2 * dp + 0] > 0.0f ? clamped_relu2_pos_bf16(o[m][2 * dp + 0], clamp_scale, inv_clamp) : 0.0f;
+          const float h1f = o[m][2 * dp + 1] > 0.0f ? clamped_relu2_pos_bf16(o[m][2 * dp + 1], clamp_scale, inv_clamp) : 0.0f;
+          const uint16_t h0 = h0f > 0.0f ? common::f32_to_bf16(h0f) : uint16_t{0};
+          const uint16_t h1 = h1f > 0.0f ? common::f32_to_bf16(h1f) : uint16_t{0};
+          const uint32_t hp = uint32_t(h0) | (uint32_t(h1) << 16);
+          const uint32_t pk = p0 + dp;
+          h_pairs[m][pk] = hp;
+          if (hp) {
+            pair_mask[m] |= uint16_t(1u << pk);
+            if (h0) even_mask |= (1u << pk);
+            if (h1) odd_mask |= (1u << pk);
+          }
+        }
+      }
+    }
+
+    const uint32_t any_mask = even_mask | odd_mask;
+    if (any_mask) {
+      if (!ex.w2_transposed) {
+        raw_sparse_block_avx512_bf16_multi<MR>(ex, b, h_pairs, pair_mask, any_mask, even_mask, odd_mask,
+                                               latent, inter, rw, y_dst);
+      } else {
+        sparse_w2_block_avx512_bf16_multi<MR>(ex.w2_q, ex.w2_s, b, h_pairs, pair_mask, any_mask, even_mask, odd_mask,
+                                              latent, rw, y_dst);
+      }
+    }
+  }
 }
 
 // Gather-free AVX-512 sparse block kernel for first-touch row-major w2.
@@ -247,7 +574,7 @@ void raw_sparse_block_avx512(const Mxfp4ExpertView& ex, uint32_t b, const uint8_
     const uint8_t* base = ex.w2_q + size_t(j) * q_stride + (b << 4);
     if (j + 16 < latent) {
       const uint8_t* pnext = base + 16 * q_stride;
-      for (uint32_t k = 0; k < 16; k += 4)
+      for (uint32_t k = 0; k < 16; ++k)
         _mm_prefetch(reinterpret_cast<const char*>(pnext + size_t(k) * q_stride), _MM_HINT_T0);
     }
 
@@ -368,8 +695,8 @@ void sparse_w2_block_avx512(const uint8_t* __restrict w2_q_t, const uint8_t* __r
     if (nb == 8) {
       for (uint32_t m = 0; m < nnz; ++m) {
         const uint8_t* rq = w2_q_t + size_t(i_base + nz_t[m]) * q_stride + col_byte_off;
-        if (m + 2 < nnz) {
-          const uint8_t* nq = w2_q_t + size_t(i_base + nz_t[m + 2]) * q_stride + col_byte_off;
+        if (m + 4 < nnz) {
+          const uint8_t* nq = w2_q_t + size_t(i_base + nz_t[m + 4]) * q_stride + col_byte_off;
           _mm_prefetch(reinterpret_cast<const char*>(nq), _MM_HINT_T0);
           _mm_prefetch(reinterpret_cast<const char*>(nq + 64), _MM_HINT_T0);
         }
@@ -475,13 +802,6 @@ void sparse_w2_block_avx2(const uint8_t* __restrict w2_q_t, const uint8_t* __res
   }
 }
 
-struct SparseBlock {
-  uint32_t nnz;
-  uint8_t t[32];
-  float h[32];
-};
-static_assert(sizeof(SparseBlock) % sizeof(float) == 0);
-
 struct FusedCtx {
   const Mxfp4ExpertView* experts;
   uint32_t count;
@@ -491,16 +811,11 @@ struct FusedCtx {
   uint32_t inter;
   float clamp_scale;
   float inv_clamp;
-  float* y_tls;   // [nthreads * latent]
+  float* y_tls;   // [kFusedParts * latent]
   Isa isa;
-  const uint16_t* x_bf16 = nullptr;
-  const int32_t* w1_cache_id = nullptr;
-  const SparseBlock* w1_cache = nullptr;
 };
 
-// Single-pass fused w1 + sparse w2 over all (expert, 32-row block) pairs.
-// When a multi-row shared w1 precomputed SparseBlock is attached for slot `e`,
-// skips redundant w1 evaluation and reads `(nz_t, nz_h, nnz)` directly.
+// Single-pass fused w1 + sparse w2 over all (expert, 32-row block) pairs (AVX-512 FP32 / AVX2 fallback).
 void fused_w1_sparse_w2(void* p, unsigned tid, unsigned nthreads) {
   auto* c = static_cast<FusedCtx*>(p);
   const uint32_t nblocks = c->inter >> 5;
@@ -522,54 +837,44 @@ void fused_w1_sparse_w2(void* p, unsigned tid, unsigned nthreads) {
     const uint32_t e = u / nblocks;
     const uint32_t b = u % nblocks;
     const Mxfp4ExpertView& ex = c->experts[e];
-    const uint8_t* nz_t = nz_t_buf;
-    const float* nz_h = nz_h_buf;
     uint32_t nnz = 0;
 
-    const int32_t cid = c->w1_cache_id ? c->w1_cache_id[e] : -1;
-    if (cid >= 0) {
-      const SparseBlock& sb = c->w1_cache[size_t(cid) * nblocks + b];
-      nnz = sb.nnz;
-      nz_t = sb.t;
-      nz_h = sb.h;
-    } else {
-      const uint32_t r0 = b << 5;
-      if (c->isa == Isa::Avx512) {
-        for (uint32_t t = 0; t < 32; t += 4) {
-          if (t + 4 < 32) {
-            _mm_prefetch(reinterpret_cast<const char*>(ex.w1_q + size_t(r0 + t + 4) * w1_q_stride), _MM_HINT_T0);
-          }
-          float o[4];
-          if (c->x_bf16)
-            dot4_bf16(ex.w1_q + size_t(r0 + t) * w1_q_stride, ex.w1_s + size_t(r0 + t) * w1_s_stride,
-                      c->x_bf16, c->latent, o);
-          else
-            dot4_mxfp4_avx512_packed(ex.w1_q + size_t(r0 + t) * w1_q_stride,
-                                     ex.w1_s + size_t(r0 + t) * w1_s_stride,
-                                     w1_q_stride, w1_s_stride, c->x_ev, c->x_od, c->latent, o);
-          for (uint32_t k = 0; k < 4; ++k) {
-            if (o[k] > 0.0f) {
-              const float hv = clamped_relu2_pos_bf16(o[k], c->clamp_scale, c->inv_clamp);
-              if (hv > 0.0f) {
-                nz_t_buf[nnz] = uint8_t(t + k);
-                nz_h_buf[nnz] = hv;
-                ++nnz;
-              }
-            }
-          }
+    const uint32_t r0 = b << 5;
+    if (c->isa == Isa::Avx512) {
+      for (uint32_t t = 0; t < 32; t += 4) {
+        if (t + 4 < 32) {
+          const uint8_t* pf = ex.w1_q + size_t(r0 + t + 4) * w1_q_stride;
+          _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
+          _mm_prefetch(reinterpret_cast<const char*>(pf + w1_q_stride), _MM_HINT_T0);
+          _mm_prefetch(reinterpret_cast<const char*>(pf + 2 * w1_q_stride), _MM_HINT_T0);
+          _mm_prefetch(reinterpret_cast<const char*>(pf + 3 * w1_q_stride), _MM_HINT_T0);
         }
-      } else {
-        for (uint32_t t = 0; t < 32; ++t) {
-          const float o = dot_mxfp4_avx2_packed(ex.w1_q + size_t(r0 + t) * w1_q_stride,
-                                                ex.w1_s + size_t(r0 + t) * w1_s_stride,
-                                                c->x_ev, c->x_od, c->latent);
-          if (o > 0.0f) {
-            const float hv = clamped_relu2_pos_bf16(o, c->clamp_scale, c->inv_clamp);
+        float o[4];
+        dot4_mxfp4_avx512_packed(ex.w1_q + size_t(r0 + t) * w1_q_stride,
+                                 ex.w1_s + size_t(r0 + t) * w1_s_stride,
+                                 w1_q_stride, w1_s_stride, c->x_ev, c->x_od, c->latent, o);
+        for (uint32_t k = 0; k < 4; ++k) {
+          if (o[k] > 0.0f) {
+            const float hv = clamped_relu2_pos_bf16(o[k], c->clamp_scale, c->inv_clamp);
             if (hv > 0.0f) {
-              nz_t_buf[nnz] = uint8_t(t);
+              nz_t_buf[nnz] = uint8_t(t + k);
               nz_h_buf[nnz] = hv;
               ++nnz;
             }
+          }
+        }
+      }
+    } else {
+      for (uint32_t t = 0; t < 32; ++t) {
+        const float o = dot_mxfp4_avx2_packed(ex.w1_q + size_t(r0 + t) * w1_q_stride,
+                                              ex.w1_s + size_t(r0 + t) * w1_s_stride,
+                                              c->x_ev, c->x_od, c->latent);
+        if (o > 0.0f) {
+          const float hv = clamped_relu2_pos_bf16(o, c->clamp_scale, c->inv_clamp);
+          if (hv > 0.0f) {
+            nz_t_buf[nnz] = uint8_t(t);
+            nz_h_buf[nnz] = hv;
+            ++nnz;
           }
         }
       }
@@ -577,11 +882,11 @@ void fused_w1_sparse_w2(void* p, unsigned tid, unsigned nthreads) {
 
     if (nnz > 0) {
       if (c->isa == Isa::Avx512) {
-        if (!ex.w2_transposed) raw_sparse_block_avx512(ex, b, nz_t, nz_h, nnz, c->latent, c->inter, y_local);
-        else sparse_w2_block_avx512(ex.w2_q, ex.w2_s, b, nz_t, nz_h, nnz, c->latent, ex.route_weight, y_local);
+        if (!ex.w2_transposed) raw_sparse_block_avx512(ex, b, nz_t_buf, nz_h_buf, nnz, c->latent, c->inter, y_local);
+        else sparse_w2_block_avx512(ex.w2_q, ex.w2_s, b, nz_t_buf, nz_h_buf, nnz, c->latent, ex.route_weight, y_local);
       } else {
-        if (!ex.w2_transposed) raw_sparse_block_avx2(ex, b, nz_t, nz_h, nnz, c->latent, c->inter, y_local);
-        else sparse_w2_block_avx2(ex.w2_q, ex.w2_s, b, nz_t, nz_h, nnz, c->latent, ex.route_weight, y_local);
+        if (!ex.w2_transposed) raw_sparse_block_avx2(ex, b, nz_t_buf, nz_h_buf, nnz, c->latent, c->inter, y_local);
+        else sparse_w2_block_avx2(ex.w2_q, ex.w2_s, b, nz_t_buf, nz_h_buf, nnz, c->latent, ex.route_weight, y_local);
       }
     }
   }
@@ -669,73 +974,6 @@ void raw_phase2_w2(void* p, unsigned tid, unsigned nthreads) {
   }
 }
 
-struct SharedW1User {
-  uint32_t row;
-  uint32_t cache_id;
-};
-
-struct SharedW1Job {
-  uint32_t view_idx;
-  uint32_t b0;
-  uint32_t b1;
-  uint32_t user_off;
-  uint32_t user_cnt;
-};
-
-// Evaluates w1 for one shared expert over blocks [job.b0, job.b1), loading w1 once per 4 rows.
-void run_shared_w1_job(const SharedW1Job& job, const std::span<const Mxfp4ExpertView>& views,
-                       const std::vector<SharedW1User>& users, const std::vector<const uint16_t*>& row_x_bf16,
-                       uint32_t latent, uint32_t nblocks, float clamp, float inv_clamp, SparseBlock* w1_cache) {
-  const Mxfp4ExpertView& ex = views[job.view_idx];
-  const uint32_t q_stride = latent >> 1;
-  const uint32_t s_stride = latent >> 5;
-
-  for (uint32_t u0 = 0; u0 < job.user_cnt;) {
-    const uint32_t mr = std::min<uint32_t>(4u, job.user_cnt - u0);
-    const uint16_t* xs[4];
-    SparseBlock* sbs[4];
-    for (uint32_t m = 0; m < mr; ++m) {
-      const auto& usr = users[job.user_off + u0 + m];
-      xs[m] = row_x_bf16[usr.row];
-      sbs[m] = w1_cache + size_t(usr.cache_id) * nblocks;
-    }
-
-    for (uint32_t b = job.b0; b < job.b1; ++b) {
-      const uint32_t r0 = b << 5;
-      for (uint32_t m = 0; m < mr; ++m) sbs[m][b].nnz = 0;
-      for (uint32_t t = 0; t < 32; t += 4) {
-        if (t + 4 < 32) {
-          _mm_prefetch(reinterpret_cast<const char*>(ex.w1_q + size_t(r0 + t + 4) * q_stride), _MM_HINT_T0);
-        }
-        const uint8_t* qp = ex.w1_q + size_t(r0 + t) * q_stride;
-        const uint8_t* sp = ex.w1_s + size_t(r0 + t) * s_stride;
-        float o[4][4];
-        if (mr == 4) dot4_bf16_multi<4>(qp, sp, xs, latent, o);
-        else if (mr == 3) dot4_bf16_multi<3>(qp, sp, xs, latent, o);
-        else if (mr == 2) dot4_bf16_multi<2>(qp, sp, xs, latent, o);
-        else dot4_bf16_multi<1>(qp, sp, xs, latent, o);
-
-        for (uint32_t m = 0; m < mr; ++m) {
-          SparseBlock& sb = sbs[m][b];
-          uint32_t nnz = sb.nnz;
-          for (uint32_t k = 0; k < 4; ++k) {
-            if (o[m][k] > 0.0f) {
-              const float hv = clamped_relu2_pos_bf16(o[m][k], clamp, inv_clamp);
-              if (hv > 0.0f) {
-                sb.t[nnz] = uint8_t(t + k);
-                sb.h[nnz] = hv;
-                ++nnz;
-              }
-            }
-          }
-          sb.nnz = nnz;
-        }
-      }
-    }
-    u0 += mr;
-  }
-}
-
 void spin_barrier(std::atomic<unsigned>& arrived, std::atomic<unsigned>& gen, unsigned workers) {
   const unsigned g = gen.load(std::memory_order_relaxed);
   if (arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == workers) {
@@ -746,180 +984,296 @@ void spin_barrier(std::atomic<unsigned>& arrived, std::atomic<unsigned>& gen, un
   }
 }
 
-double mxfp4_rows_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
-                       uint32_t ready, std::function_ref<void(uint32_t)>* fetch_cb,
-                       std::function_ref<void()>* wait_io_cb, uint32_t latent, uint32_t inter,
-                       float clamp, std::vector<float>& scratch, Pool& pool, Isa isa) {
+__attribute__((target("avx512f")))
+void reduce_y_avx512(float* dst, const float* parts, uint32_t workers, uint32_t latent) {
+  uint32_t j = 0;
+  for (; j + 16 <= latent; j += 16) {
+    __m512 acc = _mm512_loadu_ps(parts + j);
+    for (uint32_t t = 1; t < workers; ++t) {
+      acc = _mm512_add_ps(acc, _mm512_loadu_ps(parts + size_t(t) * latent + j));
+    }
+    _mm512_storeu_ps(dst + j, acc);
+  }
+  for (; j < latent; ++j) {
+    float v = parts[j];
+    for (uint32_t t = 1; t < workers; ++t) v += parts[size_t(t) * latent + j];
+    dst[j] = v;
+  }
+}
+
+// Fixed deterministic block band size for fused AVX-512 BF16 W1+W2 union batching.
+// 16 blocks = 512 intermediate rows per band (8 bands for inter=4096): keeps per-(row, slot, band)
+// partials compact in L2/L3 while giving 8 parallel tasks per distinct expert and exact bitwise
+// parity across M=1..32, raw vs transposed w2, and thread counts.
+constexpr uint32_t kBf16Band = 16;
+
+// Fixed deterministic reduction-tree partition count per row for non-BF16 fallback paths.
+constexpr uint32_t kFusedParts = 32;
+
+double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
+                            uint32_t ready, std::function_ref<void(uint32_t)>* fetch_cb,
+                            std::function_ref<void()>* wait_io_cb,
+                            std::function_ref<void(unsigned, unsigned)>* promote_cb,
+                            std::function_ref<uint32_t(uint32_t*, uint32_t)>* wait_some_cb,
+                            uint32_t latent, uint32_t inter,
+                            float clamp, std::vector<float>& scratch, Pool& pool) {
   using Clock = std::chrono::steady_clock;
   const unsigned workers = pool.threads();
-  const bool bf16 = isa == Isa::Avx512 && __builtin_cpu_supports("avx512bf16");
   const uint32_t blocks = inter >> 5;
+  const uint32_t nbands = (blocks + kBf16Band - 1u) / kBf16Band;
   const float inv_clamp = 1.0f / clamp;
 
-  struct RowWork {
-    Mxfp4ExpertView experts[10];
-    int32_t cache_id[10];
-    FusedCtx ctx;
+  struct BandUser {
+    uint32_t row;
+    uint32_t slot;
+    float weight;
   };
-  struct Job {
-    uint32_t row, part, expert;
+  struct BandJob {
+    uint32_t view_idx;
+    uint32_t b0;
+    uint32_t b1;
+    uint32_t band;
+    uint32_t user_off;
+    uint32_t user_cnt;
   };
 
-  // Detect experts shared across >= 2 rows (MTP verify M=4, prompt prefill M=32) so w1 is
-  // loaded once from DRAM per 4 rows instead of once per row (bitwise identical output).
-  std::vector<SharedW1User> shared_users;
-  std::vector<SharedW1Job> w1_hit_jobs, w1_miss_jobs;
-  std::vector<RowWork> work(rows.size());
-  for (auto& w : work) std::fill_n(w.cache_id, 10, -1);
+  struct Bf16Workspace {
+    std::vector<uint32_t> slot_base;
+    std::vector<uint32_t> counts, offsets, cur;
+    std::vector<BandUser> users;
+    std::vector<const uint16_t*> row_x_bf16;
+    std::vector<BandJob> hits, misses;
+  };
+  thread_local Bf16Workspace tls_ws;
+  auto& slot_base = tls_ws.slot_base;
+  auto& counts = tls_ws.counts;
+  auto& offsets = tls_ws.offsets;
+  auto& cur = tls_ws.cur;
+  auto& users = tls_ws.users;
+  auto& row_x_bf16 = tls_ws.row_x_bf16;
+  auto& hits = tls_ws.hits;
+  auto& misses = tls_ws.misses;
 
-  uint32_t total_cache_slots = 0;
-  if (bf16 && rows.size() > 1 && !views.empty()) {
-    std::vector<uint32_t> counts(views.size(), 0);
-    for (uint32_t r = 0; r < rows.size(); ++r)
-      for (uint32_t i = 0; i < rows[r].count; ++i) ++counts[rows[r].index[i]];
+  slot_base.resize(rows.size() + 1);
+  slot_base[0] = 0;
+  for (uint32_t r = 0; r < rows.size(); ++r) slot_base[r + 1] = slot_base[r] + rows[r].count;
+  const uint32_t total_slots = slot_base.back();
 
-    std::vector<uint32_t> offsets(views.size() + 1, 0);
-    for (size_t v = 0; v < views.size(); ++v) {
-      offsets[v + 1] = offsets[v] + (counts[v] >= 2 ? counts[v] : 0u);
-    }
-    total_cache_slots = offsets.back();
-    if (total_cache_slots > 0) {
-      shared_users.resize(total_cache_slots);
-      std::vector<uint32_t> cur = offsets;
-      for (uint32_t r = 0; r < rows.size(); ++r) {
-        for (uint32_t i = 0; i < rows[r].count; ++i) {
-          const uint32_t v = rows[r].index[i];
-          if (counts[v] < 2) continue;
-          const uint32_t cid = cur[v]++;
-          shared_users[cid] = {r, cid};
-          work[r].cache_id[i] = int32_t(cid);
-        }
-      }
-      constexpr uint32_t kBand = 8;
-      for (uint32_t v = 0; v < views.size(); ++v) {
-        if (counts[v] < 2) continue;
-        auto& dst = v < ready ? w1_hit_jobs : w1_miss_jobs;
-        for (uint32_t b0 = 0; b0 < blocks; b0 += kBand) {
-          dst.push_back({v, b0, std::min(blocks, b0 + kBand), offsets[v], counts[v]});
-        }
-      }
-    }
-  }
+  counts.assign(views.size(), 0);
+  for (uint32_t r = 0; r < rows.size(); ++r)
+    for (uint32_t s = 0; s < rows[r].count; ++s) ++counts[rows[r].index[s]];
 
-  const size_t stride = size_t(workers + 1) * latent;
-  const size_t cache_floats = size_t(total_cache_slots) * blocks * (sizeof(SparseBlock) / sizeof(float));
-  const size_t need_floats = rows.size() * stride + cache_floats;
-  if (scratch.size() < need_floats) scratch.resize(need_floats);
-  SparseBlock* w1_cache = total_cache_slots
-                              ? reinterpret_cast<SparseBlock*>(scratch.data() + rows.size() * stride)
-                              : nullptr;
+  offsets.assign(views.size() + 1, 0);
+  for (size_t v = 0; v < views.size(); ++v) offsets[v + 1] = offsets[v] + counts[v];
 
-  std::vector<const uint16_t*> row_x_bf16(rows.size(), nullptr);
-  std::vector<Job> hits, misses;
-  hits.reserve(rows.size() * workers);
-
+  users.resize(total_slots);
+  cur = offsets;
   for (uint32_t r = 0; r < rows.size(); ++r) {
-    const auto& row = rows[r];
-    auto& w = work[r];
-    float* x = scratch.data() + r * stride;
-    auto* packed = reinterpret_cast<uint16_t*>(x);
-    if (bf16) {
-      for (uint32_t j = 0; j < latent; ++j) packed[j] = common::f32_to_bf16(row.x[j]);
-      row_x_bf16[r] = packed;
-    } else {
-      pack_x_even_odd(row.x, latent, x, x + latent / 2);
+    for (uint32_t s = 0; s < rows[r].count; ++s) {
+      const uint32_t v = rows[r].index[s];
+      users[cur[v]++] = {r, slot_base[r] + s, rows[r].weight[s]};
     }
-    w.ctx = {w.experts, row.count, x, x + latent / 2, latent, inter, clamp, inv_clamp,
-             x + latent, isa, bf16 ? packed : nullptr, total_cache_slots ? w.cache_id : nullptr, w1_cache};
-    for (uint32_t i = 0; i < row.count; ++i) {
-      w.experts[i] = views[row.index[i]];
-      w.experts[i].route_weight = row.weight[i];
-    }
-    // Preserve each row's original reduction tree. Schedule adjacent slices of
-    // the same expert together so repeated routes share cache lines.
-    const uint32_t chunk = (row.count * blocks + workers - 1) / workers;
-    for (uint32_t t = 0; t < workers; ++t) {
-      const uint32_t first = t * chunk / blocks;
-      if (first >= row.count) {
-        std::fill_n(w.ctx.y_tls + size_t(t) * latent, latent, 0.0f);
-        continue;
+  }
+
+  hits.clear();
+  misses.clear();
+  for (uint32_t v = 0; v < views.size(); ++v) {
+    const uint32_t cnt = counts[v];
+    if (cnt == 0) continue;
+    auto& dst = v < ready ? hits : misses;
+    for (uint32_t u0 = 0; u0 < cnt; u0 += 4) {
+      const uint32_t mr = std::min<uint32_t>(4u, cnt - u0);
+      for (uint32_t p = 0; p < nbands; ++p) {
+        const uint32_t b0 = p * kBf16Band;
+        dst.push_back({v, b0, std::min(blocks, b0 + kBf16Band), p, offsets[v] + u0, mr});
       }
-      bool hit = true;
-      for (uint32_t i = first; i < row.count && i * blocks < (t + 1) * chunk; ++i)
-        if (row.index[i] >= ready) hit = false;
-      (hit ? hits : misses).push_back({r, t, row.index[first]});
     }
   }
-  auto order = [](const Job& a, const Job& b) { return a.expert < b.expert; };
+
+  auto order = [](const BandJob& a, const BandJob& b) {
+    if (a.user_cnt != b.user_cnt) return a.user_cnt > b.user_cnt;
+    if (a.view_idx != b.view_idx) return a.view_idx < b.view_idx;
+    return a.band < b.band;
+  };
   if (rows.size() > 1) {
-    std::sort(hits.begin(), hits.end(), order);
-    std::sort(misses.begin(), misses.end(), order);
+    if (hits.size() > 1) std::sort(hits.begin(), hits.end(), order);
+    if (misses.size() > 1) std::sort(misses.begin(), misses.end(), order);
   }
+
+  const size_t x_floats = (((rows.size() * size_t(latent) + 1u) >> 1) + 15u) & ~size_t(15);
+  const size_t need_floats = x_floats + size_t(total_slots) * nbands * latent;
+  if (scratch.size() < need_floats) scratch.resize(need_floats);
+
+  auto* x_bf16_base = reinterpret_cast<uint16_t*>(scratch.data());
+  float* y_parts = scratch.data() + x_floats;
+
+  row_x_bf16.resize(rows.size());
+  for (uint32_t r = 0; r < rows.size(); ++r) {
+    uint16_t* dst_x = x_bf16_base + size_t(r) * latent;
+    for (uint32_t j = 0; j < latent; ++j) dst_x[j] = common::f32_to_bf16(rows[r].x[j]);
+    row_x_bf16[r] = dst_x;
+  }
+
+  auto run_band = [&](const BandJob& job) {
+    const uint16_t* xs[4];
+    float rw[4];
+    float* ys[4];
+    for (uint32_t m = 0; m < job.user_cnt; ++m) {
+      const auto& u = users[job.user_off + m];
+      xs[m] = row_x_bf16[u.row];
+      rw[m] = u.weight;
+      ys[m] = y_parts + (size_t(u.slot) * nbands + job.band) * latent;
+    }
+    const Mxfp4ExpertView& ex = views[job.view_idx];
+    switch (job.user_cnt) {
+      case 4: fused_expert_band_bf16<4>(ex, job.b0, job.b1, xs, rw, ys, latent, inter, clamp, inv_clamp); break;
+      case 3: fused_expert_band_bf16<3>(ex, job.b0, job.b1, xs, rw, ys, latent, inter, clamp, inv_clamp); break;
+      case 2: fused_expert_band_bf16<2>(ex, job.b0, job.b1, xs, rw, ys, latent, inter, clamp, inv_clamp); break;
+      default: fused_expert_band_bf16<1>(ex, job.b0, job.b1, xs, rw, ys, latent, inter, clamp, inv_clamp); break;
+    }
+  };
+
+  auto reduce_row = [&](uint32_t r) {
+    if (rows[r].count == 0) {
+      std::memset(rows[r].y, 0, size_t(latent) * sizeof(float));
+    } else {
+      reduce_y_avx512(rows[r].y, y_parts + size_t(slot_base[r]) * nbands * latent,
+                      rows[r].count * nbands, latent);
+    }
+  };
 
   std::exception_ptr error;
   std::mutex error_mu;
   double fetch_ms = 0.0;
 
   if (wait_io_cb) {
-    // Async io_uring path: 100% of worker threads compute RAM hits while NVMe DMA runs
-    // concurrently, then one thread reaps completions and all workers evaluate cold misses
-    // inside the same pool dispatch (zero thread starvation, zero second pool wakeup).
     const bool has_misses = ready < views.size();
-    std::atomic<uint32_t> next_w1h{0}, next_hit{0}, next_w1m{0}, next_miss{0};
+    const uint32_t n_cold = has_misses ? uint32_t(views.size() - ready) : 0u;
+    const bool incremental = wait_some_cb != nullptr && n_cold > 1 && workers > 1 && !misses.empty();
+    const bool parallel_reduce = rows.size() > 1 && workers > 1;
+    std::atomic<uint32_t> next_hit{0}, next_miss{0}, next_reduce{0};
     std::atomic<unsigned> bar_arr{0}, bar_gen{0};
-    std::atomic<bool> io_claimed{false}, io_done{!has_misses};
+    std::atomic<bool> io_claimed{false}, io_done{!has_misses}, failed{false};
+    std::vector<std::atomic<uint8_t>> cold_ready(incremental ? n_cold : 0);
+    for (auto& f : cold_ready) f.store(0, std::memory_order_relaxed);
+    std::vector<std::atomic<uint8_t>> miss_claimed(incremental ? misses.size() : 0);
+    for (auto& f : miss_claimed) f.store(0, std::memory_order_relaxed);
+    std::atomic<uint32_t> miss_remaining{uint32_t(misses.size())};
 
-    auto run_async = [&](unsigned) {
-      if (!w1_hit_jobs.empty()) {
-        for (uint32_t i; (i = next_w1h.fetch_add(1, std::memory_order_relaxed)) < w1_hit_jobs.size();) {
-          run_shared_w1_job(w1_hit_jobs[i], views, shared_users, row_x_bf16, latent, blocks, clamp, inv_clamp,
-                            w1_cache);
+    auto run_async = [&](unsigned tid) {
+      const uint32_t wtid = common::chrome_trace::kTidWorkerBase + tid;
+      if (promote_cb) {
+        {
+          common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe",
+                                              "mxfp4_promote_parallel");
+          (*promote_cb)(tid, workers);
         }
         spin_barrier(bar_arr, bar_gen, workers);
       }
-      for (uint32_t i; (i = next_hit.fetch_add(1, std::memory_order_relaxed)) < hits.size();) {
-        const auto& j = hits[i];
-        fused_w1_sparse_w2(&work[j.row].ctx, j.part, workers);
-      }
-      if (!has_misses) return;
-
-      if (!io_claimed.exchange(true, std::memory_order_acq_rel)) {
-        const auto t_wait = Clock::now();
-        try {
-          (*wait_io_cb)();
-        } catch (...) {
-          std::lock_guard lock(error_mu);
-          error = std::current_exception();
+      if (!hits.empty()) {
+        common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_hits_w1w2");
+        for (uint32_t i; (i = next_hit.fetch_add(1, std::memory_order_relaxed)) < hits.size();) {
+          run_band(hits[i]);
         }
-        fetch_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_wait).count();
-        io_done.store(true, std::memory_order_release);
-      } else {
-        while (!io_done.load(std::memory_order_acquire)) _mm_pause();
       }
-      if (error) return;
-
-      if (!w1_miss_jobs.empty()) {
-        for (uint32_t i; (i = next_w1m.fetch_add(1, std::memory_order_relaxed)) < w1_miss_jobs.size();) {
-          run_shared_w1_job(w1_miss_jobs[i], views, shared_users, row_x_bf16, latent, blocks, clamp, inv_clamp,
-                            w1_cache);
+      if (has_misses) {
+        if (incremental) {
+          if (!io_claimed.exchange(true, std::memory_order_acq_rel)) {
+            const auto t_wait = Clock::now();
+            {
+              common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_wait_nvme");
+              try {
+                uint32_t done_idx[32];
+                for (;;) {
+                  const uint32_t got = (*wait_some_cb)(done_idx, 32);
+                  if (got == 0) break;
+                  for (uint32_t g = 0; g < got; ++g) {
+                    if (done_idx[g] >= ready && done_idx[g] < views.size()) {
+                      cold_ready[done_idx[g] - ready].store(1, std::memory_order_release);
+                    }
+                  }
+                }
+                (*wait_io_cb)();
+                for (auto& f : cold_ready) f.store(1, std::memory_order_release);
+              } catch (...) {
+                {
+                  std::lock_guard lock(error_mu);
+                  error = std::current_exception();
+                }
+                failed.store(true, std::memory_order_release);
+              }
+            }
+            fetch_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_wait).count();
+            io_done.store(true, std::memory_order_release);
+          }
+          {
+            common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
+            while (miss_remaining.load(std::memory_order_acquire) > 0 && !failed.load(std::memory_order_acquire)) {
+              bool did_work = false;
+              for (size_t i = 0; i < misses.size(); ++i) {
+                if (miss_claimed[i].load(std::memory_order_relaxed)) continue;
+                if (!cold_ready[misses[i].view_idx - ready].load(std::memory_order_acquire)) continue;
+                if (!miss_claimed[i].exchange(1, std::memory_order_acq_rel)) {
+                  run_band(misses[i]);
+                  miss_remaining.fetch_sub(1, std::memory_order_release);
+                  did_work = true;
+                  break;
+                }
+              }
+              if (!did_work) {
+                if (io_done.load(std::memory_order_acquire) &&
+                    miss_remaining.load(std::memory_order_acquire) == 0) {
+                  break;
+                }
+                _mm_pause();
+              }
+            }
+          }
+        } else {
+          if (!io_claimed.exchange(true, std::memory_order_acq_rel)) {
+            common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_wait_nvme");
+            const auto t_wait = Clock::now();
+            try {
+              (*wait_io_cb)();
+            } catch (...) {
+              {
+                std::lock_guard lock(error_mu);
+                error = std::current_exception();
+              }
+              failed.store(true, std::memory_order_release);
+            }
+            fetch_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_wait).count();
+            io_done.store(true, std::memory_order_release);
+          } else {
+            common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_stall_nvme");
+            while (!io_done.load(std::memory_order_acquire)) _mm_pause();
+          }
+          if (!failed.load(std::memory_order_acquire) && !misses.empty()) {
+            common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
+            for (uint32_t i; (i = next_miss.fetch_add(1, std::memory_order_relaxed)) < misses.size();) {
+              run_band(misses[i]);
+            }
+          }
         }
+      }
+      if (parallel_reduce) {
         spin_barrier(bar_arr, bar_gen, workers);
-      }
-      for (uint32_t i; (i = next_miss.fetch_add(1, std::memory_order_relaxed)) < misses.size();) {
-        const auto& j = misses[i];
-        fused_w1_sparse_w2(&work[j.row].ctx, j.part, workers);
+        if (failed.load(std::memory_order_acquire)) return;
+        for (uint32_t r; (r = next_reduce.fetch_add(1, std::memory_order_relaxed)) < rows.size();) {
+          reduce_row(r);
+        }
       }
     };
     const auto worker = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_async)*>(p))(t); };
     pool.run(worker, &run_async);
     if (error) std::rethrow_exception(error);
+    if (!parallel_reduce) {
+      for (uint32_t r = 0; r < rows.size(); ++r) reduce_row(r);
+    }
   } else {
-    // Callback-fetch path (unit tests and non-uring callers).
-    std::atomic<uint32_t> next_io{ready}, next_w1h{0}, next_hit{0}, next_w1m{0}, next_miss{0};
-    std::atomic<unsigned> bar_arr{0}, bar_gen{0};
+    std::atomic<uint32_t> next_io{ready}, next_hit{0}, next_miss{0};
     const auto start = Clock::now();
-    const unsigned io_threads = ready < views.size() ? std::max(1u, workers / (hits.empty() && w1_hit_jobs.empty() ? 1 : 2)) : 0u;
-    const unsigned hit_workers = workers - io_threads;
+    const unsigned io_threads = ready < views.size() ? std::max(1u, workers / (hits.empty() ? 1 : 2)) : 0u;
 
     auto run_cb = [&](unsigned tid) {
       if (tid < io_threads) {
@@ -932,16 +1286,8 @@ double mxfp4_rows_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp4Expe
           }
         }
       }
-      if (!w1_hit_jobs.empty() && (tid >= io_threads || hit_workers == 0)) {
-        for (uint32_t i; (i = next_w1h.fetch_add(1, std::memory_order_relaxed)) < w1_hit_jobs.size();) {
-          run_shared_w1_job(w1_hit_jobs[i], views, shared_users, row_x_bf16, latent, blocks, clamp, inv_clamp,
-                            w1_cache);
-        }
-      }
-      if (!w1_hit_jobs.empty()) spin_barrier(bar_arr, bar_gen, workers);
       for (uint32_t i; (i = next_hit.fetch_add(1, std::memory_order_relaxed)) < hits.size();) {
-        const auto& j = hits[i];
-        fused_w1_sparse_w2(&work[j.row].ctx, j.part, workers);
+        run_band(hits[i]);
       }
     };
     const auto worker1 = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_cb)*>(p))(t); };
@@ -949,18 +1295,272 @@ double mxfp4_rows_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp4Expe
     if (error) std::rethrow_exception(error);
     fetch_ms = ready < views.size() ? std::chrono::duration<double, std::milli>(Clock::now() - start).count() : 0.0;
 
-    if (!misses.empty() || !w1_miss_jobs.empty()) {
+    if (!misses.empty()) {
       auto run_m = [&](unsigned) {
-        if (!w1_miss_jobs.empty()) {
-          for (uint32_t i; (i = next_w1m.fetch_add(1, std::memory_order_relaxed)) < w1_miss_jobs.size();) {
-            run_shared_w1_job(w1_miss_jobs[i], views, shared_users, row_x_bf16, latent, blocks, clamp, inv_clamp,
-                              w1_cache);
-          }
-          spin_barrier(bar_arr, bar_gen, workers);
+        for (uint32_t i; (i = next_miss.fetch_add(1, std::memory_order_relaxed)) < misses.size();) {
+          run_band(misses[i]);
         }
+      };
+      const auto worker2 = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_m)*>(p))(t); };
+      pool.run(worker2, &run_m);
+    }
+    for (uint32_t r = 0; r < rows.size(); ++r) reduce_row(r);
+  }
+  return fetch_ms;
+}
+
+double mxfp4_rows_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
+                       uint32_t ready, std::function_ref<void(uint32_t)>* fetch_cb,
+                       std::function_ref<void()>* wait_io_cb,
+                       std::function_ref<void(unsigned, unsigned)>* promote_cb,
+                       std::function_ref<uint32_t(uint32_t*, uint32_t)>* wait_some_cb,
+                       uint32_t latent, uint32_t inter,
+                       float clamp, std::vector<float>& scratch, Pool& pool, Isa isa) {
+  if (isa == Isa::Avx512 && __builtin_cpu_supports("avx512bf16")) {
+    return mxfp4_rows_bf16_impl(rows, views, ready, fetch_cb, wait_io_cb, promote_cb, wait_some_cb,
+                                latent, inter, clamp, scratch, pool);
+  }
+
+  using Clock = std::chrono::steady_clock;
+  const unsigned workers = pool.threads();
+  const uint32_t blocks = inter >> 5;
+  const float inv_clamp = 1.0f / clamp;
+
+  struct RowWork {
+    Mxfp4ExpertView experts[10];
+    FusedCtx ctx;
+  };
+  struct Job {
+    uint32_t row, part, expert, bstart;
+    uint32_t cold_cnt;
+    uint32_t cold_views[4];
+  };
+
+  struct RowsWorkspace {
+    std::vector<RowWork> work;
+    std::vector<Job> hits, misses;
+  };
+  thread_local RowsWorkspace tls_ws;
+  auto& work = tls_ws.work;
+  auto& hits = tls_ws.hits;
+  auto& misses = tls_ws.misses;
+
+  work.resize(rows.size());
+  const size_t stride = size_t(kFusedParts + 1) * latent;
+  const size_t need_floats = rows.size() * stride;
+  if (scratch.size() < need_floats) scratch.resize(need_floats);
+
+  hits.clear();
+  misses.clear();
+
+  for (uint32_t r = 0; r < rows.size(); ++r) {
+    const auto& row = rows[r];
+    auto& w = work[r];
+    float* x = scratch.data() + r * stride;
+    pack_x_even_odd(row.x, latent, x, x + latent / 2);
+    w.ctx = {w.experts, row.count, x, x + latent / 2, latent, inter, clamp, inv_clamp, x + latent, isa};
+    for (uint32_t i = 0; i < row.count; ++i) {
+      w.experts[i] = views[row.index[i]];
+      w.experts[i].route_weight = row.weight[i];
+    }
+    const uint32_t chunk = (row.count * blocks + kFusedParts - 1) / kFusedParts;
+    for (uint32_t t = 0; t < kFusedParts; ++t) {
+      const uint32_t u0 = t * chunk;
+      const uint32_t first = u0 / blocks;
+      if (first >= row.count) {
+        std::fill_n(w.ctx.y_tls + size_t(t) * latent, latent, 0.0f);
+        continue;
+      }
+      Job jb{r, t, row.index[first], u0 % blocks, 0, {}};
+      bool hit = true;
+      for (uint32_t i = first; i < row.count && i * blocks < (t + 1) * chunk; ++i) {
+        const uint32_t v = row.index[i];
+        if (v >= ready) {
+          hit = false;
+          if (jb.cold_cnt < 4) {
+            bool dup = false;
+            for (uint32_t q = 0; q < jb.cold_cnt; ++q)
+              if (jb.cold_views[q] == v) dup = true;
+            if (!dup) jb.cold_views[jb.cold_cnt++] = v;
+          } else {
+            jb.cold_cnt = 5;
+          }
+        }
+      }
+      (hit ? hits : misses).push_back(jb);
+    }
+  }
+  auto order = [](const Job& a, const Job& b) {
+    if (a.expert != b.expert) return a.expert < b.expert;
+    return a.bstart < b.bstart;
+  };
+  if (rows.size() > 1) {
+    std::sort(hits.begin(), hits.end(), order);
+    std::sort(misses.begin(), misses.end(), order);
+  }
+
+  std::exception_ptr error;
+  std::mutex error_mu;
+  double fetch_ms = 0.0;
+
+  if (wait_io_cb) {
+    const bool has_misses = ready < views.size();
+    const uint32_t n_cold = has_misses ? uint32_t(views.size() - ready) : 0u;
+    const bool incremental = wait_some_cb != nullptr && n_cold > 1 && workers > 1;
+    std::atomic<uint32_t> next_hit{0}, next_miss{0};
+    std::atomic<unsigned> bar_arr{0}, bar_gen{0};
+    std::atomic<bool> io_claimed{false}, io_done{!has_misses}, failed{false};
+    std::vector<std::atomic<uint8_t>> cold_ready(n_cold);
+    for (auto& f : cold_ready) f.store(0, std::memory_order_relaxed);
+    std::vector<std::atomic<uint8_t>> miss_claimed(incremental ? misses.size() : 0);
+    for (auto& f : miss_claimed) f.store(0, std::memory_order_relaxed);
+    std::atomic<uint32_t> miss_remaining{uint32_t(misses.size())};
+
+    auto job_cold_ready = [&](const Job& j) -> bool {
+      if (j.cold_cnt > 4) return io_done.load(std::memory_order_acquire);
+      for (uint32_t q = 0; q < j.cold_cnt; ++q) {
+        const uint32_t ci = j.cold_views[q] - ready;
+        if (!cold_ready[ci].load(std::memory_order_acquire)) return false;
+      }
+      return true;
+    };
+
+    auto run_async = [&](unsigned tid) {
+      const uint32_t wtid = common::chrome_trace::kTidWorkerBase + tid;
+      if (promote_cb) {
+        {
+          common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe",
+                                              "mxfp4_promote_parallel");
+          (*promote_cb)(tid, workers);
+        }
+        spin_barrier(bar_arr, bar_gen, workers);
+      }
+      {
+        common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_hits_w1w2");
+        for (uint32_t i; (i = next_hit.fetch_add(1, std::memory_order_relaxed)) < hits.size();) {
+          const auto& j = hits[i];
+          fused_w1_sparse_w2(&work[j.row].ctx, j.part, kFusedParts);
+        }
+      }
+      if (!has_misses) return;
+
+      if (incremental) {
+        if (!io_claimed.exchange(true, std::memory_order_acq_rel)) {
+          const auto t_wait = Clock::now();
+          {
+            common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_wait_nvme");
+            try {
+              uint32_t done_idx[32];
+              for (;;) {
+                const uint32_t got = (*wait_some_cb)(done_idx, 32);
+                if (got == 0) break;
+                for (uint32_t g = 0; g < got; ++g) {
+                  if (done_idx[g] >= ready && done_idx[g] < views.size()) {
+                    cold_ready[done_idx[g] - ready].store(1, std::memory_order_release);
+                  }
+                }
+              }
+              (*wait_io_cb)();
+              for (auto& f : cold_ready) f.store(1, std::memory_order_release);
+            } catch (...) {
+              {
+                std::lock_guard lock(error_mu);
+                error = std::current_exception();
+              }
+              failed.store(true, std::memory_order_release);
+            }
+          }
+          fetch_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_wait).count();
+          io_done.store(true, std::memory_order_release);
+        }
+        {
+          common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
+          while (miss_remaining.load(std::memory_order_acquire) > 0 && !failed.load(std::memory_order_acquire)) {
+            bool did_work = false;
+            for (size_t i = 0; i < misses.size(); ++i) {
+              if (miss_claimed[i].load(std::memory_order_relaxed)) continue;
+              if (!job_cold_ready(misses[i])) continue;
+              if (!miss_claimed[i].exchange(1, std::memory_order_acq_rel)) {
+                const auto& j = misses[i];
+                fused_w1_sparse_w2(&work[j.row].ctx, j.part, kFusedParts);
+                miss_remaining.fetch_sub(1, std::memory_order_release);
+                did_work = true;
+                break;
+              }
+            }
+            if (!did_work) {
+              if (io_done.load(std::memory_order_acquire) && miss_remaining.load(std::memory_order_acquire) == 0) {
+                break;
+              }
+              _mm_pause();
+            }
+          }
+        }
+        return;
+      }
+
+      if (!io_claimed.exchange(true, std::memory_order_acq_rel)) {
+        common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_wait_nvme");
+        const auto t_wait = Clock::now();
+        try {
+          (*wait_io_cb)();
+        } catch (...) {
+          {
+            std::lock_guard lock(error_mu);
+            error = std::current_exception();
+          }
+          failed.store(true, std::memory_order_release);
+        }
+        fetch_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_wait).count();
+        io_done.store(true, std::memory_order_release);
+      } else {
+        common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_stall_nvme");
+        while (!io_done.load(std::memory_order_acquire)) _mm_pause();
+      }
+      if (failed.load(std::memory_order_acquire)) return;
+
+      {
+        common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
         for (uint32_t i; (i = next_miss.fetch_add(1, std::memory_order_relaxed)) < misses.size();) {
           const auto& j = misses[i];
-          fused_w1_sparse_w2(&work[j.row].ctx, j.part, workers);
+          fused_w1_sparse_w2(&work[j.row].ctx, j.part, kFusedParts);
+        }
+      }
+    };
+    const auto worker = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_async)*>(p))(t); };
+    pool.run(worker, &run_async);
+    if (error) std::rethrow_exception(error);
+  } else {
+    std::atomic<uint32_t> next_io{ready}, next_hit{0}, next_miss{0};
+    const auto start = Clock::now();
+    const unsigned io_threads = ready < views.size() ? std::max(1u, workers / (hits.empty() ? 1 : 2)) : 0u;
+
+    auto run_cb = [&](unsigned tid) {
+      if (tid < io_threads) {
+        for (uint32_t i; (i = next_io.fetch_add(1, std::memory_order_relaxed)) < views.size();) {
+          try {
+            (*fetch_cb)(i);
+          } catch (...) {
+            std::lock_guard lock(error_mu);
+            error = std::current_exception();
+          }
+        }
+      }
+      for (uint32_t i; (i = next_hit.fetch_add(1, std::memory_order_relaxed)) < hits.size();) {
+        const auto& j = hits[i];
+        fused_w1_sparse_w2(&work[j.row].ctx, j.part, kFusedParts);
+      }
+    };
+    const auto worker1 = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_cb)*>(p))(t); };
+    pool.run(worker1, &run_cb);
+    if (error) std::rethrow_exception(error);
+    fetch_ms = ready < views.size() ? std::chrono::duration<double, std::milli>(Clock::now() - start).count() : 0.0;
+
+    if (!misses.empty()) {
+      auto run_m = [&](unsigned) {
+        for (uint32_t i; (i = next_miss.fetch_add(1, std::memory_order_relaxed)) < misses.size();) {
+          const auto& j = misses[i];
+          fused_w1_sparse_w2(&work[j.row].ctx, j.part, kFusedParts);
         }
       };
       const auto worker2 = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_m)*>(p))(t); };
@@ -970,26 +1570,32 @@ double mxfp4_rows_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp4Expe
 
   for (uint32_t r = 0; r < rows.size(); ++r) {
     const float* parts = work[r].ctx.y_tls;
-    std::copy_n(parts, latent, rows[r].y);
-    for (uint32_t t = 1; t < workers; ++t)
-      for (uint32_t j = 0; j < latent; ++j) rows[r].y[j] += parts[size_t(t) * latent + j];
+    if (isa == Isa::Avx512) {
+      reduce_y_avx512(rows[r].y, parts, kFusedParts, latent);
+    } else {
+      std::copy_n(parts, latent, rows[r].y);
+      for (uint32_t t = 1; t < kFusedParts; ++t)
+        for (uint32_t j = 0; j < latent; ++j) rows[r].y[j] += parts[size_t(t) * latent + j];
+    }
   }
   return fetch_ms;
 }
 
 }  // namespace
 
-void transpose_w2_mxfp4(const uint8_t* w2_q, const uint8_t* w2_s, uint8_t* w2_q_t, uint8_t* w2_s_t,
-                        uint32_t latent, uint32_t inter) {
+void transpose_w2_mxfp4_slice(const uint8_t* w2_q, const uint8_t* w2_s, uint8_t* w2_q_t, uint8_t* w2_s_t,
+                              uint32_t latent, uint32_t inter, uint32_t b_begin, uint32_t b_end) {
   const uint32_t src_q_stride = inter >> 1;
   const uint32_t dst_q_stride = latent >> 1;
   const uint32_t nblocks = inter >> 5;
   const uint32_t jblocks = latent >> 5;
+  b_end = std::min(b_end, nblocks);
+  if (b_begin >= b_end) return;
 
-  // Transpose scales [latent][nblocks] -> [nblocks][latent] in 16x16 SIMD tiles
+  // Transpose scales [latent][b_begin..b_end) -> [b_begin..b_end)[latent] in 16x16 SIMD tiles
   for (uint32_t j0 = 0; j0 < latent; j0 += 16) {
-    for (uint32_t b0 = 0; b0 < nblocks; b0 += 16) {
-      const uint32_t nb = std::min<uint32_t>(16u, nblocks - b0);
+    for (uint32_t b0 = b_begin; b0 < b_end; b0 += 16) {
+      const uint32_t nb = std::min<uint32_t>(16u, b_end - b0);
       if (nb == 16) {
         __m128i in[16], out[16];
 #pragma GCC unroll 16
@@ -1018,7 +1624,7 @@ void transpose_w2_mxfp4(const uint8_t* w2_q, const uint8_t* w2_s, uint8_t* w2_q_
   for (uint32_t jb = 0; jb < jblocks; ++jb) {
     const uint32_t j0 = jb << 5;
     const uint32_t dst_col_off = jb << 4;
-    for (uint32_t b = 0; b < nblocks; ++b) {
+    for (uint32_t b = b_begin; b < b_end; ++b) {
       const uint32_t i0 = b << 5;
       const uint32_t src_byte_off = b << 4;
       __m128i lo_in[16], hi_in[16], lo_t[16], hi_t[16];
@@ -1041,6 +1647,11 @@ void transpose_w2_mxfp4(const uint8_t* w2_q, const uint8_t* w2_s, uint8_t* w2_q_
       }
     }
   }
+}
+
+void transpose_w2_mxfp4(const uint8_t* w2_q, const uint8_t* w2_s, uint8_t* w2_q_t, uint8_t* w2_s_t,
+                        uint32_t latent, uint32_t inter) {
+  transpose_w2_mxfp4_slice(w2_q, w2_s, w2_q_t, w2_s_t, latent, inter, 0, inter >> 5);
 }
 
 namespace {
@@ -1095,7 +1706,6 @@ void mxfp4_latent_experts_add(const Mxfp4ExpertView* experts, uint32_t count, co
     return;
   }
 
-  const unsigned nthreads = pool ? pool->threads() : 1u;
   bool all_transposed = true;
   for (uint32_t e = 0; e < count; ++e) {
     if (!experts[e].w2_transposed) {
@@ -1105,7 +1715,43 @@ void mxfp4_latent_experts_add(const Mxfp4ExpertView* experts, uint32_t count, co
   }
 
   if (all_transposed) {
-    const size_t need = size_t(latent) + size_t(nthreads) * latent;
+    const bool bf16 = isa == Isa::Avx512 && __builtin_cpu_supports("avx512bf16");
+    if (bf16) {
+      const uint32_t blocks = inter >> 5;
+      const uint32_t nbands = (blocks + kBf16Band - 1u) / kBf16Band;
+      const uint32_t total_jobs = count * nbands;
+      const size_t x_floats = (((latent + 1u) >> 1) + 15u) & ~size_t(15);
+      const size_t need = x_floats + size_t(total_jobs) * latent;
+      if (scratch_h.size() < need) scratch_h.resize(need);
+      auto* x_bf16 = reinterpret_cast<uint16_t*>(scratch_h.data());
+      for (uint32_t j = 0; j < latent; ++j) x_bf16[j] = common::f32_to_bf16(x_f32[j]);
+      float* y_tls = scratch_h.data() + x_floats;
+      const float inv_clamp = 1.0f / clamp_scale;
+
+      std::atomic<uint32_t> next_job{0};
+      auto run_jobs = [&](unsigned) {
+        for (uint32_t p; (p = next_job.fetch_add(1, std::memory_order_relaxed)) < total_jobs;) {
+          const uint32_t e = p / nbands;
+          const uint32_t band = p % nbands;
+          const uint32_t b0 = band * kBf16Band;
+          const uint32_t b1 = std::min(blocks, b0 + kBf16Band);
+          const uint16_t* xs[1] = {x_bf16};
+          const float rw[1] = {experts[e].route_weight};
+          float* ys[1] = {y_tls + size_t(p) * latent};
+          fused_expert_band_bf16<1>(experts[e], b0, b1, xs, rw, ys, latent, inter, clamp_scale, inv_clamp);
+        }
+      };
+      const auto worker = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_jobs)*>(p))(t); };
+      if (pool && pool->threads() > 1) {
+        pool->run(worker, &run_jobs);
+      } else {
+        run_jobs(0);
+      }
+      reduce_y_avx512(y_out, y_tls, total_jobs, latent);
+      return;
+    }
+
+    const size_t need = size_t(latent) + size_t(kFusedParts) * latent;
     if (scratch_h.size() < need) scratch_h.resize(need);
     float* x_ev = scratch_h.data();
     float* x_od = x_ev + (latent >> 1);
@@ -1113,16 +1759,27 @@ void mxfp4_latent_experts_add(const Mxfp4ExpertView* experts, uint32_t count, co
     pack_x_even_odd(x_f32, latent, x_ev, x_od);
 
     FusedCtx ctx{experts, count, x_ev, x_od, latent, inter, clamp_scale, 1.0f / clamp_scale, y_tls, isa};
+    std::atomic<uint32_t> next_part{0};
+    auto run_parts = [&](unsigned) {
+      for (uint32_t p; (p = next_part.fetch_add(1, std::memory_order_relaxed)) < kFusedParts;) {
+        fused_w1_sparse_w2(&ctx, p, kFusedParts);
+      }
+    };
+    const auto worker = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_parts)*>(p))(t); };
     if (pool && pool->threads() > 1) {
-      pool->run(fused_w1_sparse_w2, &ctx);
+      pool->run(worker, &run_parts);
     } else {
-      fused_w1_sparse_w2(&ctx, 0, 1);
+      run_parts(0);
     }
 
-    std::memcpy(y_out, y_tls, size_t(latent) * sizeof(float));
-    for (unsigned t = 1; t < nthreads; ++t) {
-      const float* yt = y_tls + size_t(t) * latent;
-      for (uint32_t j = 0; j < latent; ++j) y_out[j] += yt[j];
+    if (isa == Isa::Avx512) {
+      reduce_y_avx512(y_out, y_tls, kFusedParts, latent);
+    } else {
+      std::memcpy(y_out, y_tls, size_t(latent) * sizeof(float));
+      for (uint32_t t = 1; t < kFusedParts; ++t) {
+        const float* yt = y_tls + size_t(t) * latent;
+        for (uint32_t j = 0; j < latent; ++j) y_out[j] += yt[j];
+      }
     }
     return;
   }
@@ -1158,13 +1815,25 @@ void mxfp4_latent_experts_add(const Mxfp4ExpertView* experts, uint32_t count, co
 double mxfp4_rows(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
                   uint32_t ready, std::function_ref<void(uint32_t)> fetch, uint32_t latent, uint32_t inter,
                   float clamp, std::vector<float>& scratch, Pool& pool, Isa isa) {
-  return mxfp4_rows_impl(rows, views, ready, &fetch, nullptr, latent, inter, clamp, scratch, pool, isa);
+  return mxfp4_rows_impl(rows, views, ready, &fetch, nullptr, nullptr, nullptr, latent, inter, clamp, scratch, pool,
+                         isa);
 }
 
 double mxfp4_rows_async(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
                         uint32_t ready, std::function_ref<void()> wait_io, uint32_t latent, uint32_t inter,
                         float clamp, std::vector<float>& scratch, Pool& pool, Isa isa) {
-  return mxfp4_rows_impl(rows, views, ready, nullptr, &wait_io, latent, inter, clamp, scratch, pool, isa);
+  return mxfp4_rows_impl(rows, views, ready, nullptr, &wait_io, nullptr, nullptr, latent, inter, clamp, scratch, pool,
+                         isa);
+}
+
+double mxfp4_rows_async_pipelined(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
+                                  uint32_t ready, bool has_promote,
+                                  std::function_ref<void(unsigned, unsigned)> promote_slice, bool has_wait_some,
+                                  std::function_ref<uint32_t(uint32_t*, uint32_t)> wait_some_io,
+                                  std::function_ref<void()> wait_all_io, uint32_t latent, uint32_t inter,
+                                  float clamp, std::vector<float>& scratch, Pool& pool, Isa isa) {
+  return mxfp4_rows_impl(rows, views, ready, nullptr, &wait_all_io, has_promote ? &promote_slice : nullptr,
+                         has_wait_some ? &wait_some_io : nullptr, latent, inter, clamp, scratch, pool, isa);
 }
 
 void mxfp4_latent_expert_ref(const Mxfp4ExpertView& e, const float* x_f32, uint32_t latent, uint32_t inter,

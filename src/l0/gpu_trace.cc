@@ -102,4 +102,149 @@ double GpuClockAnchor::duration_us(uint64_t raw_start, uint64_t raw_end) const n
   return static_cast<double>((e - s) & mask_) / calib_.cycles_per_us;
 }
 
+GpuTraceRing::GpuTraceRing(ze_context_handle_t ctx, ze_device_handle_t dev, uint32_t gpu_tid)
+    : ctx_(ctx), dev_(dev), anchor_(dev, gpu_tid) {
+  gpu_tid_ = anchor_.gpu_tid();
+  // Pre-allocate one full pool upfront so tracing never triggers mid-flight driver syncs.
+  grow();
+}
+
+GpuTraceRing::~GpuTraceRing() {
+  for (ze_event_handle_t e : events_) zeEventDestroy(e);
+  for (ze_event_pool_handle_t p : pools_) zeEventPoolDestroy(p);
+}
+
+void GpuTraceRing::grow() {
+  const size_t old_cap = events_.size();
+  const size_t new_cap = old_cap + kPoolBlock;
+  ze_event_pool_desc_t pd{};
+  pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+  pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE | ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP;
+  pd.count = kPoolBlock;
+  ze_event_pool_handle_t pool = nullptr;
+  ZE_CHECK(zeEventPoolCreate(ctx_, &pd, 1, &dev_, &pool));
+
+  std::vector<ze_event_handle_t> created;
+  created.reserve(kPoolBlock);
+  try {
+    for (uint32_t i = 0; i < kPoolBlock; ++i) {
+      ze_event_desc_t ed{};
+      ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+      ed.index = i;
+      ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+      ed.wait = 0;
+      ze_event_handle_t ev = nullptr;
+      ZE_CHECK(zeEventCreate(pool, &ed, &ev));
+      created.push_back(ev);
+    }
+    std::vector<ze_event_handle_t> new_events;
+    std::vector<Record> new_records;
+    new_events.reserve(new_cap);
+    new_records.reserve(new_cap);
+    for (size_t i = 0; i < count_; ++i) {
+      const size_t idx = (head_ + i) % old_cap;
+      new_events.push_back(events_[idx]);
+      new_records.push_back(records_[idx]);
+    }
+    for (size_t i = count_; i < old_cap; ++i) {
+      const size_t idx = (head_ + i) % old_cap;
+      new_events.push_back(events_[idx]);
+      new_records.push_back(records_[idx]);
+    }
+    for (ze_event_handle_t ev : created) {
+      new_events.push_back(ev);
+      new_records.emplace_back();
+    }
+    pools_.push_back(pool);
+    events_.swap(new_events);
+    records_.swap(new_records);
+    head_ = 0;
+  } catch (...) {
+    for (ze_event_handle_t ev : created) zeEventDestroy(ev);
+    zeEventPoolDestroy(pool);
+    throw;
+  }
+}
+
+ze_event_handle_t GpuTraceRing::acquire(std::string_view cat, std::string_view name, std::string_view args,
+                                        uint64_t flow_in, uint64_t flow_out) {
+  if (!common::chrome_trace::enabled()) return nullptr;
+  // Grow instead of querying/resetting events while in-order commands are still in flight:
+  // mid-flight event resets on an immediate command list can serialize the GPU queue.
+  if (count_ == events_.size()) grow();
+  const size_t slot = (head_ + count_) % events_.size();
+  ++count_;
+  Record& rec = records_[slot];
+  rec.flow_in = flow_in;
+  rec.flow_out = flow_out;
+  common::chrome_trace::copy_str(rec.cat, sizeof(rec.cat), cat);
+  common::chrome_trace::copy_str(rec.name, sizeof(rec.name), name);
+  common::chrome_trace::copy_json_args(rec.args, sizeof(rec.args), args);
+  return events_[slot];
+}
+
+bool GpuTraceRing::emit_and_reset(size_t slot) {
+  ze_kernel_timestamp_result_t ts{};
+  const ze_result_t qr = zeEventQueryKernelTimestamp(events_[slot], &ts);
+  if (qr == ZE_RESULT_SUCCESS && anchor_.valid()) {
+    const Record& rec = records_[slot];
+    const double start_us = anchor_.to_host_us(ts.global.kernelStart);
+    const double dur_us = anchor_.duration_us(ts.global.kernelStart, ts.global.kernelEnd);
+    common::chrome_trace::complete(common::chrome_trace::kPidGpu, gpu_tid_, rec.cat, rec.name, start_us, dur_us,
+                                   rec.args);
+    if (rec.flow_in) {
+      common::chrome_trace::flow_end(rec.flow_in, common::chrome_trace::kPidGpu, gpu_tid_, rec.cat, rec.name,
+                                     start_us);
+    }
+    if (rec.flow_out) {
+      common::chrome_trace::flow_start(rec.flow_out, common::chrome_trace::kPidGpu, gpu_tid_, rec.cat, rec.name,
+                                       start_us + dur_us);
+    }
+  } else if (qr == ZE_RESULT_NOT_READY) {
+    return false;
+  } else if (qr != ZE_RESULT_SUCCESS) {
+    std::fprintf(stderr, "chrome_trace: zeEventQueryKernelTimestamp failed (0x%X)\n", unsigned(qr));
+  }
+  const ze_result_t rr = zeEventHostReset(events_[slot]);
+  if (rr != ZE_RESULT_SUCCESS) {
+    std::fprintf(stderr, "chrome_trace: zeEventHostReset failed (0x%X)\n", unsigned(rr));
+    return false;
+  }
+  return true;
+}
+
+void GpuTraceRing::drain() {
+  anchor_.maybe_recalibrate();
+  while (count_ > 0) {
+    if (!emit_and_reset(head_)) break;
+    head_ = (head_ + 1) % events_.size();
+    --count_;
+  }
+}
+
+void GpuTraceRing::drain_completed() {
+  anchor_.maybe_recalibrate();
+  while (count_ > 0) {
+    const ze_result_t st = zeEventQueryStatus(events_[head_]);
+    if (st == ZE_RESULT_NOT_READY) break;
+    if (st != ZE_RESULT_SUCCESS) {
+      std::fprintf(stderr, "chrome_trace: zeEventQueryStatus failed (0x%X)\n", unsigned(st));
+      break;
+    }
+    if (!emit_and_reset(head_)) break;
+    head_ = (head_ + 1) % events_.size();
+    --count_;
+  }
+}
+
+void GpuTraceRing::discard() {
+  while (count_ > 0) {
+    const ze_result_t st = zeEventQueryStatus(events_[head_]);
+    if (st == ZE_RESULT_NOT_READY) break;
+    if (zeEventHostReset(events_[head_]) != ZE_RESULT_SUCCESS) break;
+    head_ = (head_ + 1) % events_.size();
+    --count_;
+  }
+}
+
 }  // namespace l0

@@ -50,6 +50,14 @@ class NvmeUringReader {
   // is completed inside `wait_async`.
   void submit_async(const NvmeReadReq* reqs, size_t count);
   void wait_async(const NvmeReadReq* reqs, size_t count);
+  // Incremental async reaping: waits until at least one in-flight CQE completes from the
+  // currently submitted wave (`count <= queue_capacity()`), fills `out_indices[0..n)` with
+  // successfully completed request indices in `reqs`, and returns `n` (0 when none remain).
+  // Call `wait_async` afterward to finish any additional waves or fallback reads.
+  uint32_t wait_some_async(const NvmeReadReq* reqs, size_t count, uint32_t* out_indices, uint32_t max_out);
+  // Drain only remaining in-flight CQEs (without submitting further waves or rethrowing),
+  // safe to call during error unwind before recycling destination buffers.
+  void drain_inflight(const NvmeReadReq* reqs, size_t count) noexcept;
 
   bool uring_active() const { return uring_active_; }
   bool o_direct_active(uint32_t fd_index = 0) const {

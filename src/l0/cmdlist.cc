@@ -1,4 +1,5 @@
 #include "l0/cmdlist.h"
+#include <stdexcept>
 #include <vector>
 #include "common/copy_chunks.h"
 #include "l0/error.h"
@@ -66,26 +67,31 @@ CmdList::CmdList(CmdList&& o) noexcept
 // pieces of at most 256 MiB (common/copy_chunks.h has why: NEO maps a >= 512 MB plain host
 // source directly, and the userptr re-pin can time out under host memory pressure). Every
 // upload - lm_head, the embed from the mmap, the int4 staging - comes through here.
-void CmdList::copy(void* dst, const void* src, size_t bytes) {
+void CmdList::copy(void* dst, const void* src, size_t bytes, ze_event_handle_t signal) {
   order();
   if (bytes <= common::kMaxCopyChunk) {
-    ZE_CHECK(zeCommandListAppendMemoryCopy(l_, dst, src, bytes, nullptr, 0, nullptr));
+    ZE_CHECK(zeCommandListAppendMemoryCopy(l_, dst, src, bytes, signal, 0, nullptr));
     return;
+  }
+  if (signal != nullptr) {
+    throw std::invalid_argument("CmdList::copy: signal event is only supported for single-chunk copies (<= 256 MiB)");
   }
   common::for_each_copy_chunk(bytes, common::kMaxCopyChunk, [&](size_t off, size_t n) {
     ZE_CHECK(zeCommandListAppendMemoryCopy(l_, static_cast<uint8_t*>(dst) + off,
                                            static_cast<const uint8_t*>(src) + off, n, nullptr, 0, nullptr));
   });
 }
-void CmdList::fill(void* dst, uint32_t pattern, size_t bytes) {
+void CmdList::fill(void* dst, uint32_t pattern, size_t bytes, ze_event_handle_t signal) {
   order();
-  ZE_CHECK(zeCommandListAppendMemoryFill(l_, dst, &pattern, sizeof pattern, bytes, nullptr, 0, nullptr));
+  ZE_CHECK(zeCommandListAppendMemoryFill(l_, dst, &pattern, sizeof pattern, bytes, signal, 0, nullptr));
 }
 void CmdList::launch(Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz, Event* signal) {
+  launch_ev(k, gx, gy, gz, signal ? signal->handle() : nullptr);
+}
+void CmdList::launch_ev(Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz, ze_event_handle_t signal) {
   order();
   ze_group_count_t gc{gx, gy, gz};
-  ZE_CHECK(zeCommandListAppendLaunchKernel(l_, k.handle(), &gc,
-                                           signal ? signal->handle() : nullptr, 0, nullptr));
+  ZE_CHECK(zeCommandListAppendLaunchKernel(l_, k.handle(), &gc, signal, 0, nullptr));
 }
 void CmdList::barrier_signal(ze_event_handle_t e) {
   ZE_CHECK(zeCommandListAppendBarrier(l_, e, 0, nullptr));
