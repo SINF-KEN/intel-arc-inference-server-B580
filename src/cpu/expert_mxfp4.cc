@@ -192,7 +192,7 @@ void dot4_mxfp4_avx512_packed(const uint8_t* __restrict q, const uint8_t* __rest
 // Because table[0..15] == table[16..31] and vpermw reads only bits [4:0], no & 15 mask is needed.
 template <uint32_t MR>
 __attribute__((target("avx512bf16,avx512bw,avx512vl")))
-void dot4_bf16_multi(const uint8_t* __restrict q, const uint8_t* __restrict s,
+void dot4_bf16_multi(const uint8_t* __restrict q, const uint8_t* __restrict s, const uint8_t* next_q,
                      const uint16_t* const* __restrict xs, uint32_t K, float out[MR][4]) {
   const __m512i table = _mm512_broadcast_i64x4(_mm256_setr_epi16(
       0, 0x3f80, 0x4000, 0x4040, 0x4080, 0x40c0, 0x4100, 0x4140,
@@ -206,6 +206,9 @@ void dot4_bf16_multi(const uint8_t* __restrict q, const uint8_t* __restrict s,
   const uint32_t kb = K >> 5;
   const uint32_t qs = K >> 1;
   for (uint32_t b = 0; b < kb; ++b) {
+    // Four rows consume 4 x 16 bytes per block. Stream the next four rows
+    // one cache line at a time, with no per-row prefetch branches.
+    _mm_prefetch(reinterpret_cast<const char*>(next_q + size_t(b) * 64), _MM_HINT_T0);
     __m512bh av[MR];
 #pragma GCC unroll 4
     for (uint32_t m = 0; m < MR; ++m)
@@ -213,9 +216,6 @@ void dot4_bf16_multi(const uint8_t* __restrict q, const uint8_t* __restrict s,
 #pragma GCC unroll 4
     for (uint32_t r = 0; r < 4; ++r) {
       const uint8_t* qp = q + size_t(r) * qs + (b << 4);
-      if ((b & 3u) == 0u && (b << 4) + 128u < qs) {
-        _mm_prefetch(reinterpret_cast<const char*>(qp + 128), _MM_HINT_T0);
-      }
       const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qp));
       const auto lo = _mm256_cvtepu8_epi16(bytes);
       const auto pairs = _mm256_or_si256(lo, _mm256_slli_epi16(lo, 4));
@@ -522,16 +522,10 @@ void fused_expert_band_bf16(const Mxfp4ExpertView& ex, uint32_t b0, uint32_t b1,
     uint32_t even_mask = 0u, odd_mask = 0u;
 
     for (uint32_t t = 0; t < 32; t += 4) {
-      if (t + 4 < 32) {
-        const uint8_t* pf = ex.w1_q + size_t(r0 + t + 4) * w1_q_stride;
-        _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(pf + w1_q_stride), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(pf + 2 * w1_q_stride), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(pf + 3 * w1_q_stride), _MM_HINT_T0);
-      }
+      const uint32_t next = std::min(r0 + t + 4, inter - 4);
       float o[MR][4];
       dot4_bf16_multi<MR>(ex.w1_q + size_t(r0 + t) * w1_q_stride, ex.w1_s + size_t(r0 + t) * w1_s_stride,
-                          xs, latent, o);
+                          ex.w1_q + size_t(next) * w1_q_stride, xs, latent, o);
       const uint32_t p0 = t >> 1;
 #pragma GCC unroll 4
       for (uint32_t m = 0; m < MR; ++m) {
