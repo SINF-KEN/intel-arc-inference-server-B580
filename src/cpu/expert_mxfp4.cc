@@ -1207,13 +1207,13 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
             io_done.store(true, std::memory_order_release);
           }
           {
-            common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
             while (miss_remaining.load(std::memory_order_acquire) > 0 && !failed.load(std::memory_order_acquire)) {
               bool did_work = false;
               for (size_t i = 0; i < misses.size(); ++i) {
                 if (miss_claimed[i].load(std::memory_order_relaxed)) continue;
                 if (!cold_ready[misses[i].view_idx - ready].load(std::memory_order_acquire)) continue;
                 if (!miss_claimed[i].exchange(1, std::memory_order_acq_rel)) {
+                  common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
                   run_band(misses[i]);
                   miss_remaining.fetch_sub(1, std::memory_order_release);
                   did_work = true;
@@ -1474,13 +1474,13 @@ double mxfp4_rows_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp4Expe
           io_done.store(true, std::memory_order_release);
         }
         {
-          common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
           while (miss_remaining.load(std::memory_order_acquire) > 0 && !failed.load(std::memory_order_acquire)) {
             bool did_work = false;
             for (size_t i = 0; i < misses.size(); ++i) {
               if (miss_claimed[i].load(std::memory_order_relaxed)) continue;
               if (!job_cold_ready(misses[i])) continue;
               if (!miss_claimed[i].exchange(1, std::memory_order_acq_rel)) {
+                common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
                 const auto& j = misses[i];
                 fused_w1_sparse_w2(&work[j.row].ctx, j.part, kFusedParts);
                 miss_remaining.fetch_sub(1, std::memory_order_release);

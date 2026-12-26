@@ -28,19 +28,17 @@ def total_len(intervals):
     return sum(e - s for s, e in intervals)
 
 
-def intersect_len(a, b):
+def intersections(a, b):
     i = j = 0
-    tot = 0.0
     while i < len(a) and j < len(b):
         s = max(a[i][0], b[j][0])
         e = min(a[i][1], b[j][1])
         if e > s:
-            tot += e - s
+            yield s, e
         if a[i][1] < b[j][1]:
             i += 1
         else:
             j += 1
-    return tot
 
 
 def load_trace(path, window_name=None, skip_first=1):
@@ -129,7 +127,8 @@ def analyze(path, window_name=None, skip_first=1):
             cpu_main_iv_by_name[name].append((s, end))
             if name in ("m5_step_many", "q4_submit_wait", "q4_tp_submit_wait"):
                 steps += 1
-        elif pid == 1 and (tid == 2 or tid >= 100):
+        elif pid == 1 and tid >= 100 and cat in ("cpu_moe", "cpu_q4"):
+            # The offload coordinator (tid 2), barriers and I/O waits are not worker compute.
             worker_iv.append((s, end))
             worker_by_tid[tid].append((s, end))
             worker_by_name[name].append(d)
@@ -147,9 +146,11 @@ def analyze(path, window_name=None, skip_first=1):
     gpu_busy = total_len(gpu_m)
     wrk_busy = total_len(wrk_m)
     nvme_busy = total_len(nvme_m)
-    gpu_wrk_ov = intersect_len(gpu_m, wrk_m)
-    gpu_nvme_ov = intersect_len(gpu_m, nvme_m)
-    wrk_nvme_ov = intersect_len(wrk_m, nvme_m)
+    gpu_wrk = list(intersections(gpu_m, wrk_m))
+    gpu_wrk_ov = total_len(gpu_wrk)
+    triple_ov = total_len(intersections(gpu_wrk, nvme_m))
+    gpu_nvme_ov = total_len(intersections(gpu_m, nvme_m))
+    wrk_nvme_ov = total_len(intersections(wrk_m, nvme_m))
 
     # Compute GPU idle gaps (> 5 us)
     gaps = []
@@ -181,6 +182,7 @@ def analyze(path, window_name=None, skip_first=1):
         "nvme_util_pct": 100.0 * nvme_busy / wall_us,
         "nvme_mb": nvme_bytes / 1e6,
         "nvme_experts": nvme_experts,
+        "gpu_wrk_io_ms": triple_ov / 1000.0,
         "gpu_wrk_overlap_ms": gpu_wrk_ov / 1000.0,
         "gpu_wrk_overlap_pct_of_gpu": 100.0 * gpu_wrk_ov / max(1e-6, gpu_busy),
         "gpu_nvme_overlap_ms": gpu_nvme_ov / 1000.0,
@@ -211,6 +213,7 @@ def print_report(r, top_n=20):
     print(f"NVMe io_uring:  {r['nvme_busy_ms']:8.2f} ms  ({r['nvme_util_pct']:5.1f}% wall, {r['nvme_experts']} experts, {r['nvme_mb']:.1f} MB)")
     print(f"Overlap GPU∩CPU:{r['gpu_wrk_overlap_ms']:8.2f} ms  ({r['gpu_wrk_overlap_pct_of_gpu']:5.1f}% of GPU time)")
     print(f"Overlap GPU∩IO: {r['gpu_nvme_overlap_ms']:8.2f} ms | CPU∩IO: {r['wrk_nvme_overlap_ms']:.2f} ms")
+    print(f"GPU∩CPU∩IO:     {r['gpu_wrk_io_ms']:8.2f} ms  ({100.0 * r['gpu_wrk_io_ms'] / r['wall_ms']:5.1f}% wall)")
 
     gpu_share_denom = max(1e-6, r["gpu_sum_ms"] * 1000.0)
     print("\nGPU by category:")
@@ -261,10 +264,11 @@ def main():
         print()
         print_report(r2, args.top)
         print("\n=== Delta (second vs first) ===")
-        for k in ("wall_ms", "gpu_busy_ms", "gpu_idle_ms", "wrk_busy_ms", "nvme_busy_ms", "gpu_wrk_overlap_ms"):
+        for k in ("wall_ms", "gpu_busy_ms", "gpu_util_pct", "gpu_idle_ms", "gpu_gap_ms", "wrk_busy_ms",
+                  "nvme_busy_ms", "gpu_wrk_overlap_ms", "gpu_wrk_io_ms"):
             a, b = r1[k], r2[k]
-            pct = 100.0 * (b - a) / a if a else 0.0
-            print(f"  {k:<20} {a:8.2f} -> {b:8.2f} ({pct:+6.1f}%)")
+            delta = f"{100.0 * (b - a) / a:+6.1f}%" if a else "n/a"
+            print(f"  {k:<20} {a:8.2f} -> {b:8.2f} ({delta})")
 
 
 if __name__ == "__main__":
