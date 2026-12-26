@@ -28,8 +28,9 @@ const float* fat(const l0::Mem& m, size_t float_off) { return m.as<float>() + fl
 
 class Walk {
  public:
-  Walk(l0::Context& ctx, const loader::Qwen3LoadedModel& m, Qwen3Buffers& b, uint32_t M, bool batched)
-      : ctx_(ctx), m_(m), d_(m.desc), b_(b), M_(M), batched_(batched),
+  Walk(l0::Context& ctx, const loader::Qwen3LoadedModel& m, Qwen3Buffers& b, uint32_t M, bool batched,
+       ProfileEvents* profile)
+      : ctx_(ctx), m_(m), d_(m.desc), b_(b), M_(M), batched_(batched), profile_(profile),
         step_{l0::CmdList::regular(ctx), 0, {}, {}, {}} {}
 
   CapturedStep run() {
@@ -80,7 +81,14 @@ class Walk {
   }
 
   void launch(l0::Kernel& k, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) {
-    step_.list.launch(k, gx, gy, gz, nullptr);
+    l0::Event* signal = nullptr;
+    if (profile_) {
+      // Single and batch lists replay serially, so they can reuse the same events by launch index.
+      if (profile_->events.size() == step_.kernel_count)
+        profile_->events.emplace_back(profile_->pool, uint32_t(step_.kernel_count));
+      signal = &profile_->events[step_.kernel_count];
+    }
+    step_.list.launch(k, gx, gy, gz, signal);
     step_.labels.push_back((layer_ < 0 ? std::string("--") : "L" + std::to_string(layer_)) + " " + pending_entry_ +
                            " " + pending_variant_);
     pending_entry_.clear();
@@ -256,6 +264,7 @@ class Walk {
   Qwen3Buffers& b_;
   uint32_t M_ = 1;
   bool batched_ = false;
+  ProfileEvents* profile_;
   CapturedStep step_;
   std::string pending_entry_, pending_variant_;
   int layer_ = -1;
@@ -263,13 +272,14 @@ class Walk {
 
 }  // namespace
 
-CapturedStep build_decode(l0::Context& ctx, const loader::Qwen3LoadedModel& model, Qwen3Buffers& buffers) {
-  return Walk(ctx, model, buffers, kM, false).run();
+CapturedStep build_decode(l0::Context& ctx, const loader::Qwen3LoadedModel& model, Qwen3Buffers& buffers,
+                          ProfileEvents* profile) {
+  return Walk(ctx, model, buffers, kM, false, profile).run();
 }
 
 CapturedStep build_batch_decode(l0::Context& ctx, const loader::Qwen3LoadedModel& model, Qwen3Buffers& buffers,
-                                uint32_t M) {
-  return Walk(ctx, model, buffers, M, true).run();
+                                uint32_t M, ProfileEvents* profile) {
+  return Walk(ctx, model, buffers, M, true, profile).run();
 }
 
 }  // namespace runtime::qwen3

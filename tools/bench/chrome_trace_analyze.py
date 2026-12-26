@@ -56,7 +56,7 @@ def load_trace(path, window_name=None, skip_first=1):
     win_start, win_end = None, None
     chosen_window = window_name
     if chosen_window == "auto":
-        for cand in ("m5_step_many", "q4_submit_wait", "q4_tp_submit_wait"):
+        for cand in ("m5_step_many", "q3_submit_wait", "q4_submit_wait", "q4_tp_submit_wait"):
             if any(e.get("name") == cand for e in events):
                 chosen_window = cand
                 break
@@ -125,7 +125,7 @@ def analyze(path, window_name=None, skip_first=1):
         elif pid == 1 and (tid == 1 or 10 <= tid < 100):
             cpu_main_by_name[name].append(d)
             cpu_main_iv_by_name[name].append((s, end))
-            if name in ("m5_step_many", "q4_submit_wait", "q4_tp_submit_wait"):
+            if name in ("m5_step_many", "q3_submit_wait", "q4_submit_wait", "q4_tp_submit_wait"):
                 steps += 1
         elif pid == 1 and tid >= 100 and cat in ("cpu_moe", "cpu_q4"):
             # The offload coordinator (tid 2), barriers and I/O waits are not worker compute.

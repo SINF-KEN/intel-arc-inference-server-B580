@@ -9,6 +9,7 @@
 #include <string>
 #include <thread>
 
+#include "common/chrome_trace.h"
 #include "kernels/kernels.h"
 #include "kernels/qwen3_kernels.h"
 #include "runtime/control.h"
@@ -46,12 +47,16 @@ Qwen3Engine::Qwen3Engine(l0::Context& ctx, loader::Qwen3LoadedModel model, uint3
       slot_pos_(slots, 0) {
   if (slots_ == 0 || slots_ > kMaxBatchM)
     throw std::invalid_argument("Qwen3Engine: slots must be in 1.." + std::to_string(kMaxBatchM));
+  if (common::chrome_trace::enabled()) {
+    profile_ = std::make_unique<ProfileEvents>(ctx_);
+    trace_anchor_ = std::make_unique<l0::GpuClockAnchor>(ctx_);
+  }
   if (slots_ == 1) {
-    decode_step_ = std::make_unique<CapturedStep>(build_decode(ctx, model_, buffers_));
+    decode_step_ = std::make_unique<CapturedStep>(build_decode(ctx, model_, buffers_, profile_.get()));
   } else {
     const uint32_t max_m = batch_bucket(slots_);
     for (uint32_t m : {1u, 2u, 4u, 8u}) {
-      if (m <= max_m) batch_steps_.emplace(m, build_batch_decode(ctx, model_, buffers_, m));
+      if (m <= max_m) batch_steps_.emplace(m, build_batch_decode(ctx, model_, buffers_, m, profile_.get()));
     }
     argmax_host_.resize(size_t(max_m) * kernels::qwen3::argmax_groups() * 2);
   }
@@ -106,16 +111,32 @@ void Qwen3Engine::set_token(uint32_t id) {
   buffers_.control.as<Control>()->cur_token[0] = id;
 }
 
+void Qwen3Engine::replay(CapturedStep& step) {
+  if (profile_)
+    for (size_t i = 0; i < step.kernel_count; ++i) profile_->events[i].reset();
+  common::chrome_trace::ScopedSpan span(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain,
+                                         "decode", "q3_submit_wait");
+  const auto t0 = std::chrono::steady_clock::now();
+  queue_.execute(step.list, &fence_);
+  wait_gpu(fence_, std::chrono::microseconds(75));
+  last_fence_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  if (!profile_) return;
+  trace_anchor_->maybe_recalibrate();
+  if (!trace_anchor_->valid()) return;
+  for (size_t i = 0; i < step.kernel_count; ++i) {
+    const auto [start, end] = profile_->events[i].raw_timestamps();
+    common::chrome_trace::complete(common::chrome_trace::kPidGpu, trace_anchor_->gpu_tid(), "q3_decode",
+                                   step.labels[i], trace_anchor_->to_host_us(start), trace_anchor_->duration_us(start, end));
+  }
+}
+
 uint32_t Qwen3Engine::replay_one() {
   Control* ctrl = buffers_.control.as<Control>();
   if (ctrl->pos >= max_len_)
     throw std::runtime_error("Qwen3Engine: pos " + std::to_string(ctrl->pos) + " reached max_len " +
                              std::to_string(max_len_));
   ctrl->n_active = 1;
-  const auto t0 = std::chrono::steady_clock::now();
-  queue_.execute(decode_step_->list, &fence_);
-  wait_gpu(fence_, std::chrono::microseconds(75));
-  last_fence_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  replay(*decode_step_);
   slot_pos_[0] = ctrl->pos;
   return ctrl->cur_token[0];
 }
@@ -247,10 +268,7 @@ std::vector<uint32_t> Qwen3Engine::step_slots(const std::vector<uint32_t>& activ
     st[m * 2 + 1] = 0;
   }
 
-  const auto t0 = std::chrono::steady_clock::now();
-  queue_.execute(it->second.list, &fence_);
-  wait_gpu(fence_, std::chrono::microseconds(75));
-  last_fence_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  replay(it->second);
 
   for (uint32_t m = 0; m < n; ++m) ++slot_pos_[active_slots[m]];
   return fold_argmax_host(n);

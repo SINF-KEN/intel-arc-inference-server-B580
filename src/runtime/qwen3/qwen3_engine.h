@@ -8,6 +8,7 @@
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
+#include "l0/gpu_trace.h"
 #include "l0/queue.h"
 #include "loader/qwen3_loader.h"
 #include "runtime/capture.h"
@@ -71,6 +72,7 @@ class Qwen3Engine {
 
  private:
   void ensure_prefill();
+  void replay(CapturedStep& step);
   uint32_t replay_one();
   std::vector<uint32_t> fold_argmax_host(uint32_t n_rows);
 
@@ -82,6 +84,8 @@ class Qwen3Engine {
   l0::Fence fence_;
   l0::CmdList imm_;
   Qwen3Buffers buffers_;
+  std::unique_ptr<ProfileEvents> profile_;
+  std::unique_ptr<l0::GpuClockAnchor> trace_anchor_;
   std::unique_ptr<CapturedStep> decode_step_;            // slots_ == 1
   std::map<uint32_t, CapturedStep> batch_steps_;         // slots_ > 1: M in {1, 2, 4, 8}
   std::vector<uint32_t> slot_pos_;
