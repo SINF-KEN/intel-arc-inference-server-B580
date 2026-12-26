@@ -52,6 +52,7 @@ FROM ${GCC_IMAGE} AS gcc
 # ---- Toolchain -----------------------------------------------------------------------------------------------------
 # Everything the build needs and none of the source: the host-test workflow builds the engine inside this stage.
 # libwebp7: the host tests decode their WebP images through it, as b70-serve does (the runtime stage installs it too).
+# libclang-dev: bindgen runs against it when compiling onig_sys in the Rust tokenizer crate (staticlib only).
 FROM ${UBUNTU} AS toolchain
 ARG RUST_VERSION
 # Intel's compute stack, the same packages and versions as the machine the engine is tested on, pinned by hand and moved
@@ -65,7 +66,7 @@ ARG INTEL_GMM_VERSION=22.10.2-1~26.04~ppa1
 ARG LEVEL_ZERO_VERSION=1.34.0-1~26.04~ppa1
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         software-properties-common ca-certificates curl git cmake ninja-build pkg-config python3 build-essential ccache \
-        libssl-dev libwebp7 \
+        libssl-dev libwebp7 libclang-dev \
     && add-apt-repository -y ppa:kobuk-team/intel-graphics \
     && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         libze1=${LEVEL_ZERO_VERSION} libze-dev=${LEVEL_ZERO_VERSION} \

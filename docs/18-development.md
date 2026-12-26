@@ -29,6 +29,7 @@ The usual flags:
 | `--draft-model PATH` | - | `--spec dflash`'s drafter: Qwen3.8's (required; DFlash 2 or DSpine) or Inkling 2 Mini's DFlash 2 (packed int4 g64 export or bf16 release, loaded as int8) |
 | `--max-num-seqs N` | `1` | Qwen3.8-Flash-Next: the engine `b70-serve --max-num-seqs N` runs (N requests' state on one KV page pool), request 0 timed alone |
 | `--n-gram-location ssd\|ram\|auto` | `ssd` | as for `b70-serve`; with `ssd`, `--ids` also checks every step's n-gram table row ids against the card's |
+| `--dense-weights int8\|int4` | `int8` | Mistral 5 non-expert dense weights form (`int8` default; `int4` leaves more VRAM for hot experts) |
 
 Developer flags:
 

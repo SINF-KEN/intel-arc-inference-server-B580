@@ -217,7 +217,9 @@ void test_card_failure() {
   drain(s);
   CHECK_EQ(b.fin.reason, Finish::Error);
   CHECK(b.fin.error.find("device lost") != std::string::npos);
-  CHECK_EQ(b.ids.size(), size_t(3));
+  // Prefill and each of the three successful steps stream a pending id before step 4 throws.
+  CHECK_EQ(b.ids.size(), size_t(4));
+  CHECK(b.ids == alone(P(4, 9), 4));
   CHECK_EQ(a.fin.reason, Finish::Length);
   CHECK(a.ids == alone(P(3, 9), 20));
   // Card 1 serves again after a reset.
@@ -226,7 +228,7 @@ void test_card_failure() {
   CHECK(s.submit(req(P(5, 9), 5, c)) != nullptr);
   drain(s);
   CHECK_EQ(c.fin.reason, Finish::Length);
-  std::printf("card failure: card 1's error ended its request only (after 3 ids); card 0's ran to the end\n");
+  std::printf("card failure: card 1's error ended its request only (after 4 streamed ids); card 0's ran to the end\n");
 }
 
 // B3 on the host: A on card 0; X (sharing A's start) then holds card 0; A's continuation goes to card 1 and is
@@ -726,12 +728,14 @@ void test_slots_row_failure() {
   CHECK_EQ(c.fin.slot, 1);
   CHECK_EQ(c.fin.reason, Finish::Error);
   CHECK(c.fin.error.find("device lost") != std::string::npos);
-  CHECK_EQ(c.ids.size(), size_t(3));
+  // A slot streams the same pending ids as a single-sequence card before step 4 throws.
+  CHECK_EQ(c.ids.size(), size_t(4));
+  CHECK(c.ids == alone(P(53, 9), 4));
   CHECK_EQ(a.fin.reason, Finish::Length);
   CHECK_EQ(b.fin.reason, Finish::Length);
   CHECK(a.ids == alone(P(51, 9), 20));
   CHECK(b.ids == alone(P(52, 9), 20));
-  std::printf("slots row failure: card 0's slot 1 failed alone (after 3 ids); its slot 0 and card 1 ran on\n");
+  std::printf("slots row failure: card 0's slot 1 failed alone (after 4 streamed ids); its slot 0 and card 1 ran on\n");
 }
 
 }  // namespace

@@ -65,6 +65,10 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--deterministic` | off | a request's ids are a cold run's on every prefix cache hit: a follow-up turn over an earlier answer restores the prompt pass's snapshot before the answer and computes the answer again (Qwen4-35B-A3B one card: a 377-id answer adds 48 ms to the next turn's first id). See [Reproducible output](#reproducible-output) |
 | `--spec-fixed-k` | off | developer: draft `--spec-max` ids every round and verify them all, instead of the count the measured round costs pick; for A/B ratios only ([18-development.md](18-development.md)) |
 | `--prefill-chunk auto\|4k\|8k\|16k` | `auto` | the prompt pass's chunk width, on every model that takes a prompt pass (below the table) |
+| `--m5-int4-head` | off | Mistral 5: quantize the output projection to INT4 g64 (changes logits) |
+| `--m5-funnel-head` | off | Mistral 5: two-stage 2-bit Lloyd-Max funnel output projection with CPU INT8 Stage-2 rescore (193 MiB VRAM, 769 MiB RAM) |
+| `--m5-int8-gate` | off | Mistral 5: quantize the router to INT8 (can change expert choices) |
+| `--m5-cpu-threads N` | OS default (0) | Mistral 5: pin N expert workers, physical cores first (0 leaves scheduling to the OS) |
 
 `--prefill-chunk` trades memory for prompt speed: a wider chunk reads every weight slab fewer times (the int8 pass
 requantises its weights once a chunk), and its scratch takes the memory of the expert cache, the resident slabs or the

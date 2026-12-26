@@ -288,12 +288,15 @@ void show_diff(const std::string& got, const std::string& want) {
 }
 
 // Runs the session; returns the last request's prompt.
-std::string run_session(const std::string& dir, bool echo_reasoning, bool top_level_effort) {
+std::string run_session(const std::string& dir, bool echo_reasoning, bool top_level_effort,
+                        ojson* out_messages = nullptr) {
   Fixture f(dir);
   const std::vector<Turn> turns = session();
   ojson messages = ojson::array();
   std::string prev, expected;
   size_t raw_calls = 0, parallel = 0;
+  // On a live server, ReasoningMemory restores stripped reasoning_content from prior turns to preserve prefix-cache
+  // hits, so every prompt rendered by the same server keeps the original reasoning whether the client echoes it or not.
   for (size_t k = 0; k < turns.size(); ++k) {
     const Turn& t = turns[k];
     // The expected prompt, from the previous one.
@@ -301,7 +304,7 @@ std::string run_session(const std::string& dir, bool echo_reasoning, bool top_le
       expected = first_prompt(kMedium, t.user);
     } else {
       const Turn& p = turns[k - 1];
-      expected = prev + turn_text(p, true, echo_reasoning) + "<|im_end|>\n";
+      expected = prev + turn_text(p, true, /*echo_reasoning=*/true) + "<|im_end|>\n";
       if (!p.results.empty()) {
         expected += "<|im_start|>user";
         for (const std::string& r : p.results) expected += "\n<tool_response>\n" + r + "\n</tool_response>";
@@ -310,7 +313,7 @@ std::string run_session(const std::string& dir, bool echo_reasoning, bool top_le
       if (!t.user.empty()) {
         // A new query: every earlier turn's think block goes (they are all before the last query now).
         for (size_t j = 0; j < k; ++j)
-          replace_all(expected, "<think>\n" + (echo_reasoning ? turns[j].reasoning : std::string()) + "\n</think>\n\n", "");
+          replace_all(expected, "<think>\n" + turns[j].reasoning + "\n</think>\n\n", "");
         expected += "<|im_start|>user\n" + t.user + "<|im_end|>\n";
       }
       expected += "<|im_start|>assistant\n";
@@ -364,17 +367,31 @@ std::string run_session(const std::string& dir, bool echo_reasoning, bool top_le
               "raw-newline calls repaired, %zu parallel turns; last prompt %zu bytes\n",
               echo_reasoning, top_level_effort ? "top-level reasoning_effort" : "chat_template_kwargs", results, raw_calls,
               parallel, prev.size());
+  if (out_messages != nullptr) *out_messages = messages;
   return prev;
 }
 
 void case_sessions(const std::string& dir) {
   const std::string with = run_session(dir, true, true);
-  const std::string without = run_session(dir, false, false);
-  // Without reasoning echoed only the think blocks of the turns after the last query differ: empty.
+  ojson stripped_history;
+  const std::string without = run_session(dir, false, false, &stripped_history);
+  // Same server: ReasoningMemory restores stripped reasoning so the prompt stays byte-identical for prefix-cache hits.
+  CHECK(with == without);
+  // Cold server (empty ReasoningMemory) with stripped history: the turns after the last query render empty think blocks.
+  Fixture cold(dir);
+  ojson cold_msgs = stripped_history;
+  cold_msgs.erase(cold_msgs.end() - 1);   // drop the final assistant turn so cold renders the final turn's prompt
+  ojson body = {{"model", "kolibri"},
+                {"messages", cold_msgs},
+                {"tools", kTools},
+                {"stream", false},
+                {"chat_template_kwargs", {{"reasoning_effort", "medium"}}}};
+  cold.script("Antwort.");
+  (void)cold.post(body);
   std::string want = with;
   for (const Turn& t : session()) replace_all(want, "<think>\n" + t.reasoning + "\n</think>", "<think>\n\n</think>");
-  CHECK(want == without);
-  CHECK_EQ(count(without, "<think>\n\n</think>\n\n"), 9U);
+  CHECK(want == cold.tmpl.last);
+  CHECK_EQ(count(cold.tmpl.last, "<think>\n\n</think>\n\n"), 9U);
 }
 
 ojson simple(const ojson& extra) {

@@ -100,6 +100,7 @@ void check_proposals(const MockEngine& e) {
   server::LookupInDFlashOptions o;
   o.window = kWindow;
   o.max_k = kK;
+  o.in_window_cascade = true;
   server::LookupInDFlash ref(o);
   size_t at = 0;
   for (size_t it = 0; it < e.proposals.size(); ++it) {
@@ -239,19 +240,30 @@ void ring_mutant() {
               df.ring.size());
 }
 
-// No far copy (the output copies the prompt's last words, inside the window): every iteration is DFlash's.
+// Inside the window: a short copy (< kEnterMatch) stays on DFlash; a long copy (>= kEnterMatch with >= 4 continuation
+// drafts) uses the in-window suffix cascade and remains byte-identical to plain decode.
 void inside_window_is_dflash() {
   const std::string p = far_prompt();
-  const auto near = [](MockTok& t) {
+  const auto short_near = [](MockTok& t) {
+    std::vector<uint32_t> s = t.encode("o24 o25 o26 o27 o28 o29 x y z");
+    s.push_back(248046);
+    return s;
+  };
+  const Run lk_short = serve(Mode::DFlashLookup, "/v1/completions", completion(p, 40, false), short_near);
+  const Run off_short = serve(Mode::Off, "/v1/completions", completion(p, 40, false), short_near);
+  CHECK(lk_short.body == off_short.body);
+  CHECK_EQ(lk_short.lookup_iterations, size_t(0));
+  const auto long_near = [](MockTok& t) {
     std::vector<uint32_t> s = t.encode("o20 o21 o22 o23 o24 o25 o26 o27 o28 o29 x y z");
     s.push_back(248046);
     return s;
   };
-  const Run lk = serve(Mode::DFlashLookup, "/v1/completions", completion(p, 40, false), near);
-  const Run off = serve(Mode::Off, "/v1/completions", completion(p, 40, false), near);
-  CHECK(lk.body == off.body);
-  CHECK_EQ(lk.lookup_iterations, size_t(0));
-  std::printf("a copy inside the window: %zu DFlash iterations, no lookup\n", lk.dflash_iterations);
+  const Run lk_long = serve(Mode::DFlashLookup, "/v1/completions", completion(p, 40, false), long_near);
+  const Run off_long = serve(Mode::Off, "/v1/completions", completion(p, 40, false), long_near);
+  CHECK(lk_long.body == off_long.body);
+  CHECK(lk_long.lookup_iterations > 0);
+  std::printf("a copy inside the window: short (%zu DFlash, no lookup), long cascade (%zu lookup, %zu DFlash)\n",
+              lk_short.dflash_iterations, lk_long.lookup_iterations, lk_long.dflash_iterations);
 }
 
 void refusals() {
