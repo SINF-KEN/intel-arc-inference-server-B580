@@ -6595,7 +6595,7 @@ add_executable(mistral5_gpu_test mistral5_gpu_test.cc)
 target_include_directories(mistral5_gpu_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(mistral5_gpu_test PRIVATE b70_cpu b70_l0 b70_common)
 b70_target_kernel_dir(mistral5_gpu_test)
-add_dependencies(mistral5_gpu_test kernel_m5_gdp kernel_m5_moe)
+add_dependencies(mistral5_gpu_test kernel_m5_gdp kernel_m5_moe kernel_m5_linear)
 add_test(NAME mistral5_gpu_test COMMAND mistral5_gpu_test)
 
 if(TARGET b70_tokenizer)

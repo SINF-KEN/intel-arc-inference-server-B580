@@ -64,7 +64,8 @@ l0::Mem make_dev_upload(l0::Context& ctx, l0::CmdList& cl, const void* src, size
   return m;
 }
 
-// Quantize BF16 [N][K] into n-major INT8 tiled [N/16][K/16][16k][16n] + fp32 scales[N].
+// Quantize BF16 [N][K] into 16x16 INT8 tiles + fp32 scales[N]. Wide projections keep
+// four consecutive K tiles together, then advance N so adjacent subgroups read adjacent KiB.
 void upload_linear_int8(l0::Context& ctx, l0::CmdList& cl, const uint16_t* bf16_w, uint32_t K, uint32_t N,
                         M5Linear& out) {
   out.K = K;
@@ -82,7 +83,8 @@ void upload_linear_int8(l0::Context& ctx, l0::CmdList& cl, const uint16_t* bf16_
       const uint32_t n = nt * 16 + lane;
       scales[n] = quantise_row_int8(bf16_w + size_t(n) * K, K, row_q.data());
       for (uint32_t kb = 0; kb < k16; ++kb) {
-        int8_t* dst = q_tiled.data() + (size_t(nt) * k16 + kb) * 256 + lane;
+        const size_t tile = N > 12288 && K % 64 == 0 ? (size_t(kb / 4) * (N / 16) + nt) * 4 + kb % 4 : nt * k16 + kb;
+        int8_t* dst = q_tiled.data() + tile * 256 + lane;
         for (uint32_t j = 0; j < 16; ++j) {
           dst[j * 16] = row_q[kb * 16 + j];
         }
@@ -445,6 +447,13 @@ void M5HostExpertStore::preload_ram_batch(uint32_t moe_layer, const std::vector<
     lru_.emplace_front(k, slot);
     cache_map_[k] = lru_.begin();
   }
+}
+
+// Preloads arrive in layer order. Evict the least frequent untouched experts first,
+// then let normal hits move them to the front. List sorting preserves cache_map_ iterators.
+void M5HostExpertStore::rank_preloads(std::span<const uint32_t> counts) {
+  const auto frequency = [&](uint64_t key) { return counts[(key >> 32) * num_experts_ + uint32_t(key)]; };
+  lru_.sort([&](const auto& a, const auto& b) { return frequency(a.first) > frequency(b.first); });
 }
 
 cpu::Mxfp4ExpertView M5HostExpertStore::make_view(uint32_t slot, float weight) const {
@@ -1122,6 +1131,7 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
   }
 
   set.drop_page_cache();
+  if (!profile_counts.empty()) out.host_experts.rank_preloads(profile_counts);
   // Release temporary staging buffers before warming the funnel head so early host pages
   // pushed to zram during checkpoint loading are faulted back into RAM once at load time.
   vram_raw.reset();

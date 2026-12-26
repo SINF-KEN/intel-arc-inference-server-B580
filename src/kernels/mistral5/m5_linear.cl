@@ -21,6 +21,11 @@ inline float4 broadcast_x(float4 v, uint j) {
                   sub_group_broadcast(v.s2, j), sub_group_broadcast(v.s3, j));
 }
 
+// Match upload_linear_int8. The wide projections never split K.
+inline uint i8_tile(uint nt, uint g, uint K, uint N) {
+  return N > 12288 && K % 64 == 0 ? ((g / 4) * (N / 16) + nt) * 4 + g % 4 : nt * (K / 16) + g;
+}
+
 // Bit-exact signed 4-bit decode (nib in 0..15 -> -8.0f..+7.0f) via magic float 2^23.
 inline float i4_sym_f32(uint nib) {
   return as_float(0x4B000000u | nib) - 8388616.0f;
@@ -73,9 +78,23 @@ __kernel void m5_linear(__global const uchar* w, __global const float* scales,
         acc.s0 = fma(sum, sc, acc.s0);
       }
     }
+  } else if (rows == 1 && N > 12288 && K % 64 == 0) {
+    for (uint g = 0; g < groups; g += 4) {
+      __global const uchar* tile = w + i8_tile(nt, g, K, N) * 256;
+      char16 q[4];
+#pragma unroll
+      for (uint t = 0; t < 4; ++t) q[t] = as_char16(intel_sub_group_block_read_uc16(tile + t * 256));
+#pragma unroll
+      for (uint t = 0; t < 4; ++t) {
+        const float v = bf16f(x[(g + t) * 16 + lane]);
+        const float16 wf = convert_float16(q[t]);
+#pragma unroll
+        for (uint j = 0; j < 16; ++j) acc.s0 = fma(wf[j], sub_group_broadcast(v, j), acc.s0);
+      }
+    }
   } else if (rows == 1) {
     for (uint g = first; g < end; ++g) {
-      const char16 q = as_char16(intel_sub_group_block_read_uc16(w + (nt * groups + g) * 256));
+      const char16 q = as_char16(intel_sub_group_block_read_uc16(w + i8_tile(nt, g, K, N) * 256));
       const float v = bf16f(x[g * 16 + lane]);
 #pragma unroll
       for (uint j = 0; j < 16; ++j) acc.s0 = fma((float)q[j], sub_group_broadcast(v, j), acc.s0);
@@ -152,7 +171,7 @@ __kernel void m5_linear(__global const uchar* w, __global const float* scales,
     }
   } else {
     for (uint g = first; g < end; ++g) {
-      const char16 q = as_char16(intel_sub_group_block_read_uc16(w + (nt * groups + g) * 256));
+      const char16 q = as_char16(intel_sub_group_block_read_uc16(w + i8_tile(nt, g, K, N) * 256));
       const float4 v = load_x(x, g * 16 + lane, K, rows);
 #pragma unroll
       for (uint j = 0; j < 16; ++j) acc = fma((float4)((float)q[j]), broadcast_x(v, j), acc);
@@ -210,7 +229,7 @@ __kernel void m5_dpas(__global const uchar* w, __global const float* scales,
           }
         }
       } else {
-        const char16 q = as_char16(intel_sub_group_block_read_uc16(w + (nt * (K / 16) + g * 4 + t) * 256));
+        const char16 q = as_char16(intel_sub_group_block_read_uc16(w + i8_tile(nt, g * 4 + t, K, N) * 256));
 #pragma unroll
         for (uint i = 0; i < 8; ++i)
           b[i] = (as_uint((float)q[2 * i]) >> 16) | (as_uint((float)q[2 * i + 1]) & 0xffff0000u);

@@ -26,7 +26,7 @@ model::Mistral5Desc mistral5_checkpoint_desc(const std::string& snapshot_dir, ui
 struct M5Linear {
   uint32_t K = 0, N = 0;
   model::M5DenseWeights kind = model::M5DenseWeights::Int8;
-  l0::Mem weight;   // INT8: [N/16][K/16][256B]; INT4: [N/16][K/64][544B]
+  l0::Mem weight;   // INT8: [N/16][K/16][256B] or [K/64][N/16][1KiB] for wide, K64-aligned weights; INT4: [N/16][K/64][544B]
   l0::Mem scales;   // INT8: fp32 [N]; INT4: empty (scales inline)
 };
 
@@ -151,6 +151,8 @@ class M5HostExpertStore {
                          NvmeUringReader& reader, const SafetensorsSet& set,
                          const std::vector<const TensorInfo*>& t_w1q, const std::vector<const TensorInfo*>& t_w1s,
                          const std::vector<const TensorInfo*>& t_w2q, const std::vector<const TensorInfo*>& t_w2s);
+
+  void rank_preloads(std::span<const uint32_t> counts);
 
   // Input rows carry checkpoint expert IDs. Resolve each distinct ID once and
   // evaluate all its rows while loading the cold part of the batch asynchronously.
