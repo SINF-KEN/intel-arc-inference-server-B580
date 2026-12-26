@@ -774,6 +774,17 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
     }
   }
 
+  // A recent workload can steer RAM preloads without moving any expert between CPU and GPU.
+  std::vector<uint32_t> ram_counts;
+  if (const char* path = std::getenv("B70_M5_RAM_PROFILE"); path && *path && out.desc.moe_layers) {
+    ram_counts.resize(out.desc.total_routed_experts());
+    std::ifstream f(path, std::ios::binary);
+    if (!f.read(reinterpret_cast<char*>(ram_counts.data()), std::streamsize(ram_counts.size() * sizeof(uint32_t))))
+      throw std::runtime_error(std::format("cannot read Mistral 5 RAM profile {}", path));
+    if (profile_counts.empty()) profile_counts.resize(ram_counts.size());   // equal scores keep GPU slots in ID order
+    std::print(stderr, "mistral5: using RAM preload profile {}\n", path);
+  }
+
   const size_t reserve = 1500ULL << 20;   // 1.5 GB VRAM reserve
   out.plan = model::plan_mistral5(out.desc, max_len, ctx.memory_bytes(), reserve, host_ram_budget, dense_weights, options);
   if (out.plan.ram_draft + out.plan.ram_funnel_head + options.prefix_bytes > host_ram_budget)
@@ -911,6 +922,13 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
     }
     std::stable_sort(ram_cands.begin(), ram_cands.end(),
                      [&](uint32_t a, uint32_t b) { return profile_counts[a] > profile_counts[b]; });
+    if (!ram_counts.empty()) {
+      // Break ties with the general profile, including the slots left after the recent working set fits.
+      std::stable_sort(ram_cands.begin(), ram_cands.end(),
+                       [&](uint32_t a, uint32_t b) { return ram_counts[a] > ram_counts[b]; });
+      // Use the same order for eviction until each preload gets its first hit.
+      for (size_t i = 0; i < ram_cands.size(); ++i) ram_counts[ram_cands[i]] = uint32_t(ram_cands.size() - i);
+    }
     const size_t n_take = std::min<size_t>(ram_cands.size(), out.plan.ram_experts_total);
     for (size_t i = 0; i < n_take; ++i) global_ram_flag[ram_cands[i]] = 1;
   }
@@ -1131,7 +1149,7 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
   }
 
   set.drop_page_cache();
-  if (!profile_counts.empty()) out.host_experts.rank_preloads(profile_counts);
+  if (!profile_counts.empty()) out.host_experts.rank_preloads(ram_counts.empty() ? profile_counts : ram_counts);
   // Release temporary staging buffers before warming the funnel head so early host pages
   // pushed to zram during checkpoint loading are faulted back into RAM once at load time.
   vram_raw.reset();

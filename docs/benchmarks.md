@@ -797,6 +797,30 @@ the first token.
 The single-card Mistral 5 path is the only engine here that combines these recurrent blocks, shortcut routing
 and native MXFP4 expert layout. The other models use different kernels.
 
+### Mistral 5 expert reads on new prompts
+
+On a 12 GiB Arc B580 and Ryzen 5 7600 with 30.5 GiB of usable system RAM, raising the CLI host budget
+from automatic to 27.5 GB increased the warm expert count from 7,252 to 7,980. The 2,072 GPU experts
+stayed fixed. Both budgets used the [same quicksort preload profile](mistral5.md#reduce-expert-reads-on-new-prompts).
+Neither test prompt contributed to that profile.
+
+| Prompt | Host budget | Decode expert misses | Decode (tok/s) | ms/token | Prompt (ms) | Load (s) |
+|---|---|---:|---:|---:|---:|---:|
+| Merge sorted lists | Auto | 757 | 47.53 | 21.04 | 284.1 | 15.3 |
+| Merge sorted lists | 27.5 GB | 472 | 49.75 | 20.10 | 288.5 | 16.0 |
+| Explain sunset colors | Auto | 1,065 | 45.23 | 22.11 | 373.7 | 15.0 |
+| Explain sunset colors | 27.5 GB | 773 | 46.47 | 21.52 | 398.0 | 15.8 |
+
+Each row is one untraced process at `d6ac8fce` with INT8 dense weights, the funnel head, `l0-int8` prefill,
+8,192 positions and speculation off. Decode covers 128 steps after the first token. The harness buffered
+IDs until timing ended. All 129 IDs and all 14,336 expert counts matched within each pair. The second
+prompt was “What causes the sky to turn red at sunset? Explain the physics in everyday language.”
+
+In separate traces of the merge prompt, the first 23 steps after warm-up read 251.0 MB across 75 expert
+misses with automatic sizing and 164.0 MB across 49 misses with the larger budget. GPU idle time fell
+from 123.25 to 97.48 ms. The larger budget used up to 1.78 GiB of zram swap. Both requests finished
+faster once the model was loaded, but the extra load time outweighed the savings for a single request.
+
 ## Qwen3-8B on Arc B580
 
 One 12 GiB B580, Goedel Prover V2 8B W4G64 with the int4 head, Level Zero, bf16 KV, 12,288 positions per

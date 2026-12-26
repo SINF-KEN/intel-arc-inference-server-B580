@@ -58,6 +58,7 @@ value not listed is refused.
 
 | variable | model | default | what it does |
 |---|---|---|---|
+| `B70_M5_RAM_PROFILE` | Mistral 5 Nano | unset | Preload host experts by frequency in a previous workload saved with `b70-mistral5 --dump-profile <file>`. The general profile breaks ties and still determines GPU placement. Use a separate file from the general profile. An unrelated workload can increase misses. A missing or short file fails the load |
 | `B70_Q4_PROFILE_PATH` | Qwen4 MoE and Flash-Next (whole model, `experts > 0`) | unset | read this routing profile instead of the snapshot sidecar (`expert-profile.safetensors` or `<snapshot>-expert-profile.safetensors`). A missing explicit path fails the load; ignored for dense models |
 | `B70_Q4_LEND` | Qwen4 MoE and Flash-Next | unset | `frequency` ranks spare slots across each device's layers by routing count when a profile is available (any other non-empty value is refused). This does not change the permanent allocation. See [the B580 measurements](qwen4-b580.md) |
 | `B70_Q4_NONUNIFORM` | Qwen4 MoE and Flash-Next (with a routing profile) | `0` (off) | `1` allocates permanent VRAM expert counts non-uniformly across layers by normalized routing probability while keeping the total permanent plus prefill-ring VRAM budget within the card's plan; empty is the same as unset, any other value than `0` or `1` is refused |

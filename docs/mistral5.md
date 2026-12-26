@@ -14,6 +14,41 @@ The default prompt pass takes 32 rows per chunk. `--prefill-chunk` accepts 1 thr
 
 The server reserves 1 GiB of host memory for prefix reuse by default. `--prefix-cache-gb 0` disables it. A snapshot holds the convolution and recurrent states, attention keys and values, indexer keys and the prediction head's history when enabled. Whole-prompt hits also restore the logits so the next request can choose a different seed or temperature.
 
+## Reduce expert reads on new prompts
+
+Keep the general frequency profile for GPU placement. Save the expert counts from a representative request
+to a separate file and set `B70_M5_RAM_PROFILE` on the next load. The loader gives those experts priority
+in host RAM, using the general frequencies to break ties. This works across restarts and does not require a
+shared prompt prefix. A profile from unrelated work can increase misses.
+
+The following Bash example records the CLI's default quicksort request, then compares two RAM budgets on
+a different prompt. It assumes a general profile at `$MODEL/m5_profile.bin`. The larger budget is specific
+to the [B580 measurements](benchmarks.md#mistral-5-expert-reads-on-new-prompts). Both runs started with
+about 29 GiB available and used compressed swap. Keep automatic sizing on machines with less headroom.
+
+```bash
+(
+  set -e
+  unset B70_CHROME_TRACE B70_M5_RAM_PROFILE
+  test -s "$MODEL/m5_profile.bin"
+  recent=$(mktemp)
+  trap 'rm -f "$recent"' EXIT
+  args=("$MODEL" --profile "$MODEL/m5_profile.bin" --m5-funnel-head --prefill-backend l0-int8
+        --bench --ignore-eos --n 129)
+  build/src/cli/b70-mistral5 "${args[@]}" --ram-gb 21 --dump-profile "$recent"
+  export B70_M5_RAM_PROFILE="$recent"
+  prompt='Implement a function in Python that merges two sorted lists into one, then walk through a small example.'
+  build/src/cli/b70-mistral5 "${args[@]}" --prompt "$prompt"
+  build/src/cli/b70-mistral5 "${args[@]}" --prompt "$prompt" --ram-gb 27.5
+)
+```
+
+Compare `NVMe misses` in the decode summaries. To eliminate cold expert reads for arbitrary prompts,
+the host must hold every expert left after GPU placement. Check for `0 NVMe-backed cold experts` at
+startup. With 2,072 GPU experts in this configuration, the remaining 12,264 slots alone take 38.22 GiB
+including direct I/O padding. Allow space for the output head, driver, temporary buffers and OS as well.
+Loading the model and fetching uncached token embeddings can still read storage.
+
 ## Decoding
 
 The server's `--spec auto` uses the checkpoint's prediction head when it fits. `--spec mtp --spec-max 3` requests three drafts explicitly. The target evaluates the current token and the drafts together. Each accepted draft must match the target's choice at that position, including the request's sampling filters. A rejection restores the recurrent state at the last accepted row. Grammar-constrained requests use single steps. Use `--spec off` for plain decoding.
