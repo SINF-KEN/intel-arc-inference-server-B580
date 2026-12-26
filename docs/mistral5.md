@@ -68,8 +68,10 @@ These switches can change the generated tokens. Speculative verification always 
 
 Capture the same prompt and output length with each binary, using a fresh file for each run.
 
-```sh
+```bash
+PROMPT='Implement a function in Python that merges two sorted lists into one, then walk through a small example.'
 args=("$MODEL" --dense-weights int4 --max-len 8192 --profile "$MODEL/m5_profile.bin"
+      --ram-gb 24.85 --prefill-backend l0
       --spec mtp --spec-max 3 --bench --ignore-eos --n 49 --prompt "$PROMPT")
 B70_CHROME_TRACE=/tmp/m5-before.json "$BEFORE" "${args[@]}"
 B70_CHROME_TRACE=/tmp/m5-after.json "$AFTER" "${args[@]}"

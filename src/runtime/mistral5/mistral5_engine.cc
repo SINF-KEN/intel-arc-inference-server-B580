@@ -1060,19 +1060,21 @@ size_t Mistral5Engine::kv_bytes(uint32_t rows) const {
 }
 
 void Mistral5Engine::transfer_state(void* host, bool load) {
+  common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "prefix",
+                                      load ? "load_state" : "save_state");
   auto* p = static_cast<uint8_t*>(host);
   const uint32_t slot = load ? 0u : gdp_slot_;
   auto copy = [&](const l0::Mem& m, size_t n) {
     uint8_t* dev = m.as<uint8_t>() + size_t(slot) * n;
-    if (load) imm_.copy(dev, p, n);
-    else imm_.copy(p, dev, n);
+    if (load) trace_copy(dev, p, n, "copy_state_h2d");
+    else trace_copy(p, dev, n, "copy_state_d2h");
     p += n;
   };
   for (auto& m : gdp_conv_state_) copy(m, conv_bytes_);
   for (auto& m : gdp_rec_state_) copy(m, rec_bytes_);
   if (max_drafts()) {
-    if (load) imm_.copy(d_hidden_.ptr(), p, 2 * model_.desc.dim);
-    else imm_.copy(p, d_hidden_.ptr(), 2 * model_.desc.dim);
+    if (load) trace_copy(d_hidden_.ptr(), p, 2 * model_.desc.dim, "copy_hidden_h2d");
+    else trace_copy(p, d_hidden_.ptr(), 2 * model_.desc.dim, "copy_hidden_d2h");
   }
   imm_.host_synchronize();
   trace_drain();
@@ -1083,17 +1085,20 @@ void Mistral5Engine::transfer_state(void* host, bool load) {
 }
 
 void Mistral5Engine::transfer_kv(uint32_t begin, uint32_t end, void* host, bool load) {
+  common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "prefix",
+                                      load ? "load_kv" : "save_kv");
   auto* p = static_cast<uint8_t*>(host);
   auto copy = [&](const l0::Mem& m, size_t stride) {
     auto* dev = m.as<uint8_t>() + begin * stride;
     const auto n = (end - begin) * stride;
-    if (load) imm_.copy(dev, p, n);
-    else imm_.copy(p, dev, n);
+    if (load) trace_copy(dev, p, n, "copy_kv_h2d");
+    else trace_copy(p, dev, n, "copy_kv_d2h");
     p += n;
   };
   for (auto& m : dsa_kv_cache_) copy(m, 4 * model_.desc.dsa_kv_dim());
   for (auto& m : dsa_idx_k_cache_) copy(m, 2 * model_.desc.idx_dim);
   imm_.host_synchronize();
+  trace_drain();
 }
 
 void Mistral5Engine::save_state(void* host) { transfer_state(host, false); }
@@ -1113,13 +1118,18 @@ void Mistral5Engine::load_kv(uint32_t begin, uint32_t end, const void* host) {
 }
 
 void Mistral5Engine::save_head(void* host) {
+  common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "prefix",
+                                      "save_head");
   read_logits_into(static_cast<float*>(host));
   std::memcpy(static_cast<float*>(host) + vocab(), &pending_, sizeof(pending_));
 }
 
 void Mistral5Engine::load_head(const void* host) {
-  imm_.copy(d_logits_f32_.ptr(), host, size_t(vocab()) * sizeof(float));
+  common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "prefix",
+                                      "load_head");
+  trace_copy(d_logits_f32_.ptr(), host, size_t(vocab()) * sizeof(float), "copy_logits_h2d");
   imm_.host_synchronize();
+  trace_drain();
   logit_row_ = 0;
   funnel_scores_valid_ = false;
   std::memcpy(&pending_, static_cast<const float*>(host) + vocab(), sizeof(pending_));
@@ -1145,8 +1155,12 @@ std::vector<uint32_t> Mistral5Engine::generate(uint32_t n, const std::function<v
 }
 
 void Mistral5Engine::read_logits_into(float* dst) {
-  imm_.copy(dst, d_logits_f32_.as<float>() + logit_row_ * vocab(), size_t(vocab()) * sizeof(float));
+  common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "lm_head",
+                                      "read_logits");
+  trace_copy(dst, d_logits_f32_.as<float>() + logit_row_ * vocab(), size_t(vocab()) * sizeof(float),
+             "copy_logits_d2h");
   imm_.host_synchronize();
+  trace_drain();
   if (model_.plan.options.funnel_head && funnel_scores_valid_) {
     constexpr uint32_t kRescoreTop = 512;
     const uint32_t n_cand = uint32_t(funnel_cand_ids_.size());
