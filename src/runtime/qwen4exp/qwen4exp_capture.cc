@@ -2006,4 +2006,32 @@ uint32_t step_misses(l0::CmdList& imm, const loader::Q4DevicePart& part, const m
   return n;
 }
 
+std::vector<uint64_t> read_expert_samples(l0::Context& ctx, l0::CmdList& imm, const loader::Q4DevicePart& part) {
+  // The B580 timed out fetching 51,200 scattered samples in one dispatch. Keep each
+  // synchronous launch bounded, including the last partial group, and still check every word.
+  constexpr uint32_t batch = 2048, wg = kernels::qwen4exp::kExpertCheckWg;
+  const uint32_t n = uint32_t(part.check_words.size());
+  const uint32_t cap = std::min(batch, n);
+  l0::Mem idx(ctx, l0::MemKind::Device, cap * 4), off(ctx, l0::MemKind::Device, cap * 4),
+      out(ctx, l0::MemKind::Device, cap * 8);
+  l0::Module mod(ctx, kernels::path(kernels::qwen4exp::expert_check_variant()));
+  l0::Kernel k = mod.kernel("q4_expert_check");
+  k.group_size(wg);
+  k.indirect_host();
+  k.arg_ptr(0, part.expert_table->ptr());
+  k.arg_ptr(1, idx.ptr());
+  k.arg_ptr(2, off.ptr());
+  k.arg_ptr(3, out.ptr());
+  std::vector<uint64_t> got(n);
+  for (uint32_t base = 0; base < n; base += batch) {
+    const uint32_t count = std::min(batch, n - base);
+    imm.copy(idx.ptr(), part.check_idx.data() + base, count * 4);
+    imm.copy(off.ptr(), part.check_off.data() + base, count * 4);
+    k.arg(4, count);
+    imm.launch(k, (count + wg - 1) / wg);
+    imm.copy(got.data() + base, out.ptr(), count * 8);
+  }
+  return got;
+}
+
 }  // namespace runtime::qwen4exp

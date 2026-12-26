@@ -326,28 +326,7 @@ void Qwen4ExpTpEngine::expert_check() {
     if (n == 0 || P.check_idx.size() != n || P.check_off.size() != n || !P.expert_table)
       throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine: card " + std::to_string(r) +
                              " has the table form but no load-check samples");
-    l0::Mem idx(c.ctx, l0::MemKind::Device, size_t(n) * 4), off(c.ctx, l0::MemKind::Device, size_t(n) * 4),
-        out(c.ctx, l0::MemKind::Device, size_t(n) * 8);
-    c.imm.copy(idx.ptr(), P.check_idx.data(), size_t(n) * 4);
-    c.imm.copy(off.ptr(), P.check_off.data(), size_t(n) * 4);
-    {
-      l0::Module mod(c.ctx, kernels::path(kernels::qwen4exp::expert_check_variant()));
-      l0::Kernel k = mod.kernel("q4_expert_check");
-      k.group_size(kernels::qwen4exp::kExpertCheckWg);
-      k.indirect_host();
-      k.arg_ptr(0, P.expert_table->ptr());
-      k.arg_ptr(1, idx.ptr());
-      k.arg_ptr(2, off.ptr());
-      k.arg_ptr(3, out.ptr());
-      k.arg<uint32_t>(4, n);
-      l0::CmdList list = l0::CmdList::regular(c.ctx);
-      list.launch(k, (n + kernels::qwen4exp::kExpertCheckWg - 1) / kernels::qwen4exp::kExpertCheckWg);
-      list.close();
-      c.queue.execute(list, &c.fence);
-      c.fence.wait();
-    }
-    std::vector<uint64_t> got(n);
-    c.imm.copy(got.data(), out.ptr(), size_t(n) * 8);
+    const auto got = read_expert_samples(c.ctx, c.imm, P);
     for (uint32_t g = 0; g < n; ++g)
       if (got[g] != P.check_words[g])
         throw std::runtime_error("runtime::qwen4exp::Qwen4ExpTpEngine: card " + std::to_string(r) + " reads table entry " +

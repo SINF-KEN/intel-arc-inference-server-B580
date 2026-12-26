@@ -587,28 +587,7 @@ void Qwen4ExpEngine::expert_check() {
     const uint32_t n = uint32_t(P.check_words.size());
     if (n == 0 || P.check_idx.size() != n || P.check_off.size() != n || !P.expert_table)
       throw std::logic_error("runtime::qwen4exp::Qwen4ExpEngine: the table form but no load-check samples");
-    l0::Mem idx(s.ctx, l0::MemKind::Device, size_t(n) * 4), off(s.ctx, l0::MemKind::Device, size_t(n) * 4),
-        out(s.ctx, l0::MemKind::Device, size_t(n) * 8);
-    s.imm.copy(idx.ptr(), P.check_idx.data(), size_t(n) * 4);
-    s.imm.copy(off.ptr(), P.check_off.data(), size_t(n) * 4);
-    {
-      l0::Module mod(s.ctx, kernels::path(kernels::qwen4exp::expert_check_variant()));
-      l0::Kernel k = mod.kernel("q4_expert_check");
-      k.group_size(kernels::qwen4exp::kExpertCheckWg);
-      k.indirect_host();   // the mirrors are reached through the table, as the MoE launches reach them
-      k.arg_ptr(0, P.expert_table->ptr());
-      k.arg_ptr(1, idx.ptr());
-      k.arg_ptr(2, off.ptr());
-      k.arg_ptr(3, out.ptr());
-      k.arg<uint32_t>(4, n);
-      l0::CmdList list = l0::CmdList::regular(s.ctx);
-      list.launch(k, (n + kernels::qwen4exp::kExpertCheckWg - 1) / kernels::qwen4exp::kExpertCheckWg);
-      list.close();
-      s.queue.execute(list, &s.fence);
-      s.fence.wait();
-    }
-    std::vector<uint64_t> got(n);
-    s.imm.copy(got.data(), out.ptr(), size_t(n) * 8);
+    const auto got = read_expert_samples(s.ctx, s.imm, P);
     for (uint32_t g = 0; g < n; ++g)
       if (got[g] != P.check_words[g]) {
         const uint32_t slot = P.check_idx[g] % (2 * d.experts), l = P.check_idx[g] / (2 * d.experts);

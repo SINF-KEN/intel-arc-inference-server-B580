@@ -192,4 +192,6 @@ CapturedStep build(l0::Context& ctx, const loader::Q4LoadedModel& m, const loade
 uint32_t step_misses(l0::CmdList& imm, const loader::Q4DevicePart& part, const model::Qwen4ExpDesc& d,
                      const std::vector<uint32_t>& routes);
 
+std::vector<uint64_t> read_expert_samples(l0::Context& ctx, l0::CmdList& imm, const loader::Q4DevicePart& part);
+
 }  // namespace runtime::qwen4exp
