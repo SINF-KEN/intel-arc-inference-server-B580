@@ -1,3 +1,5 @@
+#include "common/chrome_trace.h"
+#include "l0/gpu_trace.h"
 #include "runtime/qwen4exp/qwen4exp_engine.h"
 
 #include <algorithm>
@@ -12,6 +14,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 #include "kernels/kernels.h"
@@ -97,6 +100,45 @@ struct Qwen4ExpEngine::Stage {
   std::optional<CapturedStep> step, inj_step;
   // the decode and verify lists with the CPU's hand-offs (CpuExperts::on(M) picks them per step).
   std::optional<CapturedStep> step_cpu;
+  // Optional hardware GPU timestamp events for Chrome DevTools traces (allocated only when B70_CHROME_TRACE is set).
+  struct TraceList {
+    std::unique_ptr<ProfileEvents> prof;
+    std::vector<std::string> labels;
+  };
+  std::unique_ptr<l0::GpuClockAnchor> trace_anchor;
+  std::unordered_map<ze_command_list_handle_t, TraceList> trace_profs;
+  TraceList* trace_prof_for(ze_command_list_handle_t h) {
+    if (!trace_anchor) return nullptr;
+    auto it = trace_profs.find(h);
+    return it == trace_profs.end() ? nullptr : &it->second;
+  }
+  bool reset_trace_prof(TraceList* tl) noexcept {
+    if (!tl || !tl->prof) return false;
+    try {
+      for (l0::Event& ev : tl->prof->events) ev.reset();
+      return true;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "chrome_trace: event reset failed: %s\n", e.what());
+      return false;
+    }
+  }
+  void emit_trace_prof(const TraceList* tl, const char* cat) noexcept {
+    if (!tl || !tl->prof || !trace_anchor) return;
+    try {
+      trace_anchor->maybe_recalibrate();
+      if (!trace_anchor->valid()) return;
+      const size_t n_ev = std::min(tl->prof->events.size(), tl->labels.size());
+      for (size_t i = 0; i < n_ev; ++i) {
+        const auto [s_raw, e_raw] = tl->prof->events[i].raw_timestamps();
+        const double s_us = trace_anchor->to_host_us(s_raw);
+        const double d_us = trace_anchor->duration_us(s_raw, e_raw);
+        common::chrome_trace::complete(common::chrome_trace::kPidGpu, trace_anchor->gpu_tid(), cat, tl->labels[i],
+                                       s_us, d_us);
+      }
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "chrome_trace: timestamp query failed: %s\n", e.what());
+    }
+  }
   std::vector<CapturedStep> verify_cpu;
   // with the MTP head: the verify lists at M = 1..4 and (the last device) the draft steps; the
   // GDN flush list (the committed rows into the state).
@@ -187,15 +229,26 @@ Qwen4ExpEngine::Qwen4ExpEngine(l0::Context& ctx, loader::Q4LoadedModel model, ui
         (CpuExperts::built_for(model_.desc) || cpu_experts == CpuExperts::Mode::All))
       q().cpu = std::make_unique<CpuExperts>(std::vector<l0::Context*>{&ctx}, model_, cpu_experts,
                                              seq_ ? seqs_[0]->cpu.get() : cpu_pool_of);
+    const auto build_traced = [&](ListSpec ls, const MtpBinding* hb = nullptr, l0::Mem* tap = nullptr) {
+      std::unique_ptr<ProfileEvents> prof;
+      if (s.trace_anchor && !ls.prof) {
+        prof = std::make_unique<ProfileEvents>(s.ctx);
+        ls.prof = prof.get();
+      }
+      CapturedStep built = build(s.ctx, model_, part, s.buffers, tap, nullptr, ls, hb);
+      if (prof) s.trace_profs.emplace(built.list.handle(), Stage::TraceList{std::move(prof), built.labels});
+      return built;
+    };
+    if (common::chrome_trace::enabled()) s.trace_anchor = std::make_unique<l0::GpuClockAnchor>(s.ctx);
     // the plain step takes the verify lists' override too: under force_linear Gemv verify(0) binds gemv where the
     // shape has a one-row gemm_sm row (kernels::pool_plain_tuning), so a plain step left on that row parts from it
     {
       ListSpec ls;
       ls.opt = cap_;
-      s.step.emplace(build(s.ctx, model_, part, s.buffers, tap_.get(), nullptr, ls));
+      s.step.emplace(build_traced(ls, nullptr, tap_.get()));
       if (q().cpu) {
         ls.cpu = q().cpu.get();
-        s.step_cpu.emplace(build(s.ctx, model_, part, s.buffers, tap_.get(), nullptr, ls));
+        s.step_cpu.emplace(build_traced(ls, nullptr, tap_.get()));
       }
     }
     if (mtp) {
@@ -208,10 +261,10 @@ Qwen4ExpEngine::Qwen4ExpEngine(l0::Context& ctx, loader::Q4LoadedModel model, ui
         ls.kind = ListKind::Verify;
         ls.M = M;
         ls.opt = cap_;
-        s.verify.push_back(build(s.ctx, model_, part, s.buffers, nullptr, nullptr, ls, &q().mtp_bind));
+        s.verify.push_back(build_traced(ls, &q().mtp_bind));
         if (q().cpu) {
           ls.cpu = q().cpu.get();
-          s.verify_cpu.push_back(build(s.ctx, model_, part, s.buffers, nullptr, nullptr, ls, &q().mtp_bind));
+          s.verify_cpu.push_back(build_traced(ls, &q().mtp_bind));
         }
       }
       {
@@ -228,10 +281,10 @@ Qwen4ExpEngine::Qwen4ExpEngine(l0::Context& ctx, loader::Q4LoadedModel model, ui
         ls.kind = ListKind::Wide;
         ls.M = kWideRows;
         ls.opt = cap_;
-        s.wide.emplace(build(s.ctx, model_, part, s.buffers, nullptr, nullptr, ls, &q().mtp_bind));
+        s.wide.emplace(build_traced(ls, &q().mtp_bind));
         if (q().cpu) {
           ls.cpu = q().cpu.get();
-          s.wide_cpu.emplace(build(s.ctx, model_, part, s.buffers, nullptr, nullptr, ls, &q().mtp_bind));
+          s.wide_cpu.emplace(build_traced(ls, &q().mtp_bind));
         }
       }
       for (uint32_t i = 0; i < kMaxDraft; ++i) {
@@ -239,7 +292,7 @@ Qwen4ExpEngine::Qwen4ExpEngine(l0::Context& ctx, loader::Q4LoadedModel model, ui
         ls.kind = ListKind::Draft;
         ls.draft = i;
         ls.select = i == 0;   // steps 1.. reuse step 0's selection
-        s.drafts.push_back(build(s.ctx, model_, part, s.buffers, nullptr, nullptr, ls, &q().mtp_bind));
+        s.drafts.push_back(build_traced(ls, &q().mtp_bind));
       }
     }
     if (drafter_) {   // the tap verify lists at M = 1..4 (no head's KV pass) and the GDN flush list
@@ -250,10 +303,10 @@ Qwen4ExpEngine::Qwen4ExpEngine(l0::Context& ctx, loader::Q4LoadedModel model, ui
         ls.opt = cap_;
         ls.df_taps = drafter_->taps().ptr();
         ls.df_layers = &drafter_->tap_layers();
-        s.verify.push_back(build(s.ctx, model_, part, s.buffers, nullptr, nullptr, ls));
+        s.verify.push_back(build_traced(ls));
         if (q().cpu) {
           ls.cpu = q().cpu.get();
-          s.verify_cpu.push_back(build(s.ctx, model_, part, s.buffers, nullptr, nullptr, ls));
+          s.verify_cpu.push_back(build_traced(ls));
         }
       }
       {
@@ -285,10 +338,10 @@ Qwen4ExpEngine::Qwen4ExpEngine(l0::Context& ctx, loader::Q4LoadedModel model, ui
         ls.df_layers = &drafter_->tap_layers();
       }
       const MtpBinding* hb = mtp ? &q().mtp_bind : nullptr;
-      s.eight.push_back(build(s.ctx, model_, part, s.buffers, nullptr, nullptr, ls, hb));
+      s.eight.push_back(build_traced(ls, hb));
       if (q().cpu) {
         ls.cpu = q().cpu.get();
-        s.eight_cpu.push_back(build(s.ctx, model_, part, s.buffers, nullptr, nullptr, ls, hb));
+        s.eight_cpu.push_back(build_traced(ls, hb));
       }
     }
     // the wide-form lists' commit list
@@ -331,6 +384,7 @@ void Qwen4ExpEngine::build_rows() {
   group1_ = rows_group1(seqs);
   const auto stage = [&](RowSet& G, uint32_t rows) {
     G.st = std::make_unique<Stage>(stage_ctx(), d, p, 0, max_len_, true, rows);
+    if (common::chrome_trace::enabled()) G.st->trace_anchor = std::make_unique<l0::GpuClockAnchor>(G.st->ctx);
     if (!top_variant_.empty()) {
       G.st->top = std::make_unique<TopLogits>(stage_ctx(), top_variant_, d.vocab);
       G.st->top->warm(G.st->imm, G.st->buffers.logits.ptr(), G.st->buffers.attn_part.ptr(),
@@ -356,7 +410,14 @@ void Qwen4ExpEngine::build_rows() {
       ls.df_taps = static_cast<uint8_t*>(drafter_->rows_taps().ptr()) + tap0 * tap_row;
       ls.df_layers = &drafter_->tap_layers();
     }
-    return build(G.st->ctx, model_, model_.parts[0], G.st->buffers, nullptr, nullptr, ls);
+    std::unique_ptr<ProfileEvents> prof;
+    if (G.st->trace_anchor) {
+      prof = std::make_unique<ProfileEvents>(G.st->ctx);
+      ls.prof = prof.get();
+    }
+    CapturedStep built = build(G.st->ctx, model_, model_.parts[0], G.st->buffers, nullptr, nullptr, ls);
+    if (prof) G.st->trace_profs.emplace(built.list.handle(), Stage::TraceList{std::move(prof), built.labels});
+    return built;
   };
   // a list a set of 2..4 requests of a group, its runs in slot order
   for (uint32_t g = 0; g < (group1_ ? 2u : 1u); ++g) {
@@ -394,8 +455,14 @@ void Qwen4ExpEngine::build_rows() {
         ds.select = s == 0;   // steps 1.. reuse step 0's selection, as each request's own draft lists
         ds.opt = cap_;
         ds.runs = rr;
-        rows_drafts_.emplace(std::pair{order, s},
-                             build(G.st->ctx, model_, model_.parts[0], G.st->buffers, nullptr, nullptr, ds));
+        std::unique_ptr<ProfileEvents> prof;
+        if (G.st->trace_anchor) {
+          prof = std::make_unique<ProfileEvents>(G.st->ctx);
+          ds.prof = prof.get();
+        }
+        CapturedStep built = build(G.st->ctx, model_, model_.parts[0], G.st->buffers, nullptr, nullptr, ds);
+        if (prof) G.st->trace_profs.emplace(built.list.handle(), Stage::TraceList{std::move(prof), built.labels});
+        rows_drafts_.emplace(std::pair{order, s}, std::move(built));
       }
     }
   }
@@ -652,6 +719,16 @@ void Qwen4ExpEngine::submit(CapturedStep& list, bool wide, CpuExperts* cpu, uint
                              std::to_string(n) + " exceeds max_len " + std::to_string(max_len_) +
                              " - the KV, the indexer keys and the RoPE table stop there");
   need_pages(uint32_t(pos + n), "a step");   // its rows' K / V and keys (a rejected row's too: rewritten before read)
+  // Reset any Chrome trace timestamp events before starting SSD reads or waking CPU experts.
+  Stage::TraceList* prof_main = nullptr;
+  Stage::TraceList* prof_cpu = nullptr;
+  bool prof_main_ok = false, prof_cpu_ok = false;
+  if (pl.trace_anchor) {
+    prof_main = pl.trace_prof_for(list.list.handle());
+    prof_cpu = cpu_list ? pl.trace_prof_for(cpu_list->list.handle()) : nullptr;
+    prof_main_ok = pl.reset_trace_prof(prof_main);
+    prof_cpu_ok = prof_cpu && prof_cpu != prof_main ? pl.reset_trace_prof(prof_cpu) : prof_main_ok;
+  }
   // --n-gram-location ssd: the step's reads start here; right after the lists' submit the host waits for them and releases
   // the lists' wait before the gather (also when a read failed: the step drains, then the error is thrown)
   std::exception_ptr ple_err;
@@ -687,14 +764,26 @@ void Qwen4ExpEngine::submit(CapturedStep& list, bool wide, CpuExperts* cpu, uint
   }
   const std::shared_lock running(run_mu_);
   if (cpu) cpu->before_step(cpu_m);
-  CapturedStep& run_list = (cpu && cpu_list && cpu->on(cpu_m)) ? *cpu_list : list;
+  const bool use_cpu_list = cpu && cpu_list && cpu->on(cpu_m);
+  CapturedStep& run_list = use_cpu_list ? *cpu_list : list;
   // the list, after a deferred commit's list in the same submission
   Stage& s = st();
+  Stage::TraceList* active_prof = use_cpu_list ? (prof_cpu_ok ? prof_cpu : nullptr)
+                                               : (prof_main_ok ? prof_main : nullptr);
   const bool commit = std::exchange(s.commit_pending, false);
   ze_command_list_handle_t h[2] = {commit ? s.wide_commit->list.handle() : nullptr, run_list.list.handle()};
-  s.queue.execute(commit ? 2 : 1, commit ? h : h + 1, &s.fence);
-  ple_release();
-  s.fence.wait();
+  {
+    char sargs[64];
+    if (common::chrome_trace::enabled()) {
+      std::snprintf(sargs, sizeof(sargs), "\"pos\":%zu,\"n\":%zu,\"cpu_m\":%u", pos, n, cpu_m);
+    }
+    common::chrome_trace::ScopedSpan ssp(common::chrome_trace::kPidCpu, common::chrome_trace::current_main_tid(),
+                                         "step", "q4_submit_wait", common::chrome_trace::enabled() ? sargs : "");
+    s.queue.execute(commit ? 2 : 1, commit ? h : h + 1, &s.fence);
+    ple_release();
+    s.fence.wait();
+  }
+  if (active_prof) s.emit_trace_prof(active_prof, n > 1 ? "q4_verify" : "q4_decode");
   if (ple_err) std::rethrow_exception(ple_err);
   s.trace_routes(model_.parts[0], model_.desc, uint32_t(n));
   if (pf_decode_route_) pf_decode_route_(s.imm, s.buffers, uint32_t(n), 0u);
@@ -797,6 +886,8 @@ const CapturedStep& Qwen4ExpEngine::step() const { return *st().step; }
 std::vector<double> Qwen4ExpEngine::profile_decode(uint32_t replays) {
   if (q().mtp) throw std::runtime_error("profile_decode: no MTP head");
   ProfileEvents prof(st().ctx);
+  std::unique_ptr<l0::GpuClockAnchor> anchor;
+  if (common::chrome_trace::enabled()) anchor = std::make_unique<l0::GpuClockAnchor>(st().ctx);
   ListSpec spec;
   spec.prof = &prof;
   CapturedStep p = build(st().ctx, model_, model_.parts[0], st().buffers, tap_.get(), nullptr, spec);
@@ -804,7 +895,16 @@ std::vector<double> Qwen4ExpEngine::profile_decode(uint32_t replays) {
   for (uint32_t r = 0; r < replays; ++r) {
     for (l0::Event& e : prof.events) e.reset();
     submit(p);
-    for (size_t i = 0; i < us.size(); ++i) us[i] += prof.events[i].duration_us() / replays;
+    for (size_t i = 0; i < us.size(); ++i) {
+      us[i] += prof.events[i].duration_us() / replays;
+      if (anchor && anchor->valid()) {
+        const auto [s_raw, e_raw] = prof.events[i].raw_timestamps();
+        const double s_us = anchor->to_host_us(s_raw);
+        const double d_us = anchor->duration_us(s_raw, e_raw);
+        common::chrome_trace::complete(common::chrome_trace::kPidGpu, common::chrome_trace::kTidGpuCompute, "q4_decode",
+                                       p.labels[i], s_us, d_us);
+      }
+    }
   }
   return us;
 }
@@ -1448,8 +1548,18 @@ void Qwen4ExpEngine::draft(uint32_t k, std::optional<std::function_ref<uint32_t(
   h->cur_token[0] = L.ctl->cur_token[0];
   q().draft_ids.clear();
   for (uint32_t i = 0; i < k; ++i) {
-    L.queue.execute(L.drafts[i].list, &L.fence);
-    L.fence.wait();
+    Stage::TraceList* draft_prof = L.trace_anchor ? L.trace_prof_for(L.drafts[i].list.handle()) : nullptr;
+    const bool draft_prof_ok = draft_prof && L.reset_trace_prof(draft_prof);
+    {
+      char dargs[48];
+      if (common::chrome_trace::enabled())
+        std::snprintf(dargs, sizeof(dargs), "\"pos\":%u,\"draft\":%u", p - 1 + i, i);
+      common::chrome_trace::ScopedSpan dsp(common::chrome_trace::kPidCpu, common::chrome_trace::current_main_tid(),
+                                           "step", "q4_draft_wait", common::chrome_trace::enabled() ? dargs : "");
+      L.queue.execute(L.drafts[i].list, &L.fence);
+      L.fence.wait();
+    }
+    if (draft_prof_ok) L.emit_trace_prof(draft_prof, "q4_draft");
     uint32_t d = h->out_token[0];
     if (pick) {
       d = (*pick)(i);
@@ -1712,6 +1822,8 @@ void Qwen4ExpEngine::verify_group(const std::vector<Run>& runs, uint32_t g,
       c->gdn_pend = w.held[i].second;
     }
   };
+  Stage::TraceList* row_tl = G.trace_anchor ? G.trace_prof_for(w.list->handle()) : nullptr;
+  const bool row_tl_ok = row_tl && G.reset_trace_prof(row_tl);
   // The device gathers wait for each request's SSD n-gram reads.
   for (uint32_t sq : w.order) {
     use(sq);
@@ -1727,39 +1839,48 @@ void Qwen4ExpEngine::verify_group(const std::vector<Run>& runs, uint32_t g,
       if (cpu) cpu->reset();
     }
   } cpu_guard{nullptr};
-  try {
-    if (pf_lend_ && pf_lend_(false, false)) {
-      const std::unique_lock lend_lock(run_mu_);
-      pf_lend_(true, false);
-    }
-    if (w.cpu) {
-      alone = std::unique_lock(run_mu_);
-      w.cpu->before_step(w.list_m, G.ctl->cut_rows);
-      cpu_guard.cpu = w.cpu;
-    } else {
-      running = std::shared_lock(run_mu_);
-    }
-    G.queue.execute(*w.list, &G.fence);
-  } catch (...) {
-    cpu_guard.cpu = nullptr;
-    if (w.cpu) w.cpu->reset();
-    alone = {};
-    running = {};
-    restore();
-    throw;
-  }
   std::exception_ptr ple_err;
-  for (uint32_t sq : w.order) {
-    use(sq);
-    if (!q().ple) continue;
-    try {
-      q().ple->finish();
-    } catch (...) {
-      if (!ple_err) ple_err = std::current_exception();
+  {
+    char rargs[64];
+    if (common::chrome_trace::enabled()) {
+      std::snprintf(rargs, sizeof(rargs), "\"n\":%u,\"reqs\":%zu", G.ctl->n_active, runs.size());
     }
-    q().ple_ready->host_signal();
+    common::chrome_trace::ScopedSpan rsp(common::chrome_trace::kPidCpu, common::chrome_trace::current_main_tid(),
+                                         "step", "q4_submit_wait", common::chrome_trace::enabled() ? rargs : "");
+    try {
+      if (pf_lend_ && pf_lend_(false, false)) {
+        const std::unique_lock lend_lock(run_mu_);
+        pf_lend_(true, false);
+      }
+      if (w.cpu) {
+        alone = std::unique_lock(run_mu_);
+        w.cpu->before_step(w.list_m, G.ctl->cut_rows);
+        cpu_guard.cpu = w.cpu;
+      } else {
+        running = std::shared_lock(run_mu_);
+      }
+      G.queue.execute(*w.list, &G.fence);
+    } catch (...) {
+      cpu_guard.cpu = nullptr;
+      if (w.cpu) w.cpu->reset();
+      alone = {};
+      running = {};
+      restore();
+      throw;
+    }
+    for (uint32_t sq : w.order) {
+      use(sq);
+      if (!q().ple) continue;
+      try {
+        q().ple->finish();
+      } catch (...) {
+        if (!ple_err) ple_err = std::current_exception();
+      }
+      q().ple_ready->host_signal();
+    }
+    G.fence.wait();
   }
-  G.fence.wait();
+  if (row_tl_ok) G.emit_trace_prof(row_tl, "q4_verify_rows");
   cpu_guard.cpu = nullptr;
   G.trace_routes(model_.parts[0], model_.desc, G.ctl->n_active);
   if (pf_decode_route_) pf_decode_route_(G.imm, G.buffers, G.ctl->n_active, G.ctl->cut_rows);
@@ -2073,8 +2194,18 @@ void Qwen4ExpEngine::draft_rows(const std::vector<Run>& runs,
       if (part.size() == 1) {   // its own step-i list
         use(runs[part[0]].slot);
         Stage& L = st();
-        L.queue.execute(L.drafts[i].list, &L.fence);
-        L.fence.wait();
+        Stage::TraceList* draft_tl = L.trace_anchor ? L.trace_prof_for(L.drafts[i].list.handle()) : nullptr;
+        const bool draft_tl_ok = draft_tl && L.reset_trace_prof(draft_tl);
+        {
+          char dargs[48];
+          if (common::chrome_trace::enabled())
+            std::snprintf(dargs, sizeof(dargs), "\"pos\":%u,\"draft\":%u", hctl()->pos, i);
+          common::chrome_trace::ScopedSpan dsp(common::chrome_trace::kPidCpu, common::chrome_trace::current_main_tid(),
+                                               "step", "q4_draft_wait", common::chrome_trace::enabled() ? dargs : "");
+          L.queue.execute(L.drafts[i].list, &L.fence);
+          L.fence.wait();
+        }
+        if (draft_tl_ok) L.emit_trace_prof(draft_tl, "q4_draft");
         continue;
       }
       std::vector<uint32_t> order;
@@ -2087,9 +2218,19 @@ void Qwen4ExpEngine::draft_rows(const std::vector<Run>& runs,
         use(runs[part[r]].slot);
         rc->cur_token[r] = hctl()->cur_token[0];
       }
+      Stage::TraceList* rdraft_tl = G.trace_anchor ? G.trace_prof_for(list.list.handle()) : nullptr;
+      const bool rdraft_tl_ok = rdraft_tl && G.reset_trace_prof(rdraft_tl);
       const std::shared_lock running(run_mu_);
-      G.queue.execute(list.list, &G.fence);
-      G.fence.wait();
+      {
+        char dargs[48];
+        if (common::chrome_trace::enabled())
+          std::snprintf(dargs, sizeof(dargs), "\"reqs\":%zu,\"draft\":%u", part.size(), i);
+        common::chrome_trace::ScopedSpan dsp(common::chrome_trace::kPidCpu, common::chrome_trace::current_main_tid(),
+                                             "step", "q4_draft_wait", common::chrome_trace::enabled() ? dargs : "");
+        G.queue.execute(list.list, &G.fence);
+        G.fence.wait();
+      }
+      if (rdraft_tl_ok) G.emit_trace_prof(rdraft_tl, "q4_draft_rows");
     }
     for (size_t m : live) {
       use(runs[m].slot);

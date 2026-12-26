@@ -1,13 +1,19 @@
 #pragma once
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <initializer_list>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
+#include "common/chrome_trace.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
+#include "l0/gpu_trace.h"
 #include "l0/memory.h"
 #include "kernels/qwen4exp_kernels.h"
 #include "l0/queue.h"
@@ -71,6 +77,7 @@ struct Qwen4ExpTpEngine::Card {
     }
     if (const size_t n = tp_card_sizes(one, mtp, false).rot_box)
       rot_box = std::make_unique<l0::Mem>(c, l0::MemKind::Device, n, 4096);
+    if (common::chrome_trace::enabled()) trace_anchor = std::make_unique<l0::GpuClockAnchor>(c);
   }
   l0::Context& ctx;
   const model::Qwen4ExpDesc desc;
@@ -96,6 +103,45 @@ struct Qwen4ExpTpEngine::Card {
   Q4TpBinding binding_w;    // binding with the wide-form lists' crossings
   std::optional<CapturedStep> step;
   bool pending = false;
+  // Optional hardware GPU timestamp events for Chrome DevTools traces (allocated only when B70_CHROME_TRACE is set).
+  struct TraceList {
+    std::unique_ptr<ProfileEvents> prof;
+    std::vector<std::string> labels;
+  };
+  std::unique_ptr<l0::GpuClockAnchor> trace_anchor;
+  std::unordered_map<ze_command_list_handle_t, TraceList> trace_profs;
+  TraceList* trace_prof_for(ze_command_list_handle_t h) {
+    if (!trace_anchor) return nullptr;
+    auto it = trace_profs.find(h);
+    return it == trace_profs.end() ? nullptr : &it->second;
+  }
+  bool reset_trace_prof(TraceList* tl) noexcept {
+    if (!tl || !tl->prof) return false;
+    try {
+      for (l0::Event& ev : tl->prof->events) ev.reset();
+      return true;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "chrome_trace: event reset failed: %s\n", e.what());
+      return false;
+    }
+  }
+  void emit_trace_prof(const TraceList* tl, const char* cat) noexcept {
+    if (!tl || !tl->prof || !trace_anchor) return;
+    try {
+      trace_anchor->maybe_recalibrate();
+      if (!trace_anchor->valid()) return;
+      const size_t n_ev = std::min(tl->prof->events.size(), tl->labels.size());
+      for (size_t i = 0; i < n_ev; ++i) {
+        const auto [s_raw, e_raw] = tl->prof->events[i].raw_timestamps();
+        const double s_us = trace_anchor->to_host_us(s_raw);
+        const double d_us = trace_anchor->duration_us(s_raw, e_raw);
+        common::chrome_trace::complete(common::chrome_trace::kPidGpu, trace_anchor->gpu_tid(), cat, tl->labels[i], s_us,
+                                       d_us);
+      }
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "chrome_trace: timestamp query failed: %s\n", e.what());
+    }
+  }
   // the MTP head: the verify lists at M = 1..kVerifyRows and the draft steps (the head's card: spec
   // the tp step on its half of the head; the other card: its half of the head over the peer's row, into dctl)
   std::vector<CapturedStep> verify, drafts;

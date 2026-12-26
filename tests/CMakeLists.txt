@@ -6557,6 +6557,13 @@ if(TARGET b70-serve AND COMMAND b70_serve_reject)
 endif()
 # ==== --limit-mm-per-prompt (vLLM's flag) ==== (end) ====
 
+add_executable(chrome_trace_test chrome_trace_test.cc)
+target_include_directories(chrome_trace_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(chrome_trace_test PRIVATE b70_common)
+add_test(NAME chrome_trace_test COMMAND chrome_trace_test)
+set_tests_properties(chrome_trace_test PROPERTIES LABELS "host")
+add_dependencies(host_tests chrome_trace_test)
+
 add_executable(nvme_uring_test loader/nvme_uring_test.cc)
 target_include_directories(nvme_uring_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(nvme_uring_test PRIVATE b70_loader)

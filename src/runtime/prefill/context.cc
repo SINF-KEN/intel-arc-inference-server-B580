@@ -11,8 +11,10 @@
 #include <string>
 #include <vector>
 
+#include "common/chrome_trace.h"
 #include "common/copy_chunks.h"
 #include "l0/event.h"
+#include "l0/gpu_trace.h"
 #include "l0/spin_wait.h"
 
 // The prefill Context: the Level Zero immediate list every prefill launch goes on.
@@ -47,14 +49,20 @@ struct LaunchProfiler {
   Context::LaunchMetrics metrics;
   // B70_PREFILL_PROFILE=2: the kernel of every pending event, named in collect(); =3 adds its grid to the name, so
   // one entry's shapes are told apart.
-  bool named, gridded;
+  bool named, stat_named, gridded, chrome, keep_stats;
+  std::unique_ptr<l0::GpuClockAnchor> anchor;
   std::vector<ze_kernel_handle_t> kernels;
   std::vector<std::array<uint32_t, 3>> grids;
 
-  LaunchProfiler(ze_context_handle_t c, ze_device_handle_t d) : ctx(c), dev(d) {
+  LaunchProfiler(ze_context_handle_t c, ze_device_handle_t d, bool force_stats = false) : ctx(c), dev(d) {
     const char* v = std::getenv("B70_PREFILL_PROFILE");
-    named = v != nullptr && (std::strcmp(v, "2") == 0 || std::strcmp(v, "3") == 0);
+    chrome = common::chrome_trace::enabled();
+    keep_stats =
+        force_stats || (v != nullptr && (std::strcmp(v, "1") == 0 || std::strcmp(v, "2") == 0 || std::strcmp(v, "3") == 0));
+    stat_named = v != nullptr && (std::strcmp(v, "2") == 0 || std::strcmp(v, "3") == 0);
+    named = chrome || stat_named;
     gridded = v != nullptr && std::strcmp(v, "3") == 0;
+    if (chrome) anchor = std::make_unique<l0::GpuClockAnchor>(dev);
     ze_device_properties_t prop{};
     prop.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2;
     zc(zeDeviceGetProperties(dev, &prop), "profile device properties");
@@ -90,26 +98,56 @@ struct LaunchProfiler {
     }
     return events[pending];
   }
-  void collect() {
+  void collect(bool allow_throw = true) {
+    if (pending == 0) return;
+    if (chrome && anchor) anchor->maybe_recalibrate();
+    std::exception_ptr first_err;
     for (size_t i = 0; i < pending; ++i) {
       ze_kernel_timestamp_result_t ts{};
-      zc(zeEventQueryKernelTimestamp(events[i], &ts), "profile timestamp");
-      const uint64_t start = ts.global.kernelStart & mask;
-      const uint64_t end = ts.global.kernelEnd & mask;
-      const double ms = double((end - start) & mask) / cycles_per_ms;
-      metrics.gpu_ms += ms;
-      if (named) {
-        const auto& g = grids[i];
-        metrics.each.emplace_back(gridded ? std::format("{} [{} x {} x {}]", kernel_name(kernels[i]), g[0], g[1], g[2])
-                                          : kernel_name(kernels[i]),
-                                  ms);
-        metrics.span.emplace_back(double(start) / cycles_per_ms, double(end) / cycles_per_ms);
+      const ze_result_t qr = zeEventQueryKernelTimestamp(events[i], &ts);
+      if (qr == ZE_RESULT_SUCCESS) {
+        const uint64_t start = ts.global.kernelStart & mask;
+        const uint64_t end = ts.global.kernelEnd & mask;
+        const double ms = double((end - start) & mask) / cycles_per_ms;
+        if (keep_stats) metrics.gpu_ms += ms;
+        if (named) {
+          const auto& g = grids[i];
+          const std::string kname = kernel_name(kernels[i]);
+          if (chrome && anchor && anchor->valid()) {
+            const double s_us = anchor->to_host_us(ts.global.kernelStart);
+            const double d_us = anchor->duration_us(ts.global.kernelStart, ts.global.kernelEnd);
+            char args[96];
+            std::snprintf(args, sizeof(args), "\"grid\":\"%ux%ux%u\"", g[0], g[1], g[2]);
+            common::chrome_trace::complete(common::chrome_trace::kPidGpu, anchor->gpu_tid(), "prefill", kname, s_us,
+                                           d_us, args);
+          }
+          if (keep_stats && stat_named) {
+            metrics.each.emplace_back(gridded ? std::format("{} [{} x {} x {}]", kname, g[0], g[1], g[2]) : kname, ms);
+            metrics.span.emplace_back(double(start) / cycles_per_ms, double(end) / cycles_per_ms);
+          }
+        }
+      } else if (!first_err) {
+        if (allow_throw && keep_stats) {
+          first_err = std::make_exception_ptr(
+              std::runtime_error(std::format("prefill::Context: profile timestamp failed: 0x{:X}", unsigned(qr))));
+        } else {
+          std::fprintf(stderr, "chrome_trace: prefill timestamp query failed (0x%X)\n", unsigned(qr));
+        }
       }
-      zc(zeEventHostReset(events[i]), "profile event reset");
+      const ze_result_t rr = zeEventHostReset(events[i]);
+      if (rr != ZE_RESULT_SUCCESS && !first_err) {
+        if (allow_throw && keep_stats) {
+          first_err = std::make_exception_ptr(
+              std::runtime_error(std::format("prefill::Context: profile event reset failed: 0x{:X}", unsigned(rr))));
+        } else {
+          std::fprintf(stderr, "chrome_trace: prefill event reset failed (0x%X)\n", unsigned(rr));
+        }
+      }
     }
     pending = 0;
     kernels.clear();
     grids.clear();
+    if (first_err) std::rethrow_exception(first_err);
   }
 };
 }  // namespace
@@ -137,7 +175,8 @@ Context::Context(ze_context_handle_t ze_ctx, ze_device_handle_t ze_dev) {
   zc(zeCommandListCreateImmediate(ze_ctx, ze_dev, &qd, &list), "zeCommandListCreateImmediate");
   p_ = new Impl{ze_ctx, ze_dev, list, 0, nullptr};
   const char* profile = std::getenv("B70_PREFILL_PROFILE");
-  if (profile && (std::strcmp(profile, "1") == 0 || std::strcmp(profile, "2") == 0 || std::strcmp(profile, "3") == 0)) {
+  if (common::chrome_trace::enabled() ||
+      (profile && (std::strcmp(profile, "1") == 0 || std::strcmp(profile, "2") == 0 || std::strcmp(profile, "3") == 0))) {
     try {
       p_->profiler = std::make_unique<LaunchProfiler>(ze_ctx, ze_dev);
     } catch (...) {
@@ -165,6 +204,9 @@ void Context::wait() {
                 [this](uint64_t rem) { return zeCommandListHostSynchronize(p_->list, rem); })
           : zeCommandListHostSynchronize(p_->list, UINT64_MAX);
   zc(r, "zeCommandListHostSynchronize");
+  if (p_->profiler && p_->profiler->chrome) {
+    p_->profiler->collect(false);
+  }
 }
 
 void Context::launch(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz, std::span<const KernelArg> args,
@@ -180,7 +222,8 @@ void Context::launch(l0::Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz, std::
 void Context::launch_impl(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz, std::span<const KernelArg> args,
                           l0::Event* signal, l0::Kernel* owner) {
   using Clock = std::chrono::steady_clock;
-  const auto begin = p_->profiler ? Clock::now() : Clock::time_point{};
+  const bool track_stats = p_->profiler && p_->profiler->keep_stats;
+  const auto begin = track_stats ? Clock::now() : Clock::time_point{};
   if (p_->profiler && signal)
     throw std::runtime_error("prefill profile: explicit signal event conflicts with profiling");
   uint32_t i = 0;
@@ -222,9 +265,11 @@ void Context::launch_impl(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32
       p_->profiler->kernels.push_back(k);
       p_->profiler->grids.push_back({gx, gy, gz});
     }
-    ++p_->profiler->metrics.launches;
-    p_->profiler->metrics.host_submit_ms +=
-        std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+    if (p_->profiler->keep_stats) {
+      ++p_->profiler->metrics.launches;
+      p_->profiler->metrics.host_submit_ms +=
+          std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+    }
   }
   ++p_->launches;
 }
@@ -278,6 +323,9 @@ bool Context::wait_for(uint64_t timeout_ns) {
           : zeCommandListHostSynchronize(p_->list, timeout_ns);
   if (r == ZE_RESULT_NOT_READY) return false;
   zc(r, "zeCommandListHostSynchronize (bounded)");
+  if (p_->profiler && p_->profiler->chrome) {
+    p_->profiler->collect(false);
+  }
   return true;
 }
 
@@ -303,9 +351,20 @@ void Context::reset_launches() { p_->launches = 0; }
 
 void Context::set_profiling(bool enabled) {
   wait();
-  if (enabled && !p_->profiler)
-    p_->profiler = std::make_unique<LaunchProfiler>(p_->ctx, p_->dev);
-  if (!enabled) p_->profiler.reset();
+  if (enabled) {
+    if (!p_->profiler) {
+      p_->profiler = std::make_unique<LaunchProfiler>(p_->ctx, p_->dev, true);
+    } else {
+      p_->profiler->keep_stats = true;
+    }
+  } else if (p_->profiler) {
+    if (p_->profiler->chrome) {
+      p_->profiler->keep_stats = false;
+      p_->profiler->metrics = {};
+    } else {
+      p_->profiler.reset();
+    }
+  }
 }
 
 void Context::set_phase_waits(bool on) { p_->phase_waits = on; }

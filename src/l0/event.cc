@@ -60,17 +60,15 @@ Event::~Event() {
 Event::Event(Event&& o) noexcept : e_(o.e_), calib_(o.calib_) { o.e_ = nullptr; }
 
 double Event::duration_us() const {
+  const auto [start, end] = raw_timestamps();
+  return static_cast<double>((end - start) & calib_.mask()) / calib_.cycles_per_us;
+}
+
+std::pair<uint64_t, uint64_t> Event::raw_timestamps() const {
   ze_kernel_timestamp_result_t ts{};
   ZE_CHECK(zeEventQueryKernelTimestamp(e_, &ts));
-  // Mask BEFORE subtracting: the bits above `valid_bits` are not counter
-  // state. Masking the difference too makes a wrap between start and end come
-  // out as the short forward distance rather than a ~2^64 nonsense number.
-  // (This driver reports 64 valid bits, so both masks are identity here - the
-  // code is written for the narrow-counter part it will meet elsewhere.)
   const uint64_t m = calib_.mask();
-  const uint64_t start = ts.global.kernelStart & m;
-  const uint64_t end = ts.global.kernelEnd & m;
-  return static_cast<double>((end - start) & m) / calib_.cycles_per_us;
+  return {ts.global.kernelStart & m, ts.global.kernelEnd & m};
 }
 
 double Event::elapsed_us(const Event& first) const {
