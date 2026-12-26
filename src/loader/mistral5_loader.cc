@@ -338,6 +338,11 @@ void M5HostExpertStore::init(uint32_t moe_layers, uint32_t num_experts, uint32_t
   const size_t slab_bytes = size_t(ram_slots_) * slot_stride_;
   slab_ = static_cast<uint8_t*>(std::aligned_alloc(kPage, slab_bytes));
   if (!slab_) throw std::runtime_error("failed to allocate host RAM slab for MXFP4 experts");
+#ifdef MADV_NOHUGEPAGE
+  // With transparent huge pages set to always, compaction pushed 1.5 GiB
+  // of the B580 server into zram during preload despite 5 GiB available.
+  (void)::madvise(slab_, slab_bytes, MADV_NOHUGEPAGE);
+#endif
 
   free_slots_.resize(ram_slots_);
   for (uint32_t i = 0; i < ram_slots_; ++i) free_slots_[i] = ram_slots_ - 1 - i;
