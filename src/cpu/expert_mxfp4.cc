@@ -252,7 +252,7 @@ __attribute__((target("avx512bf16,avx512bw,avx512vl")))
 void raw_sparse_block_avx512_bf16_multi(const Mxfp4ExpertView& ex, uint32_t b,
                                         const uint32_t h_pairs[MR][16], const uint16_t pair_mask[MR],
                                         uint32_t any_mask, uint32_t even_mask, uint32_t odd_mask,
-                                        uint32_t latent, uint32_t inter, const float rw[MR],
+                                        uint32_t j0, uint32_t j1, uint32_t inter, const float rw[MR],
                                         float* __restrict const y_dst[MR]) {
   const __m512i table = e2m1_x2_bf16_table();
   const size_t q_stride = inter >> 1;
@@ -262,9 +262,9 @@ void raw_sparse_block_avx512_bf16_multi(const Mxfp4ExpertView& ex, uint32_t b,
 #pragma GCC unroll 4
   for (uint32_t m = 0; m < MR; ++m) vrw[m] = _mm512_set1_ps(rw[m] * 0.5f);
 
-  for (uint32_t j = 0; j < latent; j += 16) {
+  for (uint32_t j = j0; j < j1; j += 16) {
     const uint8_t* base = ex.w2_q + size_t(j) * q_stride + (b << 4);
-    if (j + 16 < latent) {
+    if (j + 16 < j1) {
       const uint8_t* pnext = base + 16 * q_stride;
       for (uint32_t k = 0; k < 16; ++k)
         _mm_prefetch(reinterpret_cast<const char*>(pnext + size_t(k) * q_stride), _MM_HINT_T0);
@@ -493,7 +493,7 @@ void sparse_w2_block_avx512_bf16_multi(const uint8_t* __restrict w2_q_t, const u
 
 // Fused W1 + sparse W2 for one distinct expert over block band [b0, b1), sharing both W1 and W2
 // weight loads and decodes across MR in {1..4} routed rows with zero intermediate barrier or cache.
-template <uint32_t MR>
+template <uint32_t MR, bool Transposed = true>
 __attribute__((target("avx512bf16,avx512bw,avx512vl")))
 void fused_expert_band_bf16(const Mxfp4ExpertView& ex, uint32_t b0, uint32_t b1,
                             const uint16_t* const xs[MR], const float rw[MR],
@@ -505,10 +505,18 @@ void fused_expert_band_bf16(const Mxfp4ExpertView& ex, uint32_t b0, uint32_t b1,
   const uint32_t w1_q_stride = latent >> 1;
   const uint32_t w1_s_stride = latent >> 5;
 
+  // Four consecutive raw W2 blocks share a cache line in each output row. Keep
+  // their activations local and consume them in order before moving to the next tile.
+  struct Block {
+    uint32_t pairs[MR][16];
+    uint16_t mask[MR];
+    uint32_t even, odd;
+  } blocks[Transposed ? 1 : 4];
   for (uint32_t b = b0; b < b1; ++b) {
     const uint32_t r0 = b << 5;
-    uint32_t h_pairs[MR][16];
-    uint16_t pair_mask[MR];
+    auto& block = blocks[Transposed ? 0 : (b - b0) % 4];
+    auto& h_pairs = block.pairs;
+    auto& pair_mask = block.mask;
 #pragma GCC unroll 4
     for (uint32_t m = 0; m < MR; ++m) pair_mask[m] = 0;
     uint32_t even_mask = 0u, odd_mask = 0u;
@@ -545,13 +553,22 @@ void fused_expert_band_bf16(const Mxfp4ExpertView& ex, uint32_t b0, uint32_t b1,
     }
 
     const uint32_t any_mask = even_mask | odd_mask;
-    if (any_mask) {
-      if (!ex.w2_transposed) {
-        raw_sparse_block_avx512_bf16_multi<MR>(ex, b, h_pairs, pair_mask, any_mask, even_mask, odd_mask,
-                                               latent, inter, rw, y_dst);
-      } else {
+    if constexpr (Transposed) {
+      if (any_mask)
         sparse_w2_block_avx512_bf16_multi<MR>(ex.w2_q, ex.w2_s, b, h_pairs, pair_mask, any_mask, even_mask, odd_mask,
                                               latent, rw, y_dst);
+      continue;
+    }
+    block.even = even_mask;
+    block.odd = odd_mask;
+    const uint32_t count = (b - b0) % 4 + 1;
+    if (count < 4 && b + 1 < b1) continue;
+    for (uint32_t j = 0; j < latent; j += 64) {
+      for (uint32_t i = 0; i < count; ++i) {
+        const auto& h = blocks[i];
+        if (h.even | h.odd)
+          raw_sparse_block_avx512_bf16_multi<MR>(ex, b + 1 - count + i, h.pairs, h.mask, h.even | h.odd,
+                                                 h.even, h.odd, j, std::min(j + 64, latent), inter, rw, y_dst);
       }
     }
   }
@@ -1125,11 +1142,17 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
       ys[m] = y_parts + (size_t(u.slot) * nbands + job.band) * latent;
     }
     const Mxfp4ExpertView& ex = views[job.view_idx];
+    auto run = [&]<uint32_t MR>() {
+      if (ex.w2_transposed)
+        fused_expert_band_bf16<MR>(ex, job.b0, job.b1, xs, rw, ys, latent, inter, clamp, inv_clamp);
+      else
+        fused_expert_band_bf16<MR, false>(ex, job.b0, job.b1, xs, rw, ys, latent, inter, clamp, inv_clamp);
+    };
     switch (job.user_cnt) {
-      case 4: fused_expert_band_bf16<4>(ex, job.b0, job.b1, xs, rw, ys, latent, inter, clamp, inv_clamp); break;
-      case 3: fused_expert_band_bf16<3>(ex, job.b0, job.b1, xs, rw, ys, latent, inter, clamp, inv_clamp); break;
-      case 2: fused_expert_band_bf16<2>(ex, job.b0, job.b1, xs, rw, ys, latent, inter, clamp, inv_clamp); break;
-      default: fused_expert_band_bf16<1>(ex, job.b0, job.b1, xs, rw, ys, latent, inter, clamp, inv_clamp); break;
+      case 4: run.operator()<4>(); break;
+      case 3: run.operator()<3>(); break;
+      case 2: run.operator()<2>(); break;
+      default: run.operator()<1>(); break;
     }
   };
 

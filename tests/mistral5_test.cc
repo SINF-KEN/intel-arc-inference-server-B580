@@ -1,4 +1,5 @@
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <print>
 #include <random>
@@ -286,8 +287,8 @@ void test_mxfp4_cpu_kernel() {
       };
 
       std::vector<std::vector<float>> y_single(4, std::vector<float>(kProdLat, 0.0f));
-      std::vector<std::vector<float>> y_batch(4, std::vector<float>(kProdLat, 0.0f));
-      cpu::Mxfp4Row batch_rows[4];
+      std::vector<std::vector<float>> y_batch(16, std::vector<float>(kProdLat, 0.0f));
+      cpu::Mxfp4Row batch_rows[16];
       for (uint32_t r = 0; r < 4; ++r) {
         cpu::Mxfp4Row sr{xs[r].data(), y_single[r].data(), r_cnt[r], {}, {}};
         batch_rows[r] = {xs[r].data(), y_batch[r].data(), r_cnt[r], {}, {}};
@@ -302,7 +303,7 @@ void test_mxfp4_cpu_kernel() {
                         kProdLat, kUInter, kClamp, scratch, pool, cpu::Isa::Avx512);
       }
 
-      uint32_t next_cqe = 4;
+      uint32_t next_cqe;
       auto nop_promote = [](unsigned, unsigned) {};
       auto wait_some = [&](uint32_t* out_idx, uint32_t cap) -> uint32_t {
         if (next_cqe >= kNumExp || cap == 0) return 0;
@@ -310,10 +311,17 @@ void test_mxfp4_cpu_kernel() {
         return 1;
       };
       auto wait_all = []() {};
-      cpu::mxfp4_rows_async_pipelined(batch_rows, uv_mix, 4, false, nop_promote, true, wait_some, wait_all,
-                                      kProdLat, kUInter, kClamp, scratch, pool, cpu::Isa::Avx512);
-      for (uint32_t r = 0; r < 4; ++r) {
-        check(y_batch[r] == y_single[r], "M=4 mixed raw/transposed union batch must be bitwise identical to M=1");
+      for (uint32_t r = 4; r < 16; ++r) {
+        batch_rows[r] = batch_rows[r % 4];
+        batch_rows[r].y = y_batch[r].data();
+      }
+      for (uint32_t n : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u}) {
+        next_cqe = 4;
+        cpu::mxfp4_rows_async_pipelined({batch_rows, n}, uv_mix, 4, false, nop_promote, true, wait_some, wait_all,
+                                        kProdLat, kUInter, kClamp, scratch, pool, cpu::Isa::Avx512);
+        for (uint32_t r = 0; r < n; ++r)
+          check(std::memcmp(y_batch[r].data(), y_single[r % 4].data(), kProdLat * sizeof(float)) == 0,
+                "mixed raw/transposed union batch must be bitwise identical to M=1");
       }
     }
     std::print("PASS test_mxfp4_prod768_and_error (raw={:.2e}, trans={:.2e})\n", max_p, max_pt);
