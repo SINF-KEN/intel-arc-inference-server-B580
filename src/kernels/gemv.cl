@@ -229,6 +229,14 @@ __kernel void gemv(__global const uint* restrict w,
   __local float term[G_PER_S][SG_PER_WG][M][SG];
   __local float term_scale[G_PER_S][SG_PER_WG][SG];
 #endif
+#ifdef GEMV_SLICE_FIRST
+  // Adjacent subgroups walk adjacent K slices of the same output tile.
+  // The destination still indexes the original slice, so its fold is unchanged.
+  const uint linear = (get_group_id(1) * (N / WG_N) + get_group_id(0)) * SG_PER_WG + get_sub_group_id();
+  const uint n_tile = linear / S;
+  const uint s = linear % S;
+#else
+  const uint s = get_group_id(1);
 #if GEMV_KSL > 1
 #if !GEMV_KSL_ORDER
   // [sub-group][m][lane]: each K slice's fp32 partial of its column, for the tree.
@@ -240,8 +248,8 @@ __kernel void gemv(__global const uint* restrict w,
 #else
   const uint n_tile = get_group_id(0) * SG_PER_WG + get_sub_group_id();
 #endif
+#endif
   const uint n = n_tile * SG + lane;
-  const uint s = get_group_id(1);
   const uint g0 = s * G_PER_S;
   const uint g1 = g0 + G_PER_S;
 
