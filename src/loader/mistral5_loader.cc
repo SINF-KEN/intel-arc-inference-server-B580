@@ -289,7 +289,7 @@ M5HostExpertStore::M5HostExpertStore(M5HostExpertStore&& o) noexcept
       uring_(std::move(o.uring_)),
       disk_(std::move(o.disk_)),
       free_slots_(std::move(o.free_slots_)),
-      warm_(std::move(o.warm_)),
+      layout_(std::move(o.layout_)),
       probation_(std::move(o.probation_)),
       lru_(std::move(o.lru_)),
       cache_map_(std::move(o.cache_map_)),
@@ -330,7 +330,7 @@ void M5HostExpertStore::init(uint32_t moe_layers, uint32_t num_experts, uint32_t
   // can DMA straight into slab_ + slot * slot_stride_ with O_DIRECT and zero bounce copy.
   slot_stride_ = align_up_page(exp_bytes_ + (kPage - 1u));
   ram_slots_ = std::max<uint32_t>(ram_slots, 40u);
-  warm_.resize(ram_slots_);
+  layout_.resize(ram_slots_);
   slot_lead_.assign(ram_slots_, 0);
   eval_index_.assign(num_experts_, -1);
   promote_tmp_.resize(w2_q_bytes_ + w2_s_bytes_);
@@ -380,7 +380,7 @@ void M5HostExpertStore::preload_ram(uint32_t moe_layer, uint32_t exp_id, const u
   cpu::transpose_w2_mxfp4(w2_q, w2_s, dst + w1_q_bytes_ + w1_s_bytes_,
                           dst + w1_q_bytes_ + w1_s_bytes_ + w2_q_bytes_, latent_, inter_);
   const uint64_t k = key_of(moe_layer, exp_id);
-  warm_[slot] = true;
+  layout_[slot] = Layout::TransposedW2;
   lru_.emplace_front(k, slot);
   cache_map_[k] = lru_.begin();
 }
@@ -428,12 +428,15 @@ void M5HostExpertStore::preload_ram_batch(uint32_t moe_layer, const std::vector<
     set.read_bytes(*t_w2s[i], 0, w2_s_bytes_, dst + w1_q_bytes_ + w1_s_bytes_ + w2_q_bytes_);
   }
 
-  // Transpose w2 in-place across all CPU cores in parallel (SIMD 16x16 tiles).
+  // Pair W1 only for BF16 preloads, reusing the W2 transpose scratch.
+  // First touches and promotions keep W1 in checkpoint order.
+  const bool pair = cpu::mxfp4_bf16(cpu::best_isa());
   const size_t w2_off = w1_q_bytes_ + w1_s_bytes_;
   const size_t w2_bytes = w2_q_bytes_ + w2_s_bytes_;
   common::parallel_for(n, 0, [&](size_t i) {
     thread_local std::vector<uint8_t> tmp;
     if (tmp.size() < w2_bytes) tmp.resize(w2_bytes);
+    if (pair) cpu::pair_w1_mxfp4(slot_ptr(slots[i]), tmp.data(), latent_, inter_);
     uint8_t* w2 = slot_ptr(slots[i]) + w2_off;
     std::memcpy(tmp.data(), w2, w2_bytes);
     cpu::transpose_w2_mxfp4(tmp.data(), tmp.data() + w2_q_bytes_, w2, w2 + w2_q_bytes_, latent_, inter_);
@@ -443,7 +446,7 @@ void M5HostExpertStore::preload_ram_batch(uint32_t moe_layer, const std::vector<
   for (size_t i = 0; i < n; ++i) {
     const uint64_t k = key_of(moe_layer, entries[i].exp_id);
     const uint32_t slot = slots[i];
-    warm_[slot] = true;
+    layout_[slot] = pair ? Layout::PairedW1TransposedW2 : Layout::TransposedW2;
     lru_.emplace_front(k, slot);
     cache_map_[k] = lru_.begin();
   }
@@ -464,7 +467,8 @@ cpu::Mxfp4ExpertView M5HostExpertStore::make_view(uint32_t slot, float weight) c
   v.w2_q = base + w1_q_bytes_ + w1_s_bytes_;
   v.w2_s = base + w1_q_bytes_ + w1_s_bytes_ + w2_q_bytes_;
   v.route_weight = weight;
-  v.w2_transposed = warm_[slot];
+  v.w2_transposed = layout_[slot] != Layout::Raw;
+  v.w1_paired = layout_[slot] == Layout::PairedW1TransposedW2;
   return v;
 }
 
@@ -481,7 +485,7 @@ void M5HostExpertStore::read_from_disk_fallback(const M5DiskExpert& d, uint8_t* 
 }
 
 double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows, float clamp,
-                                   std::vector<float>& scratch, cpu::Pool& pool, cpu::Isa isa) {
+                                   std::vector<float>& scratch, cpu::Pool& pool) {
   // Pin the whole working set before eviction. A miss at the start of a
   // chunk must never overwrite a later row's hit.
   std::fill(eval_index_.begin(), eval_index_.end(), -1);
@@ -505,10 +509,10 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
       }
       const uint32_t slot = it->second->second;
       bool promoted_now = false;
-      if (!warm_[slot]) {
+      if (layout_[slot] == Layout::Raw) {
         // Defer w2 transpose until after io_uring submit so it runs in parallel across all
         // workers overlapped with NVMe DMA instead of stalling a single core up front.
-        // Keep warm_[slot] false until the transpose completes so exceptions cannot corrupt layout.
+        // Mark the slot transposed only on success.
         eval_promote_.push_back({slot, it->second});
         promoted_now = true;
       } else {
@@ -538,7 +542,7 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
       cache_map_.erase(queue.back().first);
       queue.pop_back();
     }
-    warm_[slot] = false;
+    layout_[slot] = Layout::Raw;
     const M5DiskExpert& d = disk_[size_t(layer) * num_experts_ + id];
     const uint32_t view_idx = uint32_t(eval_views_.size());
     if (uring_ && d.contiguous) {
@@ -659,7 +663,7 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
 
   auto commit_promotions = [&]() {
     for (const PromoteItem& p : eval_promote_) {
-      warm_[p.slot] = true;
+      layout_[p.slot] = Layout::TransposedW2;
       lru_.splice(lru_.begin(), probation_, p.it);
     }
   };
@@ -679,7 +683,7 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
     }
     ms = cpu::mxfp4_rows_async_pipelined(rows, eval_views_, ready, !eval_promote_.empty(), promote_slice,
                                          can_wait_some && eval_reqs_.size() > 1, wait_some_io, wait_io, latent_, inter_,
-                                         clamp, scratch, pool, isa);
+                                         clamp, scratch, pool, cpu::best_isa());
   } catch (...) {
     if (uring_ && uring_->uring_active() && uring_->inflight() > 0) {
       uring_->drain_inflight(eval_reqs_.data(), eval_reqs_.size());
@@ -691,7 +695,7 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
         for (const PromoteItem& p : eval_promote_) {
           cache_map_.erase(p.it->first);
           probation_.erase(p.it);
-          warm_[p.slot] = false;
+          layout_[p.slot] = Layout::Raw;
           free_slots_.push_back(p.slot);
         }
       }

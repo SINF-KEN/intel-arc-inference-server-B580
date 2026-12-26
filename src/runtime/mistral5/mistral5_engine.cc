@@ -725,7 +725,7 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
       host_x[j] = common::bf16_to_f32(common::f32_to_bf16(host_x[j]));
     auto& store = draft ? model_.draft_experts : model_.host_experts;
     const double overlap = store.evaluate(bw.spec.moe_idx, {cpu_rows_.data(), rows}, d.clamp_scale,
-                                          h_cpu_scratch_, *cpu_pool_, cpu_isa_);
+                                          h_cpu_scratch_, *cpu_pool_);
     acc_fetch_ms_ += overlap;
     acc_cpu_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() - overlap;
     cpu_done_flow = common::chrome_trace::enabled() ? common::chrome_trace::next_flow_id() : 0;

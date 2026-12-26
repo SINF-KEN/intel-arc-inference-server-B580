@@ -249,6 +249,8 @@ void test_mxfp4_cpu_kernel() {
       constexpr uint32_t kUInter = 512;
       std::vector<std::vector<uint8_t>> w1q(kNumExp), w1s(kNumExp), w2q(kNumExp), w2s(kNumExp), w2qt(kNumExp), w2st(kNumExp);
       std::vector<cpu::Mxfp4ExpertView> uv_trans(kNumExp), uv_mix(kNumExp);
+      std::vector<std::vector<uint8_t>> paired(4);
+      std::vector<uint8_t> tmp(2 * kProdLat);
       for (uint32_t e = 0; e < kNumExp; ++e) {
         w1q[e].resize(kUInter * (kProdLat / 2));
         w1s[e].resize(kUInter * (kProdLat / 32));
@@ -265,6 +267,12 @@ void test_mxfp4_cpu_kernel() {
         // Mix transposed (0..3) and raw first-touch (4..5) views, including 4-way, 3-way, 2-way, 1-way sharing.
         uv_mix[e] = (e < 4) ? uv_trans[e]
                             : cpu::Mxfp4ExpertView{w1q[e].data(), w1s[e].data(), w2q[e].data(), w2s[e].data(), 1.0f, false};
+        if (e < 4 && cpu::mxfp4_bf16(cpu::best_isa())) {
+          paired[e] = w1q[e];
+          cpu::pair_w1_mxfp4(paired[e].data(), tmp.data(), kProdLat, kUInter);
+          uv_mix[e].w1_q = paired[e].data();
+          uv_mix[e].w1_paired = true;
+        }
       }
       std::vector<std::vector<float>> xs(4, std::vector<float>(kProdLat));
       for (auto& xv : xs)
