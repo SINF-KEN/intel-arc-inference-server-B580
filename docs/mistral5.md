@@ -51,9 +51,11 @@ Loading the model and fetching uncached token embeddings can still read storage.
 
 ## Decoding
 
-The server's `--spec auto` uses the checkpoint's prediction head when it fits. `--spec mtp --spec-max 3` requests three drafts explicitly. The target evaluates the current token and the drafts together. Each accepted draft must match the target's choice at that position, including the request's sampling filters. A rejection restores the recurrent state at the last accepted row. Grammar-constrained requests use single steps. Use `--spec off` for plain decoding.
+The server's `--spec auto` uses the checkpoint's prediction head when it fits. `--spec mtp --spec-max 3` allows up to three drafts per step. The target evaluates the current token and the drafts together. Each accepted draft must match the target's choice at that position, including the request's sampling filters. A rejection restores the recurrent state at the last accepted row. Grammar-constrained requests use single steps. Use `--spec off` for plain decoding.
 
-The prediction head keeps its 512 experts in host memory, using 1,632 MiB of the expert budget. A first read of a cold target expert uses its original row layout. Reuse promotes it to the protected queue and repacks its second projection. By default the CPU uses the available hardware thread count. For example, `--m5-cpu-threads 6` pins six workers, picking one thread per physical core first. Changing the worker count can change floating-point reductions.
+After each draft the engine estimates how certain the prediction head was. It takes the winning logit's softmax share among the 256 partition maxima, or among the rescored candidates with the funnel head. This bounds the winning share before sampling filters. Below 80% the engine sends the drafts so far for verification immediately. On two B580 requests, only 19 of 146 subsequent drafts survived when the first draft fell below this threshold. The full head copies its maxima into the spent routing buffer during the existing wait for the winning ID.
+
+The prediction head keeps its 512 experts in host memory, using 1,632 MiB of the expert budget. A first read of a cold target expert uses its original row layout. Reuse promotes it to the protected queue and repacks its second projection. The BF16 dot products prefetch the next four rows of the first projection as they consume the current four. By default the CPU pool uses one thread per available physical core. `--m5-cpu-threads 6` selects six participants, including the caller, whose affinity stays unchanged. Changing the worker count can change floating-point reductions.
 
 ## Optional arithmetic changes
 

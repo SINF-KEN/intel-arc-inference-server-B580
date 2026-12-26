@@ -88,16 +88,23 @@ int main(int argc, char** argv) {
   eng.reset_stats();
   start = Clock::now();
   std::vector<uint32_t> burst;
+  uint32_t drafted = 0, rounds = 0;
   while (burst.size() < count) {
-    auto part = eng.step_many(std::min<size_t>(3, count - burst.size() - 1));
+    const uint32_t limit = std::min<size_t>(3, count - burst.size() - 1);
+    auto part = eng.step_many(limit);
+    check(eng.drafted() <= limit && part.size() <= eng.drafted() + 1, "invalid draft count");
+    drafted += eng.drafted();
+    ++rounds;
     burst.insert(burst.end(), part.begin(), part.end());
   }
   const double spec = elapsed(start);
   const auto st = eng.stats();
+  check(st.drafted == drafted && st.accepted == count - rounds, "wrong speculative totals");
   std::print(stderr, "restore {:.2f} ms, plain {:.2f} tok/s, MTP {:.2f} tok/s, accepted {}/{}\n",
              restore, count * 1000 / decode, count * 1000 / spec, st.accepted, st.drafted);
   check(plain == burst && eng.pos() == ids.size() + count, "speculative IDs or position differ");
   eng.read_logits_into(restored.data());
-  check(logits == restored, "speculative suffix changed target logits");
+  check(std::memcmp(logits.data(), restored.data(), logits.size() * sizeof(float)) == 0,
+        "speculative suffix changed target logits");
   std::print("PASS mistral5 inference: {}\n", tokenizer.decode(plain, false));
 }
