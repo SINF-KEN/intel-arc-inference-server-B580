@@ -26,18 +26,20 @@ inline float sig(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 inline float silu(float x) { return x / (1.0f + std::exp(-x)); }
 
 // Integer inputs keep all partial sums exact, including the DPAS prompt path.
-void test_wide_int8(l0::Context& ctx) {
-  constexpr uint32_t K = 192, N = 18432, M = 16;
+void test_int8(l0::Context& ctx, bool split) {
+  const uint32_t K = split ? 3072 : 192, N = split ? 4096 : 18432;
+  constexpr uint32_t M = 16;
   std::mt19937 rng(19);
   std::vector<int8_t> w(N * K);
   std::vector<float> scale(N), ref(M * N), out(M * N);
   std::vector<uint16_t> x(M * K);
-  for (auto& v : x) v = common::f32_to_bf16(float(int(rng() % 127) - 63));
+  for (auto& v : x) v = common::f32_to_bf16(float(int(rng() % 63) - 31));
   for (uint32_t n = 0; n < N; ++n) {
     scale[n] = float(n % 7 + 1) / 16;
     for (uint32_t k = 0; k < K; ++k) {
       const int8_t q = int(rng() % 255) - 127;
-      w[((k / 64) * (N / 16) + n / 16) * 1024 + (k % 64) * 16 + n % 16] = q;
+      const uint32_t tile = split ? (n / 16) * (K / 64) + k / 64 : (k / 64) * (N / 16) + n / 16;
+      w[tile * 1024 + (k % 64) * 16 + n % 16] = q;
       for (uint32_t m = 0; m < M; ++m) ref[m * N + n] += q * common::bf16_to_f32(x[m * K + k]);
     }
     for (uint32_t m = 0; m < M; ++m) ref[m * N + n] *= scale[n];
@@ -59,16 +61,16 @@ void test_wide_int8(l0::Context& ctx) {
     kernel.arg(4, K);
     kernel.arg(5, N);
     kernel.arg(7, 0u);
-    if (!dpas) kernel.arg(8, 0u);
+    if (!dpas) kernel.arg(8, uint32_t(split));
     const uint32_t batch = dpas ? 8 : 4;
     for (uint32_t rows : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u}) {
       kernel.arg(6, rows);
-      cl.launch(kernel, N / 64, (rows + batch - 1) / batch);
+      cl.launch(kernel, N / (split && !dpas ? 16 : 64), (rows + batch - 1) / batch);
       cl.copy(out.data(), dy.ptr(), rows * N * 4);
-      check(std::memcmp(out.data(), ref.data(), rows * N * 4) == 0, "wide INT8 output differs from reference");
+      check(std::memcmp(out.data(), ref.data(), rows * N * 4) == 0, "INT8 output differs from reference");
     }
   }
-  std::print("PASS wide INT8 projections (M=1..8,16, linear and DPAS)\n");
+  std::print("PASS INT8 projections (K={}, N={}, M=1..8,16, linear and DPAS)\n", K, N);
 }
 
 // Verify m5_gdp_step (3-step Householder GDP + fused gate-before-norm o_norm) on GPU vs exact FP32 CPU reference.
@@ -463,7 +465,8 @@ void test_mxfp4_gpu(l0::Context& ctx) {
 int main() {
   l0::Context ctx(0);
   std::print("Testing Mistral 5 GPU kernels on {}\n", ctx.name());
-  test_wide_int8(ctx);
+  test_int8(ctx, false);
+  test_int8(ctx, true);
   test_gdp_gpu(ctx);
   test_mxfp4_gpu(ctx);
   return 0;

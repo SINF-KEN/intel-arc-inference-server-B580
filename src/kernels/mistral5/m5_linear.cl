@@ -78,8 +78,9 @@ __kernel void m5_linear(__global const uchar* w, __global const float* scales,
         acc.s0 = fma(sum, sc, acc.s0);
       }
     }
-  } else if (rows == 1 && N > 12288 && K % 64 == 0) {
-    for (uint g = 0; g < groups; g += 4) {
+  } else if (rows == 1 && (N > 12288 ? K % 64 == 0 : K % 256 == 0)) {
+    // Each of the four K slices must end on a whole group of four reads.
+    for (uint g = first; g < end; g += 4) {
       __global const uchar* tile = w + i8_tile(nt, g, K, N) * 256;
       char16 q[4];
 #pragma unroll
