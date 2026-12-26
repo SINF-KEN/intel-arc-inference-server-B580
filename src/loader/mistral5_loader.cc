@@ -510,6 +510,8 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
       const uint32_t slot = it->second->second;
       bool promoted_now = false;
       if (layout_[slot] == Layout::Raw) {
+        // Keep this hit out of the eviction tail until its transpose commits.
+        probation_.splice(probation_.begin(), probation_, it->second);
         // Defer w2 transpose until after io_uring submit so it runs in parallel across all
         // workers overlapped with NVMe DMA instead of stalling a single core up front.
         // Mark the slot transposed only on success.
@@ -526,6 +528,7 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
     }
   }
   const uint32_t ready = uint32_t(eval_views_.size());
+  const size_t promoting = eval_promote_.size();
   for (uint32_t ci = 0; ci < eval_cold_.size(); ++ci) {
     const uint32_t id = eval_cold_[ci];
     uint32_t slot;
@@ -535,8 +538,9 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
     } else {
       // Keep at most a quarter of the slab for one-off reads. Only evict
       // entries older than this batch from either queue.
-      const bool evict_cold = !probation_.empty() &&
-                              (probation_.size() + eval_slots_.size() >= ram_slots_ / 4 || lru_.size() == ready);
+      const bool evict_cold = probation_.size() > promoting &&
+                              (probation_.size() + eval_slots_.size() >= ram_slots_ / 4 ||
+                               lru_.size() == ready - promoting);
       auto& queue = evict_cold ? probation_ : lru_;
       slot = queue.back().second;
       cache_map_.erase(queue.back().first);

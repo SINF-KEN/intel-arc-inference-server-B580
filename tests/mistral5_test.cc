@@ -9,6 +9,7 @@
 #include "common/bf16.h"
 #include "common/json.h"
 #include "cpu/expert_mxfp4.h"
+#include "loader/mistral5_loader.h"
 #include "model/mistral5.h"
 
 namespace {
@@ -336,10 +337,34 @@ void test_mxfp4_cpu_kernel() {
   }
 }
 
+void test_pending_promotion() {
+  // At ten first touches the probation queue fills its quarter of a 40-slot
+  // store. Its oldest entry is also a hit in the next batch of reads.
+  constexpr uint32_t dim = 128, q = dim * dim / 2, s = dim * dim / 32;
+  loader::M5HostExpertStore store;
+  store.init(1, 42, dim, dim, q, s, q, s, 40, {"/dev/zero"});
+  std::vector<uint8_t> zeros(q);
+  for (uint32_t e = 0; e < 30; ++e)
+    store.preload_ram(0, e, zeros.data(), zeros.data(), zeros.data(), zeros.data());
+  for (uint32_t e = 30; e < 42; ++e) store.register_disk(0, e, 0, 0, 0, 0, 0);
+  cpu::Pool pool(2);
+  float x[dim]{}, y[dim];
+  std::vector<float> scratch;
+  cpu::Mxfp4Row first{x, y, 10, {30, 31, 32, 33, 34, 35, 36, 37, 38, 39}, {}};
+  store.evaluate(0, {&first, 1}, 1.0f, scratch, pool);
+  cpu::Mxfp4Row next{x, y, 3, {40, 30, 41}, {}};
+  auto replay = next;
+  store.evaluate(0, {&next, 1}, 1.0f, scratch, pool);
+  store.evaluate(0, {&replay, 1}, 1.0f, scratch, pool);
+  check(store.ram_used() == 40 && store.nvme_misses() == 12 && store.ram_hits() == 4,
+        "an eviction displaced a pending promotion");
+}
+
 }  // namespace
 
 int main() {
   test_params_and_plan();
   test_mxfp4_cpu_kernel();
+  test_pending_promotion();
   return 0;
 }
