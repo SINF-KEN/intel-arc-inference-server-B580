@@ -927,98 +927,6 @@ void fused_w1_sparse_w2(void* p, unsigned tid, unsigned nthreads) {
   }
 }
 
-// --- Legacy non-transposed 2-phase fallback (used by mxfp4_latent_experts_add when !all_transposed) ---
-struct RawBatchCtx {
-  const Mxfp4ExpertView* experts;
-  uint32_t count;
-  const float* x_ev;
-  const float* x_od;
-  uint32_t latent;
-  uint32_t inter;
-  float clamp_scale;
-  float inv_clamp;
-  float* h_buf;
-  float* h_ev;
-  float* h_od;
-  float* y_out;
-  Isa isa;
-};
-
-void raw_phase1_w1(void* p, unsigned tid, unsigned nthreads) {
-  auto* c = static_cast<RawBatchCtx*>(p);
-  const uint32_t total_rows = c->count * c->inter;
-  const uint32_t chunk = ((total_rows + nthreads - 1) / nthreads + 3u) & ~3u;
-  const uint32_t start = std::min(total_rows, tid * chunk);
-  const uint32_t end = std::min(total_rows, start + chunk);
-  const uint32_t q_stride = c->latent >> 1;
-  const uint32_t s_stride = c->latent >> 5;
-
-  uint32_t g = start;
-  while (g < end) {
-    const uint32_t e = g / c->inter;
-    const uint32_t r = g % c->inter;
-    const uint32_t rem_in_e = std::min(end - g, c->inter - r);
-    const Mxfp4ExpertView& ex = c->experts[e];
-    if (c->isa == Isa::Avx512 && rem_in_e >= 4) {
-      float o[4];
-      dot4_mxfp4_avx512_packed(ex.w1_q + size_t(r) * q_stride, ex.w1_s + size_t(r) * s_stride,
-                               q_stride, s_stride, c->x_ev, c->x_od, c->latent, o);
-      for (uint32_t k = 0; k < 4; ++k) {
-        c->h_buf[g + k] = clamped_relu2_pos_bf16(o[k], c->clamp_scale, c->inv_clamp);
-      }
-      g += 4;
-    } else {
-      const float o = dot_mxfp4_avx2_packed(ex.w1_q + size_t(r) * q_stride, ex.w1_s + size_t(r) * s_stride,
-                                            c->x_ev, c->x_od, c->latent);
-      c->h_buf[g] = clamped_relu2_pos_bf16(o, c->clamp_scale, c->inv_clamp);
-      g += 1;
-    }
-  }
-}
-
-void raw_phase2_w2(void* p, unsigned tid, unsigned nthreads) {
-  auto* c = static_cast<RawBatchCtx*>(p);
-  const uint32_t chunk = ((c->latent + nthreads - 1) / nthreads + 3u) & ~3u;
-  const uint32_t start = std::min(c->latent, tid * chunk);
-  const uint32_t end = std::min(c->latent, start + chunk);
-  const uint32_t q_stride = c->inter >> 1;
-  const uint32_t s_stride = c->inter >> 5;
-
-  for (uint32_t j = start; j < end; ++j) c->y_out[j] = 0.0f;
-
-  for (uint32_t e = 0; e < c->count; ++e) {
-    const Mxfp4ExpertView& ex = c->experts[e];
-    const float w = ex.route_weight;
-    const float* hev = c->h_ev + size_t(e) * (c->inter >> 1);
-    const float* hod = c->h_od + size_t(e) * (c->inter >> 1);
-    uint32_t j = start;
-    while (j < end) {
-      const uint32_t rem = end - j;
-      if (c->isa == Isa::Avx512 && rem >= 4) {
-        float o[4];
-        dot4_mxfp4_avx512_packed(ex.w2_q + size_t(j) * q_stride, ex.w2_s + size_t(j) * s_stride,
-                                 q_stride, s_stride, hev, hod, c->inter, o);
-        for (uint32_t k = 0; k < 4; ++k) c->y_out[j + k] += w * o[k];
-        j += 4;
-      } else {
-        c->y_out[j] += w * dot_mxfp4_avx2_packed(ex.w2_q + size_t(j) * q_stride, ex.w2_s + size_t(j) * s_stride,
-                                                 hev, hod, c->inter);
-        j += 1;
-      }
-    }
-  }
-}
-
-void spin_barrier(std::atomic<unsigned>& arrived, std::atomic<unsigned>& gen, unsigned workers) {
-  const unsigned g = gen.load(std::memory_order_relaxed);
-  if (arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == workers) {
-    arrived.store(0, std::memory_order_relaxed);
-    gen.store(g + 1, std::memory_order_release);
-  } else {
-    while (gen.load(std::memory_order_acquire) == g) _mm_pause();
-  }
-}
-
 __attribute__((target("avx512f")))
 void reduce_y_avx512(float* dst, const float* parts, uint32_t workers, uint32_t latent) {
   uint32_t j = 0;
@@ -1036,6 +944,139 @@ void reduce_y_avx512(float* dst, const float* parts, uint32_t workers, uint32_t 
   }
 }
 
+// Unified async worker scheduler shared by AVX-512 BF16 and AVX-512 FP32 / AVX2 paths:
+// overlaps optional parallel promotion and RAM-hit evaluation with in-flight NVMe DMA,
+// incrementally dispatches cold-miss work as CQEs arrive, and optionally reduces in parallel.
+template <class RunHit, class RunMiss, class MissReady, class ReduceRow>
+double run_async_pipelined(size_t n_hits, size_t n_misses, uint32_t ready, uint32_t total_views,
+                           uint32_t n_rows, bool parallel_reduce,
+                           std::function_ref<void(unsigned, unsigned)>* promote_cb,
+                           std::function_ref<uint32_t(uint32_t*, uint32_t)>* wait_some_cb,
+                           std::function_ref<void()> wait_io_cb, Pool& pool,
+                           RunHit&& run_hit, RunMiss&& run_miss, MissReady&& miss_ready, ReduceRow&& reduce_row) {
+  using Clock = std::chrono::steady_clock;
+  const unsigned workers = pool.threads();
+  const bool has_misses = ready < total_views;
+  const uint32_t n_cold = has_misses ? (total_views - ready) : 0u;
+  const bool incremental = wait_some_cb != nullptr && n_cold > 1 && workers > 1 && n_misses > 0;
+  const bool do_par_reduce = parallel_reduce && n_rows > 1 && workers > 1;
+
+  std::atomic<uint32_t> next_hit{0}, next_miss{0}, next_reduce{0};
+  std::atomic<unsigned> bar_arr{0}, bar_gen{0};
+  std::atomic<bool> io_claimed{false}, io_done{!has_misses}, failed{false};
+  std::vector<std::atomic<uint8_t>> cold_ready(incremental ? n_cold : 0);
+  for (auto& f : cold_ready) f.store(0, std::memory_order_relaxed);
+  std::vector<std::atomic<uint8_t>> miss_claimed(incremental ? n_misses : 0);
+  for (auto& f : miss_claimed) f.store(0, std::memory_order_relaxed);
+  std::atomic<uint32_t> miss_remaining{uint32_t(n_misses)};
+  std::exception_ptr error;
+  std::mutex error_mu;
+  double fetch_ms = 0.0;
+
+  auto run_async = [&](unsigned tid) {
+    const uint32_t wtid = common::chrome_trace::kTidWorkerBase + tid;
+    if (promote_cb) {
+      {
+        common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe",
+                                            "mxfp4_promote_parallel");
+        (*promote_cb)(tid, workers);
+      }
+      spin_barrier(bar_arr, bar_gen, workers);
+    }
+    if (n_hits > 0) {
+      common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_hits_w1w2");
+      for (uint32_t i; (i = next_hit.fetch_add(1, std::memory_order_relaxed)) < n_hits;) run_hit(i);
+    }
+    if (has_misses) {
+      if (incremental) {
+        if (!io_claimed.exchange(true, std::memory_order_acq_rel)) {
+          const auto t_wait = Clock::now();
+          {
+            common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_wait_nvme");
+            try {
+              uint32_t done_idx[32];
+              for (;;) {
+                const uint32_t got = (*wait_some_cb)(done_idx, 32);
+                if (got == 0) break;
+                for (uint32_t g = 0; g < got; ++g) {
+                  if (done_idx[g] >= ready && done_idx[g] < total_views) {
+                    cold_ready[done_idx[g] - ready].store(1, std::memory_order_release);
+                  }
+                }
+              }
+              wait_io_cb();
+              for (auto& f : cold_ready) f.store(1, std::memory_order_release);
+            } catch (...) {
+              {
+                std::lock_guard lock(error_mu);
+                error = std::current_exception();
+              }
+              failed.store(true, std::memory_order_release);
+            }
+          }
+          fetch_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_wait).count();
+          io_done.store(true, std::memory_order_release);
+        }
+        while (miss_remaining.load(std::memory_order_acquire) > 0 && !failed.load(std::memory_order_acquire)) {
+          bool did_work = false;
+          for (size_t i = 0; i < n_misses; ++i) {
+            if (miss_claimed[i].load(std::memory_order_relaxed)) continue;
+            if (!miss_ready(i, cold_ready, io_done.load(std::memory_order_acquire))) continue;
+            if (!miss_claimed[i].exchange(1, std::memory_order_acq_rel)) {
+              common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
+              run_miss(i);
+              miss_remaining.fetch_sub(1, std::memory_order_release);
+              did_work = true;
+              break;
+            }
+          }
+          if (!did_work) {
+            if (io_done.load(std::memory_order_acquire) && miss_remaining.load(std::memory_order_acquire) == 0) {
+              break;
+            }
+            _mm_pause();
+          }
+        }
+      } else {
+        if (!io_claimed.exchange(true, std::memory_order_acq_rel)) {
+          common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_wait_nvme");
+          const auto t_wait = Clock::now();
+          try {
+            wait_io_cb();
+          } catch (...) {
+            {
+              std::lock_guard lock(error_mu);
+              error = std::current_exception();
+            }
+            failed.store(true, std::memory_order_release);
+          }
+          fetch_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_wait).count();
+          io_done.store(true, std::memory_order_release);
+        } else {
+          common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_stall_nvme");
+          while (!io_done.load(std::memory_order_acquire)) _mm_pause();
+        }
+        if (!failed.load(std::memory_order_acquire) && n_misses > 0) {
+          common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
+          for (uint32_t i; (i = next_miss.fetch_add(1, std::memory_order_relaxed)) < n_misses;) run_miss(i);
+        }
+      }
+    }
+    if (do_par_reduce) {
+      spin_barrier(bar_arr, bar_gen, workers);
+      if (failed.load(std::memory_order_acquire)) return;
+      for (uint32_t r; (r = next_reduce.fetch_add(1, std::memory_order_relaxed)) < n_rows;) reduce_row(r);
+    }
+  };
+  const auto worker = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_async)*>(p))(t); };
+  pool.run(worker, &run_async);
+  if (error) std::rethrow_exception(error);
+  if (!do_par_reduce) {
+    for (uint32_t r = 0; r < n_rows; ++r) reduce_row(r);
+  }
+  return fetch_ms;
+}
+
 // Fixed deterministic block band size for fused AVX-512 BF16 W1+W2 union batching.
 // 16 blocks = 512 intermediate rows per band (8 bands for inter=4096): keeps per-(row, slot, band)
 // partials compact in L2/L3 while giving 8 parallel tasks per distinct expert and exact bitwise
@@ -1046,14 +1087,11 @@ constexpr uint32_t kBf16Band = 16;
 constexpr uint32_t kFusedParts = 32;
 
 double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
-                            uint32_t ready, std::function_ref<void(uint32_t)>* fetch_cb,
-                            std::function_ref<void()>* wait_io_cb,
+                            uint32_t ready, std::function_ref<void()> wait_io_cb,
                             std::function_ref<void(unsigned, unsigned)>* promote_cb,
                             std::function_ref<uint32_t(uint32_t*, uint32_t)>* wait_some_cb,
                             uint32_t latent, uint32_t inter,
                             float clamp, std::vector<float>& scratch, Pool& pool) {
-  using Clock = std::chrono::steady_clock;
-  const unsigned workers = pool.threads();
   const uint32_t blocks = inter >> 5;
   const uint32_t nbands = (blocks + kBf16Band - 1u) / kBf16Band;
   const float inv_clamp = 1.0f / clamp;
@@ -1172,196 +1210,35 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
     }
   };
 
-  auto reduce_row = [&](uint32_t r) {
-    if (rows[r].count == 0) {
-      std::memset(rows[r].y, 0, size_t(latent) * sizeof(float));
-    } else {
-      reduce_y_avx512(rows[r].y, y_parts + size_t(slot_base[r]) * nbands * latent,
-                      rows[r].count * nbands, latent);
-    }
-  };
-
-  std::exception_ptr error;
-  std::mutex error_mu;
-  double fetch_ms = 0.0;
-
-  if (wait_io_cb) {
-    const bool has_misses = ready < views.size();
-    const uint32_t n_cold = has_misses ? uint32_t(views.size() - ready) : 0u;
-    const bool incremental = wait_some_cb != nullptr && n_cold > 1 && workers > 1 && !misses.empty();
-    const bool parallel_reduce = rows.size() > 1 && workers > 1;
-    std::atomic<uint32_t> next_hit{0}, next_miss{0}, next_reduce{0};
-    std::atomic<unsigned> bar_arr{0}, bar_gen{0};
-    std::atomic<bool> io_claimed{false}, io_done{!has_misses}, failed{false};
-    std::vector<std::atomic<uint8_t>> cold_ready(incremental ? n_cold : 0);
-    for (auto& f : cold_ready) f.store(0, std::memory_order_relaxed);
-    std::vector<std::atomic<uint8_t>> miss_claimed(incremental ? misses.size() : 0);
-    for (auto& f : miss_claimed) f.store(0, std::memory_order_relaxed);
-    std::atomic<uint32_t> miss_remaining{uint32_t(misses.size())};
-
-    auto run_async = [&](unsigned tid) {
-      const uint32_t wtid = common::chrome_trace::kTidWorkerBase + tid;
-      if (promote_cb) {
-        {
-          common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe",
-                                              "mxfp4_promote_parallel");
-          (*promote_cb)(tid, workers);
-        }
-        spin_barrier(bar_arr, bar_gen, workers);
-      }
-      if (!hits.empty()) {
-        common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_hits_w1w2");
-        for (uint32_t i; (i = next_hit.fetch_add(1, std::memory_order_relaxed)) < hits.size();) {
-          run_band(hits[i]);
-        }
-      }
-      if (has_misses) {
-        if (incremental) {
-          if (!io_claimed.exchange(true, std::memory_order_acq_rel)) {
-            const auto t_wait = Clock::now();
-            {
-              common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_wait_nvme");
-              try {
-                uint32_t done_idx[32];
-                for (;;) {
-                  const uint32_t got = (*wait_some_cb)(done_idx, 32);
-                  if (got == 0) break;
-                  for (uint32_t g = 0; g < got; ++g) {
-                    if (done_idx[g] >= ready && done_idx[g] < views.size()) {
-                      cold_ready[done_idx[g] - ready].store(1, std::memory_order_release);
-                    }
-                  }
-                }
-                (*wait_io_cb)();
-                for (auto& f : cold_ready) f.store(1, std::memory_order_release);
-              } catch (...) {
-                {
-                  std::lock_guard lock(error_mu);
-                  error = std::current_exception();
-                }
-                failed.store(true, std::memory_order_release);
-              }
-            }
-            fetch_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_wait).count();
-            io_done.store(true, std::memory_order_release);
-          }
-          {
-            while (miss_remaining.load(std::memory_order_acquire) > 0 && !failed.load(std::memory_order_acquire)) {
-              bool did_work = false;
-              for (size_t i = 0; i < misses.size(); ++i) {
-                if (miss_claimed[i].load(std::memory_order_relaxed)) continue;
-                if (!cold_ready[misses[i].view_idx - ready].load(std::memory_order_acquire)) continue;
-                if (!miss_claimed[i].exchange(1, std::memory_order_acq_rel)) {
-                  common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
-                  run_band(misses[i]);
-                  miss_remaining.fetch_sub(1, std::memory_order_release);
-                  did_work = true;
-                  break;
-                }
-              }
-              if (!did_work) {
-                if (io_done.load(std::memory_order_acquire) &&
-                    miss_remaining.load(std::memory_order_acquire) == 0) {
-                  break;
-                }
-                _mm_pause();
-              }
-            }
-          }
+  return run_async_pipelined(
+      hits.size(), misses.size(), ready, uint32_t(views.size()), uint32_t(rows.size()), true,
+      promote_cb, wait_some_cb, wait_io_cb, pool,
+      [&](size_t i) { run_band(hits[i]); },
+      [&](size_t i) { run_band(misses[i]); },
+      [&](size_t i, const std::vector<std::atomic<uint8_t>>& cold_ready, bool) {
+        return cold_ready[misses[i].view_idx - ready].load(std::memory_order_acquire) != 0;
+      },
+      [&](uint32_t r) {
+        if (rows[r].count == 0) {
+          std::memset(rows[r].y, 0, size_t(latent) * sizeof(float));
         } else {
-          if (!io_claimed.exchange(true, std::memory_order_acq_rel)) {
-            common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_wait_nvme");
-            const auto t_wait = Clock::now();
-            try {
-              (*wait_io_cb)();
-            } catch (...) {
-              {
-                std::lock_guard lock(error_mu);
-                error = std::current_exception();
-              }
-              failed.store(true, std::memory_order_release);
-            }
-            fetch_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_wait).count();
-            io_done.store(true, std::memory_order_release);
-          } else {
-            common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_stall_nvme");
-            while (!io_done.load(std::memory_order_acquire)) _mm_pause();
-          }
-          if (!failed.load(std::memory_order_acquire) && !misses.empty()) {
-            common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
-            for (uint32_t i; (i = next_miss.fetch_add(1, std::memory_order_relaxed)) < misses.size();) {
-              run_band(misses[i]);
-            }
-          }
+          reduce_y_avx512(rows[r].y, y_parts + size_t(slot_base[r]) * nbands * latent,
+                          rows[r].count * nbands, latent);
         }
-      }
-      if (parallel_reduce) {
-        spin_barrier(bar_arr, bar_gen, workers);
-        if (failed.load(std::memory_order_acquire)) return;
-        for (uint32_t r; (r = next_reduce.fetch_add(1, std::memory_order_relaxed)) < rows.size();) {
-          reduce_row(r);
-        }
-      }
-    };
-    const auto worker = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_async)*>(p))(t); };
-    pool.run(worker, &run_async);
-    if (error) std::rethrow_exception(error);
-    if (!parallel_reduce) {
-      for (uint32_t r = 0; r < rows.size(); ++r) reduce_row(r);
-    }
-  } else {
-    std::atomic<uint32_t> next_io{ready}, next_hit{0}, next_miss{0};
-    const auto start = Clock::now();
-    const unsigned io_threads = ready < views.size() ? std::max(1u, workers / (hits.empty() ? 1 : 2)) : 0u;
-
-    auto run_cb = [&](unsigned tid) {
-      if (tid < io_threads) {
-        for (uint32_t i; (i = next_io.fetch_add(1, std::memory_order_relaxed)) < views.size();) {
-          try {
-            (*fetch_cb)(i);
-          } catch (...) {
-            std::lock_guard lock(error_mu);
-            error = std::current_exception();
-          }
-        }
-      }
-      for (uint32_t i; (i = next_hit.fetch_add(1, std::memory_order_relaxed)) < hits.size();) {
-        run_band(hits[i]);
-      }
-    };
-    const auto worker1 = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_cb)*>(p))(t); };
-    pool.run(worker1, &run_cb);
-    if (error) std::rethrow_exception(error);
-    fetch_ms = ready < views.size() ? std::chrono::duration<double, std::milli>(Clock::now() - start).count() : 0.0;
-
-    if (!misses.empty()) {
-      auto run_m = [&](unsigned) {
-        for (uint32_t i; (i = next_miss.fetch_add(1, std::memory_order_relaxed)) < misses.size();) {
-          run_band(misses[i]);
-        }
-      };
-      const auto worker2 = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_m)*>(p))(t); };
-      pool.run(worker2, &run_m);
-    }
-    for (uint32_t r = 0; r < rows.size(); ++r) reduce_row(r);
-  }
-  return fetch_ms;
+      });
 }
 
 double mxfp4_rows_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
-                       uint32_t ready, std::function_ref<void(uint32_t)>* fetch_cb,
-                       std::function_ref<void()>* wait_io_cb,
+                       uint32_t ready, std::function_ref<void()> wait_io_cb,
                        std::function_ref<void(unsigned, unsigned)>* promote_cb,
                        std::function_ref<uint32_t(uint32_t*, uint32_t)>* wait_some_cb,
                        uint32_t latent, uint32_t inter,
                        float clamp, std::vector<float>& scratch, Pool& pool, Isa isa) {
   if (mxfp4_bf16(isa)) {
-    return mxfp4_rows_bf16_impl(rows, views, ready, fetch_cb, wait_io_cb, promote_cb, wait_some_cb,
+    return mxfp4_rows_bf16_impl(rows, views, ready, wait_io_cb, promote_cb, wait_some_cb,
                                 latent, inter, clamp, scratch, pool);
   }
 
-  using Clock = std::chrono::steady_clock;
-  const unsigned workers = pool.threads();
   const uint32_t blocks = inter >> 5;
   const float inv_clamp = 1.0f / clamp;
 
@@ -1438,186 +1315,28 @@ double mxfp4_rows_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp4Expe
     std::sort(misses.begin(), misses.end(), order);
   }
 
-  std::exception_ptr error;
-  std::mutex error_mu;
-  double fetch_ms = 0.0;
-
-  if (wait_io_cb) {
-    const bool has_misses = ready < views.size();
-    const uint32_t n_cold = has_misses ? uint32_t(views.size() - ready) : 0u;
-    const bool incremental = wait_some_cb != nullptr && n_cold > 1 && workers > 1;
-    std::atomic<uint32_t> next_hit{0}, next_miss{0};
-    std::atomic<unsigned> bar_arr{0}, bar_gen{0};
-    std::atomic<bool> io_claimed{false}, io_done{!has_misses}, failed{false};
-    std::vector<std::atomic<uint8_t>> cold_ready(n_cold);
-    for (auto& f : cold_ready) f.store(0, std::memory_order_relaxed);
-    std::vector<std::atomic<uint8_t>> miss_claimed(incremental ? misses.size() : 0);
-    for (auto& f : miss_claimed) f.store(0, std::memory_order_relaxed);
-    std::atomic<uint32_t> miss_remaining{uint32_t(misses.size())};
-
-    auto job_cold_ready = [&](const Job& j) -> bool {
-      if (j.cold_cnt > 4) return io_done.load(std::memory_order_acquire);
-      for (uint32_t q = 0; q < j.cold_cnt; ++q) {
-        const uint32_t ci = j.cold_views[q] - ready;
-        if (!cold_ready[ci].load(std::memory_order_acquire)) return false;
-      }
-      return true;
-    };
-
-    auto run_async = [&](unsigned tid) {
-      const uint32_t wtid = common::chrome_trace::kTidWorkerBase + tid;
-      if (promote_cb) {
-        {
-          common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe",
-                                              "mxfp4_promote_parallel");
-          (*promote_cb)(tid, workers);
+  return run_async_pipelined(
+      hits.size(), misses.size(), ready, uint32_t(views.size()), uint32_t(rows.size()), false,
+      promote_cb, wait_some_cb, wait_io_cb, pool,
+      [&](size_t i) { fused_w1_sparse_w2(&work[hits[i].row].ctx, hits[i].part, kFusedParts); },
+      [&](size_t i) { fused_w1_sparse_w2(&work[misses[i].row].ctx, misses[i].part, kFusedParts); },
+      [&](size_t i, const std::vector<std::atomic<uint8_t>>& cold_ready, bool io_done) {
+        const auto& j = misses[i];
+        if (j.cold_cnt > 4) return io_done;
+        for (uint32_t q = 0; q < j.cold_cnt; ++q)
+          if (!cold_ready[j.cold_views[q] - ready].load(std::memory_order_acquire)) return false;
+        return true;
+      },
+      [&](uint32_t r) {
+        const float* parts = work[r].ctx.y_tls;
+        if (isa == Isa::Avx512) {
+          reduce_y_avx512(rows[r].y, parts, kFusedParts, latent);
+        } else {
+          std::copy_n(parts, latent, rows[r].y);
+          for (uint32_t t = 1; t < kFusedParts; ++t)
+            for (uint32_t j = 0; j < latent; ++j) rows[r].y[j] += parts[size_t(t) * latent + j];
         }
-        spin_barrier(bar_arr, bar_gen, workers);
-      }
-      {
-        common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_hits_w1w2");
-        for (uint32_t i; (i = next_hit.fetch_add(1, std::memory_order_relaxed)) < hits.size();) {
-          const auto& j = hits[i];
-          fused_w1_sparse_w2(&work[j.row].ctx, j.part, kFusedParts);
-        }
-      }
-      if (!has_misses) return;
-
-      if (incremental) {
-        if (!io_claimed.exchange(true, std::memory_order_acq_rel)) {
-          const auto t_wait = Clock::now();
-          {
-            common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_wait_nvme");
-            try {
-              uint32_t done_idx[32];
-              for (;;) {
-                const uint32_t got = (*wait_some_cb)(done_idx, 32);
-                if (got == 0) break;
-                for (uint32_t g = 0; g < got; ++g) {
-                  if (done_idx[g] >= ready && done_idx[g] < views.size()) {
-                    cold_ready[done_idx[g] - ready].store(1, std::memory_order_release);
-                  }
-                }
-              }
-              (*wait_io_cb)();
-              for (auto& f : cold_ready) f.store(1, std::memory_order_release);
-            } catch (...) {
-              {
-                std::lock_guard lock(error_mu);
-                error = std::current_exception();
-              }
-              failed.store(true, std::memory_order_release);
-            }
-          }
-          fetch_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_wait).count();
-          io_done.store(true, std::memory_order_release);
-        }
-        {
-          while (miss_remaining.load(std::memory_order_acquire) > 0 && !failed.load(std::memory_order_acquire)) {
-            bool did_work = false;
-            for (size_t i = 0; i < misses.size(); ++i) {
-              if (miss_claimed[i].load(std::memory_order_relaxed)) continue;
-              if (!job_cold_ready(misses[i])) continue;
-              if (!miss_claimed[i].exchange(1, std::memory_order_acq_rel)) {
-                common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
-                const auto& j = misses[i];
-                fused_w1_sparse_w2(&work[j.row].ctx, j.part, kFusedParts);
-                miss_remaining.fetch_sub(1, std::memory_order_release);
-                did_work = true;
-                break;
-              }
-            }
-            if (!did_work) {
-              if (io_done.load(std::memory_order_acquire) && miss_remaining.load(std::memory_order_acquire) == 0) {
-                break;
-              }
-              _mm_pause();
-            }
-          }
-        }
-        return;
-      }
-
-      if (!io_claimed.exchange(true, std::memory_order_acq_rel)) {
-        common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_wait_nvme");
-        const auto t_wait = Clock::now();
-        try {
-          (*wait_io_cb)();
-        } catch (...) {
-          {
-            std::lock_guard lock(error_mu);
-            error = std::current_exception();
-          }
-          failed.store(true, std::memory_order_release);
-        }
-        fetch_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_wait).count();
-        io_done.store(true, std::memory_order_release);
-      } else {
-        common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_stall_nvme");
-        while (!io_done.load(std::memory_order_acquire)) _mm_pause();
-      }
-      if (failed.load(std::memory_order_acquire)) return;
-
-      {
-        common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
-        for (uint32_t i; (i = next_miss.fetch_add(1, std::memory_order_relaxed)) < misses.size();) {
-          const auto& j = misses[i];
-          fused_w1_sparse_w2(&work[j.row].ctx, j.part, kFusedParts);
-        }
-      }
-    };
-    const auto worker = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_async)*>(p))(t); };
-    pool.run(worker, &run_async);
-    if (error) std::rethrow_exception(error);
-  } else {
-    std::atomic<uint32_t> next_io{ready}, next_hit{0}, next_miss{0};
-    const auto start = Clock::now();
-    const unsigned io_threads = ready < views.size() ? std::max(1u, workers / (hits.empty() ? 1 : 2)) : 0u;
-
-    auto run_cb = [&](unsigned tid) {
-      if (tid < io_threads) {
-        for (uint32_t i; (i = next_io.fetch_add(1, std::memory_order_relaxed)) < views.size();) {
-          try {
-            (*fetch_cb)(i);
-          } catch (...) {
-            std::lock_guard lock(error_mu);
-            error = std::current_exception();
-          }
-        }
-      }
-      for (uint32_t i; (i = next_hit.fetch_add(1, std::memory_order_relaxed)) < hits.size();) {
-        const auto& j = hits[i];
-        fused_w1_sparse_w2(&work[j.row].ctx, j.part, kFusedParts);
-      }
-    };
-    const auto worker1 = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_cb)*>(p))(t); };
-    pool.run(worker1, &run_cb);
-    if (error) std::rethrow_exception(error);
-    fetch_ms = ready < views.size() ? std::chrono::duration<double, std::milli>(Clock::now() - start).count() : 0.0;
-
-    if (!misses.empty()) {
-      auto run_m = [&](unsigned) {
-        for (uint32_t i; (i = next_miss.fetch_add(1, std::memory_order_relaxed)) < misses.size();) {
-          const auto& j = misses[i];
-          fused_w1_sparse_w2(&work[j.row].ctx, j.part, kFusedParts);
-        }
-      };
-      const auto worker2 = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_m)*>(p))(t); };
-      pool.run(worker2, &run_m);
-    }
-  }
-
-  for (uint32_t r = 0; r < rows.size(); ++r) {
-    const float* parts = work[r].ctx.y_tls;
-    if (isa == Isa::Avx512) {
-      reduce_y_avx512(rows[r].y, parts, kFusedParts, latent);
-    } else {
-      std::copy_n(parts, latent, rows[r].y);
-      for (uint32_t t = 1; t < kFusedParts; ++t)
-        for (uint32_t j = 0; j < latent; ++j) rows[r].y[j] += parts[size_t(t) * latent + j];
-    }
-  }
-  return fetch_ms;
+      });
 }
 
 }  // namespace
@@ -1757,141 +1476,13 @@ void swizzle_vram_mxfp4_expert(const uint8_t* src_expert, uint8_t* dst_expert, u
   (void)w2_s_b;
 }
 
-void mxfp4_latent_experts_add(const Mxfp4ExpertView* experts, uint32_t count, const float* x_f32,
-                              uint32_t latent, uint32_t inter, float clamp_scale, float* y_out,
-                              std::vector<float>& scratch_h, Pool* pool, Isa isa) {
-  if (count == 0) {
-    std::memset(y_out, 0, size_t(latent) * sizeof(float));
-    return;
-  }
-
-  bool all_transposed = true;
-  for (uint32_t e = 0; e < count; ++e) {
-    if (!experts[e].w2_transposed) {
-      all_transposed = false;
-      break;
-    }
-  }
-
-  if (all_transposed) {
-    const bool bf16 = mxfp4_bf16(isa);
-    if (bf16) {
-      const uint32_t blocks = inter >> 5;
-      const uint32_t nbands = (blocks + kBf16Band - 1u) / kBf16Band;
-      const uint32_t total_jobs = count * nbands;
-      const size_t x_floats = (((latent + 1u) >> 1) + 15u) & ~size_t(15);
-      const size_t need = x_floats + size_t(total_jobs) * latent;
-      if (scratch_h.size() < need) scratch_h.resize(need);
-      auto* x_bf16 = reinterpret_cast<uint16_t*>(scratch_h.data());
-      for (uint32_t j = 0; j < latent; ++j) x_bf16[j] = common::f32_to_bf16(x_f32[j]);
-      float* y_tls = scratch_h.data() + x_floats;
-      const float inv_clamp = 1.0f / clamp_scale;
-
-      std::atomic<uint32_t> next_job{0};
-      auto run_jobs = [&](unsigned) {
-        for (uint32_t p; (p = next_job.fetch_add(1, std::memory_order_relaxed)) < total_jobs;) {
-          const uint32_t e = p / nbands;
-          const uint32_t band = p % nbands;
-          const uint32_t b0 = band * kBf16Band;
-          const uint32_t b1 = std::min(blocks, b0 + kBf16Band);
-          const uint16_t* xs[1] = {x_bf16};
-          const float rw[1] = {experts[e].route_weight};
-          float* ys[1] = {y_tls + size_t(p) * latent};
-          fused_expert_band_bf16<1>(experts[e], b0, b1, xs, rw, ys, latent, inter, clamp_scale, inv_clamp);
-        }
-      };
-      const auto worker = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_jobs)*>(p))(t); };
-      if (pool && pool->threads() > 1) {
-        pool->run(worker, &run_jobs);
-      } else {
-        run_jobs(0);
-      }
-      reduce_y_avx512(y_out, y_tls, total_jobs, latent);
-      return;
-    }
-
-    const size_t need = size_t(latent) + size_t(kFusedParts) * latent;
-    if (scratch_h.size() < need) scratch_h.resize(need);
-    float* x_ev = scratch_h.data();
-    float* x_od = x_ev + (latent >> 1);
-    float* y_tls = x_ev + latent;
-    pack_x_even_odd(x_f32, latent, x_ev, x_od);
-
-    FusedCtx ctx{experts, count, x_ev, x_od, latent, inter, clamp_scale, 1.0f / clamp_scale, y_tls, isa};
-    std::atomic<uint32_t> next_part{0};
-    auto run_parts = [&](unsigned) {
-      for (uint32_t p; (p = next_part.fetch_add(1, std::memory_order_relaxed)) < kFusedParts;) {
-        fused_w1_sparse_w2(&ctx, p, kFusedParts);
-      }
-    };
-    const auto worker = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_parts)*>(p))(t); };
-    if (pool && pool->threads() > 1) {
-      pool->run(worker, &run_parts);
-    } else {
-      run_parts(0);
-    }
-
-    if (isa == Isa::Avx512) {
-      reduce_y_avx512(y_out, y_tls, kFusedParts, latent);
-    } else {
-      std::memcpy(y_out, y_tls, size_t(latent) * sizeof(float));
-      for (uint32_t t = 1; t < kFusedParts; ++t) {
-        const float* yt = y_tls + size_t(t) * latent;
-        for (uint32_t j = 0; j < latent; ++j) y_out[j] += yt[j];
-      }
-    }
-    return;
-  }
-
-  const size_t h_total = size_t(count) * inter;
-  const size_t need = size_t(latent) + 2 * h_total;
-  if (scratch_h.size() < need) scratch_h.resize(need);
-  float* x_ev = scratch_h.data();
-  float* x_od = x_ev + (latent >> 1);
-  float* h_buf = x_ev + latent;
-  float* h_ev = h_buf + h_total;
-  float* h_od = h_ev + (h_total >> 1);
-  pack_x_even_odd(x_f32, latent, x_ev, x_od);
-
-  RawBatchCtx ctx{experts, count, x_ev, x_od, latent, inter, clamp_scale, 1.0f / clamp_scale,
-                  h_buf, h_ev, h_od, y_out, isa};
-  if (pool && pool->threads() > 1) {
-    pool->run(raw_phase1_w1, &ctx);
-  } else {
-    raw_phase1_w1(&ctx, 0, 1);
-  }
-  for (uint32_t e = 0; e < count; ++e) {
-    pack_x_even_odd(h_buf + size_t(e) * inter, inter, h_ev + size_t(e) * (inter >> 1),
-                    h_od + size_t(e) * (inter >> 1));
-  }
-  if (pool && pool->threads() > 1) {
-    pool->run(raw_phase2_w2, &ctx);
-  } else {
-    raw_phase2_w2(&ctx, 0, 1);
-  }
-}
-
-double mxfp4_rows(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
-                  uint32_t ready, std::function_ref<void(uint32_t)> fetch, uint32_t latent, uint32_t inter,
-                  float clamp, std::vector<float>& scratch, Pool& pool, Isa isa) {
-  return mxfp4_rows_impl(rows, views, ready, &fetch, nullptr, nullptr, nullptr, latent, inter, clamp, scratch, pool,
-                         isa);
-}
-
-double mxfp4_rows_async(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
-                        uint32_t ready, std::function_ref<void()> wait_io, uint32_t latent, uint32_t inter,
-                        float clamp, std::vector<float>& scratch, Pool& pool, Isa isa) {
-  return mxfp4_rows_impl(rows, views, ready, nullptr, &wait_io, nullptr, nullptr, latent, inter, clamp, scratch, pool,
-                         isa);
-}
-
 double mxfp4_rows_async_pipelined(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
                                   uint32_t ready, bool has_promote,
                                   std::function_ref<void(unsigned, unsigned)> promote_slice, bool has_wait_some,
                                   std::function_ref<uint32_t(uint32_t*, uint32_t)> wait_some_io,
                                   std::function_ref<void()> wait_all_io, uint32_t latent, uint32_t inter,
                                   float clamp, std::vector<float>& scratch, Pool& pool, Isa isa) {
-  return mxfp4_rows_impl(rows, views, ready, nullptr, &wait_all_io, has_promote ? &promote_slice : nullptr,
+  return mxfp4_rows_impl(rows, views, ready, wait_all_io, has_promote ? &promote_slice : nullptr,
                          has_wait_some ? &wait_some_io : nullptr, latent, inter, clamp, scratch, pool, isa);
 }
 

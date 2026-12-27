@@ -414,10 +414,10 @@ void M5HostExpertStore::preload_ram_batch(uint32_t moe_layer, const std::vector<
       const uint16_t lead = uint16_t(e.w1_q_off - off_a);
       const uint32_t len_a = uint32_t(align_up_page(size_t(lead) + exp_bytes_));
       slot_lead_[slot] = lead;
-      reqs.push_back({off_a, len_a, 0, slot_raw(slot), e.file_idx, uint32_t(size_t(lead) + exp_bytes_)});
+      reqs.push_back({off_a, len_a, slot_raw(slot), e.file_idx, uint32_t(size_t(lead) + exp_bytes_)});
     } else if (e.contiguous) {
       slot_lead_[slot] = 0;
-      reqs.push_back({e.w1_q_off, uint32_t(exp_bytes_), 0, slot_raw(slot), e.file_idx, uint32_t(exp_bytes_)});
+      reqs.push_back({e.w1_q_off, uint32_t(exp_bytes_), slot_raw(slot), e.file_idx, uint32_t(exp_bytes_)});
     } else {
       slot_lead_[slot] = 0;
       non_contig.push_back(i);
@@ -580,11 +580,11 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
                                    ? uint32_t(align_up_page(len_a / 4)) : len_a;
         for (uint32_t off = 0; off < len_a; off += chunk) {
           const uint32_t len = std::min(chunk, len_a - off);
-          eval_reqs_.push_back({off_a + off, len, 0, slot_raw(slot) + off, d.file_idx, std::min(len, need - off)});
+          eval_reqs_.push_back({off_a + off, len, slot_raw(slot) + off, d.file_idx, std::min(len, need - off)});
         }
       } else {
         slot_lead_[slot] = 0;
-        eval_reqs_.push_back({d.w1_q_off, uint32_t(exp_bytes_), 0, slot_raw(slot), d.file_idx, uint32_t(exp_bytes_)});
+        eval_reqs_.push_back({d.w1_q_off, uint32_t(exp_bytes_), slot_raw(slot), d.file_idx, uint32_t(exp_bytes_)});
       }
       eval_req_views_.push_back(view_idx);
     } else {
@@ -608,14 +608,7 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
   std::atomic<unsigned> prom_arr{0}, prom_gen{0}, prom_done_threads{0};
   std::atomic<bool> prom_started{false}, prom_finished{false};
   auto sync_prom = [&](unsigned nthreads) {
-    if (nthreads <= 1) return;
-    const unsigned g = prom_gen.load(std::memory_order_relaxed);
-    if (prom_arr.fetch_add(1, std::memory_order_acq_rel) + 1 == nthreads) {
-      prom_arr.store(0, std::memory_order_relaxed);
-      prom_gen.store(g + 1, std::memory_order_release);
-    } else {
-      while (prom_gen.load(std::memory_order_acquire) == g) __builtin_ia32_pause();
-    }
+    if (nthreads > 1) cpu::spin_barrier(prom_arr, prom_gen, nthreads);
   };
   auto promote_slice = [&](unsigned tid, unsigned nthreads) {
     const size_t w1_off = w1_q_bytes_ + w1_s_bytes_;
@@ -1175,9 +1168,9 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
             const uint16_t lead = uint16_t(it.w1_q_off - off_a);
             const uint32_t len_a = uint32_t(align_up_page(size_t(lead) + exp_bytes));
             leads[i] = lead;
-            reqs.push_back({off_a, len_a, 0, raw, it.file_idx, uint32_t(size_t(lead) + exp_bytes)});
+            reqs.push_back({off_a, len_a, raw, it.file_idx, uint32_t(size_t(lead) + exp_bytes)});
           } else if (it.contiguous) {
-            reqs.push_back({it.w1_q_off, uint32_t(exp_bytes), 0, raw, it.file_idx, uint32_t(exp_bytes)});
+            reqs.push_back({it.w1_q_off, uint32_t(exp_bytes), raw, it.file_idx, uint32_t(exp_bytes)});
           } else {
             set.read_bytes(*it.t_w1q, 0, w1_q_b, raw);
             set.read_bytes(*it.t_w1s, 0, w1_s_b, raw + w1_q_b);

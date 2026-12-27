@@ -20,19 +20,16 @@ int main(int argc, char** argv) {
     const uint32_t n_slots = 16;
     loader::NvmeUringReader rd(path, 64, true);
     std::vector<void*> bufs(n_slots);
-    std::vector<std::pair<void*, size_t>> reg(n_slots);
     for (uint32_t i = 0; i < n_slots; ++i) {
       if (::posix_memalign(&bufs[i], 4096, slab) != 0) return 2;
       std::memset(bufs[i], 0, slab);
-      reg[i] = {bufs[i], slab};
     }
-    rd.register_buffers(reg);
     const int fd = ::open(path.c_str(), O_RDONLY);
     const off_t fsz = ::lseek(fd, 0, SEEK_END);
     ::close(fd);
     const uint64_t n_slabs = uint64_t(fsz) / slab;
-    std::printf("NvmeUringReader: uring=%d o_direct=%d fixed=%d file=%.1f MB slabs=%llu\n",
-                rd.uring_active(), rd.o_direct_active(), rd.fixed_buffers_active(), double(fsz) / 1e6,
+    std::printf("NvmeUringReader: uring=%d o_direct=%d file=%.1f MB slabs=%llu\n",
+                rd.uring_active(), rd.o_direct_active(), double(fsz) / 1e6,
                 static_cast<unsigned long long>(n_slabs));
     for (uint32_t qd : {1u, 4u, 8u, 16u}) {
       constexpr uint32_t kTotal = 240;
@@ -42,7 +39,7 @@ int main(int argc, char** argv) {
         std::vector<loader::NvmeReadReq> reqs(batch);
         for (uint32_t i = 0; i < batch; ++i) {
           const uint64_t sid = ((uint64_t(w + i) * 131u) % std::max<uint64_t>(1, n_slabs));
-          reqs[i] = {sid * slab, slab, i, bufs[i]};
+          reqs[i] = {sid * slab, slab, bufs[i]};
         }
         rd.read_batch(reqs.data(), batch);
       }
@@ -81,21 +78,17 @@ int main(int argc, char** argv) {
 
   int rc = 0;
   try {
-    // 1) Single-file batched read with registered buffers
+    // 1) Single-file batched read
     {
       loader::NvmeUringReader rd(tmpl0, 16, true);
       void* arena = nullptr;
       if (::posix_memalign(&arena, 4096, kPages * kPage) != 0) return 2;
       std::memset(arena, 0, kPages * kPage);
-      std::vector<std::pair<void*, size_t>> reg;
-      for (uint32_t i = 0; i < kPages; ++i)
-        reg.push_back({static_cast<uint8_t*>(arena) + size_t(i) * kPage, kPage});
-      rd.register_buffers(reg);
 
       std::vector<loader::NvmeReadReq> reqs(kPages);
       for (uint32_t i = 0; i < kPages; ++i) {
         const uint32_t p = kPages - 1 - i;
-        reqs[i] = {uint64_t(p) * kPage, kPage, p, static_cast<uint8_t*>(arena) + size_t(p) * kPage};
+        reqs[i] = {uint64_t(p) * kPage, kPage, static_cast<uint8_t*>(arena) + size_t(p) * kPage};
       }
       rd.read_batch(reqs.data(), reqs.size());
       if (std::memcmp(arena, golden0.data(), golden0.size()) != 0) {
@@ -116,8 +109,8 @@ int main(int argc, char** argv) {
 
       std::vector<loader::NvmeReadReq> reqs;
       for (uint32_t i = 0; i < 4; ++i)
-        reqs.push_back({uint64_t(i + 2) * kPage, kPage, 0, static_cast<uint8_t*>(b0) + size_t(i) * kPage, 0, 0});
-      reqs.push_back({0, 4 * kPage, 0, b1, 1, uint32_t(golden1.size())});
+        reqs.push_back({uint64_t(i + 2) * kPage, kPage, static_cast<uint8_t*>(b0) + size_t(i) * kPage, 0, 0});
+      reqs.push_back({0, 4 * kPage, b1, 1, uint32_t(golden1.size())});
 
       rd.submit_async(reqs.data(), reqs.size());
       rd.wait_async(reqs.data(), reqs.size());
@@ -143,7 +136,7 @@ int main(int argc, char** argv) {
       std::memset(b0, 0, 4 * kPage);
       std::vector<loader::NvmeReadReq> reqs;
       for (uint32_t i = 0; i < 4; ++i)
-        reqs.push_back({uint64_t(i) * kPage, kPage, 0, static_cast<uint8_t*>(b0) + size_t(i) * kPage, 0, 0});
+        reqs.push_back({uint64_t(i) * kPage, kPage, static_cast<uint8_t*>(b0) + size_t(i) * kPage, 0, 0});
       rd.submit_async(reqs.data(), reqs.size());
       uint32_t seen_mask = 0;
       uint32_t out_idx[4];

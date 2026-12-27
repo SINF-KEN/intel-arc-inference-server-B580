@@ -2,7 +2,6 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -25,9 +24,6 @@ inline int sys_io_uring_setup(unsigned entries, struct io_uring_params* p) {
 }
 inline int sys_io_uring_enter(int fd, unsigned to_submit, unsigned min_complete, unsigned flags) {
   return int(::syscall(__NR_io_uring_enter, fd, to_submit, min_complete, flags, nullptr, 0));
-}
-inline int sys_io_uring_register(int fd, unsigned opcode, const void* arg, unsigned nr_args) {
-  return int(::syscall(__NR_io_uring_register, fd, opcode, arg, nr_args));
 }
 #endif
 
@@ -158,37 +154,12 @@ void NvmeUringReader::init_files(const std::vector<std::string>& paths, uint32_t
 }
 
 NvmeUringReader::~NvmeUringReader() {
-#ifdef __linux__
-  if (ring_fd_ >= 0 && fixed_bufs_) sys_io_uring_register(ring_fd_, IORING_UNREGISTER_BUFFERS, nullptr, 0);
-#endif
   if (sqes_) ::munmap(sqes_, sqes_sz_);
   if (cq_ring_ && cq_ring_ != sq_ring_) ::munmap(cq_ring_, cq_ring_sz_);
   if (sq_ring_) ::munmap(sq_ring_, sq_ring_sz_);
   if (ring_fd_ >= 0) ::close(ring_fd_);
   for (int fd : fds_)
     if (fd >= 0) ::close(fd);
-}
-
-bool NvmeUringReader::register_buffers(const std::vector<std::pair<void*, size_t>>& bufs) {
-#ifdef __linux__
-  if (!uring_active_ || bufs.empty()) return false;
-  if (fixed_bufs_) {
-    sys_io_uring_register(ring_fd_, IORING_UNREGISTER_BUFFERS, nullptr, 0);
-    fixed_bufs_ = false;
-  }
-  std::vector<struct iovec> iovs(bufs.size());
-  for (size_t i = 0; i < bufs.size(); ++i) {
-    iovs[i].iov_base = bufs[i].first;
-    iovs[i].iov_len = bufs[i].second;
-  }
-  if (sys_io_uring_register(ring_fd_, IORING_REGISTER_BUFFERS, iovs.data(), unsigned(iovs.size())) == 0) {
-    fixed_bufs_ = true;
-    return true;
-  }
-#else
-  (void)bufs;
-#endif
-  return false;
 }
 
 void NvmeUringReader::finish_cqe(const NvmeReadReq& req, int32_t res) {
@@ -218,12 +189,11 @@ void NvmeUringReader::submit_async(const NvmeReadReq* reqs, size_t count) {
     const uint32_t idx = (tail + i) & smask;
     struct io_uring_sqe& sqe = sqe_arr[idx];
     std::memset(&sqe, 0, sizeof(sqe));
-    sqe.opcode = fixed_bufs_ ? IORING_OP_READ_FIXED : IORING_OP_READ;
+    sqe.opcode = IORING_OP_READ;
     sqe.fd = fds_[r.fd_index];
     sqe.off = r.offset;
     sqe.addr = uint64_t(reinterpret_cast<uintptr_t>(r.dst));
     sqe.len = r.length;
-    sqe.buf_index = fixed_bufs_ ? uint16_t(r.buf_index) : 0u;
     sqe.user_data = uint64_t(i);
     sq_array_[idx] = idx;
   }
@@ -386,71 +356,14 @@ void NvmeUringReader::drain_inflight(const NvmeReadReq* reqs, size_t count) noex
 void NvmeUringReader::read_batch(const NvmeReadReq* reqs, size_t count) {
   if (count == 0) return;
   if (!uring_active_) {
-    for (size_t i = 0; i < count; ++i) {
-      pread_at_least(fds_[reqs[i].fd_index], reqs[i].dst, reqs[i].length, reqs[i].min_bytes, reqs[i].offset);
-      ++total_reads_;
-      total_bytes_ += reqs[i].length;
-    }
+    wait_async(reqs, count);
     return;
   }
-#ifdef __linux__
-  auto* sqe_arr = static_cast<struct io_uring_sqe*>(sqes_);
-  auto* cqe_arr = static_cast<struct io_uring_cqe*>(cqes_);
-  const uint32_t smask = *sq_mask_;
-  const uint32_t cmask = *cq_mask_;
-
-  size_t pos = 0;
-  while (pos < count) {
-    const uint32_t wave = uint32_t(std::min<size_t>(sq_entries_, count - pos));
-    const uint32_t tail = std::atomic_ref<uint32_t>(*sq_tail_).load(std::memory_order_relaxed);
-    for (uint32_t i = 0; i < wave; ++i) {
-      const NvmeReadReq& r = reqs[pos + i];
-      const uint32_t idx = (tail + i) & smask;
-      struct io_uring_sqe& sqe = sqe_arr[idx];
-      std::memset(&sqe, 0, sizeof(sqe));
-      sqe.opcode = fixed_bufs_ ? IORING_OP_READ_FIXED : IORING_OP_READ;
-      sqe.fd = fds_[r.fd_index];
-      sqe.off = r.offset;
-      sqe.addr = uint64_t(reinterpret_cast<uintptr_t>(r.dst));
-      sqe.len = r.length;
-      sqe.buf_index = fixed_bufs_ ? uint16_t(r.buf_index) : 0u;
-      sqe.user_data = uint64_t(pos + i);
-      sq_array_[idx] = idx;
-    }
-    const uint32_t target_head = tail + wave;
-    std::atomic_ref<uint32_t>(*sq_tail_).store(target_head, std::memory_order_release);
-
-    uint32_t remaining = wave;
-    uint32_t to_submit = wave;
-    std::exception_ptr first_err;
-    while (remaining > 0) {
-      const int rc = sys_io_uring_enter(ring_fd_, to_submit, remaining, IORING_ENTER_GETEVENTS);
-      const uint32_t cur_head = std::atomic_ref<uint32_t>(*sq_head_).load(std::memory_order_acquire);
-      to_submit = target_head - cur_head;
-      if (rc < 0) {
-        if (errno == EINTR) continue;
-        throw std::runtime_error(std::string("NvmeUringReader: io_uring_enter failed: ") + std::strerror(errno));
-      }
-      uint32_t head = std::atomic_ref<uint32_t>(*cq_head_).load(std::memory_order_relaxed);
-      const uint32_t ctail = std::atomic_ref<uint32_t>(*cq_tail_).load(std::memory_order_acquire);
-      uint32_t reaped = 0;
-      while (head != ctail) {
-        const struct io_uring_cqe& cqe = cqe_arr[head & cmask];
-        try {
-          finish_cqe(reqs[size_t(cqe.user_data)], cqe.res);
-        } catch (...) {
-          if (!first_err) first_err = std::current_exception();
-        }
-        ++head;
-        ++reaped;
-      }
-      std::atomic_ref<uint32_t>(*cq_head_).store(head, std::memory_order_release);
-      remaining -= reaped;
-    }
-    if (first_err) std::rethrow_exception(first_err);
-    pos += wave;
+  for (size_t pos = 0; pos < count; pos += sq_entries_) {
+    const size_t wave = std::min<size_t>(sq_entries_, count - pos);
+    submit_async(reqs + pos, wave);
+    wait_async(reqs + pos, wave);
   }
-#endif
 }
 
 }  // namespace loader
