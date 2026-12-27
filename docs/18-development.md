@@ -51,10 +51,21 @@ Environment variables (test switches, tool settings, the Hugging Face cache): [e
 
 ## Host tests
 
-Tests labelled `host` need neither a GPU nor `B70_DATA`. They build and run without any device binary: configure with
-`-DB70_DEVICE_KERNELS=OFF` (default `ON`), which skips the ocloc compile and keeps every kernel name declared, then
-`cmake --build build --target host_tests` and `ctest --test-dir build -L host`. The workflow `.github/workflows/host-tests.yml`
-does exactly that on every push to `main` and every pull request, inside the Dockerfile's `toolchain` stage (GCC 16.2,
-CMake, the Intel compute stack), with the toolchain and a ccache directory kept in the GitHub Actions cache. A new test
-that needs no device joins the `B70_HOST_TESTS` list at the end of `tests/CMakeLists.txt`. With `CI` set at configure time (GitHub Actions sets it) a test that finds no Level Zero GPU is reported skipped; without it, as on the box, it fails. The image tests decode WebP through libwebp 7 (`libwebp7`, which the `toolchain`
-stage installs); on a machine without it they are reported skipped.
+Host tests run without a GPU or model weights. The CI workflow uses the same targets in the Docker toolchain image.
+
+```sh
+cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=/usr/bin/g++ -DB70_DEVICE_KERNELS=OFF
+cmake --build build-host --target host_tests -j4
+ctest --test-dir build-host -L host --output-on-failure -j4
+```
+
+Register tests in the corresponding [suite](../tests/cmake/) and keep the include order in
+[tests/CMakeLists.txt](../tests/CMakeLists.txt). All suites share the same CMake directory so that variants can
+reuse earlier test targets and fixtures. For a single-source test with no arguments, use
+`b70_unit_test(name source [libraries...])`. Add device-independent cases to `B70_HOST_TESTS` in
+[host.cmake](../tests/cmake/host.cmake). If a test runs an executable with a different name, add that target
+to `host_targets` too.
+
+With `CI` set at configure time, tests that cannot open a Level Zero GPU are reported as skipped. Outside CI
+a missing device fails GPU tests. Image tests that require WebP are skipped when libwebp 7 is unavailable.

@@ -63,11 +63,11 @@ W4A16-g64 with INT4 head, `bf16` KV, 12,288 positions per slot
 
 | Metric | 1 slot | 2 slots |
 |---|---:|---:|
-| Decode (LRU code, 128 tok) | **88.1** t/s | 86.9 t/s |
-| First token, cold 5.8k review | 2,104 ms | 2,110 ms |
-| First token, cached retry | **14.4 ms** (5,814 reused) | **16.3 ms** (5,814 reused) |
-| First token, return after title interruption | **16.9 ms** (7,181 reused) | **18.0 ms** (7,181 reused) |
-| Peak host RSS at startup | 724 MiB | 723 MiB |
+| Decode, LRU code, 128 tok (t/s) | **88.1** | 86.9 |
+| First token, cold 5.8k review (ms) | 2,104 | 2,110 |
+| First token, cached retry (ms) | **14.4** (5,814 reused) | **16.3** (5,814 reused) |
+| First token, return after title interruption (ms) | **16.9** (7,181 reused) | **18.0** (7,181 reused) |
+| Peak host RSS at startup (MiB) | 724 | 723 |
 
 ---
 

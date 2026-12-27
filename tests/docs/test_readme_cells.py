@@ -11,28 +11,29 @@ FIGURE = re.compile(r"^(\*\*)?~?[0-9][0-9,]*(\.[0-9]+)?(\*\*)?( \([^()]*[a-z][^(
 
 
 def number_cells(text):
-    """(line number, cell) for every cell of a Performance table's body row that holds a digit, past the row's first
-    two columns (a header row, the one above its |---| line, names the columns)."""
+    """(line number, cell) for every cell of a Performance table's body row that holds a digit, after the setup
+    column (a header row, the one above its |---| line, names the columns)."""
     lines = text.splitlines()
     section = ""
     for n, line in enumerate(lines, 1):
         if line.startswith("## "):
             section = line
-        if section != "## Performance" or not line.startswith("|") or set(line) <= set("|-: "):
+        if section != "## Arc B580 performance" or not line.startswith("|") or set(line) <= set("|-: "):
             continue
         if n < len(lines) and set(lines[n]) <= set("|-: "):
             continue
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
         if len(cells) < 3 or "projected" in line:
             continue
-        for c in cells[2:]:
-            if any(ch.isdigit() for ch in c):
-                yield n, c
+        for c in cells[1:]:
+            yield n, c
 
 
 class ReadmeCells(unittest.TestCase):
     def test_one_figure_a_cell(self):
-        bad = [f"README.md:{n}: {c!r}" for n, c in number_cells(README.read_text()) if not FIGURE.match(c)]
+        cells = list(number_cells(README.read_text()))
+        self.assertTrue(cells, "no numeric cells found in the Arc B580 performance tables")
+        bad = [f"README.md:{n}: {c!r}" for n, c in cells if not FIGURE.match(c)]
         self.assertEqual(bad, [], "a README number cell holds more than one plain figure:\n" + "\n".join(bad))
 
     def test_the_rule(self):
