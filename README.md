@@ -115,6 +115,9 @@ d1-Omni-2B its own release or our W8A8 export for the faster pass.
 | [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) | dense, answers in one pass, no generation | 1 | 64k | none |
 | [d1-2B](https://huggingface.co/LiquidAI/d1-2B) | the same text model, bf16 pass only | 1 | 64k | none |
 
+Source builds also run [Mistral 5 Nano](docs/mistral5.md) on one card with MXFP4 experts split across the GPU,
+host RAM and NVMe. See the [Arc B580 measurements](docs/benchmarks.md#mistral-5-nano-on-arc-b580)
+
 Qwen3.8-Flash-Next needs 64 GB of RAM and a fast NVMe for its n-gram table (128 GB of RAM to hold it in memory with
 `--n-gram-location ram`).
 
