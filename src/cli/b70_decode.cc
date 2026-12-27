@@ -119,7 +119,7 @@ struct Flags {
   bool m5_funnel_head = false;
   [[=Help("", "Mistral 5: quantize the router to INT8 (can change expert choices).")]]
   bool m5_int8_gate = false;
-  [[=Help("N", "Mistral 5: pin N expert workers, physical cores first (0 leaves scheduling to the OS).")]]
+  [[=Help("N", "Mistral 5 expert workers, physical cores first (0 uses the physical core count).")]]
   uint32_t m5_cpu_threads = 0;
   [[=Help("", "print Inkling's memory plan from checkpoint headers (both cards' with --parallel tp)")]] bool plan = false;
   [[=Help("<file>", "whitespace-separated token ids")]] std::string ids;
