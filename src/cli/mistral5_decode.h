@@ -4,15 +4,16 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
-#include <fstream>
 #include <print>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "cli/hardware_gate.h"
 #include "cli/max_len.h"
+#include "cli/prompt_ids.h"
 #include "cli/stdout_to_stderr.h"
 #include "l0/context.h"
 #include "loader/mistral5_loader.h"
@@ -39,16 +40,6 @@ inline bool is_mistral5(const std::string& path) {
   } catch (const std::exception&) {
     return false;
   }
-}
-
-inline std::vector<uint32_t> read_ids_file(const std::string& path) {
-  std::ifstream f(path);
-  if (!f) throw std::runtime_error("cannot open --ids file: " + path);
-  std::vector<uint32_t> out;
-  uint32_t v = 0;
-  while (f >> v) out.push_back(v);
-  if (out.empty()) throw std::runtime_error("--ids file is empty: " + path);
-  return out;
 }
 
 inline model::M5Options options(const std::string& spec, uint32_t k, uint32_t chunk, bool dpas,

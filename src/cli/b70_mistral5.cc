@@ -1,4 +1,5 @@
 // b70-mistral5: fast-rebuild CLI for Mistral 5 Nano on Arc B580.
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <print>
@@ -79,9 +80,12 @@ int main(int argc, char** argv) {
 
     const std::string snap = loader::resolve_snapshot(path, "params.json");
     tok::Tokenizer tokenizer(snap + "tekken.json");
-    const std::string formatted =
-        "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"" + effort + "\"}[/MODEL_SETTINGS][INST]" + prompt_text + "[/INST]";
-    const std::vector<uint32_t> ids = tokenizer.encode(formatted, false, true);
+    auto encode_prompt = [&](const std::string& text) {
+      const std::string formatted =
+          "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"" + effort + "\"}[/MODEL_SETTINGS][INST]" + text + "[/INST]";
+      return tokenizer.encode(formatted, false, true);
+    };
+    const auto ids = encode_prompt(prompt_text);
     std::print(stderr, "prompt ({} tokens): {}\n", ids.size(), prompt_text);
 
     l0::Context ctx(0);
@@ -103,9 +107,7 @@ int main(int argc, char** argv) {
       uint32_t total_toks = 0;
       for (size_t pi = 0; pi < cal_prompts.size(); ++pi) {
         engine.reset();
-        const std::string fmt = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"" + effort +
-                                "\"}[/MODEL_SETTINGS][INST]" + cal_prompts[pi] + "[/INST]";
-        const auto cids = tokenizer.encode(fmt, false, true);
+        const auto cids = encode_prompt(cal_prompts[pi]);
         engine.ingest(cids);
         total_toks += uint32_t(cids.size());
         for (uint32_t i = 0; i < n_gen; ++i) {

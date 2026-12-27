@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
-#include <random>
 #include <span>
 #include <vector>
 
@@ -68,12 +67,7 @@ struct Qwen3EngineAdapter : server::EngineIface {
     const uint32_t out = pending_;
     eng.set_token(out);
     eng.step();
-    if (s.greedy && !s.penalised() && eng.pending() < vocab_used_) {
-      pending_ = eng.pending();
-    } else {
-      const uint32_t row_pos = eng.pos() ? eng.pos() - 1 : 0u;
-      pending_ = sample_row(eng, vocab_used_, 0, s, {key_, row_pos}, host_logits_, {&out, 1});
-    }
+    pending_ = next_token(s, {&out, 1});
     return out;
   }
 
@@ -88,12 +82,14 @@ struct Qwen3EngineAdapter : server::EngineIface {
       seeded_ = true;
       key_ = server::noise_key(s);
     }
-    if (s.greedy && !s.penalised() && eng.pending() < vocab_used_) {
-      pending_ = eng.pending();
-    } else {
-      const uint32_t row_pos = eng.pos() ? eng.pos() - 1 : 0u;
-      pending_ = sample_row(eng, vocab_used_, 0, s, {key_, row_pos}, host_logits_);
-    }
+    pending_ = next_token(s, {});
+  }
+
+  uint32_t next_token(const server::Sampling& s, std::span<const uint32_t> tail) {
+    if (s.greedy && !s.penalised() && eng.pending() < vocab_used_) return eng.pending();
+    const uint32_t pos = eng.pos();
+    const uint32_t row_pos = pos ? pos - 1 : 0u;
+    return sample_row(eng, vocab_used_, 0, s, {key_, row_pos}, host_logits_, tail);
   }
 
   runtime::qwen3::Qwen3Engine& eng;
@@ -162,14 +158,13 @@ struct Qwen3BatchAdapter : server::BatchEngineIface {
 
   std::vector<uint32_t> step_batch(const std::vector<Row>& rows) override {
     const size_t n = rows.size();
-    std::vector<uint32_t> active_slots(n), feed_tokens(n), emitted(n);
+    std::vector<uint32_t> active_slots(n), emitted(n);
     for (size_t i = 0; i < n; ++i) {
       const uint32_t s = rows[i].slot;
       active_slots[i] = s;
-      feed_tokens[i] = pending_[s];
       emitted[i] = pending_[s];
     }
-    const std::vector<uint32_t> greedy_next = eng.step_slots(active_slots, feed_tokens);
+    const std::vector<uint32_t> greedy_next = eng.step_slots(active_slots, emitted);
     for (size_t i = 0; i < n; ++i) {
       const uint32_t s = rows[i].slot;
       const server::Sampling* sp = rows[i].sampling;

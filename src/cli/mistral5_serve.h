@@ -1,9 +1,9 @@
 #pragma once
-#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -118,12 +118,7 @@ struct Mistral5EngineAdapter : server::EngineIface {
     settle_first(s);
     const uint32_t out = pending_;
     eng.step(out);
-    if (s.greedy && !s.penalised() && eng.pending() < vocab_used_) {
-      pending_ = eng.pending();
-    } else {
-      const uint32_t row_pos = eng.pos() ? eng.pos() - 1 : 0u;
-      pending_ = sample_current(s, {key_, row_pos}, {&out, 1});
-    }
+    pending_ = next_token(s, {&out, 1});
     return out;
   }
 
@@ -196,12 +191,14 @@ struct Mistral5EngineAdapter : server::EngineIface {
       seeded_ = true;
       key_ = server::noise_key(s);
     }
-    if (s.greedy && !s.penalised() && eng.pending() < vocab_used_) {
-      pending_ = eng.pending();
-    } else {
-      const uint32_t row_pos = eng.pos() ? eng.pos() - 1 : 0u;
-      pending_ = sample_current(s, {key_, row_pos});
-    }
+    pending_ = next_token(s, {});
+  }
+
+  uint32_t next_token(const server::Sampling& s, std::span<const uint32_t> tail) {
+    if (s.greedy && !s.penalised() && eng.pending() < vocab_used_) return eng.pending();
+    const uint32_t pos = eng.pos();
+    const uint32_t row_pos = pos ? pos - 1 : 0u;
+    return sample_current(s, {key_, row_pos}, tail);
   }
 
   runtime::mistral5::Mistral5Engine& eng;

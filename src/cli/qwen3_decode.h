@@ -1,15 +1,14 @@
 #pragma once
-#include <algorithm>
-#include <chrono>
 #include <cstdint>
-#include <fstream>
 #include <print>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cli/hardware_gate.h"
 #include "cli/max_len.h"
+#include "cli/prompt_ids.h"
 #include "cli/stdout_to_stderr.h"
 #include "l0/context.h"
 #include "loader/qwen3_loader.h"
@@ -50,16 +49,6 @@ inline uint32_t settle_max_len(const model::Qwen3Desc& d, model::WeightKind lm_k
     }
   }
   return len;
-}
-
-inline std::vector<uint32_t> read_ids_file(const std::string& path) {
-  std::ifstream f(path);
-  if (!f) throw std::runtime_error("cannot open --ids file: " + path);
-  std::vector<uint32_t> out;
-  uint32_t v = 0;
-  while (f >> v) out.push_back(v);
-  if (out.empty()) throw std::runtime_error("--ids file is empty: " + path);
-  return out;
 }
 
 inline int run_decode(const std::string& path, const std::string& ids_path, MaxLenArg max_len_arg, uint32_t n_gen,
