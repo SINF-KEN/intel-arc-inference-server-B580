@@ -184,7 +184,7 @@ class M5HostExpertStore {
   std::vector<M5DiskExpert> disk_;   // [moe_layers * num_experts]
 
   std::vector<uint32_t> free_slots_;
-  enum class Layout : uint8_t { Raw, TransposedW2, PairedW1TransposedW2 };
+  enum class Layout : uint8_t { Raw, RawWarm, TransposedW2, PairedW1TransposedW2 };
   std::vector<Layout> layout_;
   std::list<std::pair<uint64_t, uint32_t>> probation_;
   std::list<std::pair<uint64_t, uint32_t>> lru_;
@@ -226,7 +226,8 @@ class M5EmbedReader {
  private:
   int fd_ = -1;
   uint64_t base_off_ = 0;
-  uint32_t vocab_ = 0, dim_ = 0;
+  uint32_t vocab_ = 0, dim_ = 0, hot_count_ = 0;
+  std::vector<uint16_t> hot_table_;
   std::unordered_map<uint32_t, std::vector<uint16_t>> cache_;
 };
 
