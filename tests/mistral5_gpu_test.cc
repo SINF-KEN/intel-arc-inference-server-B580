@@ -71,6 +71,63 @@ void test_int8(l0::Context& ctx, bool split) {
     }
   }
   std::print("PASS INT8 projections (K={}, N={}, M=1..8,16, linear and DPAS)\n", K, N);
+
+  if (!split) {
+    // Verify m5_lm_head_rescore_i8 + m5_draft_select against full m5_linear INT8 (row 0).
+    constexpr uint32_t kBuckets = 256;
+    constexpr uint32_t kPerBucket = 2;
+    constexpr uint32_t kCands = kBuckets * kPerBucket;
+    std::vector<uint32_t> cids(kBuckets * 4, N);
+    for (uint32_t b = 0; b < kBuckets; ++b) {
+      cids[b * 4 + 0] = (b * 17u) % N;
+      cids[b * 4 + 1] = (b * 17u + 5u) % N;
+    }
+    l0::Mem d_cids(ctx, l0::MemKind::Device, cids.size() * 4, 256);
+    l0::Mem d_cvals(ctx, l0::MemKind::Device, kCands * 4, 256);
+    l0::Mem d_out_id(ctx, l0::MemKind::Device, 16, 256);
+    l0::Mem d_out_sh(ctx, l0::MemKind::Device, 16, 256);
+    cl.copy(d_cids.ptr(), cids.data(), cids.size() * 4);
+    auto k_res = mod.kernel("m5_lm_head_rescore_i8");
+    k_res.group_size(64);
+    k_res.arg_ptr(0, dw.ptr());
+    k_res.arg_ptr(1, ds.ptr());
+    k_res.arg_ptr(2, dx.ptr());
+    k_res.arg_ptr(3, d_cids.ptr());
+    k_res.arg_ptr(4, d_cvals.ptr());
+    k_res.arg_ptr(5, dy.ptr());
+    k_res.arg(6, K);
+    k_res.arg(7, N);
+    k_res.arg(8, kPerBucket);
+    cl.launch(k_res, kCands);
+    auto k_sel = mod.kernel("m5_draft_select");
+    k_sel.group_size(256);
+    k_sel.arg_ptr(0, d_cids.ptr());
+    k_sel.arg_ptr(1, d_cvals.ptr());
+    k_sel.arg_ptr(2, d_out_id.ptr());
+    k_sel.arg_ptr(3, d_out_sh.ptr());
+    k_sel.arg(4, kCands);
+    k_sel.arg(5, kPerBucket);
+    k_sel.arg(6, N);
+    cl.launch(k_sel, 1);
+    std::vector<float> got_cv(kCands);
+    uint32_t got_id = N;
+    float got_sh = 0.0f;
+    cl.copy(got_cv.data(), d_cvals.ptr(), kCands * 4);
+    cl.copy(&got_id, d_out_id.ptr(), 4);
+    cl.copy(&got_sh, d_out_sh.ptr(), 4);
+    float best_v = -INFINITY;
+    uint32_t best_id = N;
+    for (uint32_t ci = 0; ci < kCands; ++ci) {
+      const uint32_t id = cids[(ci / kPerBucket) * 4 + (ci % kPerBucket)];
+      check(got_cv[ci] == ref[id], "m5_lm_head_rescore_i8 mismatch vs reference");
+      if (got_cv[ci] > best_v || (got_cv[ci] == best_v && id < best_id)) {
+        best_v = got_cv[ci];
+        best_id = id;
+      }
+    }
+    check(got_id == best_id && got_sh > 0.0f && got_sh <= 1.0f, "m5_draft_select argmax/share mismatch");
+    std::print("PASS m5_lm_head_rescore_i8 + m5_draft_select ({} cands, exact match)\n", kCands);
+  }
 }
 
 // Verify m5_gdp_step (3-step Householder GDP + fused gate-before-norm o_norm) on GPU vs exact FP32 CPU reference.

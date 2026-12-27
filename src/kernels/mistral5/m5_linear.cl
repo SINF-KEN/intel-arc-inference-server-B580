@@ -439,3 +439,134 @@ __kernel void m5_funnel_topk(__global const float* restrict logits,
     }
   }
 }
+
+// Stage-2 GPU INT8 rescore for draft lm_head candidates against the existing tiled INT8 lm_head in VRAM.
+// Grid: (n_cand, 1, 1), WG: (64, 1, 1) — 4 subgroups split K into 4 quarters per candidate ID.
+// Picks k_per_bucket candidates per 4-slot bucket emitted by m5_funnel_topk, writes exact INT8 logits
+// into both `cand_vals[ci]` and `logits[id]` (so sampled draft passes also see exact top-K scores).
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__kernel void m5_lm_head_rescore_i8(__global const uchar* restrict w,
+                                    __global const float* restrict scales,
+                                    __global const ushort* restrict x,
+                                    __global const uint* restrict cand_ids,
+                                    __global float* restrict cand_vals,
+                                    __global float* restrict logits,
+                                    uint K,
+                                    uint N,
+                                    uint k_per_bucket) {
+  const uint ci = get_group_id(0);
+  const uint bucket = ci / k_per_bucket;
+  const uint slot = ci - bucket * k_per_bucket;
+  const uint id = cand_ids[bucket * 4u + slot];
+  const uint lid = get_local_id(0);
+  if (id >= N) {
+    if (lid == 0u) cand_vals[ci] = -INFINITY;
+    return;
+  }
+
+  const uint sg = lid >> 4;
+  const uint lane = lid & 15u;
+  const uint nt = id >> 4;
+  const uint col = id & 15u;
+  const uint groups = K >> 4;
+  const uint qg = groups >> 2;
+  const uint first = sg * qg;
+  const uint end = (sg == 3u) ? groups : (first + qg);
+
+  float acc = 0.0f;
+  if (N > 12288u && (K & 255u) == 0u) {
+    for (uint g = first; g < end; g += 4u) {
+      __global const uchar* base = w + (size_t)i8_tile(nt, g, K, N) * 256u + lane * 16u + col;
+#pragma unroll
+      for (uint t = 0; t < 4u; ++t) {
+        const float wf = (float)((char)base[t * 256u]);
+        acc = fma(wf, bf16f(x[(g + t) * 16u + lane]), acc);
+      }
+    }
+  } else {
+    for (uint g = first; g < end; ++g) {
+      const float wf = (float)((char)w[(size_t)i8_tile(nt, g, K, N) * 256u + lane * 16u + col]);
+      acc = fma(wf, bf16f(x[g * 16u + lane]), acc);
+    }
+  }
+
+  acc = sub_group_reduce_add(acc);
+  __local float sm[4];
+  if (lane == 0u) sm[sg] = acc;
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  if (lid == 0u) {
+    const float score = ((sm[0] + sm[1]) + (sm[2] + sm[3])) * scales[id];
+    cand_vals[ci] = score;
+    logits[id] = score;
+  }
+}
+
+// Single-WG argmax + softmax confidence share over `n_cand` rescored draft candidates.
+// Grid: (1, 1, 1), WG: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void m5_draft_select(__global const uint* restrict cand_ids,
+                              __global const float* restrict cand_vals,
+                              __global uint* restrict out_id,
+                              __global float* restrict out_share,
+                              uint n_cand,
+                              uint k_per_bucket,
+                              uint V) {
+  const uint lid = get_local_id(0);
+  const uint sgid = lid >> 4;
+  const uint lane = lid & 15u;
+
+  float bv = -INFINITY;
+  uint bi = V;
+  for (uint ci = lid; ci < n_cand; ci += 256u) {
+    const uint bucket = ci / k_per_bucket;
+    const uint slot = ci - bucket * k_per_bucket;
+    const uint id = cand_ids[bucket * 4u + slot];
+    const float v = cand_vals[ci];
+    if (id < V && (v > bv || (v == bv && id < bi))) {
+      bv = v;
+      bi = id;
+    }
+  }
+  for (uint st = 8u; st > 0u; st >>= 1) {
+    const float ov = intel_sub_group_shuffle_xor(bv, st);
+    const uint oi = intel_sub_group_shuffle_xor(bi, st);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+  }
+  __local float sm_v[16];
+  __local uint sm_i[16];
+  if (lane == 0u) { sm_v[sgid] = bv; sm_i[sgid] = bi; }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  if (sgid == 0u) {
+    bv = sm_v[lane];
+    bi = sm_i[lane];
+    for (uint st = 8u; st > 0u; st >>= 1) {
+      const float ov = intel_sub_group_shuffle_xor(bv, st);
+      const uint oi = intel_sub_group_shuffle_xor(bi, st);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0u) {
+      sm_v[0] = bv;
+      out_id[0] = bi < V ? bi : 0u;
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  const float best = sm_v[0];
+  float mass = 0.0f;
+  for (uint ci = lid; ci < n_cand; ci += 256u) {
+    const float v = cand_vals[ci];
+    if (v > -INFINITY) mass += exp(v - best);
+  }
+  mass = sub_group_reduce_add(mass);
+  if (lane == 0u) sm_v[sgid] = mass;
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  if (sgid == 0u) {
+    const float tot = sub_group_reduce_add(sm_v[lane]);
+    if (lane == 0u) out_share[0] = tot > 0.0f ? (1.0f / tot) : 0.0f;
+  }
+}

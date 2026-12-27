@@ -113,7 +113,7 @@ class Mistral5Engine {
   void run_block(const loader::M5BlockWeights& bw, uint32_t pos, uint32_t rows);
   void project_draft(const uint16_t* embedding, const uint16_t* hidden, uint32_t rows);
   // For a single draft row, return the winning score's estimated share.
-  double logits(const void* hidden, uint32_t rows, bool check_draft = false);
+  double logits(const void* hidden, uint32_t rows, bool check_draft = false, bool is_draft = false);
   void forward(std::span<const uint32_t> ids, bool prompt, bool head);
   void transfer_state(void* host, bool load);
   void transfer_kv(uint32_t begin, uint32_t end, void* host, bool load);
@@ -142,7 +142,8 @@ class Mistral5Engine {
   std::unique_ptr<l0::Kernel> k_gdp_conv_, k_gdp_step_;
   std::unique_ptr<l0::Kernel> k_dsa_ln_, k_dsa_idx_k_, k_dsa_kv_store_, k_dsa_idx_score_, k_dsa_attn_;
   std::unique_ptr<l0::Kernel> k_route_, k_vram_union_, k_exp_w1_, k_exp_w2_, k_exp_w2_combine_;
-  std::unique_ptr<l0::Kernel> k_linear_, k_dpas_, k_mtp_input_, k_gemv_bf16_, k_argmax_s1_, k_argmax_s2_, k_funnel_topk_;
+  std::unique_ptr<l0::Kernel> k_linear_, k_dpas_, k_mtp_input_, k_gemv_bf16_, k_argmax_s1_, k_argmax_s2_,
+      k_funnel_topk_, k_rescore_i8_, k_draft_select_;
   std::unique_ptr<l0::Kernel> k_funnel_q2_[4];
 
   // Persistent model state (GDP conv + recurrent state, DSA KV + indexer K cache)

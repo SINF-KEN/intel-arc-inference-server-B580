@@ -186,6 +186,16 @@ void Mistral5Engine::load_kernels() {
       k_funnel_q2_[m] = std::make_unique<l0::Kernel>(mod_funnel_q2_[m]->kernel("gemv_q2_funnel"));
       k_funnel_q2_[m]->group_size(64);
     }
+  } else if (model_.draft_head.q2_weight.ptr()) {
+    k_funnel_topk_ = std::make_unique<l0::Kernel>(mod_lin_->kernel("m5_funnel_topk"));
+    k_funnel_topk_->group_size(256);
+    k_rescore_i8_ = std::make_unique<l0::Kernel>(mod_lin_->kernel("m5_lm_head_rescore_i8"));
+    k_rescore_i8_->group_size(64);
+    k_draft_select_ = std::make_unique<l0::Kernel>(mod_lin_->kernel("m5_draft_select"));
+    k_draft_select_->group_size(256);
+    mod_funnel_q2_[0] = std::make_unique<l0::Module>(ctx_, kernels::path("m5_funnel_q2_M1"));
+    k_funnel_q2_[0] = std::make_unique<l0::Kernel>(mod_funnel_q2_[0]->kernel("gemv_q2_funnel"));
+    k_funnel_q2_[0]->group_size(64);
   }
 }
 
@@ -264,6 +274,11 @@ void Mistral5Engine::alloc_state() {
     h_funnel_ids_usm_.swap(hfi);
     l0::Mem hfv(ctx_, l0::MemKind::Host, size_t(verify) * 1024 * sizeof(float), 64);
     h_funnel_vals_usm_.swap(hfv);
+  } else if (model_.draft_head.q2_weight.ptr()) {
+    l0::Mem fi = dev_alloc(ctx_, 1024 * sizeof(uint32_t));
+    fi.swap(d_funnel_ids_);
+    l0::Mem fv = dev_alloc(ctx_, 1024 * sizeof(float));
+    fv.swap(d_funnel_vals_);
   }
 
   cpu_rows_.resize(capacity_);
@@ -785,11 +800,61 @@ void Mistral5Engine::project_draft(const uint16_t* embedding, const uint16_t* hi
   trace_launch(*k_wide_init_, cdiv(d.dim, 256), rows, 1, "wide_res", "m5_wide_init", rows);
 }
 
-double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draft) {
+double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draft, bool is_draft) {
   trace_block_ = -1;
-  common::chrome_trace::ScopedSpan log_sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "lm_head",
-                                          model_.plan.options.funnel_head ? "logits_funnel" : "logits_full");
+  const bool draft_q2 = is_draft && rows == 1 && !model_.plan.options.funnel_head && model_.draft_head.q2_weight.ptr();
+  common::chrome_trace::ScopedSpan log_sp(
+      common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "lm_head",
+      model_.plan.options.funnel_head ? "logits_funnel" : (draft_q2 ? "logits_draft_q2" : "logits_full"));
   const auto t0 = std::chrono::steady_clock::now();
+  if (draft_q2) {
+    constexpr uint32_t kPerBucket = 2;
+    constexpr uint32_t kRescoreCands = 256 * kPerBucket;
+    auto& kq2 = *k_funnel_q2_[0];
+    kq2.arg_ptr(0, model_.draft_head.q2_weight.ptr());
+    kq2.arg_ptr(1, model_.draft_head.q2_scales.ptr());
+    kq2.arg_ptr(2, hidden);
+    kq2.arg_ptr(3, d_logits_f32_.ptr());
+    trace_launch(kq2, vocab() / 64, 1, 1, "lm_head", "draft_lm_head_q2", 1);
+
+    k_funnel_topk_->arg_ptr(0, d_logits_f32_.ptr());
+    k_funnel_topk_->arg_ptr(1, d_funnel_ids_.ptr());
+    k_funnel_topk_->arg_ptr(2, d_funnel_vals_.ptr());
+    k_funnel_topk_->arg(3, vocab());
+    trace_launch(*k_funnel_topk_, 256, 1, 1, "lm_head", "m5_funnel_topk", 1);
+
+    k_rescore_i8_->arg_ptr(0, model_.lm_head.weight.ptr());
+    k_rescore_i8_->arg_ptr(1, model_.lm_head.scales.ptr());
+    k_rescore_i8_->arg_ptr(2, hidden);
+    k_rescore_i8_->arg_ptr(3, d_funnel_ids_.ptr());
+    k_rescore_i8_->arg_ptr(4, d_funnel_vals_.ptr());
+    k_rescore_i8_->arg_ptr(5, d_logits_f32_.ptr());
+    k_rescore_i8_->arg(6, model_.lm_head.K);
+    k_rescore_i8_->arg(7, model_.lm_head.N);
+    k_rescore_i8_->arg(8, kPerBucket);
+    trace_launch(*k_rescore_i8_, kRescoreCands, 1, 1, "lm_head", "m5_lm_head_rescore_i8", 1);
+
+    k_draft_select_->arg_ptr(0, d_funnel_ids_.ptr());
+    k_draft_select_->arg_ptr(1, d_funnel_vals_.ptr());
+    k_draft_select_->arg_ptr(2, d_arg_out_.ptr());
+    k_draft_select_->arg_ptr(3, d_arg_vals_.ptr());
+    k_draft_select_->arg(4, kRescoreCands);
+    k_draft_select_->arg(5, kPerBucket);
+    k_draft_select_->arg(6, vocab());
+    trace_launch(*k_draft_select_, 1, 1, 1, "lm_head", "m5_draft_select", 1);
+
+    trace_copy(h_next_id_usm_.ptr(), d_arg_out_.ptr(), sizeof(uint32_t), "copy_argmax_d2h");
+    if (check_draft)
+      trace_copy(h_stepA_usm_.ptr(), d_arg_vals_.ptr(), sizeof(float), "copy_draft_scores_d2h");
+    {
+      common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "sync",
+                                          "tail_lm_head_sync");
+      imm_.host_synchronize();
+    }
+    trace_drain();
+    acc_tail_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return check_draft ? double(*h_stepA_usm_.as<float>()) : 0.0;
+  }
   if (model_.plan.options.funnel_head) {
     constexpr uint32_t kStage1Top = 1024;
     constexpr uint32_t kRescoreTop = 512;
@@ -1013,7 +1078,7 @@ std::vector<uint32_t> Mistral5Engine::step_many(uint32_t k, uint32_t anchor, con
     project_draft(d_embed_.as<uint16_t>(), (i ? d_mtp_hidden_ : d_hidden_).as<uint16_t>(), 1);
     run_block(draft, pos_ + i, 1);
     read_norm(draft.attn_conn.read_logit, model_.mtp_norm, d_mtp_hidden_.ptr(), 1, "mtp_final_norm");
-    const double share = logits(d_mtp_hidden_.ptr(), 1, !fixed_k);
+    const double share = logits(d_mtp_hidden_.ptr(), 1, !fixed_k, true);
     // One more target row cost about a third of a token on the B580.
     // Below that share only 6 of 31 guesses matched the target.
     if (!fixed_k && share < 1.0 / 3) break;

@@ -871,6 +871,15 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
     } else {
       upload_linear(ctx, cl, lm_bf16.data(), out.desc.dim, out.desc.vocab,
                     options.int4_head ? model::M5DenseWeights::Int4 : model::M5DenseWeights::Int8, out.lm_head);
+      if (out.plan.vram_draft_head > 0) {
+        std::vector<uint32_t> q2(funnel_q2_weight_u32(out.desc.dim, out.desc.vocab));
+        std::vector<float> s2(out.desc.vocab);
+        quantise_funnel_q2_from_bf16(lm_bf16.data(), out.desc.dim, out.desc.vocab, q2.data(), s2.data(), true, 0);
+        l0::Mem dq = make_dev_upload(ctx, cl, q2.data(), q2.size() * sizeof(uint32_t));
+        l0::Mem ds = make_dev_upload(ctx, cl, s2.data(), s2.size() * sizeof(float));
+        out.draft_head.q2_weight.swap(dq);
+        out.draft_head.q2_scales.swap(ds);
+      }
     }
   }
   set.drop_page_cache();
