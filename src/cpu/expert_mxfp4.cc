@@ -383,19 +383,6 @@ void sparse_w2_block_avx512_bf16_multi(const uint8_t* __restrict w2_q_t, const u
         const bool has1 = ((odd_mask >> k) & 1u) != 0;
         const uint8_t* rq0 = has0 ? (w2_q_t + size_t(i_base + (k << 1)) * q_stride + col_byte_off) : nullptr;
         const uint8_t* rq1 = has1 ? (w2_q_t + size_t(i_base + (k << 1) + 1) * q_stride + col_byte_off) : nullptr;
-        if (msk) {
-          const uint32_t nk = uint32_t(__builtin_ctz(msk));
-          if ((even_mask >> nk) & 1u) {
-            const uint8_t* p0 = w2_q_t + size_t(i_base + (nk << 1)) * q_stride + col_byte_off;
-            _mm_prefetch(reinterpret_cast<const char*>(p0), _MM_HINT_T0);
-            if constexpr (kJbStep >= 8) _mm_prefetch(reinterpret_cast<const char*>(p0 + 64), _MM_HINT_T0);
-          }
-          if ((odd_mask >> nk) & 1u) {
-            const uint8_t* p1 = w2_q_t + size_t(i_base + (nk << 1) + 1) * q_stride + col_byte_off;
-            _mm_prefetch(reinterpret_cast<const char*>(p1), _MM_HINT_T0);
-            if constexpr (kJbStep >= 8) _mm_prefetch(reinterpret_cast<const char*>(p1 + 64), _MM_HINT_T0);
-          }
-        }
 
         __m512bh vhp[MR];
 #pragma GCC unroll 4
@@ -554,6 +541,17 @@ void fused_expert_band_bf16(const Mxfp4ExpertView& ex, uint32_t b0, uint32_t b1,
             pair_mask[m] |= uint16_t(1u << pk);
             if (h0) even_mask |= (1u << pk);
             if (h1) odd_mask |= (1u << pk);
+          }
+        }
+      }
+      if constexpr (Transposed) {
+        // Fetch each active W2 row once, while the remaining W1 dots are still in flight.
+        for (uint32_t i = 0; i < 4; ++i) {
+          const uint32_t mask = (i & 1) ? odd_mask : even_mask;
+          if ((mask >> (p0 + (i >> 1))) & 1u) {
+            const auto* row = ex.w2_q + size_t(r0 + t + i) * w1_q_stride;
+            for (uint32_t off = 0; off < w1_q_stride; off += 64)
+              _mm_prefetch(reinterpret_cast<const char*>(row + off), _MM_HINT_T0);
           }
         }
       }
