@@ -593,8 +593,11 @@ bool Server::listen() {
     if (opts_.spec_lookup) {
       spec = "prompt lookup, K <= " + std::to_string(e.verify_k()) + " adaptive per request";
     } else if (e.mtp_k() > 0) {
+      const bool confidence = opts_.chat_format.kind == ChatFormat::Kind::Mistral5 && !opts_.mtp_adaptive.fixed;
+      const char* policy = confidence || (opts_.mtp_auto && impl_->step_k) ? " adaptive per step"
+                           : opts_.mtp_auto ? " adaptive per request" : " fixed";
       spec = std::string(e.drafter_key() != 0 ? "dflash" : "mtp") + ", K <= " + std::to_string(e.mtp_k()) +
-             (opts_.mtp_auto ? (impl_->step_k ? " adaptive per step" : " adaptive per request") : " fixed") +
+             policy +
              (opts_.spec_dflash_lookup ? ", lookup inside dflash" : "") +
              (opts_.spec_mtp_lookup ? ", lookup inside mtp" : "");
     }

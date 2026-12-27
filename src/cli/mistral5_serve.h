@@ -88,8 +88,8 @@ struct Mistral5TemplateAdapter : server::TemplateIface {
 };
 
 struct Mistral5EngineAdapter : server::EngineIface {
-  Mistral5EngineAdapter(runtime::mistral5::Mistral5Engine& engine, uint32_t vocab_used)
-      : eng(engine), vocab_used_(vocab_used) {}
+  Mistral5EngineAdapter(runtime::mistral5::Mistral5Engine& engine, uint32_t vocab_used, bool fixed_k)
+      : eng(engine), vocab_used_(vocab_used), fixed_k_(fixed_k) {}
 
   void reset() override {
     eng.reset();
@@ -157,7 +157,7 @@ struct Mistral5EngineAdapter : server::EngineIface {
       sample = [&](std::span<const uint32_t> tail) {
         return sample_current(s, {key_, start + uint32_t(tail.size()) - 1}, tail);
       };
-    auto ids = eng.step_many(k, pending_, sample);
+    auto ids = eng.step_many(k, pending_, sample, fixed_k_);
     drafted_ = eng.drafted();
     pending_ = eng.pending();
     return ids;
@@ -196,6 +196,7 @@ struct Mistral5EngineAdapter : server::EngineIface {
   BlockHook hook_;
   uint32_t drafted_ = 0;
   uint32_t vocab_used_ = 0;
+  bool fixed_k_;
   std::vector<float> host_logits_;
   uint64_t key_ = 0;
   bool first_settled_ = false;

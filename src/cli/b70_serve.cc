@@ -2800,7 +2800,7 @@ int run(int argc, char** argv) {
     }();
     runtime::mistral5::Mistral5Engine engine(ctx, std::move(model), max_len);
     auto prefix_alloc = make_prefix_alloc(ctx, false, cache_gb, options, false);
-    cli::mistral5::Mistral5EngineAdapter engine_adapter(engine, tokenizer.vocab_used());
+    cli::mistral5::Mistral5EngineAdapter engine_adapter(engine, tokenizer.vocab_used(), f.spec_fixed_k);
     options.eos_ids = {2u};
     server::Sampling defaults;
     defaults.greedy = false;

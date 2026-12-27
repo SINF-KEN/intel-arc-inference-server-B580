@@ -71,7 +71,7 @@ class Mistral5Engine {
   // same position and history on both the draft and the verification row.
   using Sample = std::function<uint32_t(std::span<const uint32_t>)>;
   std::vector<uint32_t> step_many(uint32_t k) { return step_many(k, pending_, {}); }
-  std::vector<uint32_t> step_many(uint32_t k, uint32_t anchor, const Sample& sample);
+  std::vector<uint32_t> step_many(uint32_t k, uint32_t anchor, const Sample& sample, bool fixed_k = false);
   void truncate_to(uint32_t pos);
   // Step one token id and return greedy argmax next token id.
   uint32_t step(uint32_t token_id);
@@ -112,7 +112,8 @@ class Mistral5Engine {
   void run_mixer(const loader::M5BlockWeights& bw, uint32_t pos, uint32_t rows, bool kv_only = false);
   void run_block(const loader::M5BlockWeights& bw, uint32_t pos, uint32_t rows);
   void project_draft(const uint16_t* embedding, const uint16_t* hidden, uint32_t rows);
-  void logits(const void* hidden, uint32_t rows);
+  // For a single draft row, return the winning score's estimated share.
+  double logits(const void* hidden, uint32_t rows, bool check_draft = false);
   void forward(std::span<const uint32_t> ids, bool prompt, bool head);
   void transfer_state(void* host, bool load);
   void transfer_kv(uint32_t begin, uint32_t end, void* host, bool load);
