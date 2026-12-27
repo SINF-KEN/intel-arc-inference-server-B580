@@ -871,6 +871,24 @@ Qwen4-35B-A3B uses a pinned caller, and Qwen3.8-Flash-Next uses a different expe
 and Goedel-8B are dense. The trace analyzer also handles Qwen worker and single-card or tensor-parallel
 GPU tracks. These runs establish no speedup for those models.
 
+### Mistral 5 routing and expert reads
+
+On the Arc B580 and Ryzen 5 7600, both builds used a 27.5 GB host budget, INT4 dense weights,
+the BF16 router, the INT8 output head and three adaptive drafts. Each timing covers 192 decode
+steps in a fresh process with the same expert profile and tracing off. The updated build routes
+experts in parallel, reduces four CPU dot products together and splits a lone disk miss into
+four aligned reads.
+
+| Request and prompt backend | Decode at `75d882bb` (tok/s) | Updated (tok/s) | GPU handoff wait (ms/token) | Host fetch wait (ms/token) |
+|---|---:|---:|---:|---:|
+| Merge sorted lists, 36 tokens, l0 | 80.18 | 82.18 | 1.51 → 1.31 | 1.64 → 1.54 |
+| Explain a sunset, 32 tokens, l0-int8 | 63.43 | 64.82 | 1.35 → 1.13 | 2.13 → 2.03 |
+
+Both builds had 902 disk misses on the code request and 1,174 on the sunset request. They accepted
+107 of 161 and 82 of 136 drafts respectively. All 193 IDs matched for each prompt. All 262,144 FP32
+logits matched byte for byte after ingestion and at the end of decoding. The sunset comparison
+uses a fresh pair of runs after the CPU clock fell below 0.6 GHz during the first attempt.
+
 ### Short checkpoint and prefix checks
 
 One Arc B580 and a Ryzen 5 7600, 8,192 positions, INT4 dense weights, a local routing profile and

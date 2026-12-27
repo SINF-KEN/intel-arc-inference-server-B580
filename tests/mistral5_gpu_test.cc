@@ -306,6 +306,40 @@ void test_gdp_gpu(l0::Context& ctx) {
 }
 
 // Verify GPU MXFP4 expert kernels (m5_mxfp4_expert_w1 + w2) against CPU AVX-512 & scalar ref.
+void test_route(l0::Context& ctx) {
+  // Equal scores across subgroups, both halves of one lane and an entire row.
+  constexpr uint32_t experts = 512, top = 10;
+  constexpr uint32_t expected[top] = {0, 1, 16, 31, 64, 255, 256, 257, 272, 511};
+  float logits[2 * experts]{}, bias[experts]{};
+  for (auto e : expected) logits[e] = 1.0f;
+  uint32_t ids[2 * top];
+  float weights[2 * top];
+  l0::Module mod(ctx, kernels::path("m5_moe"));
+  auto cl = l0::CmdList::immediate(ctx);
+  l0::Mem x(ctx, l0::MemKind::Device, sizeof logits), b(ctx, l0::MemKind::Device, sizeof bias);
+  l0::Mem i(ctx, l0::MemKind::Device, sizeof ids), w(ctx, l0::MemKind::Device, sizeof weights);
+  cl.copy(x.ptr(), logits, sizeof logits);
+  cl.copy(b.ptr(), bias, sizeof bias);
+  auto route = mod.kernel("m5_route");
+  route.group_size(256);
+  route.arg_ptr(0, x.ptr());
+  route.arg_ptr(1, b.ptr());
+  route.arg_ptr(2, i.ptr());
+  route.arg_ptr(3, w.ptr());
+  route.arg(4, 10.0f);
+  for (uint32_t space : {0u, 1u}) {
+    route.arg(5, space);
+    cl.launch(route, 1, 2);
+    cl.copy(ids, i.ptr(), sizeof ids);
+    cl.copy(weights, w.ptr(), sizeof weights);
+    for (uint32_t k = 0; k < top; ++k) {
+      check(ids[k] == expected[k] && ids[top + k] == k, "router tie order");
+      check(weights[k] == weights[0] && weights[top + k] == 1.0f, "router weights");
+    }
+  }
+  std::print("PASS router ties in logit and score space\n");
+}
+
 void test_mxfp4_gpu(l0::Context& ctx) {
   constexpr uint32_t LAT = 768, INTER = 4096, TOPK = 10, E = 512;
   constexpr size_t W1Q = INTER * (LAT / 2), W1S = INTER * (LAT / 32);
@@ -575,6 +609,7 @@ int main() {
   test_int8(ctx, false);
   test_int8(ctx, true);
   test_gdp_gpu(ctx);
+  test_route(ctx);
   test_mxfp4_gpu(ctx);
   test_int4(ctx, false);
   test_int4(ctx, true);
