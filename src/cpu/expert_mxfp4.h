@@ -11,7 +11,7 @@
 //   h[i] = clamped_relu2(dot(x, w1[i]), clamp_scale)   for i in 0..inter-1  (latent -> inter)
 //   y[j] += weight * dot(h, w2[j])                      for j in 0..latent-1 (inter -> latent)
 //
-// Operates directly on the checkpoint's packed MXFP4 tensors with zero repacking:
+// Checkpoint layout for first touches:
 //   w1_q: uint8 [inter][latent / 2]   (low nibble = even k, high nibble = odd k)
 //   w1_s: uint8 [inter][latent / 32]  (UE8M0 exponent: scale = bitcast_f32(u32(s) << 23))
 //   w2_q: uint8 [latent][inter / 2]
@@ -28,7 +28,17 @@ struct Mxfp4ExpertView {
   // packs col jb*32+p in low nibble and jb*32+16+p in high nibble) and w2_s is [inter/32][latent],
   // enabling lossless zero-skipping on clamped_relu2 sparsity in a single fused w1+w2 pass.
   bool w2_transposed = false;
+  // BF16 preloads pair adjacent W1 outputs. Each 32-input block of four
+  // rows is one cache line, with rows 0/1 and 2/3 in its two halves.
+  bool w1_paired = false;
 };
+
+inline bool mxfp4_bf16(Isa isa) {
+  return isa == Isa::Avx512 && __builtin_cpu_supports("avx512bf16");
+}
+
+// In-place, using 2 * latent bytes of scratch. The scales stay row-major.
+void pair_w1_mxfp4(uint8_t* q, uint8_t* tmp, uint32_t latent, uint32_t inter);
 
 // Repacks row-major w2_q [latent][inter/2] and w2_s [latent][inter/32] into the K-outer
 // sparse-friendly layout (exact same byte sizes). Requires latent % 32 == 0, inter % 32 == 0.

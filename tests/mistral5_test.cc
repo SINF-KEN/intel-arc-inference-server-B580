@@ -9,6 +9,7 @@
 #include "common/bf16.h"
 #include "common/json.h"
 #include "cpu/expert_mxfp4.h"
+#include "loader/mistral5_loader.h"
 #include "model/mistral5.h"
 
 namespace {
@@ -249,6 +250,8 @@ void test_mxfp4_cpu_kernel() {
       constexpr uint32_t kUInter = 512;
       std::vector<std::vector<uint8_t>> w1q(kNumExp), w1s(kNumExp), w2q(kNumExp), w2s(kNumExp), w2qt(kNumExp), w2st(kNumExp);
       std::vector<cpu::Mxfp4ExpertView> uv_trans(kNumExp), uv_mix(kNumExp);
+      std::vector<std::vector<uint8_t>> paired(4);
+      std::vector<uint8_t> tmp(2 * kProdLat);
       for (uint32_t e = 0; e < kNumExp; ++e) {
         w1q[e].resize(kUInter * (kProdLat / 2));
         w1s[e].resize(kUInter * (kProdLat / 32));
@@ -265,6 +268,12 @@ void test_mxfp4_cpu_kernel() {
         // Mix transposed (0..3) and raw first-touch (4..5) views, including 4-way, 3-way, 2-way, 1-way sharing.
         uv_mix[e] = (e < 4) ? uv_trans[e]
                             : cpu::Mxfp4ExpertView{w1q[e].data(), w1s[e].data(), w2q[e].data(), w2s[e].data(), 1.0f, false};
+        if (e < 4 && cpu::mxfp4_bf16(cpu::best_isa())) {
+          paired[e] = w1q[e];
+          cpu::pair_w1_mxfp4(paired[e].data(), tmp.data(), kProdLat, kUInter);
+          uv_mix[e].w1_q = paired[e].data();
+          uv_mix[e].w1_paired = true;
+        }
       }
       std::vector<std::vector<float>> xs(4, std::vector<float>(kProdLat));
       for (auto& xv : xs)
@@ -328,10 +337,34 @@ void test_mxfp4_cpu_kernel() {
   }
 }
 
+void test_pending_promotion() {
+  // At ten first touches the probation queue fills its quarter of a 40-slot
+  // store. Its oldest entry is also a hit in the next batch of reads.
+  constexpr uint32_t dim = 128, q = dim * dim / 2, s = dim * dim / 32;
+  loader::M5HostExpertStore store;
+  store.init(1, 42, dim, dim, q, s, q, s, 40, {"/dev/zero"});
+  std::vector<uint8_t> zeros(q);
+  for (uint32_t e = 0; e < 30; ++e)
+    store.preload_ram(0, e, zeros.data(), zeros.data(), zeros.data(), zeros.data());
+  for (uint32_t e = 30; e < 42; ++e) store.register_disk(0, e, 0, 0, 0, 0, 0);
+  cpu::Pool pool(2);
+  float x[dim]{}, y[dim];
+  std::vector<float> scratch;
+  cpu::Mxfp4Row first{x, y, 10, {30, 31, 32, 33, 34, 35, 36, 37, 38, 39}, {}};
+  store.evaluate(0, {&first, 1}, 1.0f, scratch, pool);
+  cpu::Mxfp4Row next{x, y, 3, {40, 30, 41}, {}};
+  auto replay = next;
+  store.evaluate(0, {&next, 1}, 1.0f, scratch, pool);
+  store.evaluate(0, {&replay, 1}, 1.0f, scratch, pool);
+  check(store.ram_used() == 40 && store.nvme_misses() == 12 && store.ram_hits() == 4,
+        "an eviction displaced a pending promotion");
+}
+
 }  // namespace
 
 int main() {
   test_params_and_plan();
   test_mxfp4_cpu_kernel();
+  test_pending_promotion();
   return 0;
 }
