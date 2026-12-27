@@ -26,9 +26,10 @@ for single-card 12 GiB Intel Arc B580 (`bmg-g21`) workstations while keeping ful
 compatibility:
 
 - **Mistral 5 Nano on one 12 GiB card.** Native MXFP4 routed experts tiered across VRAM, pinned host RAM and NVMe
-  (`io_uring` `O_DIRECT`), union-batched GPU kernels, AVX-512/AVX2 CPU workers, an optional 2-bit Lloyd-Max funnel
-  output head (`--m5-funnel-head`, freeing 576 MiB of VRAM for extra GPU experts), workload RAM preload profiles
-  (`B70_M5_RAM_PROFILE`), prefix caching and multi-token prediction ([docs/mistral5.md](docs/mistral5.md)).
+  (`io_uring` `O_DIRECT`), union-batched GPU kernels, paired AVX-512/AVX2 CPU workers, an optional 2-bit Lloyd-Max
+  funnel output head (`--m5-funnel-head`, freeing 576 MiB of VRAM for extra GPU experts), explicit host budgets
+  (`--ram-gb`), workload RAM preload profiles (`B70_M5_RAM_PROFILE`), prefix caching and confidence-guided multi-token
+  prediction ([docs/mistral5.md](docs/mistral5.md)).
 - **Qwen4-35B-A3B tiered for 12 GiB VRAM.** Frequency-ranked spare expert slots (`B70_Q4_LEND=frequency`), workload
   routing profiles (`B70_Q4_PROFILE_PATH`), non-uniform per-layer VRAM budgets (`B70_Q4_NONUNIFORM=1`), dynamic
   two-tier placement (`B70_Q4_DYNAMIC_LEND=1`), adaptive decode-time promotion (`B70_Q4_DECODE_PROMOTE`), CPU offload
@@ -74,9 +75,18 @@ Consolidated MXFP4 checkpoint, 8,192 context, `--prefill-backend l0-int8`, `--m5
 | Automatic | 47.5 (128 tok) | 45.2 (128 tok) |
 | **27.5 GB** (`--ram-gb 27.5`) | **49.8** (128 tok) | **46.5** (128 tok) |
 
-With 3-token speculative decoding (`--spec mtp --spec-max 3`), INT4 dense weights, `--m5-int8-gate` and
-`--m5-int4-head` in the warm-cache checkpoint check: **57.2 t/s** against 33.0 t/s plain
-([docs/benchmarks.md](docs/benchmarks.md#mistral-5-nano-on-arc-b580)).
+With confidence-guided speculative decoding (`--spec mtp --spec-max 3`), INT4 dense weights, `bf16` KV and router,
+and 8,192 positions ([docs/benchmarks.md](docs/benchmarks.md#mistral-5-nano-on-arc-b580)):
+
+| Setup | Automatic / 24.85 GB (t/s) | 27.5 GB (`--ram-gb 27.5`) (t/s) |
+|---|---:|---:|
+| CLI code (`l0`, INT8 head) | 64.5 (192 steps) | **71.6** (192 steps) |
+| CLI prose (`l0-int8`, INT8 head) | 56.7 (192 steps) | **60.8** (192 steps) |
+| CLI code (`l0`, `--m5-funnel-head`) | 72.5 (192 steps) | **80.7** (192 steps) |
+| `b70-serve` HTTP (sampled, 1 GiB prefix) | 47.3 (193 tok) | **51.0** (193 tok) |
+
+On a 2,037-token prompt crossing the 2,048-position sparse-attention boundary at 24.85 GB (`l0`), prompt ingestion ran
+at **170.3 t/s** and decode at **55.2 t/s** ([docs/benchmarks.md](docs/benchmarks.md#long-prompt-and-worker-scheduling)).
 
 ### Qwen3-8B (Goedel Prover V2 8B)
 
@@ -194,7 +204,8 @@ checkpoint directory containing `config.json` and the safetensors index.
 ### Mistral 5 Nano on Arc B580
 
 Serve over HTTP (cards with up to 16 GiB VRAM automatically select INT4 dense projections; add `--m5-funnel-head`
-and `--prefill-backend l0-int8` to free 576 MiB of VRAM for extra GPU experts and use XMX prefill):
+and `--prefill-backend l0-int8` to free 576 MiB of VRAM for extra GPU experts and use XMX prefill, or `--ram-gb 27.5`
+on a 32 GiB host when memory headroom allows):
 
 ```sh
 build/src/cli/b70-serve "$MODEL" \
