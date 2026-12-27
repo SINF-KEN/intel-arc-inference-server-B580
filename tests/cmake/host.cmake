@@ -116,7 +116,7 @@ list(APPEND B70_HOST_TESTS fp32_operands_plan_test tp_plan_test_fp32_operands qw
 list(APPEND B70_HOST_TESTS cli_reject_serve_vision_text_image_token cli_reject_serve_vision_text_mrope)
 list(APPEND B70_HOST_TESTS flash_split_rule_test spin_wait_test)
 list(APPEND B70_HOST_TESTS audio_decode_test hostile_audio_test log_mel_test)
-list(APPEND B70_HOST_TESTS benchy_n_test chrome_trace_analyze_test chrome_trace_test nvme_uring_test
+list(APPEND B70_HOST_TESTS benchy_n_test chrome_trace_analyze_test commit_range_test chrome_trace_test nvme_uring_test
      mistral5_test vision_kernel_shapes_test)
 if(B70_LFM3)
   list(APPEND B70_HOST_TESTS lfm3_plan_test d1_decide_test_d1-2B d1_decide_test_d1-Omni-2B)
