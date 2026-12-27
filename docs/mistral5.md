@@ -64,6 +64,26 @@ These switches can change the generated tokens. Speculative verification always 
 - `--m5-int4-head` uses symmetric INT4 weights with one scale per 64 input channels for both target and draft logits. The head takes 408 MiB, down from 769 MiB.
 - `--m5-funnel-head` uses a two-stage Lloyd-Max 2-bit output projection (193 MiB VRAM, freeing 576 MiB for extra GPU-resident experts) with AVX-512/AVX2 exact INT8 rescoring of the top-512 candidates in host RAM (769 MiB RAM). Cannot be combined with `--m5-int4-head`
 
+## Compare hardware traces
+
+Capture the same prompt and output length with each binary, using a fresh file for each run.
+
+```bash
+PROMPT='Implement a function in Python that merges two sorted lists into one, then walk through a small example.'
+args=("$MODEL" --dense-weights int4 --max-len 8192 --profile "$MODEL/m5_profile.bin"
+      --ram-gb 24.85 --prefill-backend l0
+      --spec mtp --spec-max 3 --bench --ignore-eos --n 49 --prompt "$PROMPT")
+B70_CHROME_TRACE=/tmp/m5-before.json "$BEFORE" "${args[@]}"
+B70_CHROME_TRACE=/tmp/m5-after.json "$AFTER" "${args[@]}"
+python3 tools/bench/chrome_trace_analyze.py /tmp/m5-before.json --compare /tmp/m5-after.json
+```
+
+The default window skips the first decode burst. A burst returns the anchor and zero or more accepted drafts, so compare time per verified token when burst lengths differ. Use `--window m5_ingest --skip 0` to examine prompt processing. Open either JSON file in Perfetto or Chrome DevTools to inspect individual layers.
+
+The analyzer merges overlapping GPU intervals across cards and worker intervals across cores. Worker busy time counts wall time with at least one active worker. The per-worker line reports the shortest, mean and longest busy times, then their sum in thread-ms. It excludes I/O waits and counts nested spans once per worker.
+
+The analyzer splits gaps longer than 5 µs between GPU operations by whether workers, I/O, both or neither were active. I/O spans run from submission until the host reaps completions, so they can outlast the device transfer. Capture throughput separately with `B70_CHROME_TRACE` unset.
+
 ## Check a checkpoint
 
 ```sh
