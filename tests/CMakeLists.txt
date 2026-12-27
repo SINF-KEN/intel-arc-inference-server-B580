@@ -6586,7 +6586,7 @@ add_dependencies(host_tests nvme_uring_test)
 # ==== Mistral 5 (NemoChonk) host & GPU tests ====
 add_executable(mistral5_test mistral5_test.cc)
 target_include_directories(mistral5_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(mistral5_test PRIVATE b70_mistral5_model b70_cpu b70_common)
+target_link_libraries(mistral5_test PRIVATE b70_mistral5_loader b70_mistral5_model b70_cpu b70_common)
 add_test(NAME mistral5_test COMMAND mistral5_test)
 set_tests_properties(mistral5_test PROPERTIES LABELS "host")
 add_dependencies(host_tests mistral5_test)

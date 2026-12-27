@@ -87,11 +87,22 @@ def load_trace(path, window_name=None, skip_first=1):
         if end <= win_start or s >= win_end:
             continue
         filtered.append(e)
-    return filtered, win_start or 0.0, win_end or 0.0, dropped
+    # Mistral bursts vary in length. Count the anchor and accepted drafts
+    # only when every retained burst has its own counter.
+    tokens = None
+    if chosen_window == "m5_step_many" and not dropped:
+        accepted = sorted(
+            (e["ts"], e["args"]["accepted"]) for e in raw
+            if e.get("ph") == "C" and e.get("pid") == 1 and e.get("name") == "MTP Accepted"
+            and win_start <= e["ts"] <= win_end
+        )
+        if len(accepted) == len(wins) and all(s <= t <= end for (s, end), (t, _) in zip(wins, accepted)):
+            tokens = sum(1 + int(n) for _, n in accepted)
+    return filtered, win_start or 0.0, win_end or 0.0, dropped, tokens
 
 
 def analyze(path, window_name=None, skip_first=1):
-    events, t0, t1, dropped = load_trace(path, window_name, skip_first)
+    events, t0, t1, dropped, tokens = load_trace(path, window_name, skip_first)
     wall_us = max(1e-6, t1 - t0)
 
     gpu_iv = []
@@ -141,6 +152,7 @@ def analyze(path, window_name=None, skip_first=1):
     gpu_m = merge_intervals(gpu_iv)
     gpu_card_busy = {tid: total_len(merge_intervals(ivs)) for tid, ivs in sorted(gpu_by_tid.items())}
     wrk_m = merge_intervals(worker_iv)
+    worker_ms = {tid: total_len(merge_intervals(ivs)) / 1000.0 for tid, ivs in sorted(worker_by_tid.items())}
     nvme_m = merge_intervals(nvme_iv)
 
     gpu_busy = total_len(gpu_m)
@@ -152,12 +164,15 @@ def analyze(path, window_name=None, skip_first=1):
     gpu_nvme_ov = total_len(intersections(gpu_m, nvme_m))
     wrk_nvme_ov = total_len(intersections(wrk_m, nvme_m))
 
-    # Compute GPU idle gaps (> 5 us)
-    gaps = []
-    for i in range(1, len(gpu_m)):
-        g = gpu_m[i][0] - gpu_m[i - 1][1]
-        if g > 5.0:
-            gaps.append(g)
+    # Partition interior GPU gaps by observed activity. NVMe spans include
+    # time until the host reaps a completion, even if DMA has finished.
+    gap_iv = [(a, b) for (_, a), (b, _) in zip(gpu_m, gpu_m[1:]) if b - a > 5.0]
+    gaps = [b - a for a, b in gap_iv]
+    gap_wrk = list(intersections(gap_iv, wrk_m))
+    gap_both = total_len(intersections(gap_wrk, nvme_m))
+    gap_io_only = total_len(intersections(gap_iv, nvme_m)) - gap_both
+    gap_cpu_only = total_len(gap_wrk) - gap_both
+    gap_other = sum(gaps) - gap_cpu_only - gap_io_only - gap_both
 
     return {
         "path": path,
@@ -166,6 +181,8 @@ def analyze(path, window_name=None, skip_first=1):
         "t1": t1,
         "wall_ms": wall_us / 1000.0,
         "steps": steps,
+        "tokens": tokens,
+        "ms_per_token": wall_us / 1000.0 / tokens if tokens else None,
         "gpu_busy_ms": gpu_busy / 1000.0,
         "gpu_sum_ms": gpu_sum_us / 1000.0,
         "gpu_card_busy_ms": {tid: us / 1000.0 for tid, us in gpu_card_busy.items()},
@@ -173,11 +190,17 @@ def analyze(path, window_name=None, skip_first=1):
         "gpu_idle_ms": (wall_us - gpu_busy) / 1000.0,
         "gpu_gap_count": len(gaps),
         "gpu_gap_ms": sum(gaps) / 1000.0,
+        "gap_cpu_only_ms": gap_cpu_only / 1000.0,
+        "gap_cpu_io_ms": gap_both / 1000.0,
+        "gap_io_only_ms": gap_io_only / 1000.0,
+        "gap_other_ms": gap_other / 1000.0,
         "gpu_gap_p50_us": statistics.median(gaps) if gaps else 0.0,
         "gpu_gap_max_us": max(gaps) if gaps else 0.0,
         "wrk_busy_ms": wrk_busy / 1000.0,
         "wrk_util_pct": 100.0 * wrk_busy / wall_us,
         "wrk_threads": len(worker_by_tid),
+        "wrk_thread_ms": worker_ms,
+        "wrk_sum_ms": sum(worker_ms.values()),
         "nvme_busy_ms": nvme_busy / 1000.0,
         "nvme_util_pct": 100.0 * nvme_busy / wall_us,
         "nvme_mb": nvme_bytes / 1e6,
@@ -201,6 +224,8 @@ def print_report(r, top_n=20):
     if r["dropped"] > 0:
         print(f"WARNING: {r['dropped']} trace events were dropped (increase B70_CHROME_TRACE_MAX_EVENTS)")
     print(f"Window wall:    {r['wall_ms']:8.2f} ms  ({r['steps']} bursts/steps)")
+    if r["tokens"]:
+        print(f"Verified rows:  {r['tokens']:8d} tokens ({r['ms_per_token']:.2f} ms/token in trace)")
     print(f"GPU Compute:    {r['gpu_busy_ms']:8.2f} ms  ({r['gpu_util_pct']:5.1f}% wall union, {r['gpu_idle_ms']:.2f} ms idle)")
     if len(r["gpu_card_busy_ms"]) > 1:
         parts = [
@@ -209,7 +234,13 @@ def print_report(r, top_n=20):
         ]
         print(f"GPU Per-Card:   {', '.join(parts)} (sum={r['gpu_sum_ms']:.2f} ms)")
     print(f"GPU Idle Gaps:  {r['gpu_gap_count']:8d} gaps >5us, sum={r['gpu_gap_ms']:.2f} ms, p50={r['gpu_gap_p50_us']:.1f} us, max={r['gpu_gap_max_us']:.1f} us")
+    print(f"During gaps:    workers only {r['gap_cpu_only_ms']:.2f} ms | workers + IO {r['gap_cpu_io_ms']:.2f} ms | "
+          f"IO only {r['gap_io_only_ms']:.2f} ms | neither {r['gap_other_ms']:.2f} ms")
     print(f"CPU Workers:    {r['wrk_busy_ms']:8.2f} ms  ({r['wrk_util_pct']:5.1f}% wall, {r['wrk_threads']} worker tracks)")
+    if r["wrk_threads"]:
+        times = r["wrk_thread_ms"].values()
+        print(f"Per worker:     {min(times):8.2f} / {statistics.mean(times):.2f} / {max(times):.2f} ms "
+              f"(min / mean / max, {r['wrk_sum_ms']:.2f} thread-ms)")
     print(f"NVMe io_uring:  {r['nvme_busy_ms']:8.2f} ms  ({r['nvme_util_pct']:5.1f}% wall, {r['nvme_experts']} experts, {r['nvme_mb']:.1f} MB)")
     print(f"Overlap GPU∩CPU:{r['gpu_wrk_overlap_ms']:8.2f} ms  ({r['gpu_wrk_overlap_pct_of_gpu']:5.1f}% of GPU time)")
     print(f"Overlap GPU∩IO: {r['gpu_nvme_overlap_ms']:8.2f} ms | CPU∩IO: {r['wrk_nvme_overlap_ms']:.2f} ms")
@@ -264,9 +295,13 @@ def main():
         print()
         print_report(r2, args.top)
         print("\n=== Delta (second vs first) ===")
-        for k in ("wall_ms", "gpu_busy_ms", "gpu_util_pct", "gpu_idle_ms", "gpu_gap_ms", "wrk_busy_ms",
-                  "nvme_busy_ms", "gpu_wrk_overlap_ms", "gpu_wrk_io_ms"):
+        for k in ("wall_ms", "tokens", "ms_per_token", "gpu_busy_ms", "gpu_util_pct", "gpu_idle_ms", "gpu_gap_ms",
+                  "gap_cpu_only_ms", "gap_cpu_io_ms", "gap_io_only_ms", "gap_other_ms", "wrk_busy_ms",
+                  "wrk_sum_ms", "nvme_busy_ms", "gpu_wrk_overlap_ms", "gpu_nvme_overlap_ms", "wrk_nvme_overlap_ms",
+                  "gpu_wrk_io_ms"):
             a, b = r1[k], r2[k]
+            if a is None or b is None:
+                continue
             delta = f"{100.0 * (b - a) / a:+6.1f}%" if a else "n/a"
             print(f"  {k:<20} {a:8.2f} -> {b:8.2f} ({delta})")
 

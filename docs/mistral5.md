@@ -16,6 +16,16 @@ The server reserves 1 GiB of host memory for prefix reuse by default. `--prefix-
 
 ## Reduce expert reads on new prompts
 
+`b70-serve`, `b70-decode` and `b70-mistral5` accept `--ram-gb` in decimal GB. The budget covers host
+experts, the prediction head's experts, the server prefix cache and the optional funnel rescorer.
+Omit it or pass zero for automatic sizing. The two decoding tools also honor an explicit budget with
+`--plan`. The server's default 1 GiB prefix cache leaves fewer slots than the CLI at the same budget.
+
+On the 30.5 GiB B580 host, `--ram-gb 27.5` kept 7,392 target experts in server RAM at 8,192 positions
+with the INT8 head and three drafts. This overrides the automatic reserve. Leave room for the OS,
+driver, temporary load buffers and other processes. Check available RAM and process swap before raising
+the budget. The Linux loader requests small pages for the expert slabs to avoid compaction during preload.
+
 Keep the general frequency profile for GPU placement. Save the expert counts from a representative request
 to a separate file and set `B70_M5_RAM_PROFILE` on the next load. The loader gives those experts priority
 in host RAM, using the general frequencies to break ties. This works across restarts and does not require a
@@ -51,14 +61,30 @@ Loading the model and fetching uncached token embeddings can still read storage.
 
 ## Decoding
 
-The server's `--spec auto` uses the checkpoint's prediction head when it fits. `--spec mtp --spec-max 3` requests three drafts explicitly. The target evaluates the current token and the drafts together. Each accepted draft must match the target's choice at that position, including the request's sampling filters. A rejection restores the recurrent state at the last accepted row. Grammar-constrained requests use single steps. Use `--spec off` for plain decoding.
+The server's `--spec auto` uses the checkpoint's prediction head when it fits. `--spec mtp --spec-max 3` allows up to three drafts per step. The target evaluates the current token and the drafts together. Each accepted draft must match the target's choice at that position, including the request's sampling filters. A rejection restores the recurrent state at the last accepted row. Grammar-constrained requests use single steps. Use `--spec off` for plain decoding.
 
-The prediction head keeps its 512 experts in host memory, using 1,632 MiB of the expert budget. A first read of a cold target expert uses its original row layout. Reuse promotes it to the protected queue and repacks its second projection.
+After each prediction the engine estimates confidence from the winning logit's softmax share among the
+256 partition maxima, or among the rescored candidates with the funnel head. It reuses the routing
+buffer to read back the maxima alongside the winning ID. This estimate precedes sampling and only
+determines how much work to send to the target.
+
+Below one third, the engine omits that prediction and verifies the current token with any earlier drafts.
+From one third to under 80% it includes the prediction and stops drafting. At 80% or higher it can extend
+the burst, up to the requested limit. On two B580 requests only 6 of 31 guesses below one third matched,
+and only 19 of 146 follow-on guesses matched when the first prediction was below 80%. The draft count
+includes only candidates sent for verification. For benchmarking, `b70-serve --spec-fixed-k` skips
+confidence scoring and drafts the full count up to the remaining context limit.
+
+The prediction head keeps its 512 experts in host memory, using 1,632 MiB of the expert budget. A first read of a cold target expert uses its original row layout. Reuse promotes it to the protected queue and repacks its second projection. On AVX-512 BF16 hosts, preload also pairs neighboring output rows of the first projection. Two weights for the same input share a byte. The dot products prefetch the next four rows as they consume the current four. As the activations become available, workers also prefetch the active rows of the transposed second projection. This layout uses the same number of bytes and leaves the order of the sums unchanged.
 
 The pool uses one worker per physical core by default. With `--m5-cpu-threads 6`, six workers handle
 the expert jobs and the caller waits without changing its CPU affinity. This keeps a spinning caller
 from blocking a worker on the same logical CPU. A single worker runs on the caller. Changing the
 worker count can change floating-point reductions.
+
+During prefill, rows that share an expert run in groups of up to four. One worker handles all groups
+for a given 512-row band of weights so it can reuse them in the same core's cache. Each input row
+still accumulates its bands in the same order.
 
 ## Optional arithmetic changes
 
@@ -69,6 +95,26 @@ These switches can change the generated tokens. Speculative verification always 
 - `--m5-int4-head` uses symmetric INT4 weights with one scale per 64 input channels for both target and draft logits. The head takes 408 MiB, down from 769 MiB.
 - `--m5-funnel-head` uses a two-stage Lloyd-Max 2-bit output projection (193 MiB VRAM, freeing 576 MiB for extra GPU-resident experts) with AVX-512/AVX2 exact INT8 rescoring of the top-512 candidates in host RAM (769 MiB RAM). Cannot be combined with `--m5-int4-head`
 
+## Compare hardware traces
+
+Capture the same prompt and output length with each binary, using a fresh file for each run.
+
+```bash
+PROMPT='Implement a function in Python that merges two sorted lists into one, then walk through a small example.'
+args=("$MODEL" --dense-weights int4 --max-len 8192 --profile "$MODEL/m5_profile.bin"
+      --ram-gb 24.85 --prefill-backend l0
+      --spec mtp --spec-max 3 --bench --ignore-eos --n 49 --prompt "$PROMPT")
+B70_CHROME_TRACE=/tmp/m5-before.json "$BEFORE" "${args[@]}"
+B70_CHROME_TRACE=/tmp/m5-after.json "$AFTER" "${args[@]}"
+python3 tools/bench/chrome_trace_analyze.py /tmp/m5-before.json --compare /tmp/m5-after.json
+```
+
+The default window skips the first decode burst. A burst returns the anchor and zero or more accepted drafts, so compare time per verified token when burst lengths differ. Use `--window m5_ingest --skip 0` to examine prompt processing. Open either JSON file in Perfetto or Chrome DevTools to inspect individual layers.
+
+The analyzer merges overlapping GPU intervals across cards and worker intervals across cores. Worker busy time counts wall time with at least one active worker. The per-worker line reports the shortest, mean and longest busy times, then their sum in thread-ms. It excludes I/O waits and counts nested spans once per worker.
+
+The analyzer splits gaps longer than 5 µs between GPU operations by whether workers, I/O, both or neither were active. I/O spans run from submission until the host reaps completions, so they can outlast the device transfer. Capture throughput separately with `B70_CHROME_TRACE` unset.
+
 ## Check a checkpoint
 
 ```sh
@@ -76,4 +122,6 @@ build/tests/mistral5_inference_test "$MODEL"
 build/tests/mistral5_inference_test "$MODEL" l0-int8
 ```
 
-The first invocation compares single-step and chunked prompt logits. The second enables XMX and both optional weight formats and checks the first greedy ID on the test prompt. Each checks snapshot restoration and compares 24 generated IDs and final logits between plain and speculative decoding on the same weights. The single-step prompt runs first and warms caches for the chunked pass. These short timings include both effects and do not establish sustained throughput.
+The first invocation compares single-step and chunked prompt logits. The second enables XMX, the INT8 router and the INT4 head and checks the first greedy ID on the test prompt. Each checks snapshot restoration and compares 24 generated IDs and final logits between plain and speculative decoding on the same weights. The single-step prompt runs first and warms caches for the chunked pass. These short timings include both effects and do not establish sustained throughput.
+
+Each invocation also ingests the same sequence one row at a time and then in chunks of 1 through 8 and 16 rows. At every chunk boundary all 262,144 logits must match the single-row result byte for byte within that prompt backend.

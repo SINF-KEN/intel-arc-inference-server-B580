@@ -251,6 +251,9 @@ struct Flags {
   bool m5_int8_gate = false;
   [[=Help("N", "Mistral 5 expert workers, physical cores first (0 uses the physical core count).")]]
   uint32_t m5_cpu_threads = 0;
+  [[=Help("GB", "Mistral 5 host budget in decimal GB, including prefix cache, draft experts\n"
+                "and the optional funnel head (0 for automatic).")]]
+  Arg<std::string> ram_gb{"0"};
   [[=Help("S", "speculative decoding: auto, off, mtp, dflash. auto: the model's MTP head\n"
                "(Qwen3.8, Qwen3.8-Flash-Next); Qwen3.8's DFlash 2 drafter instead when it\n"
                "is in the HF cache and a card serves at most 4 requests; Qwen3.8-Flash-Next's on\n"
@@ -2443,6 +2446,9 @@ int run(int argc, char** argv) {
     return 0;
   }
   cli::refuse_dropped_model(path);
+  const size_t m5_ram_budget = cli::mistral5::ram_budget_bytes(f.ram_gb.value);
+  if (f.ram_gb.given && !cli::mistral5::is_mistral5(path))
+    throw std::invalid_argument("--ram-gb requires a Mistral 5 checkpoint");
   // The compiled device binaries: the compiled-in directory (the Docker image, a build tree) or, in an extracted
   // release tarball, the one beside this executable - resolved once here, so a missing one fails at startup.
   (void)kernels::kernel_dir();
@@ -2782,7 +2788,7 @@ int run(int argc, char** argv) {
     const uint32_t cache_gb = prefix_auto ? 1u : prefix_cache_gb;
     opt.prefix_bytes = size_t(cache_gb) << 30;
     if (auto_mtp && !model::plan_mistral5(desc, max_len, ctx.memory_bytes(), 1500ULL << 20,
-                                           cli::host_memory().available, dw, opt).fits)
+                                           m5_ram_budget ? m5_ram_budget : cli::host_memory().available, dw, opt).fits)
       opt.drafts = 0;
     options.mtp_auto = false;
     options.prefix_split_last = f.prefix_split_last;
@@ -2790,11 +2796,11 @@ int run(int argc, char** argv) {
                                              opt.int4_head, opt.funnel_head, opt.int8_gate, opt.cpu_threads, opt.drafts);
     loader::Mistral5LoadedModel model = [&] {
       StdoutToStderr redirect;
-      return loader::load_mistral5(ctx, snap, max_len, dw, 0, 0, prof_path, opt);
+      return loader::load_mistral5(ctx, snap, max_len, dw, m5_ram_budget, 0, prof_path, opt);
     }();
     runtime::mistral5::Mistral5Engine engine(ctx, std::move(model), max_len);
     auto prefix_alloc = make_prefix_alloc(ctx, false, cache_gb, options, false);
-    cli::mistral5::Mistral5EngineAdapter engine_adapter(engine, tokenizer.vocab_used());
+    cli::mistral5::Mistral5EngineAdapter engine_adapter(engine, tokenizer.vocab_used(), f.spec_fixed_k);
     options.eos_ids = {2u};
     server::Sampling defaults;
     defaults.greedy = false;

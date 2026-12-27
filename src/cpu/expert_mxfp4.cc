@@ -190,9 +190,9 @@ void dot4_mxfp4_avx512_packed(const uint8_t* __restrict q, const uint8_t* __rest
 // Multi-row template shares each decoded w1 block across MR in {1..4} rows routed
 // to the same expert while preserving identical per-row floating-point order.
 // Because table[0..15] == table[16..31] and vpermw reads only bits [4:0], no & 15 mask is needed.
-template <uint32_t MR>
+template <uint32_t MR, bool Paired>
 __attribute__((target("avx512bf16,avx512bw,avx512vl")))
-void dot4_bf16_multi(const uint8_t* __restrict q, const uint8_t* __restrict s,
+void dot4_bf16_multi(const uint8_t* __restrict q, const uint8_t* __restrict s, const uint8_t* next_q,
                      const uint16_t* const* __restrict xs, uint32_t K, float out[MR][4]) {
   const __m512i table = _mm512_broadcast_i64x4(_mm256_setr_epi16(
       0, 0x3f80, 0x4000, 0x4040, 0x4080, 0x40c0, 0x4100, 0x4140,
@@ -206,20 +206,30 @@ void dot4_bf16_multi(const uint8_t* __restrict q, const uint8_t* __restrict s,
   const uint32_t kb = K >> 5;
   const uint32_t qs = K >> 1;
   for (uint32_t b = 0; b < kb; ++b) {
+    // Four rows consume 4 x 16 bytes per block. Stream the next four rows
+    // one cache line at a time, with no per-row prefetch branches.
+    _mm_prefetch(reinterpret_cast<const char*>(next_q + size_t(b) * 64), _MM_HINT_T0);
     __m512bh av[MR];
 #pragma GCC unroll 4
     for (uint32_t m = 0; m < MR; ++m)
       av[m] = (__m512bh)_mm512_loadu_si512(xs[m] + (b << 5));
+    __m512i pair;
 #pragma GCC unroll 4
     for (uint32_t r = 0; r < 4; ++r) {
-      const uint8_t* qp = q + size_t(r) * qs + (b << 4);
-      if ((b & 3u) == 0u && (b << 4) + 128u < qs) {
-        _mm_prefetch(reinterpret_cast<const char*>(qp + 128), _MM_HINT_T0);
+      __m512i indices;
+      if constexpr (Paired) {
+        if (!(r & 1)) {
+          const auto* p = reinterpret_cast<const __m256i*>(q + size_t(b) * 64 + r * 16);
+          pair = _mm512_cvtepu8_epi16(_mm256_loadu_si256(p));
+        }
+        indices = (r & 1) ? _mm512_srli_epi16(pair, 4) : pair;
+      } else {
+        const uint8_t* qp = q + size_t(r) * qs + (b << 4);
+        const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qp));
+        const auto lo = _mm256_cvtepu8_epi16(bytes);
+        indices = _mm512_cvtepu8_epi16(_mm256_or_si256(lo, _mm256_slli_epi16(lo, 4)));
       }
-      const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qp));
-      const auto lo = _mm256_cvtepu8_epi16(bytes);
-      const auto pairs = _mm256_or_si256(lo, _mm256_slli_epi16(lo, 4));
-      const auto w = (__m512bh)_mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(pairs), table);
+      const auto w = (__m512bh)_mm512_permutexvar_epi16(indices, table);
       const __m512 vsc = _mm512_castsi512_ps(_mm512_set1_epi32(int(uint32_t(s[size_t(r) * kb + b]) << 23)));
 #pragma GCC unroll 4
       for (uint32_t m = 0; m < MR; ++m) {
@@ -373,19 +383,6 @@ void sparse_w2_block_avx512_bf16_multi(const uint8_t* __restrict w2_q_t, const u
         const bool has1 = ((odd_mask >> k) & 1u) != 0;
         const uint8_t* rq0 = has0 ? (w2_q_t + size_t(i_base + (k << 1)) * q_stride + col_byte_off) : nullptr;
         const uint8_t* rq1 = has1 ? (w2_q_t + size_t(i_base + (k << 1) + 1) * q_stride + col_byte_off) : nullptr;
-        if (msk) {
-          const uint32_t nk = uint32_t(__builtin_ctz(msk));
-          if ((even_mask >> nk) & 1u) {
-            const uint8_t* p0 = w2_q_t + size_t(i_base + (nk << 1)) * q_stride + col_byte_off;
-            _mm_prefetch(reinterpret_cast<const char*>(p0), _MM_HINT_T0);
-            if constexpr (kJbStep >= 8) _mm_prefetch(reinterpret_cast<const char*>(p0 + 64), _MM_HINT_T0);
-          }
-          if ((odd_mask >> nk) & 1u) {
-            const uint8_t* p1 = w2_q_t + size_t(i_base + (nk << 1) + 1) * q_stride + col_byte_off;
-            _mm_prefetch(reinterpret_cast<const char*>(p1), _MM_HINT_T0);
-            if constexpr (kJbStep >= 8) _mm_prefetch(reinterpret_cast<const char*>(p1 + 64), _MM_HINT_T0);
-          }
-        }
 
         __m512bh vhp[MR];
 #pragma GCC unroll 4
@@ -522,16 +519,13 @@ void fused_expert_band_bf16(const Mxfp4ExpertView& ex, uint32_t b0, uint32_t b1,
     uint32_t even_mask = 0u, odd_mask = 0u;
 
     for (uint32_t t = 0; t < 32; t += 4) {
-      if (t + 4 < 32) {
-        const uint8_t* pf = ex.w1_q + size_t(r0 + t + 4) * w1_q_stride;
-        _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(pf + w1_q_stride), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(pf + 2 * w1_q_stride), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(pf + 3 * w1_q_stride), _MM_HINT_T0);
-      }
+      const uint32_t next = std::min(r0 + t + 4, inter - 4);
       float o[MR][4];
-      dot4_bf16_multi<MR>(ex.w1_q + size_t(r0 + t) * w1_q_stride, ex.w1_s + size_t(r0 + t) * w1_s_stride,
-                          xs, latent, o);
+      const auto* q = ex.w1_q + size_t(r0 + t) * w1_q_stride;
+      const auto* s = ex.w1_s + size_t(r0 + t) * w1_s_stride;
+      const auto* pf = ex.w1_q + size_t(next) * w1_q_stride;
+      if (Transposed && ex.w1_paired) dot4_bf16_multi<MR, true>(q, s, pf, xs, latent, o);
+      else dot4_bf16_multi<MR, false>(q, s, pf, xs, latent, o);
       const uint32_t p0 = t >> 1;
 #pragma GCC unroll 4
       for (uint32_t m = 0; m < MR; ++m) {
@@ -547,6 +541,17 @@ void fused_expert_band_bf16(const Mxfp4ExpertView& ex, uint32_t b0, uint32_t b1,
             pair_mask[m] |= uint16_t(1u << pk);
             if (h0) even_mask |= (1u << pk);
             if (h1) odd_mask |= (1u << pk);
+          }
+        }
+      }
+      if constexpr (Transposed) {
+        // Fetch each active W2 row once, while the remaining W1 dots are still in flight.
+        for (uint32_t i = 0; i < 4; ++i) {
+          const uint32_t mask = (i & 1) ? odd_mask : even_mask;
+          if ((mask >> (p0 + (i >> 1))) & 1u) {
+            const auto* row = ex.w2_q + size_t(r0 + t + i) * w1_q_stride;
+            for (uint32_t off = 0; off < w1_q_stride; off += 64)
+              _mm_prefetch(reinterpret_cast<const char*>(row + off), _MM_HINT_T0);
           }
         }
       }
@@ -1098,12 +1103,9 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
     const uint32_t cnt = counts[v];
     if (cnt == 0) continue;
     auto& dst = v < ready ? hits : misses;
-    for (uint32_t u0 = 0; u0 < cnt; u0 += 4) {
-      const uint32_t mr = std::min<uint32_t>(4u, cnt - u0);
-      for (uint32_t p = 0; p < nbands; ++p) {
-        const uint32_t b0 = p * kBf16Band;
-        dst.push_back({v, b0, std::min(blocks, b0 + kBf16Band), p, offsets[v] + u0, mr});
-      }
+    for (uint32_t p = 0; p < nbands; ++p) {
+      const uint32_t b0 = p * kBf16Band;
+      dst.push_back({v, b0, std::min(blocks, b0 + kBf16Band), p, offsets[v], cnt});
     }
   }
 
@@ -1135,12 +1137,6 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
     const uint16_t* xs[4];
     float rw[4];
     float* ys[4];
-    for (uint32_t m = 0; m < job.user_cnt; ++m) {
-      const auto& u = users[job.user_off + m];
-      xs[m] = row_x_bf16[u.row];
-      rw[m] = u.weight;
-      ys[m] = y_parts + (size_t(u.slot) * nbands + job.band) * latent;
-    }
     const Mxfp4ExpertView& ex = views[job.view_idx];
     auto run = [&]<uint32_t MR>() {
       if (ex.w2_transposed)
@@ -1148,11 +1144,21 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
       else
         fused_expert_band_bf16<MR, false>(ex, job.b0, job.b1, xs, rw, ys, latent, inter, clamp, inv_clamp);
     };
-    switch (job.user_cnt) {
-      case 4: run.operator()<4>(); break;
-      case 3: run.operator()<3>(); break;
-      case 2: run.operator()<2>(); break;
-      default: run.operator()<1>(); break;
+    // Keep the band in one core's L2 for all groups sharing this expert.
+    for (uint32_t off = 0; off < job.user_cnt; off += 4) {
+      const uint32_t mr = std::min(4u, job.user_cnt - off);
+      for (uint32_t m = 0; m < mr; ++m) {
+        const auto& u = users[job.user_off + off + m];
+        xs[m] = row_x_bf16[u.row];
+        rw[m] = u.weight;
+        ys[m] = y_parts + (size_t(u.slot) * nbands + job.band) * latent;
+      }
+      switch (mr) {
+        case 4: run.operator()<4>(); break;
+        case 3: run.operator()<3>(); break;
+        case 2: run.operator()<2>(); break;
+        default: run.operator()<1>(); break;
+      }
     }
   };
 
@@ -1339,7 +1345,7 @@ double mxfp4_rows_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp4Expe
                        std::function_ref<uint32_t(uint32_t*, uint32_t)>* wait_some_cb,
                        uint32_t latent, uint32_t inter,
                        float clamp, std::vector<float>& scratch, Pool& pool, Isa isa) {
-  if (isa == Isa::Avx512 && __builtin_cpu_supports("avx512bf16")) {
+  if (mxfp4_bf16(isa)) {
     return mxfp4_rows_bf16_impl(rows, views, ready, fetch_cb, wait_io_cb, promote_cb, wait_some_cb,
                                 latent, inter, clamp, scratch, pool);
   }
@@ -1672,6 +1678,26 @@ void transpose_w2_mxfp4_slice(const uint8_t* w2_q, const uint8_t* w2_s, uint8_t*
   }
 }
 
+void pair_w1_mxfp4(uint8_t* q, uint8_t* tmp, uint32_t latent, uint32_t inter) {
+  const uint32_t stride = latent / 2;
+  const __m128i low = _mm_set1_epi8(15);
+  for (uint32_t r = 0; r < inter; r += 4, q += 4 * stride) {
+    for (uint32_t b = 0; b < stride; b += 16) {
+      for (uint32_t i = 0; i < 4; i += 2) {
+        const auto* src = q + i * stride + b;
+        const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+        const auto c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + stride));
+        const auto even = _mm_or_si128(_mm_and_si128(a, low), _mm_andnot_si128(low, _mm_slli_epi16(c, 4)));
+        const auto odd = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(a, 4), low), _mm_andnot_si128(low, c));
+        auto* dst = reinterpret_cast<__m128i*>(tmp + b * 4 + i * 16);
+        _mm_storeu_si128(dst, _mm_unpacklo_epi8(even, odd));
+        _mm_storeu_si128(dst + 1, _mm_unpackhi_epi8(even, odd));
+      }
+    }
+    std::memcpy(q, tmp, 4 * stride);
+  }
+}
+
 void transpose_w2_mxfp4(const uint8_t* w2_q, const uint8_t* w2_s, uint8_t* w2_q_t, uint8_t* w2_s_t,
                         uint32_t latent, uint32_t inter) {
   transpose_w2_mxfp4_slice(w2_q, w2_s, w2_q_t, w2_s_t, latent, inter, 0, inter >> 5);
@@ -1738,7 +1764,7 @@ void mxfp4_latent_experts_add(const Mxfp4ExpertView* experts, uint32_t count, co
   }
 
   if (all_transposed) {
-    const bool bf16 = isa == Isa::Avx512 && __builtin_cpu_supports("avx512bf16");
+    const bool bf16 = mxfp4_bf16(isa);
     if (bf16) {
       const uint32_t blocks = inter >> 5;
       const uint32_t nbands = (blocks + kBf16Band - 1u) / kBf16Band;

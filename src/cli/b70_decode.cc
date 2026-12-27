@@ -121,6 +121,9 @@ struct Flags {
   bool m5_int8_gate = false;
   [[=Help("N", "Mistral 5 expert workers, physical cores first (0 uses the physical core count).")]]
   uint32_t m5_cpu_threads = 0;
+  [[=Help("GB", "Mistral 5 host budget in decimal GB, including draft experts and the\n"
+                "optional funnel head (0 for automatic).")]]
+  Arg<std::string> ram_gb{"0"};
   [[=Help("", "print Inkling's memory plan from checkpoint headers (both cards' with --parallel tp)")]] bool plan = false;
   [[=Help("<file>", "whitespace-separated token ids")]] std::string ids;
   [[=Help("<N>", "ids to generate, greedily; t/s on stderr")]] Arg<uint32_t> n;
@@ -1199,7 +1202,9 @@ int run(int argc, char** argv) {
   (void)kernels::kernel_dir();
   const bool inkling = cli::inkling2::is_inkling2(path);
   const bool mistral5 = cli::mistral5::is_mistral5(path);
+  if (f.ram_gb.given && !mistral5) throw std::invalid_argument("--ram-gb requires a Mistral 5 checkpoint");
   if (mistral5) {
+    const size_t ram_budget = cli::mistral5::ram_budget_bytes(f.ram_gb.value);
     model::M5DenseWeights dw = model::M5DenseWeights::Int8;
     if (!f.dense_weights.empty()) {
       if (f.dense_weights == "int4") dw = model::M5DenseWeights::Int4;
@@ -1213,11 +1218,11 @@ int run(int argc, char** argv) {
                                             f.m5_int8_gate, f.m5_int4_head, f.m5_cpu_threads, f.m5_funnel_head);
     if (f.plan) {
       return cli::mistral5::run_plan(path, cli::parse_max_len(f.max_len.given ? f.max_len.value : "auto"),
-                                     dw, blocks_lim, opt);
+                                     dw, blocks_lim, opt, ram_budget);
     }
     return cli::mistral5::run_decode(path, f.ids, cli::parse_max_len(f.max_len.given ? f.max_len.value : "auto"),
                                      f.n.value, f.bench, f.depth.given ? f.depth.value : 0u,
-                                     f.tg.given ? f.tg.value : 0u, dw, blocks_lim, opt);
+                                     f.tg.given ? f.tg.value : 0u, dw, blocks_lim, opt, ram_budget);
   }
   if (f.plan) {
     if (!inkling) throw std::runtime_error("--plan requires an Inkling 2 Mini checkpoint");

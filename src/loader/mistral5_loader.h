@@ -137,7 +137,7 @@ class M5HostExpertStore {
                    const uint8_t* w2_q, const uint8_t* w2_s);
 
   // Batch-preloads `exp_ids` for one layer directly into RAM slots using parallel O_DIRECT io_uring
-  // reads and multi-threaded SIMD w2 transposition (preserving initial LRU order).
+  // reads and parallel W1/W2 packing (preserving initial LRU order).
   struct PreloadEntry {
     uint32_t exp_id = 0;
     uint32_t file_idx = 0;
@@ -157,7 +157,7 @@ class M5HostExpertStore {
   // Input rows carry checkpoint expert IDs. Resolve each distinct ID once and
   // evaluate all its rows while loading the cold part of the batch asynchronously.
   double evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows, float clamp, std::vector<float>& scratch,
-                  cpu::Pool& pool, cpu::Isa isa);
+                  cpu::Pool& pool);
   void reset_stats() { ram_hits_ = nvme_misses_ = 0; }
 
   uint64_t ram_hits() const { return ram_hits_; }
@@ -184,7 +184,8 @@ class M5HostExpertStore {
   std::vector<M5DiskExpert> disk_;   // [moe_layers * num_experts]
 
   std::vector<uint32_t> free_slots_;
-  std::vector<bool> warm_;
+  enum class Layout : uint8_t { Raw, TransposedW2, PairedW1TransposedW2 };
+  std::vector<Layout> layout_;
   std::list<std::pair<uint64_t, uint32_t>> probation_;
   std::list<std::pair<uint64_t, uint32_t>> lru_;
   std::unordered_map<uint64_t, std::list<std::pair<uint64_t, uint32_t>>::iterator> cache_map_;

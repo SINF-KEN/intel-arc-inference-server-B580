@@ -4,6 +4,7 @@
 #include <atomic>
 #include <immintrin.h>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -22,6 +23,17 @@ namespace runtime::mistral5 {
 namespace {
 
 inline uint32_t cdiv(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+
+constexpr uint32_t kArgmaxGroups = 256;
+
+// The winning logit's share of the partition maxima bounds its full softmax
+// share from above, before applying the request's sampling filters.
+double draft_share(std::span<const float> scores) {
+  const float best = *std::max_element(scores.begin(), scores.end());
+  double mass = 0;
+  for (float v : scores) mass += std::exp(v - best);
+  return 1.0 / mass;
+}
 
 l0::Mem dev_alloc(l0::Context& ctx, size_t bytes) {
   return l0::Mem(ctx, l0::MemKind::Device, std::max<size_t>(bytes, 256), 256);
@@ -238,8 +250,8 @@ void Mistral5Engine::alloc_state() {
     mk(d_mtp_proj_, size_t(d.dim) * 4);
     mk(d_mtp_hidden_, size_t(d.dim) * 2);
   }
-  mk(d_arg_ids_, 256 * sizeof(uint32_t));
-  mk(d_arg_vals_, 256 * sizeof(float));
+  mk(d_arg_ids_, kArgmaxGroups * sizeof(uint32_t));
+  mk(d_arg_vals_, kArgmaxGroups * sizeof(float));
   mk(d_arg_out_, sizeof(uint32_t));
   if (model_.plan.options.funnel_head) {
     l0::Mem fi = dev_alloc(ctx_, size_t(verify) * 1024 * sizeof(uint32_t));
@@ -725,7 +737,7 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
       host_x[j] = common::bf16_to_f32(common::f32_to_bf16(host_x[j]));
     auto& store = draft ? model_.draft_experts : model_.host_experts;
     const double overlap = store.evaluate(bw.spec.moe_idx, {cpu_rows_.data(), rows}, d.clamp_scale,
-                                          h_cpu_scratch_, *cpu_pool_, cpu_isa_);
+                                          h_cpu_scratch_, *cpu_pool_);
     acc_fetch_ms_ += overlap;
     acc_cpu_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() - overlap;
     cpu_done_flow = common::chrome_trace::enabled() ? common::chrome_trace::next_flow_id() : 0;
@@ -773,7 +785,7 @@ void Mistral5Engine::project_draft(const uint16_t* embedding, const uint16_t* hi
   trace_launch(*k_wide_init_, cdiv(d.dim, 256), rows, 1, "wide_res", "m5_wide_init", rows);
 }
 
-void Mistral5Engine::logits(const void* hidden, uint32_t rows) {
+double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draft) {
   trace_block_ = -1;
   common::chrome_trace::ScopedSpan log_sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "lm_head",
                                           model_.plan.options.funnel_head ? "logits_funnel" : "logits_full");
@@ -872,7 +884,7 @@ void Mistral5Engine::logits(const void* hidden, uint32_t rows) {
     }
     funnel_scores_valid_ = true;
     acc_tail_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    return;
+    return check_draft ? draft_share(funnel_exact_scores_) : 0;
   }
 
   linear(model_.lm_head, hidden, d_logits_f32_.ptr(), rows, false, "lm_head");
@@ -880,12 +892,16 @@ void Mistral5Engine::logits(const void* hidden, uint32_t rows) {
   k_argmax_s1_->arg_ptr(1, d_arg_ids_.ptr());
   k_argmax_s1_->arg_ptr(2, d_arg_vals_.ptr());
   k_argmax_s1_->arg(3, vocab());
-  trace_launch(*k_argmax_s1_, 256, rows, 1, "lm_head", "m5_argmax_s1", rows);
+  trace_launch(*k_argmax_s1_, kArgmaxGroups, rows, 1, "lm_head", "m5_argmax_s1", rows);
   k_argmax_s2_->arg_ptr(0, d_arg_ids_.ptr());
   k_argmax_s2_->arg_ptr(1, d_arg_vals_.ptr());
   k_argmax_s2_->arg_ptr(2, d_arg_out_.ptr());
   trace_launch(*k_argmax_s2_, 1, rows, 1, "lm_head", "m5_argmax_s2", rows);
   trace_copy(h_next_id_usm_.ptr(), d_arg_out_.ptr(), rows * sizeof(uint32_t), "copy_argmax_d2h");
+  // The draft block has consumed its host routing pack. Reuse it for the
+  // single row's 1 KiB of winners before the existing argmax wait.
+  if (check_draft)
+    trace_copy(h_stepA_usm_.ptr(), d_arg_vals_.ptr(), kArgmaxGroups * sizeof(float), "copy_draft_scores_d2h");
   {
     common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "sync",
                                         "tail_lm_head_sync");
@@ -893,6 +909,7 @@ void Mistral5Engine::logits(const void* hidden, uint32_t rows) {
   }
   trace_drain();
   acc_tail_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return check_draft ? draft_share({h_stepA_usm_.as<float>(), kArgmaxGroups}) : 0;
 }
 
 void Mistral5Engine::forward(std::span<const uint32_t> ids, bool prompt, bool head) {
@@ -976,18 +993,18 @@ uint32_t Mistral5Engine::ingest(const std::vector<uint32_t>& ids, const BlockHoo
   return pending_;
 }
 
-std::vector<uint32_t> Mistral5Engine::step_many(uint32_t k, uint32_t anchor, const Sample& sample) {
+std::vector<uint32_t> Mistral5Engine::step_many(uint32_t k, uint32_t anchor, const Sample& sample, bool fixed_k) {
   if (pos_ == max_len_) throw std::runtime_error("Mistral5Engine: sequence exceeded max_len");
   common::chrome_trace::ScopedSpan sm_sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "step",
                                          "m5_step_many");
   const double step_t0 = common::chrome_trace::enabled() ? common::chrome_trace::now_us() : 0.0;
   const uint64_t nvme0 = model_.host_experts.nvme_misses();
   const uint64_t vram0 = vram_hits_, host0 = host_evals_;
-  last_drafts_ = std::min({k, max_drafts(), max_len_ - pos_ - 1});
+  const uint32_t limit = std::min({k, max_drafts(), max_len_ - pos_ - 1});
   std::vector<uint32_t> ids{anchor};
   const auto& d = model_.desc;
   const auto& draft = model_.draft;
-  for (uint32_t i = 0; i < last_drafts_; ++i) {
+  for (uint32_t i = 0; i < limit; ++i) {
     common::chrome_trace::ScopedSpan dsp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "draft",
                                          "mtp_draft_step");
     trace_block_ = 99;
@@ -996,10 +1013,16 @@ std::vector<uint32_t> Mistral5Engine::step_many(uint32_t k, uint32_t anchor, con
     project_draft(d_embed_.as<uint16_t>(), (i ? d_mtp_hidden_ : d_hidden_).as<uint16_t>(), 1);
     run_block(draft, pos_ + i, 1);
     read_norm(draft.attn_conn.read_logit, model_.mtp_norm, d_mtp_hidden_.ptr(), 1, "mtp_final_norm");
-    logits(d_mtp_hidden_.ptr(), 1);
+    const double share = logits(d_mtp_hidden_.ptr(), 1, !fixed_k);
+    // One more target row cost about a third of a token on the B580.
+    // Below that share only 6 of 31 guesses matched the target.
+    if (!fixed_k && share < 1.0 / 3) break;
     logit_row_ = 0;
     ids.push_back(sample ? sample(ids) : *h_next_id_usm_.as<uint32_t>());
+    // Below 0.8 only 19 of 146 subsequent drafts survived.
+    if (!fixed_k && share < 0.8) break;
   }
+  last_drafts_ = uint32_t(ids.size()) - 1;
   verify_start_ = pos_;
   forward(ids, false, true);
   uint32_t keep = 1;
@@ -1060,19 +1083,21 @@ size_t Mistral5Engine::kv_bytes(uint32_t rows) const {
 }
 
 void Mistral5Engine::transfer_state(void* host, bool load) {
+  common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "prefix",
+                                      load ? "load_state" : "save_state");
   auto* p = static_cast<uint8_t*>(host);
   const uint32_t slot = load ? 0u : gdp_slot_;
   auto copy = [&](const l0::Mem& m, size_t n) {
     uint8_t* dev = m.as<uint8_t>() + size_t(slot) * n;
-    if (load) imm_.copy(dev, p, n);
-    else imm_.copy(p, dev, n);
+    if (load) trace_copy(dev, p, n, "copy_state_h2d");
+    else trace_copy(p, dev, n, "copy_state_d2h");
     p += n;
   };
   for (auto& m : gdp_conv_state_) copy(m, conv_bytes_);
   for (auto& m : gdp_rec_state_) copy(m, rec_bytes_);
   if (max_drafts()) {
-    if (load) imm_.copy(d_hidden_.ptr(), p, 2 * model_.desc.dim);
-    else imm_.copy(p, d_hidden_.ptr(), 2 * model_.desc.dim);
+    if (load) trace_copy(d_hidden_.ptr(), p, 2 * model_.desc.dim, "copy_hidden_h2d");
+    else trace_copy(p, d_hidden_.ptr(), 2 * model_.desc.dim, "copy_hidden_d2h");
   }
   imm_.host_synchronize();
   trace_drain();
@@ -1083,17 +1108,20 @@ void Mistral5Engine::transfer_state(void* host, bool load) {
 }
 
 void Mistral5Engine::transfer_kv(uint32_t begin, uint32_t end, void* host, bool load) {
+  common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "prefix",
+                                      load ? "load_kv" : "save_kv");
   auto* p = static_cast<uint8_t*>(host);
   auto copy = [&](const l0::Mem& m, size_t stride) {
     auto* dev = m.as<uint8_t>() + begin * stride;
     const auto n = (end - begin) * stride;
-    if (load) imm_.copy(dev, p, n);
-    else imm_.copy(p, dev, n);
+    if (load) trace_copy(dev, p, n, "copy_kv_h2d");
+    else trace_copy(p, dev, n, "copy_kv_d2h");
     p += n;
   };
   for (auto& m : dsa_kv_cache_) copy(m, 4 * model_.desc.dsa_kv_dim());
   for (auto& m : dsa_idx_k_cache_) copy(m, 2 * model_.desc.idx_dim);
   imm_.host_synchronize();
+  trace_drain();
 }
 
 void Mistral5Engine::save_state(void* host) { transfer_state(host, false); }
@@ -1113,13 +1141,18 @@ void Mistral5Engine::load_kv(uint32_t begin, uint32_t end, const void* host) {
 }
 
 void Mistral5Engine::save_head(void* host) {
+  common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "prefix",
+                                      "save_head");
   read_logits_into(static_cast<float*>(host));
   std::memcpy(static_cast<float*>(host) + vocab(), &pending_, sizeof(pending_));
 }
 
 void Mistral5Engine::load_head(const void* host) {
-  imm_.copy(d_logits_f32_.ptr(), host, size_t(vocab()) * sizeof(float));
+  common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "prefix",
+                                      "load_head");
+  trace_copy(d_logits_f32_.ptr(), host, size_t(vocab()) * sizeof(float), "copy_logits_h2d");
   imm_.host_synchronize();
+  trace_drain();
   logit_row_ = 0;
   funnel_scores_valid_ = false;
   std::memcpy(&pending_, static_cast<const float*>(host) + vocab(), sizeof(pending_));
@@ -1145,8 +1178,12 @@ std::vector<uint32_t> Mistral5Engine::generate(uint32_t n, const std::function<v
 }
 
 void Mistral5Engine::read_logits_into(float* dst) {
-  imm_.copy(dst, d_logits_f32_.as<float>() + logit_row_ * vocab(), size_t(vocab()) * sizeof(float));
+  common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "lm_head",
+                                      "read_logits");
+  trace_copy(dst, d_logits_f32_.as<float>() + logit_row_ * vocab(), size_t(vocab()) * sizeof(float),
+             "copy_logits_d2h");
   imm_.host_synchronize();
+  trace_drain();
   if (model_.plan.options.funnel_head && funnel_scores_valid_) {
     constexpr uint32_t kRescoreTop = 512;
     const uint32_t n_cand = uint32_t(funnel_cand_ids_.size());

@@ -774,6 +774,105 @@ taken from the server's own record of each request. With `--concurrency N` it ru
 
 ## Mistral 5 Nano on Arc B580
 
+### Short requests and expert residency
+
+The 95B Nano checkpoint ran on a 12 GB Arc B580 and a Ryzen 5 7600 with 30.5 GiB of usable RAM.
+These comparisons use MXFP4 experts, INT4 dense weights, BF16 KV and router, 8,192 positions, a
+32-row prompt chunk and the same routing profile. The baseline used the three-draft decoder before
+adaptive drafting and the host expert changes. The updated CLI runs differ only in `--ram-gb`
+
+Each cell is one fresh process with tracing off, 193 greedy output IDs and 192 timed decode steps.
+All 193 IDs matched within each row. The optional funnel head can change the output, so it has its
+own baseline. The two prompt backends use different questions.
+
+| Request and prompt backend | Baseline at 24.85 GB (tok/s) | Updated at 24.85 GB (tok/s) | Updated at 27.5 GB (tok/s) | Baseline → 27.5 GB (ms/token) |
+|---|---:|---:|---:|---:|
+| Merge sorted lists, 36 tokens, l0 | 53.16 | 64.48 | 71.62 | 18.81 → 13.96 |
+| Explain a sunset, 32 tokens, l0-int8 | 41.92 | 56.66 | 60.75 | 23.85 → 16.46 |
+| Merge sorted lists, l0 with funnel | 62.93 | 72.48 | 80.71 | 15.89 → 12.39 |
+
+The INT8 head left 2,352 GPU experts in all three runs. On the code request the target verified
+156 drafts instead of 230. At the original budget, 6,916 warm experts gave 1,508 decode misses, down
+from 1,645. At 27.5 GB, 7,700 warm experts cut this to 946. Model loading took 14.6, 15.8 and 16.8 s.
+Prompt ingestion took 363.5, 266.5 and 187.6 ms. The funnel option held 2,548 experts on the GPU.
+
+The streamed HTTP request asked about refrigeration, with 49 prompt tokens, seed 2117, temperature
+0.7, top-p 0.95 and a fresh 1 GiB prefix cache. All three responses had identical text and 193 output
+tokens, including 192 reasoning tokens. Automatic sizing depends on available RAM at load time.
+
+| Server | Warm experts | Decode (tok/s) | First token on server (ms) | First streamed text (ms) |
+|---|---:|---:|---:|---:|
+| Baseline, automatic | 6,664 | 34.6 | 722.1 | 778.8 |
+| Updated, automatic | 6,496 | 47.3 | 695.5 | 751.9 |
+| Updated, 27.5 GB | 7,392 | 51.0 | 537.5 | 586.7 |
+
+The explicit server budget left as little as 2.43 GiB available and recorded 0 MiB of process swap.
+Keep automatic sizing unless the machine has [enough headroom](mistral5.md#reduce-expert-reads-on-new-prompts).
+The host used transparent huge pages in `always` mode. A separate pair of 49-token server traces with
+6,664 warm experts showed 1,557 MiB of peak process swap before requesting small pages for the expert
+slabs and zero afterwards. The first streamed text took 843 and 687 ms in those traces.
+
+### Hardware traces for the code request
+
+Separate [hardware traces](mistral5.md#compare-hardware-traces) generated 49 IDs and skipped the first
+burst. The comparison covers the same 46 verified tokens with zero dropped events. GPU busy time
+counts the union of Level Zero operations. Worker time counts any active AVX-512 expert worker,
+including barriers inside promotion. I/O time runs from submission until the host collects completions.
+
+| Measure | Baseline at 24.85 GB | Updated at 24.85 GB | Updated at 27.5 GB |
+|---|---:|---:|---:|
+| Decode window (ms) | 766.40 | 667.61 | 616.03 |
+| GPU busy (%) | 62.68 | 66.38 | 72.15 |
+| GPU idle (ms) | 286.03 | 224.44 | 171.54 |
+| Internal gaps over 5 µs | 544 | 414 | 381 |
+| Time in those gaps (ms) | 279.09 | 217.02 | 164.14 |
+| Longest gap (µs) | 3,193.6 | 3,479.2 | 2,233.8 |
+| Worker busy (ms) | 383.08 | 259.68 | 243.73 |
+| Six workers combined (thread-ms) | 2,201.17 | 1,475.07 | 1,397.39 |
+| NVMe pending (ms) | 223.45 | 200.62 | 119.58 |
+| NVMe reads (MB) | 937.0 | 840.0 | 508.7 |
+| GPU ∩ CPU ∩ I/O (ms) | 72.24 | 55.22 | 34.31 |
+
+Worker activity coincided with 171.35 ms of baseline GPU gaps over 5 µs and 76.66 ms at 27.5 GB.
+Three-way overlap fell as fewer experts needed reads. The output projection ran 60 times instead
+of 74, taking 110.74 ms instead of 137.09 ms.
+
+### Long prompt and worker scheduling
+
+A 2,037-token inventory of 110 rooms crossed the 2,048-position attention boundary during generation.
+At 24.85 GB with `l0`, untraced prefill went from 129.91 to 170.31 tok/s (15.68 to 11.96 s).
+Decode went from 43.62 to 55.22 tok/s (22.93 to 18.11 ms/token). All 193 output IDs matched.
+The traces below cover the entire prompt and 46 verified tokens after the first burst. Both prompt
+runs read 4,649 experts. The time reads stayed pending includes CPU work before collection.
+
+| Measure | Original prefill | Updated prefill | Original decode | Updated decode |
+|---|---:|---:|---:|---:|
+| GPU busy (%) | 25.91 | 32.59 | 46.01 | 50.14 |
+| GPU idle (ms) | 11,387.44 | 8,216.27 | 534.17 | 437.98 |
+| Worker busy (ms) | 13,138.33 | 9,837.03 | 618.32 | 412.68 |
+| NVMe pending (ms) | 9,884.08 | 7,708.35 | 429.05 | 399.21 |
+| GPU ∩ CPU ∩ I/O (ms) | 1,840.81 | 1,853.03 | 117.25 | 100.98 |
+
+Keeping each band of weights on one core across groups of four rows raised prefill from 157.82 to
+163.88 tok/s in a separate pair. Repacking the first projection on reuse and widening its unpack
+indices each slowed the earlier 161.52 tok/s prefill to 158.42 and 156.74 tok/s respectively.
+Both experiments kept identical IDs and were discarded.
+
+Without speculation, the short code prompt went from 53.56 to 58.29 tok/s. An intermediate build
+gave 9.40 tok/s and then 59.72 on a diagnostic retry. The discarded repacking run also gave 8.23
+tok/s on that prompt with speculation. The causes of these two slow runs are unknown.
+
+A separate 49-ID diagnostic restricted the CLI caller to a worker's logical CPU. Giving job zero its
+own worker reduced GPU idle time from 613.17 to 253.29 ms in the traces. Untraced plain decode then
+rose from 40.28 to 58.92 tok/s with identical IDs. The server leaves the caller's affinity unchanged.
+
+The Mistral 5 expert layout, cache and draft head are specific to the single-card BF16 KV engine.
+Qwen4-35B-A3B uses a pinned caller, and Qwen3.8-Flash-Next uses a different expert path. Qwen3-8B
+and Goedel-8B are dense. The trace analyzer also handles Qwen worker and single-card or tensor-parallel
+GPU tracks. These runs establish no speedup for those models.
+
+### Short checkpoint and prefix checks
+
 One Arc B580 and a Ryzen 5 7600, 8,192 positions, INT4 dense weights, a local routing profile and
 32-row chunks. The [Mistral 5 checkpoint check](mistral5.md#check-a-checkpoint) used a 45-token Python prompt
 and 24 greedy decode steps. The serial prompt ran before the chunked prompt and plain decoding ran before
