@@ -45,8 +45,6 @@ Mistral5Engine::Mistral5Engine(l0::Context& ctx, loader::Mistral5LoadedModel mod
     : ctx_(ctx),
       model_(std::move(model)),
       max_len_(max_len),
-      queue_(ctx),
-      fence_(queue_),
       imm_(l0::CmdList::immediate_async(ctx)) {
   if (model_.desc.dim > 4096)
     throw std::invalid_argument("Mistral 5 hidden dim exceeds wide-residual kernel SLM limit (4096)");

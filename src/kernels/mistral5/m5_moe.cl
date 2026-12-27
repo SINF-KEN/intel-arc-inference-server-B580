@@ -1,9 +1,10 @@
 // m5_moe.cl - Mistral 5 Latent MoE kernels on GPU:
 //   - m5_route: FP32 sigmoid + score/logit bias top-10 router (512 experts, ties to lower id)
-//   - m5_mxfp4_expert_w1: coalesced subgroup-16 native OCP MXFP4 (E2M1 + UE8M0) 768 -> 4096
-//     + clamped_relu2(16.0) for all VRAM-resident routed experts
-//   - m5_mxfp4_expert_w2: coalesced subgroup-16 native OCP MXFP4 4096 -> 768 weighted
-//     combine with uniform subgroup sparsity skipping on clamped_relu2 zeros
+//   - m5_vram_union: deduplicates VRAM-resident (row, slot) pairs into <=4-user batches
+//   - m5_mxfp4_expert_w1_union: coalesced subgroup-16 native OCP MXFP4 (E2M1 + UE8M0) 768 -> 4096
+//     + clamped_relu2(16.0) for VRAM-resident routed experts
+//   - m5_mxfp4_expert_w2_union + combine: coalesced subgroup-16 native OCP MXFP4 4096 -> 768
+//     weighted combine with uniform subgroup sparsity skipping on clamped_relu2 zeros
 #pragma OPENCL FP_CONTRACT OFF
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
@@ -53,214 +54,52 @@ __kernel void m5_route(__global const float* restrict logits,
   topk_ids += get_group_id(1) * M5_TOPK;
   topk_w += get_group_id(1) * M5_TOPK;
   const uint lid = get_local_id(0);
-  __local float sm_key[M5_EXPERTS];
-  __local float sm_sig[M5_EXPERTS];
-  __local uint sm_ids[M5_TOPK];
-  __local float sm_w[M5_TOPK];
-
-  for (uint e = lid; e < M5_EXPERTS; e += 256) {
-    const float l = logits[e];
-    const float s = 1.0f / (1.0f + exp(-l));
-    sm_sig[e] = s;
-    sm_key[e] = (score_space ? s : l) + bias[e];
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-
-  if (lid < 16) {
-    const uint lane = lid;
-    uint taken_mask = 0u;
-    float w_sum = 0.0f;
-
-    for (uint k = 0; k < M5_TOPK; ++k) {
-      float best_v = -INFINITY;
-      uint best_e = M5_EXPERTS;
-      for (uint j = 0; j < 32; ++j) {
-        if ((taken_mask >> j) & 1u) continue;
-        const uint e = j * 16 + lane;
-        const float v = sm_key[e];
-        if (v > best_v || (v == best_v && e < best_e)) {
-          best_v = v;
-          best_e = e;
-        }
-      }
-      for (uint st = 8; st > 0; st >>= 1) {
-        const float ov = intel_sub_group_shuffle_xor(best_v, st);
-        const uint oe = intel_sub_group_shuffle_xor(best_e, st);
-        if (ov > best_v || (ov == best_v && oe < best_e)) {
-          best_v = ov;
-          best_e = oe;
-        }
-      }
-      if ((best_e & 15u) == lane) {
-        taken_mask |= (1u << (best_e >> 4));
-      }
-      if (lane == 0) {
-        sm_ids[k] = best_e;
-        const float s = sm_sig[best_e];
-        sm_w[k] = s;
-        w_sum += s;
-      }
-    }
-
-    if (lane == 0) {
-      const float inv = (w_sum > 0.0f) ? (routed_scale / w_sum) : 0.0f;
-      for (uint k = 0; k < M5_TOPK; ++k) {
-        topk_ids[k] = sm_ids[k];
-        topk_w[k] = sm_w[k] * inv;
-      }
-    }
-  }
-}
-
-// Coalesced GPU MXFP4 W1 + clamped_relu2(16.0): [768] -> [4096] for VRAM-resident experts.
-// Swizzled VRAM layout:
-//   w1_q: [256 n_tiles][24 k_blocks][16 k_bytes][16 lanes]
-//   w1_s: [256 n_tiles][24 k_blocks][16 lanes]
-// Grid: (4096 / 64 = 64, 10, 1), WG: (64, 1, 1) — 4 subgroups x 16 lanes = 64 output rows.
-__attribute__((intel_reqd_sub_group_size(16)))
-__attribute__((reqd_work_group_size(64, 1, 1)))
-__kernel void m5_mxfp4_expert_w1(__global const ushort* restrict x_lat,
-                                 __global const uint* restrict topk_ids,
-                                 __global const int* restrict slot_map,
-                                 __global const uchar* restrict vram_pool,
-                                 __global ushort* restrict h_buf,
-                                 float clamp_scale) {
-  x_lat += get_group_id(2) * M5_LATENT;
-  topk_ids += get_group_id(2) * M5_TOPK;
-  h_buf += get_group_id(2) * M5_TOPK * M5_INTER;
-  const uint slot = get_group_id(1);
-  const uint exp_id = topk_ids[slot];
-  const int vslot = slot_map[exp_id];
-  if (vslot < 0) return;
-
-  const uint lid = get_local_id(0);
-  const uint sgid = lid >> 4;
   const uint lane = lid & 15;
-  const uint nt = get_group_id(0) * 4 + sgid;
-  const uint n = nt * 16 + lane;
+  const uint sg = lid >> 4;
+  __local float sm_sig[M5_EXPERTS];
+  __local float sm_key[16];
+  __local uint sm_id[16];
+  __local uint winners[M5_TOPK];
 
-  __local float sm_x[M5_LATENT];
-  for (uint i = lid; i < M5_LATENT; i += 64) sm_x[i] = 0.5f * bf16f(x_lat[i]);
-  barrier(CLK_LOCAL_MEM_FENCE);
+  // Each lane retains two scores. Reduce the 16 subgroup winners instead
+  // of rescanning all 512 scores for each rank. Retire IDs as well as keys
+  // so a selected expert cannot win again even when all keys are -infinity.
+  uint e0 = lid, e1 = lid + 256;
+  const float l0 = logits[e0], l1 = logits[e1];
+  const float s0 = 1.0f / (1.0f + exp(-l0));
+  const float s1 = 1.0f / (1.0f + exp(-l1));
+  sm_sig[e0] = s0;
+  sm_sig[e1] = s1;
+  float k0 = (score_space ? s0 : l0) + bias[e0];
+  float k1 = (score_space ? s1 : l1) + bias[e1];
 
-  __global const uchar* base = vram_pool + (size_t)vslot * M5_EXP_BYTES;
-  __global const uchar* q_tile = base + (size_t)nt * 24 * 256;
-  __global const uchar* s_tile = base + M5_W1_Q_BYTES + (size_t)nt * 24 * 16;
-
-  float sum = 0.0f;
-  uchar16 q_cur = intel_sub_group_block_read_uc16(q_tile);
-  float sc_cur = ue8m0_f32(s_tile[lane]);
-  for (uint b = 0; b < 24; ++b) {
-    const uchar16 q = q_cur;
-    const float sc = sc_cur;
-    if (b + 1 < 24) {
-      q_cur = intel_sub_group_block_read_uc16(q_tile + (size_t)(b + 1) * 256);
-      sc_cur = ue8m0_f32(s_tile[(b + 1) * 16 + lane]);
+  for (uint k = 0; k < M5_TOPK; ++k) {
+    const float best = sub_group_reduce_max(fmax(k0, k1));
+    const uint id = sub_group_reduce_min(min(k0 == best ? e0 : M5_EXPERTS, k1 == best ? e1 : M5_EXPERTS));
+    if (!lane) {
+      sm_key[sg] = best;
+      sm_id[sg] = id;
     }
-    const float xe = sm_x[b * 32 + 2 * lane];
-    const float xo = sm_x[b * 32 + 2 * lane + 1];
-
-    float blk = 0.0f;
-#define M5_W1_STEP(BY, J)                                                               \
-  blk = fma(e2m1_x2_f32((BY) & 0x0Fu), sub_group_broadcast(xe, J), blk);                \
-  blk = fma(e2m1_x2_f32((BY) >> 4), sub_group_broadcast(xo, J), blk)
-    M5_W1_STEP(q.s0, 0);
-    M5_W1_STEP(q.s1, 1);
-    M5_W1_STEP(q.s2, 2);
-    M5_W1_STEP(q.s3, 3);
-    M5_W1_STEP(q.s4, 4);
-    M5_W1_STEP(q.s5, 5);
-    M5_W1_STEP(q.s6, 6);
-    M5_W1_STEP(q.s7, 7);
-    M5_W1_STEP(q.s8, 8);
-    M5_W1_STEP(q.s9, 9);
-    M5_W1_STEP(q.sa, 10);
-    M5_W1_STEP(q.sb, 11);
-    M5_W1_STEP(q.sc, 12);
-    M5_W1_STEP(q.sd, 13);
-    M5_W1_STEP(q.se, 14);
-    M5_W1_STEP(q.sf, 15);
-#undef M5_W1_STEP
-    sum = fma(blk, sc, sum);
-  }
-
-  ushort out_h = (ushort)0;
-  if (sum > 0.0f) {
-    const float c = bf16f(rne_bf16(clamp_scale * tanh(sum / clamp_scale)));
-    if (c > 0.0f) out_h = rne_bf16(c * c);
-  }
-  h_buf[(size_t)slot * M5_INTER + n] = out_h;
-}
-
-// Coalesced GPU MXFP4 W2 + uniform subgroup sparsity skip + weighted combine: [4096] -> [768] fp32.
-// Swizzled VRAM layout:
-//   w2_q: [48 n_tiles][128 k_blocks][16 k_bytes][16 lanes]
-//   w2_s: [48 n_tiles][128 k_blocks][16 lanes]
-// Grid: (768 / 16 = 48, 1, 1), WG: (64, 1, 1) — 4 subgroups split K=4096 (32 blocks each).
-__attribute__((intel_reqd_sub_group_size(16)))
-__attribute__((reqd_work_group_size(64, 1, 1)))
-__kernel void m5_mxfp4_expert_w2(__global const ushort* restrict h_buf,
-                                 __global const uint* restrict topk_ids,
-                                 __global const float* restrict topk_w,
-                                 __global const int* restrict slot_map,
-                                 __global const uchar* restrict vram_pool,
-                                 __global float* restrict gpu_y) {
-  h_buf += get_group_id(1) * M5_TOPK * M5_INTER;
-  topk_ids += get_group_id(1) * M5_TOPK;
-  topk_w += get_group_id(1) * M5_TOPK;
-  gpu_y += get_group_id(1) * M5_LATENT;
-  const uint lid = get_local_id(0);
-  const uint sgid = lid >> 4;   // 0..3 (32 blocks = 1024 k-elements each)
-  const uint lane = lid & 15;   // 0..15 (output row within 16-row tile)
-  const uint nt = get_group_id(0);
-  const uint n = nt * 16 + lane;
-
-  const uint b_start = sgid * 32;
-  const uint b_end = b_start + 32;
-  const size_t w2_q_off = (size_t)M5_W1_Q_BYTES + M5_W1_S_BYTES;
-  const size_t w2_s_off = w2_q_off + M5_W2_Q_BYTES;
-
-  float total = 0.0f;
-  for (uint slot = 0; slot < M5_TOPK; ++slot) {
-    const uint exp_id = topk_ids[slot];
-    const int vslot = slot_map[exp_id];
-    if (vslot < 0) continue;
-
-    __global const uchar* base = vram_pool + (size_t)vslot * M5_EXP_BYTES;
-    __global const uchar* q_tile = base + w2_q_off + (size_t)nt * 128 * 256;
-    __global const uchar* s_tile = base + w2_s_off + (size_t)nt * 128 * 16;
-    __global const ushort* h = h_buf + (size_t)slot * M5_INTER;
-
-    float part = 0.0f;
-    for (uint b = b_start; b < b_end; ++b) {
-      const float he = 0.5f * bf16f(h[b * 32 + 2 * lane]);
-      const float ho = 0.5f * bf16f(h[b * 32 + 2 * lane + 1]);
-      uint mask = sub_group_reduce_add((he != 0.0f || ho != 0.0f) ? (1u << lane) : 0u);
-      if (mask == 0u) continue;
-
-      __global const uchar* qb = q_tile + (size_t)b * 256;
-      const float sc = ue8m0_f32(s_tile[b * 16 + lane]);
-      float blk = 0.0f;
-      while (mask) {
-        const uint j = ctz16(mask);
-        mask &= mask - 1u;
-        const float h0 = sub_group_broadcast(he, j);
-        const float h1 = sub_group_broadcast(ho, j);
-        const uchar byte = qb[j * 16 + lane];
-        blk = fma(e2m1_x2_f32(byte & 0x0Fu), h0, blk);
-        blk = fma(e2m1_x2_f32(byte >> 4), h1, blk);
-      }
-      part = fma(blk, sc, part);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (!sg) {
+      const float key = sm_key[lane];
+      const float top = sub_group_reduce_max(key);
+      const uint win = sub_group_reduce_min(key == top ? sm_id[lane] : M5_EXPERTS);
+      if (!lane) winners[k] = win;
     }
-    total = fma(topk_w[slot], part, total);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (e0 == winners[k]) { k0 = -INFINITY; e0 = M5_EXPERTS; }
+    if (e1 == winners[k]) { k1 = -INFINITY; e1 = M5_EXPERTS; }
   }
 
-  __local float sm_part[4][16];
-  sm_part[sgid][lane] = total;
-  barrier(CLK_LOCAL_MEM_FENCE);
-
-  if (sgid == 0) {
-    gpu_y[n] = sm_part[0][lane] + sm_part[1][lane] + sm_part[2][lane] + sm_part[3][lane];
+  if (!lid) {
+    float w_sum = 0.0f;
+    for (uint k = 0; k < M5_TOPK; ++k) w_sum += sm_sig[winners[k]];
+    const float inv = (w_sum > 0.0f) ? (routed_scale / w_sum) : 0.0f;
+    for (uint k = 0; k < M5_TOPK; ++k) {
+      topk_ids[k] = winners[k];
+      topk_w[k] = sm_sig[winners[k]] * inv;
+    }
   }
 }
 
@@ -278,16 +117,24 @@ __kernel void m5_vram_union(__global const uint* restrict topk_ids,
   const uint lid = get_local_id(0);
   __local uint sm_ecnt[M5_EXPERTS];
   __local uint sm_ebatch[M5_EXPERTS];
+  // Gather the slot map in parallel before the ordered pass over at most 64 rows.
+  __local uint sm_eid[64 * M5_TOPK];
+  __local int sm_vslot[64 * M5_TOPK];
+  const uint total = rows * M5_TOPK;
+  for (uint i = lid; i < total; i += 256) {
+    const uint e = topk_ids[i];
+    sm_eid[i] = e;
+    sm_vslot[i] = slot_map[e];
+  }
   sm_ecnt[lid] = 0u;
   sm_ecnt[lid + 256] = 0u;
   barrier(CLK_LOCAL_MEM_FENCE);
 
   if (lid == 0) {
     uint nb = 0u;
-    const uint total = rows * M5_TOPK;
     for (uint i = 0; i < total; ++i) {
-      const uint e = topk_ids[i];
-      const int vslot = slot_map[e];
+      const uint e = sm_eid[i];
+      const int vslot = sm_vslot[i];
       if (vslot < 0) continue;
       const uint r = i / M5_TOPK;
       const uint s = i - r * M5_TOPK;
@@ -340,24 +187,12 @@ __kernel void m5_mxfp4_expert_w1_union(__global const ushort* restrict x_lat,
   const uint nt = get_group_id(0) * 4u + sgid;
   const uint n = nt * 16u + lane;
 
-  __local float sm_x[4][M5_LATENT];
-  {
-    __global const ushort* xr0 = x_lat + (size_t)(rs0 >> 4) * M5_LATENT;
-    for (uint i = lid; i < M5_LATENT; i += 64) sm_x[0][i] = 0.5f * bf16f(xr0[i]);
-    if (cnt > 1u) {
-      __global const ushort* xr1 = x_lat + (size_t)(rs1 >> 4) * M5_LATENT;
-      for (uint i = lid; i < M5_LATENT; i += 64) sm_x[1][i] = 0.5f * bf16f(xr1[i]);
-    }
-    if (cnt > 2u) {
-      __global const ushort* xr2 = x_lat + (size_t)(rs2 >> 4) * M5_LATENT;
-      for (uint i = lid; i < M5_LATENT; i += 64) sm_x[2][i] = 0.5f * bf16f(xr2[i]);
-    }
-    if (cnt > 3u) {
-      __global const ushort* xr3 = x_lat + (size_t)(rs3 >> 4) * M5_LATENT;
-      for (uint i = lid; i < M5_LATENT; i += 64) sm_x[3][i] = 0.5f * bf16f(xr3[i]);
-    }
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
+  // Adjacent lanes read adjacent BF16 pairs. Avoid staging four full
+  // activations per workgroup when most experts have only one user.
+  __global const ushort* xr0 = x_lat + (size_t)(rs0 >> 4) * M5_LATENT;
+  __global const ushort* xr1 = x_lat + (size_t)(rs1 >> 4) * M5_LATENT;
+  __global const ushort* xr2 = x_lat + (size_t)(rs2 >> 4) * M5_LATENT;
+  __global const ushort* xr3 = x_lat + (size_t)(rs3 >> 4) * M5_LATENT;
 
   __global const uchar* base = vram_pool + (size_t)vslot * M5_EXP_BYTES;
   __global const uchar* q_tile = base + (size_t)nt * 24 * 256;
@@ -367,124 +202,65 @@ __kernel void m5_mxfp4_expert_w1_union(__global const ushort* restrict x_lat,
   uchar16 q_cur = intel_sub_group_block_read_uc16(q_tile);
   float sc_cur = ue8m0_f32(s_tile[lane]);
 
+#define M5_W1_LOAD_X(R)                                                                 \
+  const ushort2 x##R = vload2(b * 16 + lane, xr##R);                                    \
+  const float xe##R = 0.5f * bf16f(x##R.s0), xo##R = 0.5f * bf16f(x##R.s1);
+#define M5_W1_ACC(R, J)                                                                 \
+  blk##R = fma(we, sub_group_broadcast(xe##R, J), blk##R);                              \
+  blk##R = fma(wo, sub_group_broadcast(xo##R, J), blk##R);
+#define M5_W1_STEP(BY, J, BODY)                                                         \
+  {                                                                                     \
+    const float we = e2m1_x2_f32((BY) & 0x0Fu);                                         \
+    const float wo = e2m1_x2_f32((BY) >> 4);                                            \
+    BODY(J)                                                                             \
+  }
+#define M5_W1_LOOP(LOAD_X, DECL_BLK, BODY, ACC_S)                                       \
+  for (uint b = 0; b < 24; ++b) {                                                       \
+    const uchar16 q = q_cur;                                                            \
+    const float sc = sc_cur;                                                            \
+    if (b + 1 < 24) {                                                                   \
+      q_cur = intel_sub_group_block_read_uc16(q_tile + (size_t)(b + 1) * 256);          \
+      sc_cur = ue8m0_f32(s_tile[(b + 1) * 16 + lane]);                                  \
+    }                                                                                   \
+    LOAD_X                                                                              \
+    DECL_BLK                                                                            \
+    M5_W1_STEP(q.s0, 0, BODY)  M5_W1_STEP(q.s1, 1, BODY)                                \
+    M5_W1_STEP(q.s2, 2, BODY)  M5_W1_STEP(q.s3, 3, BODY)                                \
+    M5_W1_STEP(q.s4, 4, BODY)  M5_W1_STEP(q.s5, 5, BODY)                                \
+    M5_W1_STEP(q.s6, 6, BODY)  M5_W1_STEP(q.s7, 7, BODY)                                \
+    M5_W1_STEP(q.s8, 8, BODY)  M5_W1_STEP(q.s9, 9, BODY)                                \
+    M5_W1_STEP(q.sa, 10, BODY) M5_W1_STEP(q.sb, 11, BODY)                               \
+    M5_W1_STEP(q.sc, 12, BODY) M5_W1_STEP(q.sd, 13, BODY)                               \
+    M5_W1_STEP(q.se, 14, BODY) M5_W1_STEP(q.sf, 15, BODY)                               \
+    ACC_S                                                                               \
+  }
+#define M5_W1_B1(J) M5_W1_ACC(0, J)
+#define M5_W1_B2(J) M5_W1_B1(J) M5_W1_ACC(1, J)
+#define M5_W1_B3(J) M5_W1_B2(J) M5_W1_ACC(2, J)
+#define M5_W1_B4(J) M5_W1_B3(J) M5_W1_ACC(3, J)
+
   if (cnt == 1u) {
-    for (uint b = 0; b < 24; ++b) {
-      const uchar16 q = q_cur;
-      const float sc = sc_cur;
-      if (b + 1 < 24) {
-        q_cur = intel_sub_group_block_read_uc16(q_tile + (size_t)(b + 1) * 256);
-        sc_cur = ue8m0_f32(s_tile[(b + 1) * 16 + lane]);
-      }
-      const float xe0 = sm_x[0][b * 32 + 2 * lane];
-      const float xo0 = sm_x[0][b * 32 + 2 * lane + 1];
-      float blk0 = 0.0f;
-#define M5_U1_STEP(BY, J)                                                               \
-  blk0 = fma(e2m1_x2_f32((BY) & 0x0Fu), sub_group_broadcast(xe0, J), blk0);             \
-  blk0 = fma(e2m1_x2_f32((BY) >> 4), sub_group_broadcast(xo0, J), blk0)
-      M5_U1_STEP(q.s0, 0);  M5_U1_STEP(q.s1, 1);  M5_U1_STEP(q.s2, 2);  M5_U1_STEP(q.s3, 3);
-      M5_U1_STEP(q.s4, 4);  M5_U1_STEP(q.s5, 5);  M5_U1_STEP(q.s6, 6);  M5_U1_STEP(q.s7, 7);
-      M5_U1_STEP(q.s8, 8);  M5_U1_STEP(q.s9, 9);  M5_U1_STEP(q.sa, 10); M5_U1_STEP(q.sb, 11);
-      M5_U1_STEP(q.sc, 12); M5_U1_STEP(q.sd, 13); M5_U1_STEP(q.se, 14); M5_U1_STEP(q.sf, 15);
-#undef M5_U1_STEP
-      s0 = fma(blk0, sc, s0);
-    }
+    M5_W1_LOOP(M5_W1_LOAD_X(0), float blk0 = 0.0f;, M5_W1_B1, s0 = fma(blk0, sc, s0);)
   } else if (cnt == 2u) {
-    for (uint b = 0; b < 24; ++b) {
-      const uchar16 q = q_cur;
-      const float sc = sc_cur;
-      if (b + 1 < 24) {
-        q_cur = intel_sub_group_block_read_uc16(q_tile + (size_t)(b + 1) * 256);
-        sc_cur = ue8m0_f32(s_tile[(b + 1) * 16 + lane]);
-      }
-      const float xe0 = sm_x[0][b * 32 + 2 * lane], xo0 = sm_x[0][b * 32 + 2 * lane + 1];
-      const float xe1 = sm_x[1][b * 32 + 2 * lane], xo1 = sm_x[1][b * 32 + 2 * lane + 1];
-      float blk0 = 0.0f, blk1 = 0.0f;
-#define M5_U2_STEP(BY, J)                                                               \
-  {                                                                                     \
-    const float we = e2m1_x2_f32((BY) & 0x0Fu);                                         \
-    const float wo = e2m1_x2_f32((BY) >> 4);                                            \
-    blk0 = fma(we, sub_group_broadcast(xe0, J), blk0);                                  \
-    blk0 = fma(wo, sub_group_broadcast(xo0, J), blk0);                                  \
-    blk1 = fma(we, sub_group_broadcast(xe1, J), blk1);                                  \
-    blk1 = fma(wo, sub_group_broadcast(xo1, J), blk1);                                  \
-  }
-      M5_U2_STEP(q.s0, 0);  M5_U2_STEP(q.s1, 1);  M5_U2_STEP(q.s2, 2);  M5_U2_STEP(q.s3, 3);
-      M5_U2_STEP(q.s4, 4);  M5_U2_STEP(q.s5, 5);  M5_U2_STEP(q.s6, 6);  M5_U2_STEP(q.s7, 7);
-      M5_U2_STEP(q.s8, 8);  M5_U2_STEP(q.s9, 9);  M5_U2_STEP(q.sa, 10); M5_U2_STEP(q.sb, 11);
-      M5_U2_STEP(q.sc, 12); M5_U2_STEP(q.sd, 13); M5_U2_STEP(q.se, 14); M5_U2_STEP(q.sf, 15);
-#undef M5_U2_STEP
-      s0 = fma(blk0, sc, s0);
-      s1 = fma(blk1, sc, s1);
-    }
+    M5_W1_LOOP(M5_W1_LOAD_X(0) M5_W1_LOAD_X(1), float blk0 = 0.0f; float blk1 = 0.0f;, M5_W1_B2,
+               s0 = fma(blk0, sc, s0); s1 = fma(blk1, sc, s1);)
   } else if (cnt == 3u) {
-    for (uint b = 0; b < 24; ++b) {
-      const uchar16 q = q_cur;
-      const float sc = sc_cur;
-      if (b + 1 < 24) {
-        q_cur = intel_sub_group_block_read_uc16(q_tile + (size_t)(b + 1) * 256);
-        sc_cur = ue8m0_f32(s_tile[(b + 1) * 16 + lane]);
-      }
-      const float xe0 = sm_x[0][b * 32 + 2 * lane], xo0 = sm_x[0][b * 32 + 2 * lane + 1];
-      const float xe1 = sm_x[1][b * 32 + 2 * lane], xo1 = sm_x[1][b * 32 + 2 * lane + 1];
-      const float xe2 = sm_x[2][b * 32 + 2 * lane], xo2 = sm_x[2][b * 32 + 2 * lane + 1];
-      float blk0 = 0.0f, blk1 = 0.0f, blk2 = 0.0f;
-#define M5_U3_STEP(BY, J)                                                               \
-  {                                                                                     \
-    const float we = e2m1_x2_f32((BY) & 0x0Fu);                                         \
-    const float wo = e2m1_x2_f32((BY) >> 4);                                            \
-    blk0 = fma(we, sub_group_broadcast(xe0, J), blk0);                                  \
-    blk0 = fma(wo, sub_group_broadcast(xo0, J), blk0);                                  \
-    blk1 = fma(we, sub_group_broadcast(xe1, J), blk1);                                  \
-    blk1 = fma(wo, sub_group_broadcast(xo1, J), blk1);                                  \
-    blk2 = fma(we, sub_group_broadcast(xe2, J), blk2);                                  \
-    blk2 = fma(wo, sub_group_broadcast(xo2, J), blk2);                                  \
-  }
-      M5_U3_STEP(q.s0, 0);  M5_U3_STEP(q.s1, 1);  M5_U3_STEP(q.s2, 2);  M5_U3_STEP(q.s3, 3);
-      M5_U3_STEP(q.s4, 4);  M5_U3_STEP(q.s5, 5);  M5_U3_STEP(q.s6, 6);  M5_U3_STEP(q.s7, 7);
-      M5_U3_STEP(q.s8, 8);  M5_U3_STEP(q.s9, 9);  M5_U3_STEP(q.sa, 10); M5_U3_STEP(q.sb, 11);
-      M5_U3_STEP(q.sc, 12); M5_U3_STEP(q.sd, 13); M5_U3_STEP(q.se, 14); M5_U3_STEP(q.sf, 15);
-#undef M5_U3_STEP
-      s0 = fma(blk0, sc, s0);
-      s1 = fma(blk1, sc, s1);
-      s2 = fma(blk2, sc, s2);
-    }
+    M5_W1_LOOP(M5_W1_LOAD_X(0) M5_W1_LOAD_X(1) M5_W1_LOAD_X(2),
+               float blk0 = 0.0f; float blk1 = 0.0f; float blk2 = 0.0f;, M5_W1_B3,
+               s0 = fma(blk0, sc, s0); s1 = fma(blk1, sc, s1); s2 = fma(blk2, sc, s2);)
   } else {
-    for (uint b = 0; b < 24; ++b) {
-      const uchar16 q = q_cur;
-      const float sc = sc_cur;
-      if (b + 1 < 24) {
-        q_cur = intel_sub_group_block_read_uc16(q_tile + (size_t)(b + 1) * 256);
-        sc_cur = ue8m0_f32(s_tile[(b + 1) * 16 + lane]);
-      }
-      const float xe0 = sm_x[0][b * 32 + 2 * lane], xo0 = sm_x[0][b * 32 + 2 * lane + 1];
-      const float xe1 = sm_x[1][b * 32 + 2 * lane], xo1 = sm_x[1][b * 32 + 2 * lane + 1];
-      const float xe2 = sm_x[2][b * 32 + 2 * lane], xo2 = sm_x[2][b * 32 + 2 * lane + 1];
-      const float xe3 = sm_x[3][b * 32 + 2 * lane], xo3 = sm_x[3][b * 32 + 2 * lane + 1];
-      float blk0 = 0.0f, blk1 = 0.0f, blk2 = 0.0f, blk3 = 0.0f;
-#define M5_U4_STEP(BY, J)                                                               \
-  {                                                                                     \
-    const float we = e2m1_x2_f32((BY) & 0x0Fu);                                         \
-    const float wo = e2m1_x2_f32((BY) >> 4);                                            \
-    blk0 = fma(we, sub_group_broadcast(xe0, J), blk0);                                  \
-    blk0 = fma(wo, sub_group_broadcast(xo0, J), blk0);                                  \
-    blk1 = fma(we, sub_group_broadcast(xe1, J), blk1);                                  \
-    blk1 = fma(wo, sub_group_broadcast(xo1, J), blk1);                                  \
-    blk2 = fma(we, sub_group_broadcast(xe2, J), blk2);                                  \
-    blk2 = fma(wo, sub_group_broadcast(xo2, J), blk2);                                  \
-    blk3 = fma(we, sub_group_broadcast(xe3, J), blk3);                                  \
-    blk3 = fma(wo, sub_group_broadcast(xo3, J), blk3);                                  \
+    M5_W1_LOOP(M5_W1_LOAD_X(0) M5_W1_LOAD_X(1) M5_W1_LOAD_X(2) M5_W1_LOAD_X(3),
+               float blk0 = 0.0f; float blk1 = 0.0f; float blk2 = 0.0f; float blk3 = 0.0f;, M5_W1_B4,
+               s0 = fma(blk0, sc, s0); s1 = fma(blk1, sc, s1); s2 = fma(blk2, sc, s2); s3 = fma(blk3, sc, s3);)
   }
-      M5_U4_STEP(q.s0, 0);  M5_U4_STEP(q.s1, 1);  M5_U4_STEP(q.s2, 2);  M5_U4_STEP(q.s3, 3);
-      M5_U4_STEP(q.s4, 4);  M5_U4_STEP(q.s5, 5);  M5_U4_STEP(q.s6, 6);  M5_U4_STEP(q.s7, 7);
-      M5_U4_STEP(q.s8, 8);  M5_U4_STEP(q.s9, 9);  M5_U4_STEP(q.sa, 10); M5_U4_STEP(q.sb, 11);
-      M5_U4_STEP(q.sc, 12); M5_U4_STEP(q.sd, 13); M5_U4_STEP(q.se, 14); M5_U4_STEP(q.sf, 15);
-#undef M5_U4_STEP
-      s0 = fma(blk0, sc, s0);
-      s1 = fma(blk1, sc, s1);
-      s2 = fma(blk2, sc, s2);
-      s3 = fma(blk3, sc, s3);
-    }
-  }
+#undef M5_W1_B4
+#undef M5_W1_B3
+#undef M5_W1_B2
+#undef M5_W1_B1
+#undef M5_W1_LOOP
+#undef M5_W1_STEP
+#undef M5_W1_ACC
+#undef M5_W1_LOAD_X
 
 #define M5_STORE_ACT(SUM, RS)                                                                     \
   do {                                                                                            \
@@ -555,185 +331,105 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
 
   float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
 
+#define M5_W2_LOAD_H(R)                                                                 \
+  const uint hp##R = h##R##u[b * 16u + lane];                                           \
+  const float he##R = 0.5f * bf16f((ushort)(hp##R & 0xFFFFu));                          \
+  const float ho##R = 0.5f * bf16f((ushort)(hp##R >> 16));
+#define M5_W2_ACC_ROW(R, J)                                                             \
+  {                                                                                     \
+    const float a##R = sub_group_broadcast(he##R, J);                                   \
+    const float b##R = sub_group_broadcast(ho##R, J);                                   \
+    if (a##R != 0.0f || b##R != 0.0f) {                                                 \
+      blk##R = fma(we, a##R, blk##R);                                                   \
+      blk##R = fma(wo, b##R, blk##R);                                                   \
+    }                                                                                   \
+  }
+#define M5_W2_APPLY(BYTE, J, BODY)                                                      \
+  {                                                                                     \
+    const float we = e2m1_x2_f32((BYTE) & 0x0Fu);                                       \
+    const float wo = e2m1_x2_f32((BYTE) >> 4);                                          \
+    BODY(J)                                                                             \
+  }
+#define M5_W2_B(BY, J, BODY) if ((mask >> (J)) & 1u) M5_W2_APPLY(BY, J, BODY)
+#define M5_W2_LOOP(DECL_U, LOAD_H, ANY_EXPR, DECL_BLK, BODY, ACC_P)                     \
+  {                                                                                     \
+    DECL_U                                                                              \
+    for (uint b = b_start; b < b_end; ++b) {                                            \
+      LOAD_H                                                                            \
+      uint mask = sub_group_reduce_add((ANY_EXPR) ? (1u << lane) : 0u);                 \
+      if (mask == 0u) continue;                                                         \
+      __global const uchar* qb = q_tile + (size_t)b * 256;                              \
+      const float sc = ue8m0_f32(s_tile[b * 16 + lane]);                                \
+      DECL_BLK                                                                          \
+      if (popcount(mask) >= 6u) {                                                       \
+        const uchar16 qv = intel_sub_group_block_read_uc16(qb);                         \
+        M5_W2_B(qv.s0, 0, BODY)  M5_W2_B(qv.s1, 1, BODY)                                \
+        M5_W2_B(qv.s2, 2, BODY)  M5_W2_B(qv.s3, 3, BODY)                                \
+        M5_W2_B(qv.s4, 4, BODY)  M5_W2_B(qv.s5, 5, BODY)                                \
+        M5_W2_B(qv.s6, 6, BODY)  M5_W2_B(qv.s7, 7, BODY)                                \
+        M5_W2_B(qv.s8, 8, BODY)  M5_W2_B(qv.s9, 9, BODY)                                \
+        M5_W2_B(qv.sa, 10, BODY) M5_W2_B(qv.sb, 11, BODY)                               \
+        M5_W2_B(qv.sc, 12, BODY) M5_W2_B(qv.sd, 13, BODY)                               \
+        M5_W2_B(qv.se, 14, BODY) M5_W2_B(qv.sf, 15, BODY)                               \
+      } else {                                                                          \
+        while (mask) {                                                                  \
+          const uint j = ctz16(mask);                                                   \
+          mask &= mask - 1u;                                                            \
+          const uchar byte = qb[j * 16 + lane];                                         \
+          M5_W2_APPLY(byte, j, BODY)                                                    \
+        }                                                                               \
+      }                                                                                 \
+      ACC_P                                                                             \
+    }                                                                                   \
+  }
+#define M5_W2_B1(J)                                                                     \
+  blk0 = fma(we, sub_group_broadcast(he0, J), blk0);                                    \
+  blk0 = fma(wo, sub_group_broadcast(ho0, J), blk0);
+#define M5_W2_B2(J) M5_W2_ACC_ROW(0, J) M5_W2_ACC_ROW(1, J)
+#define M5_W2_B3(J) M5_W2_B2(J) M5_W2_ACC_ROW(2, J)
+#define M5_W2_B4(J) M5_W2_B3(J) M5_W2_ACC_ROW(3, J)
+
   if (cnt == 1u) {
-    __global const uint* h0u = (__global const uint*)h0p;
-    for (uint b = b_start; b < b_end; ++b) {
-      const uint hp0 = h0u[b * 16u + lane];
-      const float he0 = 0.5f * bf16f((ushort)(hp0 & 0xFFFFu));
-      const float ho0 = 0.5f * bf16f((ushort)(hp0 >> 16));
-      uint mask = sub_group_reduce_add((he0 != 0.0f || ho0 != 0.0f) ? (1u << lane) : 0u);
-      if (mask == 0u) continue;
-      __global const uchar* qb = q_tile + (size_t)b * 256;
-      const float sc = ue8m0_f32(s_tile[b * 16 + lane]);
-      float blk0 = 0.0f;
-      if (popcount(mask) >= 6u) {
-        const uchar16 qv = intel_sub_group_block_read_uc16(qb);
-#define M5_W2U1_B(BY, J)                                                                \
-  if ((mask >> (J)) & 1u) {                                                             \
-    blk0 = fma(e2m1_x2_f32((BY) & 0x0Fu), sub_group_broadcast(he0, J), blk0);           \
-    blk0 = fma(e2m1_x2_f32((BY) >> 4), sub_group_broadcast(ho0, J), blk0);              \
-  }
-        M5_W2U1_B(qv.s0, 0);  M5_W2U1_B(qv.s1, 1);  M5_W2U1_B(qv.s2, 2);  M5_W2U1_B(qv.s3, 3);
-        M5_W2U1_B(qv.s4, 4);  M5_W2U1_B(qv.s5, 5);  M5_W2U1_B(qv.s6, 6);  M5_W2U1_B(qv.s7, 7);
-        M5_W2U1_B(qv.s8, 8);  M5_W2U1_B(qv.s9, 9);  M5_W2U1_B(qv.sa, 10); M5_W2U1_B(qv.sb, 11);
-        M5_W2U1_B(qv.sc, 12); M5_W2U1_B(qv.sd, 13); M5_W2U1_B(qv.se, 14); M5_W2U1_B(qv.sf, 15);
-#undef M5_W2U1_B
-      } else {
-        while (mask) {
-          const uint j = ctz16(mask);
-          mask &= mask - 1u;
-          const uchar byte = qb[j * 16 + lane];
-          blk0 = fma(e2m1_x2_f32(byte & 0x0Fu), sub_group_broadcast(he0, j), blk0);
-          blk0 = fma(e2m1_x2_f32(byte >> 4), sub_group_broadcast(ho0, j), blk0);
-        }
-      }
-      p0 = fma(blk0, sc, p0);
-    }
+    M5_W2_LOOP(__global const uint* h0u = (__global const uint*)h0p;,
+               M5_W2_LOAD_H(0),
+               he0 != 0.0f || ho0 != 0.0f,
+               float blk0 = 0.0f;, M5_W2_B1,
+               p0 = fma(blk0, sc, p0);)
   } else if (cnt == 2u) {
-    __global const uint* h0u = (__global const uint*)h0p;
-    __global const uint* h1u = (__global const uint*)h1p;
-    for (uint b = b_start; b < b_end; ++b) {
-      const uint hp0 = h0u[b * 16u + lane], hp1 = h1u[b * 16u + lane];
-      const float he0 = 0.5f * bf16f((ushort)(hp0 & 0xFFFFu)), ho0 = 0.5f * bf16f((ushort)(hp0 >> 16));
-      const float he1 = 0.5f * bf16f((ushort)(hp1 & 0xFFFFu)), ho1 = 0.5f * bf16f((ushort)(hp1 >> 16));
-      const bool nz0 = (he0 != 0.0f || ho0 != 0.0f);
-      const bool nz1 = (he1 != 0.0f || ho1 != 0.0f);
-      uint mask = sub_group_reduce_add((nz0 || nz1) ? (1u << lane) : 0u);
-      if (mask == 0u) continue;
-      __global const uchar* qb = q_tile + (size_t)b * 256;
-      const float sc = ue8m0_f32(s_tile[b * 16 + lane]);
-      float blk0 = 0.0f, blk1 = 0.0f;
-#define M5_W2U2_APPLY(BYTE, J)                                                          \
-  {                                                                                     \
-    const float we = e2m1_x2_f32((BYTE) & 0x0Fu);                                       \
-    const float wo = e2m1_x2_f32((BYTE) >> 4);                                          \
-    const float a0 = sub_group_broadcast(he0, J), b0 = sub_group_broadcast(ho0, J);     \
-    if (a0 != 0.0f || b0 != 0.0f) { blk0 = fma(we, a0, blk0); blk0 = fma(wo, b0, blk0); } \
-    const float a1 = sub_group_broadcast(he1, J), b1 = sub_group_broadcast(ho1, J);     \
-    if (a1 != 0.0f || b1 != 0.0f) { blk1 = fma(we, a1, blk1); blk1 = fma(wo, b1, blk1); } \
-  }
-      if (popcount(mask) >= 6u) {
-        const uchar16 qv = intel_sub_group_block_read_uc16(qb);
-#define M5_W2U2_B(BY, J) if ((mask >> (J)) & 1u) M5_W2U2_APPLY(BY, J)
-        M5_W2U2_B(qv.s0, 0);  M5_W2U2_B(qv.s1, 1);  M5_W2U2_B(qv.s2, 2);  M5_W2U2_B(qv.s3, 3);
-        M5_W2U2_B(qv.s4, 4);  M5_W2U2_B(qv.s5, 5);  M5_W2U2_B(qv.s6, 6);  M5_W2U2_B(qv.s7, 7);
-        M5_W2U2_B(qv.s8, 8);  M5_W2U2_B(qv.s9, 9);  M5_W2U2_B(qv.sa, 10); M5_W2U2_B(qv.sb, 11);
-        M5_W2U2_B(qv.sc, 12); M5_W2U2_B(qv.sd, 13); M5_W2U2_B(qv.se, 14); M5_W2U2_B(qv.sf, 15);
-#undef M5_W2U2_B
-      } else {
-        while (mask) {
-          const uint j = ctz16(mask);
-          mask &= mask - 1u;
-          const uchar byte = qb[j * 16 + lane];
-          M5_W2U2_APPLY(byte, j);
-        }
-      }
-#undef M5_W2U2_APPLY
-      p0 = fma(blk0, sc, p0);
-      p1 = fma(blk1, sc, p1);
-    }
+    M5_W2_LOOP(__global const uint* h0u = (__global const uint*)h0p;
+               __global const uint* h1u = (__global const uint*)h1p;,
+               M5_W2_LOAD_H(0) M5_W2_LOAD_H(1),
+               he0 != 0.0f || ho0 != 0.0f || he1 != 0.0f || ho1 != 0.0f,
+               float blk0 = 0.0f; float blk1 = 0.0f;, M5_W2_B2,
+               p0 = fma(blk0, sc, p0); p1 = fma(blk1, sc, p1);)
   } else if (cnt == 3u) {
-    __global const uint* h0u = (__global const uint*)h0p;
-    __global const uint* h1u = (__global const uint*)h1p;
-    __global const uint* h2u = (__global const uint*)h2p;
-    for (uint b = b_start; b < b_end; ++b) {
-      const uint hp0 = h0u[b * 16u + lane], hp1 = h1u[b * 16u + lane], hp2 = h2u[b * 16u + lane];
-      const float he0 = 0.5f * bf16f((ushort)(hp0 & 0xFFFFu)), ho0 = 0.5f * bf16f((ushort)(hp0 >> 16));
-      const float he1 = 0.5f * bf16f((ushort)(hp1 & 0xFFFFu)), ho1 = 0.5f * bf16f((ushort)(hp1 >> 16));
-      const float he2 = 0.5f * bf16f((ushort)(hp2 & 0xFFFFu)), ho2 = 0.5f * bf16f((ushort)(hp2 >> 16));
-      const bool any = (he0 != 0.0f || ho0 != 0.0f || he1 != 0.0f || ho1 != 0.0f || he2 != 0.0f || ho2 != 0.0f);
-      uint mask = sub_group_reduce_add(any ? (1u << lane) : 0u);
-      if (mask == 0u) continue;
-      __global const uchar* qb = q_tile + (size_t)b * 256;
-      const float sc = ue8m0_f32(s_tile[b * 16 + lane]);
-      float blk0 = 0.0f, blk1 = 0.0f, blk2 = 0.0f;
-#define M5_W2U3_APPLY(BYTE, J)                                                          \
-  {                                                                                     \
-    const float we = e2m1_x2_f32((BYTE) & 0x0Fu);                                       \
-    const float wo = e2m1_x2_f32((BYTE) >> 4);                                          \
-    const float a0 = sub_group_broadcast(he0, J), b0 = sub_group_broadcast(ho0, J);     \
-    if (a0 != 0.0f || b0 != 0.0f) { blk0 = fma(we, a0, blk0); blk0 = fma(wo, b0, blk0); } \
-    const float a1 = sub_group_broadcast(he1, J), b1 = sub_group_broadcast(ho1, J);     \
-    if (a1 != 0.0f || b1 != 0.0f) { blk1 = fma(we, a1, blk1); blk1 = fma(wo, b1, blk1); } \
-    const float a2 = sub_group_broadcast(he2, J), b2 = sub_group_broadcast(ho2, J);     \
-    if (a2 != 0.0f || b2 != 0.0f) { blk2 = fma(we, a2, blk2); blk2 = fma(wo, b2, blk2); } \
-  }
-      if (popcount(mask) >= 6u) {
-        const uchar16 qv = intel_sub_group_block_read_uc16(qb);
-#define M5_W2U3_B(BY, J) if ((mask >> (J)) & 1u) M5_W2U3_APPLY(BY, J)
-        M5_W2U3_B(qv.s0, 0);  M5_W2U3_B(qv.s1, 1);  M5_W2U3_B(qv.s2, 2);  M5_W2U3_B(qv.s3, 3);
-        M5_W2U3_B(qv.s4, 4);  M5_W2U3_B(qv.s5, 5);  M5_W2U3_B(qv.s6, 6);  M5_W2U3_B(qv.s7, 7);
-        M5_W2U3_B(qv.s8, 8);  M5_W2U3_B(qv.s9, 9);  M5_W2U3_B(qv.sa, 10); M5_W2U3_B(qv.sb, 11);
-        M5_W2U3_B(qv.sc, 12); M5_W2U3_B(qv.sd, 13); M5_W2U3_B(qv.se, 14); M5_W2U3_B(qv.sf, 15);
-#undef M5_W2U3_B
-      } else {
-        while (mask) {
-          const uint j = ctz16(mask);
-          mask &= mask - 1u;
-          const uchar byte = qb[j * 16 + lane];
-          M5_W2U3_APPLY(byte, j);
-        }
-      }
-#undef M5_W2U3_APPLY
-      p0 = fma(blk0, sc, p0);
-      p1 = fma(blk1, sc, p1);
-      p2 = fma(blk2, sc, p2);
-    }
+    M5_W2_LOOP(__global const uint* h0u = (__global const uint*)h0p;
+               __global const uint* h1u = (__global const uint*)h1p;
+               __global const uint* h2u = (__global const uint*)h2p;,
+               M5_W2_LOAD_H(0) M5_W2_LOAD_H(1) M5_W2_LOAD_H(2),
+               he0 != 0.0f || ho0 != 0.0f || he1 != 0.0f || ho1 != 0.0f || he2 != 0.0f || ho2 != 0.0f,
+               float blk0 = 0.0f; float blk1 = 0.0f; float blk2 = 0.0f;, M5_W2_B3,
+               p0 = fma(blk0, sc, p0); p1 = fma(blk1, sc, p1); p2 = fma(blk2, sc, p2);)
   } else {
-    __global const uint* h0u = (__global const uint*)h0p;
-    __global const uint* h1u = (__global const uint*)h1p;
-    __global const uint* h2u = (__global const uint*)h2p;
-    __global const uint* h3u = (__global const uint*)h3p;
-    for (uint b = b_start; b < b_end; ++b) {
-      const uint hp0 = h0u[b * 16u + lane], hp1 = h1u[b * 16u + lane];
-      const uint hp2 = h2u[b * 16u + lane], hp3 = h3u[b * 16u + lane];
-      const float he0 = 0.5f * bf16f((ushort)(hp0 & 0xFFFFu)), ho0 = 0.5f * bf16f((ushort)(hp0 >> 16));
-      const float he1 = 0.5f * bf16f((ushort)(hp1 & 0xFFFFu)), ho1 = 0.5f * bf16f((ushort)(hp1 >> 16));
-      const float he2 = 0.5f * bf16f((ushort)(hp2 & 0xFFFFu)), ho2 = 0.5f * bf16f((ushort)(hp2 >> 16));
-      const float he3 = 0.5f * bf16f((ushort)(hp3 & 0xFFFFu)), ho3 = 0.5f * bf16f((ushort)(hp3 >> 16));
-      const bool any = (he0 != 0.0f || ho0 != 0.0f || he1 != 0.0f || ho1 != 0.0f ||
-                        he2 != 0.0f || ho2 != 0.0f || he3 != 0.0f || ho3 != 0.0f);
-      uint mask = sub_group_reduce_add(any ? (1u << lane) : 0u);
-      if (mask == 0u) continue;
-      __global const uchar* qb = q_tile + (size_t)b * 256;
-      const float sc = ue8m0_f32(s_tile[b * 16 + lane]);
-      float blk0 = 0.0f, blk1 = 0.0f, blk2 = 0.0f, blk3 = 0.0f;
-#define M5_W2U4_APPLY(BYTE, J)                                                          \
-  {                                                                                     \
-    const float we = e2m1_x2_f32((BYTE) & 0x0Fu);                                       \
-    const float wo = e2m1_x2_f32((BYTE) >> 4);                                          \
-    const float a0 = sub_group_broadcast(he0, J), b0 = sub_group_broadcast(ho0, J);     \
-    if (a0 != 0.0f || b0 != 0.0f) { blk0 = fma(we, a0, blk0); blk0 = fma(wo, b0, blk0); } \
-    const float a1 = sub_group_broadcast(he1, J), b1 = sub_group_broadcast(ho1, J);     \
-    if (a1 != 0.0f || b1 != 0.0f) { blk1 = fma(we, a1, blk1); blk1 = fma(wo, b1, blk1); } \
-    const float a2 = sub_group_broadcast(he2, J), b2 = sub_group_broadcast(ho2, J);     \
-    if (a2 != 0.0f || b2 != 0.0f) { blk2 = fma(we, a2, blk2); blk2 = fma(wo, b2, blk2); } \
-    const float a3 = sub_group_broadcast(he3, J), b3 = sub_group_broadcast(ho3, J);     \
-    if (a3 != 0.0f || b3 != 0.0f) { blk3 = fma(we, a3, blk3); blk3 = fma(wo, b3, blk3); } \
+    M5_W2_LOOP(__global const uint* h0u = (__global const uint*)h0p;
+               __global const uint* h1u = (__global const uint*)h1p;
+               __global const uint* h2u = (__global const uint*)h2p;
+               __global const uint* h3u = (__global const uint*)h3p;,
+               M5_W2_LOAD_H(0) M5_W2_LOAD_H(1) M5_W2_LOAD_H(2) M5_W2_LOAD_H(3),
+               he0 != 0.0f || ho0 != 0.0f || he1 != 0.0f || ho1 != 0.0f ||
+               he2 != 0.0f || ho2 != 0.0f || he3 != 0.0f || ho3 != 0.0f,
+               float blk0 = 0.0f; float blk1 = 0.0f; float blk2 = 0.0f; float blk3 = 0.0f;, M5_W2_B4,
+               p0 = fma(blk0, sc, p0); p1 = fma(blk1, sc, p1); p2 = fma(blk2, sc, p2); p3 = fma(blk3, sc, p3);)
   }
-      if (popcount(mask) >= 6u) {
-        const uchar16 qv = intel_sub_group_block_read_uc16(qb);
-#define M5_W2U4_B(BY, J) if ((mask >> (J)) & 1u) M5_W2U4_APPLY(BY, J)
-        M5_W2U4_B(qv.s0, 0);  M5_W2U4_B(qv.s1, 1);  M5_W2U4_B(qv.s2, 2);  M5_W2U4_B(qv.s3, 3);
-        M5_W2U4_B(qv.s4, 4);  M5_W2U4_B(qv.s5, 5);  M5_W2U4_B(qv.s6, 6);  M5_W2U4_B(qv.s7, 7);
-        M5_W2U4_B(qv.s8, 8);  M5_W2U4_B(qv.s9, 9);  M5_W2U4_B(qv.sa, 10); M5_W2U4_B(qv.sb, 11);
-        M5_W2U4_B(qv.sc, 12); M5_W2U4_B(qv.sd, 13); M5_W2U4_B(qv.se, 14); M5_W2U4_B(qv.sf, 15);
-#undef M5_W2U4_B
-      } else {
-        while (mask) {
-          const uint j = ctz16(mask);
-          mask &= mask - 1u;
-          const uchar byte = qb[j * 16 + lane];
-          M5_W2U4_APPLY(byte, j);
-        }
-      }
-#undef M5_W2U4_APPLY
-      p0 = fma(blk0, sc, p0);
-      p1 = fma(blk1, sc, p1);
-      p2 = fma(blk2, sc, p2);
-      p3 = fma(blk3, sc, p3);
-    }
-  }
+#undef M5_W2_B4
+#undef M5_W2_B3
+#undef M5_W2_B2
+#undef M5_W2_B1
+#undef M5_W2_LOOP
+#undef M5_W2_B
+#undef M5_W2_APPLY
+#undef M5_W2_ACC_ROW
+#undef M5_W2_LOAD_H
 
   __local float sm_part[4][4][16];
   sm_part[0][sgid][lane] = p0;

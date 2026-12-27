@@ -1,9 +1,10 @@
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 #include <functional>
 #include <span>
+#include <vector>
 
 #include "cpu/expert_int4.h"   // cpu::Pool, cpu::Isa
 
@@ -56,12 +57,19 @@ void transpose_w2_mxfp4_slice(const uint8_t* w2_q, const uint8_t* w2_s, uint8_t*
 //   w2_s: [latent/16][inter/32][16 lanes]
 void swizzle_vram_mxfp4_expert(const uint8_t* src_expert, uint8_t* dst_expert, uint32_t latent, uint32_t inter);
 
-// Evaluates a batch of `count` MXFP4 latent experts for one activation vector
-// `x_f32` [latent], accumulating `sum_k weight_k * expert_k(x)` into `y_out`
-// [latent] (zeroed by this call). Uses AVX-512 (Zen 4) when available, else AVX2.
-void mxfp4_latent_experts_add(const Mxfp4ExpertView* experts, uint32_t count, const float* x_f32,
-                              uint32_t latent, uint32_t inter, float clamp_scale, float* y_out,
-                              std::vector<float>& scratch_h, Pool* pool, Isa isa);
+inline void spin_barrier(std::atomic<unsigned>& arrived, std::atomic<unsigned>& gen, unsigned workers) {
+  const unsigned g = gen.load(std::memory_order_relaxed);
+  if (arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == workers) {
+    arrived.store(0, std::memory_order_relaxed);
+    gen.store(g + 1, std::memory_order_release);
+  } else {
+    while (gen.load(std::memory_order_acquire) == g) {
+#if defined(__x86_64__) || defined(_M_X64)
+      __builtin_ia32_pause();
+#endif
+    }
+  }
+}
 
 // All rows in one layer. Each view belongs to one unique expert. A row indexes
 // those views in router order, independent of the order in which reads finish.
@@ -73,18 +81,7 @@ struct Mxfp4Row {
   float weight[10];
 };
 
-double mxfp4_rows(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
-                  uint32_t ready, std::function_ref<void(uint32_t)> fetch, uint32_t latent, uint32_t inter,
-                  float clamp, std::vector<float>& scratch, Pool& pool, Isa isa);
-
-// Async-batch variant: caller has already submitted async I/O for views[ready..views.size()).
-// All worker threads compute RAM hits while I/O runs in the background, then one thread reaps
-// completions via `wait_io()` and all workers evaluate the cold misses in the same pool dispatch.
-double mxfp4_rows_async(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
-                        uint32_t ready, std::function_ref<void()> wait_io, uint32_t latent, uint32_t inter,
-                        float clamp, std::vector<float>& scratch, Pool& pool, Isa isa);
-
-// Extended async variant supporting:
+// Async pipelined evaluation supporting:
 //  - `promote_slice(tid, nthreads)`: optional parallel work (e.g., probation w2 transpose) executed by
 //    all workers at the start of the dispatch while NVMe DMA is already in flight.
 //  - `wait_some_io(out_view_indices, max_out)`: optional incremental CQE reaper returning newly ready

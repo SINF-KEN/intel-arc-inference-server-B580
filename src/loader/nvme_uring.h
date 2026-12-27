@@ -18,7 +18,6 @@ namespace loader {
 struct NvmeReadReq {
   uint64_t offset = 0;       // 4096-byte aligned file offset when O_DIRECT is active
   uint32_t length = 0;       // 4096-byte aligned byte count when O_DIRECT is active
-  uint32_t buf_index = 0;    // registered fixed-buffer slot index (used when registered)
   void* dst = nullptr;       // destination pointer (4096-byte aligned when O_DIRECT is active)
   uint32_t fd_index = 0;     // file index in multi-shard reader (0 for single-file)
   uint32_t min_bytes = 0;    // minimum valid bytes (0 => require exact `length`; >0 allows O_DIRECT EOF tail)
@@ -35,10 +34,6 @@ class NvmeUringReader {
 
   NvmeUringReader(const NvmeUringReader&) = delete;
   NvmeUringReader& operator=(const NvmeUringReader&) = delete;
-
-  // Registers caller-owned page-aligned staging buffers for zero-copy IORING_OP_READ_FIXED.
-  // Returns true if kernel buffer registration succeeded.
-  bool register_buffers(const std::vector<std::pair<void*, size_t>>& bufs);
 
   // Submits all requests in `reqs` in batched io_uring_enter waves and waits for completion.
   // Throws std::runtime_error on short read or kernel I/O error.
@@ -63,7 +58,6 @@ class NvmeUringReader {
   bool o_direct_active(uint32_t fd_index = 0) const {
     return fd_index < fd_direct_.size() && fd_direct_[fd_index] != 0;
   }
-  bool fixed_buffers_active() const { return fixed_bufs_; }
   uint32_t queue_capacity() const { return sq_entries_; }
   uint32_t inflight() const { return inflight_; }
   uint64_t total_reads() const { return total_reads_; }
@@ -77,7 +71,6 @@ class NvmeUringReader {
   std::vector<uint8_t> fd_direct_;
   int ring_fd_ = -1;
   bool uring_active_ = false;
-  bool fixed_bufs_ = false;
   uint32_t sq_entries_ = 0;
   uint32_t cq_entries_ = 0;
   uint32_t inflight_ = 0;

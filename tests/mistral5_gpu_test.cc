@@ -306,6 +306,40 @@ void test_gdp_gpu(l0::Context& ctx) {
 }
 
 // Verify GPU MXFP4 expert kernels (m5_mxfp4_expert_w1 + w2) against CPU AVX-512 & scalar ref.
+void test_route(l0::Context& ctx) {
+  // Equal scores across subgroups, both halves of one lane and an entire row.
+  constexpr uint32_t experts = 512, top = 10;
+  constexpr uint32_t expected[top] = {0, 1, 16, 31, 64, 255, 256, 257, 272, 511};
+  float logits[2 * experts]{}, bias[experts]{};
+  for (auto e : expected) logits[e] = 1.0f;
+  uint32_t ids[2 * top];
+  float weights[2 * top];
+  l0::Module mod(ctx, kernels::path("m5_moe"));
+  auto cl = l0::CmdList::immediate(ctx);
+  l0::Mem x(ctx, l0::MemKind::Device, sizeof logits), b(ctx, l0::MemKind::Device, sizeof bias);
+  l0::Mem i(ctx, l0::MemKind::Device, sizeof ids), w(ctx, l0::MemKind::Device, sizeof weights);
+  cl.copy(x.ptr(), logits, sizeof logits);
+  cl.copy(b.ptr(), bias, sizeof bias);
+  auto route = mod.kernel("m5_route");
+  route.group_size(256);
+  route.arg_ptr(0, x.ptr());
+  route.arg_ptr(1, b.ptr());
+  route.arg_ptr(2, i.ptr());
+  route.arg_ptr(3, w.ptr());
+  route.arg(4, 10.0f);
+  for (uint32_t space : {0u, 1u}) {
+    route.arg(5, space);
+    cl.launch(route, 1, 2);
+    cl.copy(ids, i.ptr(), sizeof ids);
+    cl.copy(weights, w.ptr(), sizeof weights);
+    for (uint32_t k = 0; k < top; ++k) {
+      check(ids[k] == expected[k] && ids[top + k] == k, "router tie order");
+      check(weights[k] == weights[0] && weights[top + k] == 1.0f, "router weights");
+    }
+  }
+  std::print("PASS router ties in logit and score space\n");
+}
+
 void test_mxfp4_gpu(l0::Context& ctx) {
   constexpr uint32_t LAT = 768, INTER = 4096, TOPK = 10, E = 512;
   constexpr size_t W1Q = INTER * (LAT / 2), W1S = INTER * (LAT / 32);
@@ -336,7 +370,6 @@ void test_mxfp4_gpu(l0::Context& ctx) {
   std::vector<int32_t> slot_map(E, -1);
   slot_map[17] = 0;
   slot_map[403] = 1;
-  uint32_t topk_ids[TOPK] = {17, 5, 403, 1, 2, 3, 4, 6, 7, 8};
   float topk_w[TOPK] = {0.5f, 0.3f, 0.8f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f};
 
   // CPU scalar reference for the 2 VRAM experts
@@ -347,20 +380,11 @@ void test_mxfp4_gpu(l0::Context& ctx) {
   cpu::mxfp4_latent_expert_ref(v0, x_f32.data(), LAT, INTER, 16.0f, ref_y.data());
   cpu::mxfp4_latent_expert_ref(v1, x_f32.data(), LAT, INTER, 16.0f, ref_y.data());
 
-  // GPU run
+  // GPU run: verify union-batched VRAM kernels (m5_vram_union + w1_union + w2_union + w2_combine)
+  // against CPU scalar reference and bitwise M=1 == M=4 parity across mixed 1/2/3/4-user sharing.
   l0::Module mod(ctx, kernels::path("m5_moe"));
-  l0::Kernel kw1 = mod.kernel("m5_mxfp4_expert_w1");
-  l0::Kernel kw2 = mod.kernel("m5_mxfp4_expert_w2");
-  kw1.group_size(64);
-  kw2.group_size(64);
-
-  l0::Mem d_x(ctx, l0::MemKind::Device, LAT * 2, 256);
-  l0::Mem d_ids(ctx, l0::MemKind::Device, TOPK * 4, 256);
-  l0::Mem d_w(ctx, l0::MemKind::Device, TOPK * 4, 256);
   l0::Mem d_map(ctx, l0::MemKind::Device, E * 4, 256);
   l0::Mem d_pool(ctx, l0::MemKind::Device, pool.size(), 256);
-  l0::Mem d_h(ctx, l0::MemKind::Device, TOPK * INTER * 2, 256);
-  l0::Mem d_y(ctx, l0::MemKind::Device, LAT * 4, 256);
 
   // Swizzle the 2 VRAM experts into the coalesced subgroup-16 GPU layout before upload
   std::vector<uint8_t> pool_swiz(2 * EXP_B);
@@ -368,45 +392,8 @@ void test_mxfp4_gpu(l0::Context& ctx) {
   cpu::swizzle_vram_mxfp4_expert(pool.data() + EXP_B, pool_swiz.data() + EXP_B, LAT, INTER);
 
   l0::CmdList cl = l0::CmdList::immediate(ctx);
-  cl.copy(d_x.ptr(), x_bf16.data(), LAT * 2);
-  cl.copy(d_ids.ptr(), topk_ids, TOPK * 4);
-  cl.copy(d_w.ptr(), topk_w, TOPK * 4);
-  cl.copy(d_map.ptr(), slot_map.data(), E * 4);
   cl.copy(d_pool.ptr(), pool_swiz.data(), pool_swiz.size());
 
-  kw1.arg_ptr(0, d_x.ptr());
-  kw1.arg_ptr(1, d_ids.ptr());
-  kw1.arg_ptr(2, d_map.ptr());
-  kw1.arg_ptr(3, d_pool.ptr());
-  kw1.arg_ptr(4, d_h.ptr());
-  kw1.arg(5, 16.0f);
-  cl.launch(kw1, INTER / 64, TOPK);
-
-  kw2.arg_ptr(0, d_h.ptr());
-  kw2.arg_ptr(1, d_ids.ptr());
-  kw2.arg_ptr(2, d_w.ptr());
-  kw2.arg_ptr(3, d_map.ptr());
-  kw2.arg_ptr(4, d_pool.ptr());
-  kw2.arg_ptr(5, d_y.ptr());
-  cl.launch(kw2, LAT / 16);
-
-  std::vector<float> got_y(LAT);
-  cl.copy(got_y.data(), d_y.ptr(), LAT * 4);
-  std::vector<uint16_t> got_h(16);
-  cl.copy(got_h.data(), d_h.ptr(), 16 * 2);
-
-  for (uint32_t i = 0; i < 6; ++i) {
-    std::print("  i={}: got_y={:.5f} ref_y={:.5f} h0={:.5f}\n", i, got_y[i], ref_y[i], common::bf16_to_f32(got_h[i]));
-  }
-  float max_rel = 0.0f;
-  for (uint32_t i = 0; i < LAT; ++i) {
-    max_rel = std::max(max_rel, std::fabs(got_y[i] - ref_y[i]) / std::max(1.0f, std::fabs(ref_y[i])));
-  }
-  std::print("PASS test_mxfp4_gpu (max_rel={:.2e})\n", max_rel);
-  check(max_rel < 5e-3f, "MXFP4 GPU kernel mismatch vs CPU scalar ref");
-
-  // Also verify union-batched VRAM kernels (m5_vram_union + w1_union + w2_union + w2_combine)
-  // are bitwise identical between M=1 and M=4 across ALL 4 rows with mixed 1/2/3/4-user sharing.
   l0::Kernel kunion = mod.kernel("m5_vram_union");
   l0::Kernel kw1u = mod.kernel("m5_mxfp4_expert_w1_union");
   l0::Kernel kw2u = mod.kernel("m5_mxfp4_expert_w2_union");
@@ -575,6 +562,7 @@ int main() {
   test_int8(ctx, false);
   test_int8(ctx, true);
   test_gdp_gpu(ctx);
+  test_route(ctx);
   test_mxfp4_gpu(ctx);
   test_int4(ctx, false);
   test_int4(ctx, true);

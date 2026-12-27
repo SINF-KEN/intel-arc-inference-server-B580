@@ -10,12 +10,10 @@
 #include "cpu/expert_mxfp4.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
-#include "l0/fence.h"
 #include "l0/gpu_trace.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
-#include "l0/queue.h"
 #include "loader/mistral5_loader.h"
 
 namespace runtime::mistral5 {
@@ -136,8 +134,6 @@ class Mistral5Engine {
   size_t conv_bytes_ = 0, rec_bytes_ = 0;
   uint64_t drafted_ = 0, accepted_ = 0;
 
-  l0::Queue queue_;
-  l0::Fence fence_;
   l0::CmdList imm_;   // immediate command list for low-overhead per-block async overlap
   std::unique_ptr<l0::GpuTraceRing> gpu_trace_;
   int32_t trace_block_ = -1;

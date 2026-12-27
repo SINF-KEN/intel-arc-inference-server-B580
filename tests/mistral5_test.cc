@@ -128,8 +128,20 @@ void test_mxfp4_cpu_kernel() {
   std::vector<float> scratch;
   std::vector<float> got_avx2(kLat, 0.0f);
   cpu::Pool pool(4);
-  cpu::mxfp4_latent_experts_add(views.data(), kCount, x.data(), kLat, kInter, kClamp, got_avx2.data(), scratch,
-                                &pool, cpu::Isa::Avx2);
+  auto nop_promote = [](unsigned, unsigned) {};
+  auto nop_some = [](uint32_t*, uint32_t) -> uint32_t { return 0; };
+  auto nop_wait = []() {};
+  auto eval_single = [&](const std::vector<cpu::Mxfp4ExpertView>& vs, const float* xin, uint32_t lat, uint32_t inter,
+                         float clamp, float* yout, cpu::Isa isa) {
+    cpu::Mxfp4Row row{xin, yout, uint32_t(vs.size()), {}, {}};
+    for (uint32_t e = 0; e < vs.size(); ++e) {
+      row.index[e] = e;
+      row.weight[e] = vs[e].route_weight;
+    }
+    cpu::mxfp4_rows_async_pipelined(std::span<const cpu::Mxfp4Row>(&row, 1), vs, uint32_t(vs.size()), false,
+                                    nop_promote, false, nop_some, nop_wait, lat, inter, clamp, scratch, pool, isa);
+  };
+  eval_single(views, x.data(), kLat, kInter, kClamp, got_avx2.data(), cpu::Isa::Avx2);
   float max_err2 = 0.0f;
   for (uint32_t i = 0; i < kLat; ++i) {
     const float rel = std::fabs(got_avx2[i] - ref[i]) / std::max(1.0f, std::fabs(ref[i]));
@@ -147,8 +159,7 @@ void test_mxfp4_cpu_kernel() {
     views_t[e] = {w1q[e].data(), w1s[e].data(), w2q_t[e].data(), w2s_t[e].data(), views[e].route_weight, true};
   }
   std::vector<float> got_t_avx2(kLat, 0.0f);
-  cpu::mxfp4_latent_experts_add(views_t.data(), kCount, x.data(), kLat, kInter, kClamp, got_t_avx2.data(), scratch,
-                                &pool, cpu::Isa::Avx2);
+  eval_single(views_t, x.data(), kLat, kInter, kClamp, got_t_avx2.data(), cpu::Isa::Avx2);
   float max_err2_t = 0.0f;
   for (uint32_t i = 0; i < kLat; ++i) {
     const float rel = std::fabs(got_t_avx2[i] - ref[i]) / std::max(1.0f, std::fabs(ref[i]));
@@ -158,8 +169,7 @@ void test_mxfp4_cpu_kernel() {
 
   if (cpu::cpu_has_avx512()) {
     std::vector<float> got_avx512(kLat, 0.0f);
-    cpu::mxfp4_latent_experts_add(views.data(), kCount, x.data(), kLat, kInter, kClamp, got_avx512.data(), scratch,
-                                  &pool, cpu::Isa::Avx512);
+    eval_single(views, x.data(), kLat, kInter, kClamp, got_avx512.data(), cpu::Isa::Avx512);
     float max_err512 = 0.0f;
     for (uint32_t i = 0; i < kLat; ++i) {
       const float rel = std::fabs(got_avx512[i] - ref[i]) / std::max(1.0f, std::fabs(ref[i]));
@@ -168,8 +178,7 @@ void test_mxfp4_cpu_kernel() {
     check(max_err512 < 1e-4f, "AVX-512 MXFP4 expert mismatch vs scalar ref");
 
     std::vector<float> got_t_avx512(kLat, 0.0f);
-    cpu::mxfp4_latent_experts_add(views_t.data(), kCount, x.data(), kLat, kInter, kClamp, got_t_avx512.data(), scratch,
-                                  &pool, cpu::Isa::Avx512);
+    eval_single(views_t, x.data(), kLat, kInter, kClamp, got_t_avx512.data(), cpu::Isa::Avx512);
     float max_err512_t = 0.0f;
     for (uint32_t i = 0; i < kLat; ++i) {
       const float rel = std::fabs(got_t_avx512[i] - ref[i]) / std::max(1.0f, std::fabs(ref[i]));
@@ -187,13 +196,11 @@ void test_mxfp4_cpu_kernel() {
         row.weight[j] = views[j].route_weight;
       }
     }
-    unsigned reads = 0;
-    auto read = [&](uint32_t i) {
-      check(i == kCount - 1, "read the wrong expert");
-      ++reads;
-    };
-    cpu::mxfp4_rows(rows, mixed, kCount - 1, read, kLat, kInter, kClamp, scratch, pool, cpu::Isa::Avx512);
-    check(reads == 1, "shared expert must be fetched once");
+    unsigned waits = 0;
+    auto wait_one = [&]() { ++waits; };
+    cpu::mxfp4_rows_async_pipelined(rows, mixed, kCount - 1, false, nop_promote, false, nop_some, wait_one,
+                                    kLat, kInter, kClamp, scratch, pool, cpu::Isa::Avx512);
+    check(waits == 1, "shared cold expert wait must run once");
     check(first == got_t_avx512 && warm == first, "first touch and promoted expert results must match");
     std::print("PASS test_mxfp4_cpu_kernel (AVX2={:.2e}/{:.2e}, AVX-512={:.2e}/{:.2e})\n",
                max_err2, max_err2_t, max_err512, max_err512_t);
@@ -221,8 +228,8 @@ void test_mxfp4_cpu_kernel() {
     std::vector<float> pref(kProdLat, 0.0f), pgot(kProdLat, 0.0f), pgott(kProdLat, 0.0f);
     cpu::mxfp4_latent_expert_ref(pv, px.data(), kProdLat, kProdInter, kOddClamp, pref.data());
     const cpu::Isa best = cpu::best_isa();
-    cpu::mxfp4_latent_experts_add(&pv, 1, px.data(), kProdLat, kProdInter, kOddClamp, pgot.data(), scratch, &pool, best);
-    cpu::mxfp4_latent_experts_add(&pvt, 1, px.data(), kProdLat, kProdInter, kOddClamp, pgott.data(), scratch, &pool, best);
+    eval_single({pv}, px.data(), kProdLat, kProdInter, kOddClamp, pgot.data(), best);
+    eval_single({pvt}, px.data(), kProdLat, kProdInter, kOddClamp, pgott.data(), best);
     float max_p = 0.0f, max_pt = 0.0f;
     for (uint32_t i = 0; i < kProdLat; ++i) {
       max_p = std::max(max_p, std::fabs(pgot[i] - pref[i]) / std::max(1.0f, std::fabs(pref[i])));
@@ -310,9 +317,9 @@ void test_mxfp4_cpu_kernel() {
           batch_rows[r].index[s] = r_idx[r][s];
           batch_rows[r].weight[s] = r_wt[r][s];
         }
-        auto nop_fetch = [](uint32_t) {};
-        cpu::mxfp4_rows(std::span<const cpu::Mxfp4Row>(&sr, 1), uv_trans, kNumExp, nop_fetch,
-                        kProdLat, kUInter, kClamp, scratch, pool, cpu::Isa::Avx512);
+        cpu::mxfp4_rows_async_pipelined(std::span<const cpu::Mxfp4Row>(&sr, 1), uv_trans, kNumExp, false,
+                                        nop_promote, false, nop_some, nop_wait,
+                                        kProdLat, kUInter, kClamp, scratch, pool, cpu::Isa::Avx512);
       }
 
       uint32_t next_cqe;
