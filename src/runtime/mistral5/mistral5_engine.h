@@ -80,6 +80,12 @@ class Mistral5Engine {
 
   // Read full vocab fp32 logits [vocab] from the last step.
   void read_logits_into(float* dst);
+  // Current row's full vocab fp32 logits in pinned host USM (valid until next logits/read_logits call).
+  const float* read_logits();
+  // When the current row is a Q2+INT8-rescored draft step, unpack its rescored (id, logit)
+  // candidates (at most kDraftRescoreCands) and return the count, or 0 if full-vocab logits apply.
+  static constexpr uint32_t kDraftRescoreCands = 512;
+  uint32_t read_draft_candidates(uint32_t* ids, float* vals) const;
 
   uint32_t pos() const { return pos_; }
   uint32_t max_len() const { return max_len_; }
@@ -113,8 +119,9 @@ class Mistral5Engine {
   void run_block(const loader::M5BlockWeights& bw, uint32_t pos, uint32_t rows);
   void project_draft(const uint16_t* embedding, const uint16_t* hidden, uint32_t rows);
   // For a single draft row, return the winning score's estimated share.
-  double logits(const void* hidden, uint32_t rows, bool check_draft = false, bool is_draft = false);
-  void forward(std::span<const uint32_t> ids, bool prompt, bool head);
+  double logits(const void* hidden, uint32_t rows, bool check_draft = false, bool is_draft = false,
+                bool prefetch_sample = false);
+  void forward(std::span<const uint32_t> ids, bool prompt, bool head, bool prefetch_sample = false);
   void transfer_state(void* host, bool load);
   void transfer_kv(uint32_t begin, uint32_t end, void* host, bool load);
 
@@ -194,6 +201,10 @@ class Mistral5Engine {
   l0::Mem h_stepA_usm_;   // Pinned Host USM: [top_k u32 | top_k f32 | expert_latent f32]
   l0::Mem h_cpu_y_usm_;   // Pinned Host USM: fp32 [moe_layers][768] (zero-race per-layer handoff)
   l0::Mem h_next_id_usm_; // Pinned Host USM: u32 [1]
+  l0::Mem h_logits_usm_[2];    // Pinned Host USM ping-pong: fp32 [vocab] each for zero-bounce D2H
+  int32_t prefetched_row_ = -1;
+  uint32_t prefetched_slot_ = 0;
+  bool draft_cands_valid_ = false;
   l0::Mem h_funnel_x_usm_;     // Pinned Host USM: bf16 [verify * dim]
   l0::Mem h_funnel_ids_usm_;   // Pinned Host USM: u32 [verify * 1024]
   l0::Mem h_funnel_vals_usm_;  // Pinned Host USM: fp32 [verify * 1024]

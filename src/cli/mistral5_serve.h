@@ -172,9 +172,21 @@ struct Mistral5EngineAdapter : server::EngineIface {
 
  private:
   uint32_t sample_current(const server::Sampling& s, server::Noise n, std::span<const uint32_t> tail = {}) {
-    host_logits_.resize(eng.vocab());
-    eng.read_logits_into(host_logits_.data());
-    return server::draw(server::filter_probs(host_logits_.data(), vocab_used_, s, tail), n);
+    if (!s.grammar && !s.banning()) {
+      uint32_t cids[runtime::mistral5::Mistral5Engine::kDraftRescoreCands];
+      float cvals[runtime::mistral5::Mistral5Engine::kDraftRescoreCands];
+      if (const uint32_t nc = eng.read_draft_candidates(cids, cvals); nc > 0) {
+        uint32_t valid = 0;
+        for (uint32_t i = 0; i < nc; ++i)
+          if (cids[i] < vocab_used_) ++valid;
+        if (valid > 0 && (s.top_k == 0 || s.top_k <= valid)) {
+          server::Sampling ds = s;
+          ds.top_k = s.top_k == 0 ? valid : s.top_k;
+          return server::draw(server::filter_top(cids, cvals, nc, vocab_used_, ds, tail), n);
+        }
+      }
+    }
+    return server::draw(server::filter_probs(eng.read_logits(), vocab_used_, s, tail), n);
   }
 
   void settle_first(const server::Sampling& s) {
@@ -197,7 +209,6 @@ struct Mistral5EngineAdapter : server::EngineIface {
   uint32_t drafted_ = 0;
   uint32_t vocab_used_ = 0;
   bool fixed_k_;
-  std::vector<float> host_logits_;
   uint64_t key_ = 0;
   bool first_settled_ = false;
   bool seeded_ = false;
