@@ -993,7 +993,7 @@ uint32_t Mistral5Engine::ingest(const std::vector<uint32_t>& ids, const BlockHoo
   return pending_;
 }
 
-std::vector<uint32_t> Mistral5Engine::step_many(uint32_t k, uint32_t anchor, const Sample& sample) {
+std::vector<uint32_t> Mistral5Engine::step_many(uint32_t k, uint32_t anchor, const Sample& sample, bool fixed_k) {
   if (pos_ == max_len_) throw std::runtime_error("Mistral5Engine: sequence exceeded max_len");
   common::chrome_trace::ScopedSpan sm_sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "step",
                                          "m5_step_many");
@@ -1013,14 +1013,14 @@ std::vector<uint32_t> Mistral5Engine::step_many(uint32_t k, uint32_t anchor, con
     project_draft(d_embed_.as<uint16_t>(), (i ? d_mtp_hidden_ : d_hidden_).as<uint16_t>(), 1);
     run_block(draft, pos_ + i, 1);
     read_norm(draft.attn_conn.read_logit, model_.mtp_norm, d_mtp_hidden_.ptr(), 1, "mtp_final_norm");
-    const double share = logits(d_mtp_hidden_.ptr(), 1, true);
+    const double share = logits(d_mtp_hidden_.ptr(), 1, !fixed_k);
     // One more target row cost about a third of a token on the B580.
     // Below that share only 6 of 31 guesses matched the target.
-    if (share < 1.0 / 3) break;
+    if (!fixed_k && share < 1.0 / 3) break;
     logit_row_ = 0;
     ids.push_back(sample ? sample(ids) : *h_next_id_usm_.as<uint32_t>());
     // Below 0.8 only 19 of 146 subsequent drafts survived.
-    if (share < 0.8) break;
+    if (!fixed_k && share < 0.8) break;
   }
   last_drafts_ = uint32_t(ids.size()) - 1;
   verify_start_ = pos_;

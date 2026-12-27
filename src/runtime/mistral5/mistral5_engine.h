@@ -71,7 +71,7 @@ class Mistral5Engine {
   // same position and history on both the draft and the verification row.
   using Sample = std::function<uint32_t(std::span<const uint32_t>)>;
   std::vector<uint32_t> step_many(uint32_t k) { return step_many(k, pending_, {}); }
-  std::vector<uint32_t> step_many(uint32_t k, uint32_t anchor, const Sample& sample);
+  std::vector<uint32_t> step_many(uint32_t k, uint32_t anchor, const Sample& sample, bool fixed_k = false);
   void truncate_to(uint32_t pos);
   // Step one token id and return greedy argmax next token id.
   uint32_t step(uint32_t token_id);

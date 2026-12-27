@@ -62,7 +62,8 @@ Below one third, the engine omits that prediction and verifies the current token
 From one third to under 80% it includes the prediction and stops drafting. At 80% or higher it can extend
 the burst, up to the requested limit. On two B580 requests only 6 of 31 guesses below one third matched,
 and only 19 of 146 follow-on guesses matched when the first prediction was below 80%. The draft count
-includes only candidates sent for verification.
+includes only candidates sent for verification. For benchmarking, `b70-serve --spec-fixed-k` skips
+confidence scoring and drafts the full count up to the remaining context limit.
 
 The prediction head keeps its 512 experts in host memory, using 1,632 MiB of the expert budget. A first read of a cold target expert uses its original row layout. Reuse promotes it to the protected queue and repacks its second projection. By default the CPU uses the available hardware thread count. For example, `--m5-cpu-threads 6` pins six workers, picking one thread per physical core first. Changing the worker count can change floating-point reductions.
 
