@@ -15,6 +15,7 @@ class TraceTest(unittest.TestCase):
             (1, 2, "cpu_moe", 2, 10),
             (1, 100, "io_wait", 2, 2),
             (1, 100, "cpu_moe", 4, 3),
+            (1, 100, "cpu_moe", 5, 1),  # nested task on the same worker
             (1, 101, "cpu_q4", 6, 4),
             (1, 101, "sync", 10, 2),
             (3, 1, "nvme", 1, 4),
@@ -26,6 +27,8 @@ class TraceTest(unittest.TestCase):
             r = analyze(f.name, "step", 0)
         self.assertEqual(r["wrk_threads"], 2)
         self.assertEqual(r["wrk_busy_ms"], 0.006)
+        self.assertEqual(r["wrk_thread_ms"], {100: 0.003, 101: 0.004})
+        self.assertEqual(r["wrk_sum_ms"], 0.007)
         self.assertEqual(r["gpu_busy_ms"], 0.009)
         self.assertEqual(r["nvme_busy_ms"], 0.008)
         self.assertEqual(r["gpu_wrk_overlap_ms"], 0.005)

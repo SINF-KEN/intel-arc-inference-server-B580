@@ -78,7 +78,9 @@ python3 tools/bench/chrome_trace_analyze.py /tmp/m5-before.json --compare /tmp/m
 
 The default window skips the first decode burst. A burst returns the anchor and zero or more accepted drafts, so compare time per verified token when burst lengths differ. Use `--window m5_ingest --skip 0` to examine prompt processing. Open either JSON file in Perfetto or Chrome DevTools to inspect individual layers.
 
-The analyzer merges overlapping GPU intervals across cards and worker intervals across cores. It splits gaps longer than 5 µs between GPU operations by whether workers, I/O, both or neither were active. I/O spans run from submission until the host reaps completions, so they can outlast the device transfer. Capture throughput separately with `B70_CHROME_TRACE` unset.
+The analyzer merges overlapping GPU intervals across cards and worker intervals across cores. Worker busy time counts wall time with at least one active worker. The per-worker line reports the shortest, mean and longest busy times, then their sum in thread-ms. It excludes I/O waits and counts nested spans once per worker.
+
+The analyzer splits gaps longer than 5 µs between GPU operations by whether workers, I/O, both or neither were active. I/O spans run from submission until the host reaps completions, so they can outlast the device transfer. Capture throughput separately with `B70_CHROME_TRACE` unset.
 
 ## Check a checkpoint
 

@@ -152,6 +152,7 @@ def analyze(path, window_name=None, skip_first=1):
     gpu_m = merge_intervals(gpu_iv)
     gpu_card_busy = {tid: total_len(merge_intervals(ivs)) for tid, ivs in sorted(gpu_by_tid.items())}
     wrk_m = merge_intervals(worker_iv)
+    worker_ms = {tid: total_len(merge_intervals(ivs)) / 1000.0 for tid, ivs in sorted(worker_by_tid.items())}
     nvme_m = merge_intervals(nvme_iv)
 
     gpu_busy = total_len(gpu_m)
@@ -198,6 +199,8 @@ def analyze(path, window_name=None, skip_first=1):
         "wrk_busy_ms": wrk_busy / 1000.0,
         "wrk_util_pct": 100.0 * wrk_busy / wall_us,
         "wrk_threads": len(worker_by_tid),
+        "wrk_thread_ms": worker_ms,
+        "wrk_sum_ms": sum(worker_ms.values()),
         "nvme_busy_ms": nvme_busy / 1000.0,
         "nvme_util_pct": 100.0 * nvme_busy / wall_us,
         "nvme_mb": nvme_bytes / 1e6,
@@ -234,6 +237,10 @@ def print_report(r, top_n=20):
     print(f"During gaps:    workers only {r['gap_cpu_only_ms']:.2f} ms | workers + IO {r['gap_cpu_io_ms']:.2f} ms | "
           f"IO only {r['gap_io_only_ms']:.2f} ms | neither {r['gap_other_ms']:.2f} ms")
     print(f"CPU Workers:    {r['wrk_busy_ms']:8.2f} ms  ({r['wrk_util_pct']:5.1f}% wall, {r['wrk_threads']} worker tracks)")
+    if r["wrk_threads"]:
+        times = r["wrk_thread_ms"].values()
+        print(f"Per worker:     {min(times):8.2f} / {statistics.mean(times):.2f} / {max(times):.2f} ms "
+              f"(min / mean / max, {r['wrk_sum_ms']:.2f} thread-ms)")
     print(f"NVMe io_uring:  {r['nvme_busy_ms']:8.2f} ms  ({r['nvme_util_pct']:5.1f}% wall, {r['nvme_experts']} experts, {r['nvme_mb']:.1f} MB)")
     print(f"Overlap GPU∩CPU:{r['gpu_wrk_overlap_ms']:8.2f} ms  ({r['gpu_wrk_overlap_pct_of_gpu']:5.1f}% of GPU time)")
     print(f"Overlap GPU∩IO: {r['gpu_nvme_overlap_ms']:8.2f} ms | CPU∩IO: {r['wrk_nvme_overlap_ms']:.2f} ms")
@@ -290,7 +297,8 @@ def main():
         print("\n=== Delta (second vs first) ===")
         for k in ("wall_ms", "tokens", "ms_per_token", "gpu_busy_ms", "gpu_util_pct", "gpu_idle_ms", "gpu_gap_ms",
                   "gap_cpu_only_ms", "gap_cpu_io_ms", "gap_io_only_ms", "gap_other_ms", "wrk_busy_ms",
-                  "nvme_busy_ms", "gpu_wrk_overlap_ms", "gpu_nvme_overlap_ms", "wrk_nvme_overlap_ms", "gpu_wrk_io_ms"):
+                  "wrk_sum_ms", "nvme_busy_ms", "gpu_wrk_overlap_ms", "gpu_nvme_overlap_ms", "wrk_nvme_overlap_ms",
+                  "gpu_wrk_io_ms"):
             a, b = r1[k], r2[k]
             if a is None or b is None:
                 continue
