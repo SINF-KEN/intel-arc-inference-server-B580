@@ -82,7 +82,9 @@ class Mistral5Engine {
   const float* read_logits();
   // When the current row is a Q2+INT8-rescored draft step, unpack its rescored (id, logit)
   // candidates (at most kDraftRescoreCands) and return the count, or 0 if full-vocab logits apply.
-  static constexpr uint32_t kDraftRescoreCands = 512;
+  static constexpr uint32_t kFunnelBuckets = 256;
+  static constexpr uint32_t kDraftPerBucket = 2;
+  static constexpr uint32_t kDraftRescoreCands = kFunnelBuckets * kDraftPerBucket;
   uint32_t read_draft_candidates(uint32_t* ids, float* vals) const;
 
   uint32_t pos() const { return pos_; }
@@ -97,6 +99,13 @@ class Mistral5Engine {
   void reset_stats();
 
  private:
+  // m5_funnel_topk writes four ids per bucket. The draft head rescores
+  // the first two in each bucket, the full head rescores the global top 512.
+  static constexpr uint32_t kFunnelPerBucket = 4;
+  static constexpr uint32_t kStage1Top = kFunnelBuckets * kFunnelPerBucket;
+  static constexpr uint32_t kRescoreTop = 512;
+  static constexpr uint32_t kArgmaxGroups = 256;
+
   void load_kernels();
   void alloc_state();
   void trace_launch(l0::Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz, const char* cat, const char* name,
