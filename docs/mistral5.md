@@ -16,6 +16,16 @@ The server reserves 1 GiB of host memory for prefix reuse by default. `--prefix-
 
 ## Reduce expert reads on new prompts
 
+`b70-serve`, `b70-decode` and `b70-mistral5` accept `--ram-gb` in decimal GB. The budget covers host
+experts, the prediction head's experts, the server prefix cache and the optional funnel rescorer.
+Omit it or pass zero for automatic sizing. The two decoding tools also honor an explicit budget with
+`--plan`. The server's default 1 GiB prefix cache leaves fewer slots than the CLI at the same budget.
+
+On the 30.5 GiB B580 host, `--ram-gb 27.5` kept 7,392 target experts in server RAM at 8,192 positions
+with the INT8 head and three drafts. This overrides the automatic reserve. Leave room for the OS,
+driver, temporary load buffers and other processes. Check available RAM and process swap before raising
+the budget. The Linux loader requests small pages for the expert slabs to avoid compaction during preload.
+
 Keep the general frequency profile for GPU placement. Save the expert counts from a representative request
 to a separate file and set `B70_M5_RAM_PROFILE` on the next load. The loader gives those experts priority
 in host RAM, using the general frequencies to break ties. This works across restarts and does not require a
