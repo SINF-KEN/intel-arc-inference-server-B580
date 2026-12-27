@@ -1,12 +1,14 @@
 #pragma once
 #include <sys/sysinfo.h>
 
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <print>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "cli/hardware_gate.h"
@@ -19,6 +21,16 @@
 #include "runtime/mistral5/mistral5_engine.h"
 
 namespace cli::mistral5 {
+
+inline size_t ram_budget_bytes(std::string_view value) {
+  double gb = 0;
+  const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), gb);
+  const double bytes = gb * 1e9;
+  if (ec != std::errc{} || end != value.data() + value.size() ||
+      !(gb == 0 || (bytes >= 1 && bytes < double(SIZE_MAX))))
+    throw std::invalid_argument("--ram-gb expects a non-negative number of decimal GB");
+  return size_t(bytes);
+}
 
 inline bool is_mistral5(const std::string& path) {
   try {
@@ -50,7 +62,7 @@ inline model::M5Options options(const std::string& spec, uint32_t k, uint32_t ch
 }
 
 inline int run_plan(const std::string& path, MaxLenArg max_len_arg, model::M5DenseWeights dense_w,
-                    uint32_t blocks_limit, model::M5Options opt) {
+                    uint32_t blocks_limit, model::M5Options opt, size_t ram_budget) {
   const std::string snap = loader::resolve_snapshot(path, "params.json");
   const model::Mistral5Desc d = loader::mistral5_checkpoint_desc(snap, blocks_limit);
   const uint32_t max_len = max_len_arg.is_auto ? 32768u : max_len_arg.value;
@@ -63,7 +75,7 @@ inline int run_plan(const std::string& path, MaxLenArg max_len_arg, model::M5Den
   }
   struct sysinfo si{};
   const size_t total_ram = (::sysinfo(&si) == 0) ? size_t(si.totalram) * size_t(si.mem_unit) : (32ULL << 30);
-  const size_t ram_budget = total_ram > (6500ULL << 20) ? (total_ram - (6500ULL << 20)) : (4ULL << 30);
+  if (!ram_budget) ram_budget = total_ram > (6500ULL << 20) ? (total_ram - (6500ULL << 20)) : (4ULL << 30);
 
   const model::Mistral5Plan p =
       model::plan_mistral5(d, max_len, vram_total, 1500ULL << 20, ram_budget, dense_w, opt);
@@ -84,7 +96,7 @@ inline int run_plan(const std::string& path, MaxLenArg max_len_arg, model::M5Den
 
 inline int run_decode(const std::string& path, const std::string& ids_path, MaxLenArg max_len_arg, uint32_t n_gen,
                       bool bench, uint32_t bench_depth, uint32_t bench_tg, model::M5DenseWeights dense_w,
-                      uint32_t blocks_limit, model::M5Options opt) {
+                      uint32_t blocks_limit, model::M5Options opt, size_t ram_budget) {
   const std::string snap = loader::resolve_snapshot(path, "params.json");
   const uint32_t max_len = max_len_arg.is_auto ? 32768u : max_len_arg.value;
 
@@ -92,7 +104,7 @@ inline int run_decode(const std::string& path, const std::string& ids_path, MaxL
   l0::Context ctx(0);
   loader::Mistral5LoadedModel model = [&] {
     StdoutToStderr redirect;
-    return loader::load_mistral5(ctx, snap, max_len, dense_w, 0, blocks_limit, snap + "m5_profile.bin", opt);
+    return loader::load_mistral5(ctx, snap, max_len, dense_w, ram_budget, blocks_limit, snap + "m5_profile.bin", opt);
   }();
   runtime::mistral5::Mistral5Engine engine(ctx, std::move(model), max_len);
 
