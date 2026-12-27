@@ -1103,12 +1103,9 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
     const uint32_t cnt = counts[v];
     if (cnt == 0) continue;
     auto& dst = v < ready ? hits : misses;
-    for (uint32_t u0 = 0; u0 < cnt; u0 += 4) {
-      const uint32_t mr = std::min<uint32_t>(4u, cnt - u0);
-      for (uint32_t p = 0; p < nbands; ++p) {
-        const uint32_t b0 = p * kBf16Band;
-        dst.push_back({v, b0, std::min(blocks, b0 + kBf16Band), p, offsets[v] + u0, mr});
-      }
+    for (uint32_t p = 0; p < nbands; ++p) {
+      const uint32_t b0 = p * kBf16Band;
+      dst.push_back({v, b0, std::min(blocks, b0 + kBf16Band), p, offsets[v], cnt});
     }
   }
 
@@ -1140,12 +1137,6 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
     const uint16_t* xs[4];
     float rw[4];
     float* ys[4];
-    for (uint32_t m = 0; m < job.user_cnt; ++m) {
-      const auto& u = users[job.user_off + m];
-      xs[m] = row_x_bf16[u.row];
-      rw[m] = u.weight;
-      ys[m] = y_parts + (size_t(u.slot) * nbands + job.band) * latent;
-    }
     const Mxfp4ExpertView& ex = views[job.view_idx];
     auto run = [&]<uint32_t MR>() {
       if (ex.w2_transposed)
@@ -1153,11 +1144,21 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
       else
         fused_expert_band_bf16<MR, false>(ex, job.b0, job.b1, xs, rw, ys, latent, inter, clamp, inv_clamp);
     };
-    switch (job.user_cnt) {
-      case 4: run.operator()<4>(); break;
-      case 3: run.operator()<3>(); break;
-      case 2: run.operator()<2>(); break;
-      default: run.operator()<1>(); break;
+    // Keep the band in one core's L2 for all groups sharing this expert.
+    for (uint32_t off = 0; off < job.user_cnt; off += 4) {
+      const uint32_t mr = std::min(4u, job.user_cnt - off);
+      for (uint32_t m = 0; m < mr; ++m) {
+        const auto& u = users[job.user_off + off + m];
+        xs[m] = row_x_bf16[u.row];
+        rw[m] = u.weight;
+        ys[m] = y_parts + (size_t(u.slot) * nbands + job.band) * latent;
+      }
+      switch (mr) {
+        case 4: run.operator()<4>(); break;
+        case 3: run.operator()<3>(); break;
+        case 2: run.operator()<2>(); break;
+        default: run.operator()<1>(); break;
+      }
     }
   };
 
