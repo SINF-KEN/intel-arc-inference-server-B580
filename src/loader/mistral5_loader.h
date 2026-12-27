@@ -241,6 +241,13 @@ struct M5FunnelHead {
   std::vector<float> i8_scales;
 };
 
+// VRAM-only 2-bit scout used exclusively for speculative draft steps (Stage-2 exact INT8 rescore
+// reads directly from `lm_head` in VRAM, requiring zero extra host RAM).
+struct M5DraftQ2Head {
+  l0::Mem q2_weight;
+  l0::Mem q2_scales;
+};
+
 struct Mistral5LoadedModel {
   model::Mistral5Desc desc;
   model::Mistral5Plan plan;
@@ -250,6 +257,7 @@ struct Mistral5LoadedModel {
   l0::Mem final_norm_w;       // bf16 [3072]
   M5Linear lm_head;
   M5FunnelHead funnel_head;
+  M5DraftQ2Head draft_head;
   M5Linear mtp_linear;
   l0::Mem mtp_norm_e, mtp_norm_h, mtp_norm;
   M5BlockWeights draft;

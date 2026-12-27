@@ -259,6 +259,22 @@ void quantise_funnel_q2_from_int8(const int8_t* w_i8, const float* s8, uint32_t 
   });
 }
 
+void quantise_funnel_q2_from_bf16(const uint16_t* w_bf16, uint32_t K, uint32_t N,
+                                  uint32_t* out_q2_tiled, float* out_s2,
+                                  bool kmajor, unsigned threads) {
+  const uint32_t k_align = kmajor ? 64u * kFunnelQ2KBlock : 64u;
+  if (K == 0 || K % k_align != 0 || N == 0 || N % 16 != 0)
+    throw std::invalid_argument("quantise_funnel_q2_from_bf16: K % " + std::to_string(k_align) +
+                                " == 0 and N % 16 == 0 required");
+  run_threads(N, threads, [&](uint32_t n0, uint32_t n1) {
+    std::vector<int8_t> qr(K);
+    for (uint32_t n = n0; n < n1; ++n) {
+      const float sc8 = quantise_row_int8(w_bf16 + size_t(n) * K, K, qr.data());
+      quantise_row_q2(qr.data(), sc8, K, n, N, out_q2_tiled, out_s2, kmajor);
+    }
+  });
+}
+
 void rescore_funnel_int8(const int8_t* w_i8, const float* s8, uint32_t K,
                          const uint16_t* x_bf16, uint32_t M,
                          const uint32_t* cand_ids, uint32_t n_cand,

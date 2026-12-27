@@ -148,6 +148,7 @@ struct Mistral5Plan {
   // VRAM breakdown (bytes)
   size_t vram_budget = 0;
   size_t vram_lm_head = 0;
+  size_t vram_draft_head = 0;
   size_t vram_dense = 0;
   size_t vram_small = 0;
   size_t vram_kv_state = 0;

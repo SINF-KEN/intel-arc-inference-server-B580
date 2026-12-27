@@ -248,6 +248,16 @@ Mistral5Plan plan_mistral5(const Mistral5Desc& d, uint32_t max_len, size_t vram_
     p.fits = false;
     return p;
   }
+  // Reserve a 2-bit Q2 scout in VRAM for speculative draft steps when the target head is INT8.
+  // Target verification still uses the full INT8 lm_head; Stage-2 rescoring reads it directly in VRAM.
+  if (options.drafts && !options.funnel_head && !options.int4_head && d.dim == 3072 && d.vocab == 262144) {
+    const size_t q2_bytes = size_t(d.vocab) * (d.dim / 4) + size_t(d.vocab) * sizeof(float);
+    const size_t min_exp = d.moe_layers ? size_t(d.moe_layers) * d.mxfp4_expert_bytes() : 0;
+    if (p.vram_fixed + q2_bytes + min_exp <= p.vram_budget) {
+      p.vram_draft_head = q2_bytes;
+      p.vram_fixed += q2_bytes;
+    }
+  }
   p.fits = true;
 
   const size_t exp_bytes = d.mxfp4_expert_bytes();
