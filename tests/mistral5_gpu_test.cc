@@ -460,6 +460,56 @@ void test_mxfp4_gpu(l0::Context& ctx) {
   check(max_rel_u < 5e-3f, "MXFP4 union GPU kernel mismatch vs CPU scalar ref");
 }
 
+void test_int4(l0::Context& ctx, bool split) {
+  const uint32_t K = 256, N = split ? 256 : 1024;
+  constexpr uint32_t M = 16;
+  const uint32_t ng = K / 64, nt = N / 16;
+  std::mt19937 rng(37);
+  std::vector<uint32_t> packed(size_t(nt) * ng * 136, 0);
+  std::vector<uint16_t> x(M * K);
+  for (auto& v : x) v = common::f32_to_bf16(float(int(rng() % 31) - 15) * 0.25f);
+  for (uint32_t t = 0; t < nt; ++t) {
+    for (uint32_t g = 0; g < ng; ++g) {
+      uint32_t* blk = packed.data() + (size_t(t) * ng + g) * 136;
+      auto* sc = reinterpret_cast<uint16_t*>(blk + 128);
+      for (uint32_t lane = 0; lane < 16; ++lane) {
+        sc[lane] = 0x3C00u;  // 1.0 in fp16
+        for (uint32_t w8 = 0; w8 < 8; ++w8) blk[w8 * 16 + lane] = rng();
+      }
+    }
+  }
+  l0::Module mod(ctx, kernels::path("m5_linear"));
+  auto cl = l0::CmdList::immediate(ctx);
+  l0::Mem dw(ctx, l0::MemKind::Device, packed.size() * 4), dx(ctx, l0::MemKind::Device, M * K * 2);
+  l0::Mem dy(ctx, l0::MemKind::Device, M * N * 4);
+  cl.copy(dw.ptr(), packed.data(), packed.size() * 4);
+  cl.copy(dx.ptr(), x.data(), M * K * 2);
+  auto kernel = mod.kernel("m5_linear");
+  kernel.group_size(64);
+  kernel.arg_ptr(0, dw.ptr());
+  kernel.arg_ptr(1, dw.ptr());
+  kernel.arg_ptr(3, dy.ptr());
+  kernel.arg(4, K);
+  kernel.arg(5, N);
+  kernel.arg(7, 1u);
+  kernel.arg(8, uint32_t(split));
+  std::vector<float> ref(M * N), out(M * N);
+  for (uint32_t r = 0; r < M; ++r) {
+    kernel.arg_ptr(2, dx.as<uint16_t>() + r * K);
+    kernel.arg(6, 1u);
+    cl.launch(kernel, N / (split ? 16 : 64), 1);
+    cl.copy(ref.data() + r * N, dy.ptr(), N * 4);
+  }
+  kernel.arg_ptr(2, dx.ptr());
+  for (uint32_t rows : {2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u}) {
+    kernel.arg(6, rows);
+    cl.launch(kernel, N / (split ? 16 : 64), (rows + 3) / 4);
+    cl.copy(out.data(), dy.ptr(), rows * N * 4);
+    check(std::memcmp(out.data(), ref.data(), rows * N * 4) == 0, "INT4 row output differs from M=1");
+  }
+  std::print("PASS INT4 projections bitwise M=1..8,16 (K={}, N={}, split={})\n", K, N, int(split));
+}
+
 }  // namespace
 
 int main() {
@@ -469,5 +519,7 @@ int main() {
   test_int8(ctx, true);
   test_gdp_gpu(ctx);
   test_mxfp4_gpu(ctx);
+  test_int4(ctx, false);
+  test_int4(ctx, true);
   return 0;
 }

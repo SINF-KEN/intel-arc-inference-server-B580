@@ -556,9 +556,11 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
   float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
 
   if (cnt == 1u) {
+    __global const uint* h0u = (__global const uint*)h0p;
     for (uint b = b_start; b < b_end; ++b) {
-      const float he0 = 0.5f * bf16f(h0p[b * 32 + 2 * lane]);
-      const float ho0 = 0.5f * bf16f(h0p[b * 32 + 2 * lane + 1]);
+      const uint hp0 = h0u[b * 16u + lane];
+      const float he0 = 0.5f * bf16f((ushort)(hp0 & 0xFFFFu));
+      const float ho0 = 0.5f * bf16f((ushort)(hp0 >> 16));
       uint mask = sub_group_reduce_add((he0 != 0.0f || ho0 != 0.0f) ? (1u << lane) : 0u);
       if (mask == 0u) continue;
       __global const uchar* qb = q_tile + (size_t)b * 256;
@@ -588,9 +590,12 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
       p0 = fma(blk0, sc, p0);
     }
   } else if (cnt == 2u) {
+    __global const uint* h0u = (__global const uint*)h0p;
+    __global const uint* h1u = (__global const uint*)h1p;
     for (uint b = b_start; b < b_end; ++b) {
-      const float he0 = 0.5f * bf16f(h0p[b * 32 + 2 * lane]), ho0 = 0.5f * bf16f(h0p[b * 32 + 2 * lane + 1]);
-      const float he1 = 0.5f * bf16f(h1p[b * 32 + 2 * lane]), ho1 = 0.5f * bf16f(h1p[b * 32 + 2 * lane + 1]);
+      const uint hp0 = h0u[b * 16u + lane], hp1 = h1u[b * 16u + lane];
+      const float he0 = 0.5f * bf16f((ushort)(hp0 & 0xFFFFu)), ho0 = 0.5f * bf16f((ushort)(hp0 >> 16));
+      const float he1 = 0.5f * bf16f((ushort)(hp1 & 0xFFFFu)), ho1 = 0.5f * bf16f((ushort)(hp1 >> 16));
       const bool nz0 = (he0 != 0.0f || ho0 != 0.0f);
       const bool nz1 = (he1 != 0.0f || ho1 != 0.0f);
       uint mask = sub_group_reduce_add((nz0 || nz1) ? (1u << lane) : 0u);
@@ -628,10 +633,14 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
       p1 = fma(blk1, sc, p1);
     }
   } else if (cnt == 3u) {
+    __global const uint* h0u = (__global const uint*)h0p;
+    __global const uint* h1u = (__global const uint*)h1p;
+    __global const uint* h2u = (__global const uint*)h2p;
     for (uint b = b_start; b < b_end; ++b) {
-      const float he0 = 0.5f * bf16f(h0p[b * 32 + 2 * lane]), ho0 = 0.5f * bf16f(h0p[b * 32 + 2 * lane + 1]);
-      const float he1 = 0.5f * bf16f(h1p[b * 32 + 2 * lane]), ho1 = 0.5f * bf16f(h1p[b * 32 + 2 * lane + 1]);
-      const float he2 = 0.5f * bf16f(h2p[b * 32 + 2 * lane]), ho2 = 0.5f * bf16f(h2p[b * 32 + 2 * lane + 1]);
+      const uint hp0 = h0u[b * 16u + lane], hp1 = h1u[b * 16u + lane], hp2 = h2u[b * 16u + lane];
+      const float he0 = 0.5f * bf16f((ushort)(hp0 & 0xFFFFu)), ho0 = 0.5f * bf16f((ushort)(hp0 >> 16));
+      const float he1 = 0.5f * bf16f((ushort)(hp1 & 0xFFFFu)), ho1 = 0.5f * bf16f((ushort)(hp1 >> 16));
+      const float he2 = 0.5f * bf16f((ushort)(hp2 & 0xFFFFu)), ho2 = 0.5f * bf16f((ushort)(hp2 >> 16));
       const bool any = (he0 != 0.0f || ho0 != 0.0f || he1 != 0.0f || ho1 != 0.0f || he2 != 0.0f || ho2 != 0.0f);
       uint mask = sub_group_reduce_add(any ? (1u << lane) : 0u);
       if (mask == 0u) continue;
@@ -671,11 +680,17 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
       p2 = fma(blk2, sc, p2);
     }
   } else {
+    __global const uint* h0u = (__global const uint*)h0p;
+    __global const uint* h1u = (__global const uint*)h1p;
+    __global const uint* h2u = (__global const uint*)h2p;
+    __global const uint* h3u = (__global const uint*)h3p;
     for (uint b = b_start; b < b_end; ++b) {
-      const float he0 = 0.5f * bf16f(h0p[b * 32 + 2 * lane]), ho0 = 0.5f * bf16f(h0p[b * 32 + 2 * lane + 1]);
-      const float he1 = 0.5f * bf16f(h1p[b * 32 + 2 * lane]), ho1 = 0.5f * bf16f(h1p[b * 32 + 2 * lane + 1]);
-      const float he2 = 0.5f * bf16f(h2p[b * 32 + 2 * lane]), ho2 = 0.5f * bf16f(h2p[b * 32 + 2 * lane + 1]);
-      const float he3 = 0.5f * bf16f(h3p[b * 32 + 2 * lane]), ho3 = 0.5f * bf16f(h3p[b * 32 + 2 * lane + 1]);
+      const uint hp0 = h0u[b * 16u + lane], hp1 = h1u[b * 16u + lane];
+      const uint hp2 = h2u[b * 16u + lane], hp3 = h3u[b * 16u + lane];
+      const float he0 = 0.5f * bf16f((ushort)(hp0 & 0xFFFFu)), ho0 = 0.5f * bf16f((ushort)(hp0 >> 16));
+      const float he1 = 0.5f * bf16f((ushort)(hp1 & 0xFFFFu)), ho1 = 0.5f * bf16f((ushort)(hp1 >> 16));
+      const float he2 = 0.5f * bf16f((ushort)(hp2 & 0xFFFFu)), ho2 = 0.5f * bf16f((ushort)(hp2 >> 16));
+      const float he3 = 0.5f * bf16f((ushort)(hp3 & 0xFFFFu)), ho3 = 0.5f * bf16f((ushort)(hp3 >> 16));
       const bool any = (he0 != 0.0f || ho0 != 0.0f || he1 != 0.0f || ho1 != 0.0f ||
                         he2 != 0.0f || ho2 != 0.0f || he3 != 0.0f || ho3 != 0.0f);
       uint mask = sub_group_reduce_add(any ? (1u << lane) : 0u);
