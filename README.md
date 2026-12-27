@@ -1,52 +1,20 @@
-<div align="center">
+# Intel Arc B580 inference server
 
-# intel-arc-inference-server-B580
+This fork of [intel-arc-inference-server](https://github.com/urakozz/intel-arc-inference-server) runs
+Mistral 5 Nano, Qwen4-35B-A3B and Qwen3-8B on a single 12 GiB Intel Arc B580. It uses Level Zero and
+OpenCL C kernels and serves OpenAI and Anthropic API requests.
 
-**An Intel Arc B580 fork of [intel-arc-inference-server](https://github.com/urakozz/intel-arc-inference-server) — hand-written Level Zero kernels, no PyTorch or vLLM underneath.**
-
-Built on the upstream Intel Arc Pro B70 engine for 12 GiB Battlemage G21 (`bmg-g21`) cards, adding Mistral 5 Nano
-with three-tier MXFP4 offloading, Qwen3-8B, dynamic expert placement and CPU offload for Qwen4-35B-A3B, and
-hardware-timestamped waterfall traces behind an OpenAI- and Anthropic-compatible API.
-
-<a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=for-the-badge" alt="License"></a>
-<img src="https://img.shields.io/badge/hardware-Arc%20B580%20(bmg--g21)-0071C5?style=for-the-badge&logo=intel&logoColor=white" alt="Arc B580">
-<a href="https://github.com/urakozz/intel-arc-inference-server"><img src="https://img.shields.io/badge/upstream-v1.12.0-4c1?style=for-the-badge" alt="Upstream v1.12.0"></a>
-<a href="https://discord.gg/dNWkGB9fvJ"><img src="https://img.shields.io/badge/discord-OpenArc-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
-
-[What this fork adds](#what-this-fork-adds) · [Arc B580 performance](#arc-b580-performance) · [Models](#models) · [Build](#build-for-arc-b580) · [Run](#run) · [Profiling](#profiling) · [Upstream B70 & B60](#upstream-arc-pro-b70-and-b60) · [Docs](#docs)
-
-</div>
-
----
+[Build](#build-for-arc-b580) · [Run](#run) · [Performance](#arc-b580-performance) · [Models](#models) · [Profiling](#profiling) · [Arc Pro cards](#upstream-arc-pro-b70-and-b60) · [Docs](#docs)
 
 ## What this fork adds
 
-This repository extends [urakozz/intel-arc-inference-server](https://github.com/urakozz/intel-arc-inference-server)
-for single-card 12 GiB Intel Arc B580 (`bmg-g21`) workstations while keeping full Arc Pro B70, B65 and B60
-compatibility:
-
-- **Mistral 5 Nano on one 12 GiB card.** Native MXFP4 routed experts tiered across VRAM, pinned host RAM and NVMe
-  (`io_uring` `O_DIRECT`), union-batched GPU kernels, paired AVX-512/AVX2 CPU workers, an optional 2-bit Lloyd-Max
-  funnel output head (`--m5-funnel-head`, freeing 576 MiB of VRAM for extra GPU experts), explicit host budgets
-  (`--ram-gb`), workload RAM preload profiles (`B70_M5_RAM_PROFILE`), prefix caching and confidence-guided multi-token
-  prediction ([docs/mistral5.md](docs/mistral5.md)).
-- **Qwen4-35B-A3B tiered for 12 GiB VRAM.** Frequency-ranked spare expert slots (`B70_Q4_LEND=frequency`), workload
-  routing profiles (`B70_Q4_PROFILE_PATH`), non-uniform per-layer VRAM budgets (`B70_Q4_NONUNIFORM=1`), dynamic
-  two-tier placement (`B70_Q4_DYNAMIC_LEND=1`), adaptive decode-time promotion (`B70_Q4_DECODE_PROMOTE`), CPU offload
-  for host experts with post-down overlap, in-window suffix lookup before DFlash drafting and layer-sliced prefill
-  (`B70_PREFILL_LAYER_SLICE`) ([docs/qwen4-b580.md](docs/qwen4-b580.md)).
-- **Qwen3-8B on Arc B580.** Tested with Goedel Prover V2 8B W4A16-g64: direct INT4 kernels for short prompt chunks,
-  fused SiLU gate/up prefill, in-place KV prefix reuse that protects long prompts across short interruptions, top-64
-  GPU candidate sampling and low-RSS streaming loads ([docs/17-running-models.md](docs/17-running-models.md#qwen3-8b)).
-- **Hardware waterfall traces.** Setting `B70_CHROME_TRACE=trace.json` records Level Zero GPU kernel timestamps, CPU
-  worker lanes, NVMe `io_uring` spans and handoff arrows for Chrome DevTools or Perfetto UI, paired with
-  `tools/bench/chrome_trace_analyze.py` for before/after comparisons
-  ([docs/environment-variables.md](docs/environment-variables.md)).
-- **Full upstream serving stack.** Keeps OpenAI Chat/Completions, Anthropic Messages (`/v1/messages` for Claude
-  Code), structured output, vision input (`--vision on`), prefix caching, DFlash 2 / DSpine / MTP speculative
-  decoding, Prometheus `/metrics`, live `/v1/control/reconfigure` and multi-card B70/B60 modes.
-
----
+- [Mistral 5 Nano](docs/mistral5.md) splits MXFP4 experts across VRAM, host RAM and NVMe. Set the host memory
+  budget with `--ram-gb`. The optional 2-bit output head frees 576 MiB of VRAM for experts with `--m5-funnel-head`
+- [Qwen4-35B-A3B](docs/qwen4-b580.md) keeps frequently used experts in VRAM and runs offloaded experts on the CPU.
+  Enable dynamic placement with `B70_Q4_DYNAMIC_LEND=1`
+- [Qwen3-8B](docs/17-running-models.md#qwen3-8b) uses INT4 kernels for short prompts and reuses cached prefixes
+  across requests. The measurements below use Goedel Prover V2 8B.
+- [Profiling](#profiling) records GPU kernels, CPU work and NVMe reads on one timeline for Perfetto or Chrome DevTools.
 
 ## Arc B580 performance
 
@@ -252,8 +220,8 @@ build/src/cli/b70-serve "$HOME/models/goedel-prover-v2-8b-w4g64" \
   `/v1/messages` for Claude Code; see [docs/17-running-models.md](docs/17-running-models.md)).
 - **Health and metrics:** `GET /health` returns 503 while loading and 200 once ready; `GET /ready` returns 503 when
   the request queue is full; `GET /metrics` exposes Prometheus counters.
-- **Coding-agent prefix reuse:** pass `--prefix-split-last` for agents that strip prior reasoning blocks from chat
-  history so the next turn hits the prefix cache where the conversation actually diverged.
+- If your client removes reasoning blocks from chat history, use `--prefix-split-last` to reuse the cached prefix
+  up to the first changed message.
 - **Concurrency:** pick `--max-num-seqs N` and the engine sizes context, cards and KV page pools from it, refusing at
   startup if a configuration does not fit.
 - **Live reconfiguration:** switch speculation without reloading via
