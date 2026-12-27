@@ -27,12 +27,12 @@ inline uint32_t cdiv(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 constexpr uint32_t kArgmaxGroups = 256;
 
 // The winning logit's share of the partition maxima bounds its full softmax
-// share from above. Below 0.8 only 19 of 146 later drafts survived on the B580.
-bool extend_draft(std::span<const float> scores) {
+// share from above, before applying the request's sampling filters.
+double draft_share(std::span<const float> scores) {
   const float best = *std::max_element(scores.begin(), scores.end());
   double mass = 0;
   for (float v : scores) mass += std::exp(v - best);
-  return mass <= 1.0 / 0.8;
+  return 1.0 / mass;
 }
 
 l0::Mem dev_alloc(l0::Context& ctx, size_t bytes) {
@@ -785,7 +785,7 @@ void Mistral5Engine::project_draft(const uint16_t* embedding, const uint16_t* hi
   trace_launch(*k_wide_init_, cdiv(d.dim, 256), rows, 1, "wide_res", "m5_wide_init", rows);
 }
 
-bool Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draft) {
+double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draft) {
   trace_block_ = -1;
   common::chrome_trace::ScopedSpan log_sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "lm_head",
                                           model_.plan.options.funnel_head ? "logits_funnel" : "logits_full");
@@ -884,7 +884,7 @@ bool Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draft)
     }
     funnel_scores_valid_ = true;
     acc_tail_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    return !check_draft || extend_draft(funnel_exact_scores_);
+    return check_draft ? draft_share(funnel_exact_scores_) : 0;
   }
 
   linear(model_.lm_head, hidden, d_logits_f32_.ptr(), rows, false, "lm_head");
@@ -909,7 +909,7 @@ bool Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draft)
   }
   trace_drain();
   acc_tail_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  return !check_draft || extend_draft({h_stepA_usm_.as<float>(), kArgmaxGroups});
+  return check_draft ? draft_share({h_stepA_usm_.as<float>(), kArgmaxGroups}) : 0;
 }
 
 void Mistral5Engine::forward(std::span<const uint32_t> ids, bool prompt, bool head) {
@@ -1013,10 +1013,14 @@ std::vector<uint32_t> Mistral5Engine::step_many(uint32_t k, uint32_t anchor, con
     project_draft(d_embed_.as<uint16_t>(), (i ? d_mtp_hidden_ : d_hidden_).as<uint16_t>(), 1);
     run_block(draft, pos_ + i, 1);
     read_norm(draft.attn_conn.read_logit, model_.mtp_norm, d_mtp_hidden_.ptr(), 1, "mtp_final_norm");
-    const bool extend = logits(d_mtp_hidden_.ptr(), 1, i + 1 < limit);
+    const double share = logits(d_mtp_hidden_.ptr(), 1, true);
+    // One more target row cost about a third of a token on the B580.
+    // Below that share only 6 of 31 guesses matched the target.
+    if (share < 1.0 / 3) break;
     logit_row_ = 0;
     ids.push_back(sample ? sample(ids) : *h_next_id_usm_.as<uint32_t>());
-    if (!extend) break;
+    // Below 0.8 only 19 of 146 subsequent drafts survived.
+    if (share < 0.8) break;
   }
   last_drafts_ = uint32_t(ids.size()) - 1;
   verify_start_ = pos_;
