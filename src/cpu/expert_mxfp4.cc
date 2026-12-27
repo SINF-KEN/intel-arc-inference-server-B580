@@ -38,20 +38,24 @@ inline float ue8m0_to_f32(uint8_t s) {
   return f;
 }
 
-inline float clamped_relu2_pos_bf16(float x, float clamp_scale, float inv_clamp) {
-  if (x <= 0.0f) return 0.0f;
+inline uint16_t clamped_relu2_bits(float x, float clamp_scale, float inv_clamp) {
+  if (x <= 0.0f) return 0;
   const float scaled = x * inv_clamp;
   // tanh(5.5) = 0.9999666: within 3.3e-5 of 1.0, >100x below BF16 half-ULP (3.9e-3).
   // Restrict the shortcut to BF16-representable clamp_scale values (e.g. default 16.0)
   // so arbitrary non-BF16 checkpoint clamps preserve exact std::tanh rounding.
   const float clamp_bf16 = common::bf16_to_f32(common::f32_to_bf16(clamp_scale));
   if (scaled >= 5.5f && clamp_scale == clamp_bf16) {
-    return common::bf16_to_f32(common::f32_to_bf16(clamp_bf16 * clamp_bf16));
+    return common::f32_to_bf16(clamp_bf16 * clamp_bf16);
   }
   const float c = clamp_scale * std::tanh(scaled);
   const float cb = common::bf16_to_f32(common::f32_to_bf16(c));
-  if (cb <= 0.0f) return 0.0f;
-  return common::bf16_to_f32(common::f32_to_bf16(cb * cb));
+  if (cb <= 0.0f) return 0;
+  return common::f32_to_bf16(cb * cb);
+}
+
+inline float clamped_relu2_pos_bf16(float x, float clamp_scale, float inv_clamp) {
+  return common::bf16_to_f32(clamped_relu2_bits(x, clamp_scale, inv_clamp));
 }
 
 // In-register 16x16 byte transpose using 4 stages of SSE2 unpack instructions.
@@ -239,9 +243,20 @@ void dot4_bf16_multi(const uint8_t* __restrict q, const uint8_t* __restrict s, c
     }
   }
 #pragma GCC unroll 4
-  for (uint32_t m = 0; m < MR; ++m)
+  for (uint32_t m = 0; m < MR; ++m) {
+    // Finish four dots together, keeping GCC's _mm512_reduce_add_ps tree (8, 4, 2, 1).
+    __m128 v[4];
 #pragma GCC unroll 4
-    for (uint32_t r = 0; r < 4; ++r) out[m][r] = _mm512_reduce_add_ps(acc[m][r]) * 0.5f;
+    for (uint32_t r = 0; r < 4; ++r) {
+      const __m512 a = acc[m][r];
+      const __m256 hi = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(a), 1));
+      const __m256 sum = _mm256_add_ps(hi, _mm512_castps512_ps256(a));
+      v[r] = _mm_add_ps(_mm256_extractf128_ps(sum, 1), _mm256_castps256_ps128(sum));
+    }
+    _MM_TRANSPOSE4_PS(v[0], v[1], v[2], v[3]);
+    const __m128 dots = _mm_add_ps(_mm_add_ps(v[0], v[2]), _mm_add_ps(v[1], v[3]));
+    _mm_storeu_ps(out[m], _mm_mul_ps(dots, _mm_set1_ps(0.5f)));
+  }
 }
 
 // BF16 lookup table for doubled E2M1 values {0, ±1, ±2, ±3, ±4, ±6, ±8, ±12}.
@@ -530,10 +545,8 @@ void fused_expert_band_bf16(const Mxfp4ExpertView& ex, uint32_t b0, uint32_t b1,
 #pragma GCC unroll 4
       for (uint32_t m = 0; m < MR; ++m) {
         for (uint32_t dp = 0; dp < 2; ++dp) {
-          const float h0f = o[m][2 * dp + 0] > 0.0f ? clamped_relu2_pos_bf16(o[m][2 * dp + 0], clamp_scale, inv_clamp) : 0.0f;
-          const float h1f = o[m][2 * dp + 1] > 0.0f ? clamped_relu2_pos_bf16(o[m][2 * dp + 1], clamp_scale, inv_clamp) : 0.0f;
-          const uint16_t h0 = h0f > 0.0f ? common::f32_to_bf16(h0f) : uint16_t{0};
-          const uint16_t h1 = h1f > 0.0f ? common::f32_to_bf16(h1f) : uint16_t{0};
+          const uint16_t h0 = clamped_relu2_bits(o[m][2 * dp], clamp_scale, inv_clamp);
+          const uint16_t h1 = clamped_relu2_bits(o[m][2 * dp + 1], clamp_scale, inv_clamp);
           const uint32_t hp = uint32_t(h0) | (uint32_t(h1) << 16);
           const uint32_t pk = p0 + dp;
           h_pairs[m][pk] = hp;
@@ -1097,26 +1110,23 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
     }
   }
 
+  // Order the experts once, before expanding each into its consecutive bands.
+  cur.clear();
+  for (uint32_t v = 0; v < views.size(); ++v)
+    if (counts[v]) cur.push_back(v);
+  if (rows.size() > 1) {
+    std::sort(cur.begin(), cur.end(), [&](uint32_t a, uint32_t b) {
+      return counts[a] != counts[b] ? counts[a] > counts[b] : a < b;
+    });
+  }
   hits.clear();
   misses.clear();
-  for (uint32_t v = 0; v < views.size(); ++v) {
-    const uint32_t cnt = counts[v];
-    if (cnt == 0) continue;
+  for (uint32_t v : cur) {
     auto& dst = v < ready ? hits : misses;
     for (uint32_t p = 0; p < nbands; ++p) {
       const uint32_t b0 = p * kBf16Band;
-      dst.push_back({v, b0, std::min(blocks, b0 + kBf16Band), p, offsets[v], cnt});
+      dst.push_back({v, b0, std::min(blocks, b0 + kBf16Band), p, offsets[v], counts[v]});
     }
-  }
-
-  auto order = [](const BandJob& a, const BandJob& b) {
-    if (a.user_cnt != b.user_cnt) return a.user_cnt > b.user_cnt;
-    if (a.view_idx != b.view_idx) return a.view_idx < b.view_idx;
-    return a.band < b.band;
-  };
-  if (rows.size() > 1) {
-    if (hits.size() > 1) std::sort(hits.begin(), hits.end(), order);
-    if (misses.size() > 1) std::sort(misses.begin(), misses.end(), order);
   }
 
   const size_t x_floats = (((rows.size() * size_t(latent) + 1u) >> 1) + 15u) & ~size_t(15);

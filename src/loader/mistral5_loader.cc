@@ -573,7 +573,15 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
         const uint16_t lead = uint16_t(d.w1_q_off - off_a);
         const uint32_t len_a = uint32_t(align_up_page(size_t(lead) + exp_bytes_));
         slot_lead_[slot] = lead;
-        eval_reqs_.push_back({off_a, len_a, 0, slot_raw(slot), d.file_idx, uint32_t(size_t(lead) + exp_bytes_)});
+        // Give a lone miss four reads in flight. Multiple experts already provide
+        // parallelism and need one completion per view for incremental dispatch.
+        const uint32_t need = uint32_t(size_t(lead) + exp_bytes_);
+        const uint32_t chunk = eval_cold_.size() == 1 && uring_->uring_active()
+                                   ? uint32_t(align_up_page(len_a / 4)) : len_a;
+        for (uint32_t off = 0; off < len_a; off += chunk) {
+          const uint32_t len = std::min(chunk, len_a - off);
+          eval_reqs_.push_back({off_a + off, len, 0, slot_raw(slot) + off, d.file_idx, std::min(len, need - off)});
+        }
       } else {
         slot_lead_[slot] = 0;
         eval_reqs_.push_back({d.w1_q_off, uint32_t(exp_bytes_), 0, slot_raw(slot), d.file_idx, uint32_t(exp_bytes_)});
@@ -667,7 +675,7 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
       if (common::chrome_trace::enabled()) {
         const double io_t1 = common::chrome_trace::now_us();
         char iargs[96];
-        std::snprintf(iargs, sizeof(iargs), "\"layer\":%u,\"experts\":%zu,\"bytes\":%zu", layer, eval_reqs_.size(),
+        std::snprintf(iargs, sizeof(iargs), "\"layer\":%u,\"experts\":%zu,\"bytes\":%zu", layer, eval_req_views_.size(),
                       io_bytes);
         common::chrome_trace::complete(common::chrome_trace::kPidIo, common::chrome_trace::kTidNvme, "nvme",
                                        "io_uring_o_direct_read", io_t0, std::max(0.0, io_t1 - io_t0), iargs);
@@ -704,7 +712,7 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
       submitted = true;
     }
     ms = cpu::mxfp4_rows_async_pipelined(rows, eval_views_, ready, !eval_promote_.empty(), promote_slice,
-                                         can_wait_some && eval_reqs_.size() > 1, wait_some_io, wait_io, latent_, inter_,
+                                         can_wait_some && eval_req_views_.size() > 1, wait_some_io, wait_io, latent_, inter_,
                                          clamp, scratch, pool, cpu::best_isa());
   } catch (...) {
     if (uring_ && uring_->uring_active() && uring_->inflight() > 0) {

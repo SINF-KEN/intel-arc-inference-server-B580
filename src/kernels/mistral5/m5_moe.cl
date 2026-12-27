@@ -53,61 +53,51 @@ __kernel void m5_route(__global const float* restrict logits,
   topk_ids += get_group_id(1) * M5_TOPK;
   topk_w += get_group_id(1) * M5_TOPK;
   const uint lid = get_local_id(0);
-  __local float sm_key[M5_EXPERTS];
+  const uint lane = lid & 15;
+  const uint sg = lid >> 4;
   __local float sm_sig[M5_EXPERTS];
-  __local uint sm_ids[M5_TOPK];
-  __local float sm_w[M5_TOPK];
+  __local float sm_key[16];
+  __local uint sm_id[16];
+  __local uint winners[M5_TOPK];
 
-  for (uint e = lid; e < M5_EXPERTS; e += 256) {
-    const float l = logits[e];
-    const float s = 1.0f / (1.0f + exp(-l));
-    sm_sig[e] = s;
-    sm_key[e] = (score_space ? s : l) + bias[e];
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
+  // Each lane retains two scores. Reduce the 16 subgroup winners instead
+  // of rescanning all 512 scores for each rank. Retire IDs as well as keys
+  // so a selected expert cannot win again even when all keys are -infinity.
+  uint e0 = lid, e1 = lid + 256;
+  const float l0 = logits[e0], l1 = logits[e1];
+  const float s0 = 1.0f / (1.0f + exp(-l0));
+  const float s1 = 1.0f / (1.0f + exp(-l1));
+  sm_sig[e0] = s0;
+  sm_sig[e1] = s1;
+  float k0 = (score_space ? s0 : l0) + bias[e0];
+  float k1 = (score_space ? s1 : l1) + bias[e1];
 
-  if (lid < 16) {
-    const uint lane = lid;
-    uint taken_mask = 0u;
-    float w_sum = 0.0f;
-
-    for (uint k = 0; k < M5_TOPK; ++k) {
-      float best_v = -INFINITY;
-      uint best_e = M5_EXPERTS;
-      for (uint j = 0; j < 32; ++j) {
-        if ((taken_mask >> j) & 1u) continue;
-        const uint e = j * 16 + lane;
-        const float v = sm_key[e];
-        if (v > best_v || (v == best_v && e < best_e)) {
-          best_v = v;
-          best_e = e;
-        }
-      }
-      for (uint st = 8; st > 0; st >>= 1) {
-        const float ov = intel_sub_group_shuffle_xor(best_v, st);
-        const uint oe = intel_sub_group_shuffle_xor(best_e, st);
-        if (ov > best_v || (ov == best_v && oe < best_e)) {
-          best_v = ov;
-          best_e = oe;
-        }
-      }
-      if ((best_e & 15u) == lane) {
-        taken_mask |= (1u << (best_e >> 4));
-      }
-      if (lane == 0) {
-        sm_ids[k] = best_e;
-        const float s = sm_sig[best_e];
-        sm_w[k] = s;
-        w_sum += s;
-      }
+  for (uint k = 0; k < M5_TOPK; ++k) {
+    const float best = sub_group_reduce_max(fmax(k0, k1));
+    const uint id = sub_group_reduce_min(min(k0 == best ? e0 : M5_EXPERTS, k1 == best ? e1 : M5_EXPERTS));
+    if (!lane) {
+      sm_key[sg] = best;
+      sm_id[sg] = id;
     }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (!sg) {
+      const float key = sm_key[lane];
+      const float top = sub_group_reduce_max(key);
+      const uint win = sub_group_reduce_min(key == top ? sm_id[lane] : M5_EXPERTS);
+      if (!lane) winners[k] = win;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (e0 == winners[k]) { k0 = -INFINITY; e0 = M5_EXPERTS; }
+    if (e1 == winners[k]) { k1 = -INFINITY; e1 = M5_EXPERTS; }
+  }
 
-    if (lane == 0) {
-      const float inv = (w_sum > 0.0f) ? (routed_scale / w_sum) : 0.0f;
-      for (uint k = 0; k < M5_TOPK; ++k) {
-        topk_ids[k] = sm_ids[k];
-        topk_w[k] = sm_w[k] * inv;
-      }
+  if (!lid) {
+    float w_sum = 0.0f;
+    for (uint k = 0; k < M5_TOPK; ++k) w_sum += sm_sig[winners[k]];
+    const float inv = (w_sum > 0.0f) ? (routed_scale / w_sum) : 0.0f;
+    for (uint k = 0; k < M5_TOPK; ++k) {
+      topk_ids[k] = winners[k];
+      topk_w[k] = sm_sig[winners[k]] * inv;
     }
   }
 }
@@ -278,16 +268,24 @@ __kernel void m5_vram_union(__global const uint* restrict topk_ids,
   const uint lid = get_local_id(0);
   __local uint sm_ecnt[M5_EXPERTS];
   __local uint sm_ebatch[M5_EXPERTS];
+  // Gather the slot map in parallel before the ordered pass over at most 64 rows.
+  __local uint sm_eid[64 * M5_TOPK];
+  __local int sm_vslot[64 * M5_TOPK];
+  const uint total = rows * M5_TOPK;
+  for (uint i = lid; i < total; i += 256) {
+    const uint e = topk_ids[i];
+    sm_eid[i] = e;
+    sm_vslot[i] = slot_map[e];
+  }
   sm_ecnt[lid] = 0u;
   sm_ecnt[lid + 256] = 0u;
   barrier(CLK_LOCAL_MEM_FENCE);
 
   if (lid == 0) {
     uint nb = 0u;
-    const uint total = rows * M5_TOPK;
     for (uint i = 0; i < total; ++i) {
-      const uint e = topk_ids[i];
-      const int vslot = slot_map[e];
+      const uint e = sm_eid[i];
+      const int vslot = sm_vslot[i];
       if (vslot < 0) continue;
       const uint r = i / M5_TOPK;
       const uint s = i - r * M5_TOPK;
@@ -340,24 +338,12 @@ __kernel void m5_mxfp4_expert_w1_union(__global const ushort* restrict x_lat,
   const uint nt = get_group_id(0) * 4u + sgid;
   const uint n = nt * 16u + lane;
 
-  __local float sm_x[4][M5_LATENT];
-  {
-    __global const ushort* xr0 = x_lat + (size_t)(rs0 >> 4) * M5_LATENT;
-    for (uint i = lid; i < M5_LATENT; i += 64) sm_x[0][i] = 0.5f * bf16f(xr0[i]);
-    if (cnt > 1u) {
-      __global const ushort* xr1 = x_lat + (size_t)(rs1 >> 4) * M5_LATENT;
-      for (uint i = lid; i < M5_LATENT; i += 64) sm_x[1][i] = 0.5f * bf16f(xr1[i]);
-    }
-    if (cnt > 2u) {
-      __global const ushort* xr2 = x_lat + (size_t)(rs2 >> 4) * M5_LATENT;
-      for (uint i = lid; i < M5_LATENT; i += 64) sm_x[2][i] = 0.5f * bf16f(xr2[i]);
-    }
-    if (cnt > 3u) {
-      __global const ushort* xr3 = x_lat + (size_t)(rs3 >> 4) * M5_LATENT;
-      for (uint i = lid; i < M5_LATENT; i += 64) sm_x[3][i] = 0.5f * bf16f(xr3[i]);
-    }
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
+  // Adjacent lanes read adjacent BF16 pairs. Avoid staging four full
+  // activations per workgroup when most experts have only one user.
+  __global const ushort* xr0 = x_lat + (size_t)(rs0 >> 4) * M5_LATENT;
+  __global const ushort* xr1 = x_lat + (size_t)(rs1 >> 4) * M5_LATENT;
+  __global const ushort* xr2 = x_lat + (size_t)(rs2 >> 4) * M5_LATENT;
+  __global const ushort* xr3 = x_lat + (size_t)(rs3 >> 4) * M5_LATENT;
 
   __global const uchar* base = vram_pool + (size_t)vslot * M5_EXP_BYTES;
   __global const uchar* q_tile = base + (size_t)nt * 24 * 256;
@@ -375,8 +361,8 @@ __kernel void m5_mxfp4_expert_w1_union(__global const ushort* restrict x_lat,
         q_cur = intel_sub_group_block_read_uc16(q_tile + (size_t)(b + 1) * 256);
         sc_cur = ue8m0_f32(s_tile[(b + 1) * 16 + lane]);
       }
-      const float xe0 = sm_x[0][b * 32 + 2 * lane];
-      const float xo0 = sm_x[0][b * 32 + 2 * lane + 1];
+      const ushort2 x0 = vload2(b * 16 + lane, xr0);
+      const float xe0 = 0.5f * bf16f(x0.s0), xo0 = 0.5f * bf16f(x0.s1);
       float blk0 = 0.0f;
 #define M5_U1_STEP(BY, J)                                                               \
   blk0 = fma(e2m1_x2_f32((BY) & 0x0Fu), sub_group_broadcast(xe0, J), blk0);             \
@@ -396,8 +382,10 @@ __kernel void m5_mxfp4_expert_w1_union(__global const ushort* restrict x_lat,
         q_cur = intel_sub_group_block_read_uc16(q_tile + (size_t)(b + 1) * 256);
         sc_cur = ue8m0_f32(s_tile[(b + 1) * 16 + lane]);
       }
-      const float xe0 = sm_x[0][b * 32 + 2 * lane], xo0 = sm_x[0][b * 32 + 2 * lane + 1];
-      const float xe1 = sm_x[1][b * 32 + 2 * lane], xo1 = sm_x[1][b * 32 + 2 * lane + 1];
+      const ushort2 x0 = vload2(b * 16 + lane, xr0);
+      const float xe0 = 0.5f * bf16f(x0.s0), xo0 = 0.5f * bf16f(x0.s1);
+      const ushort2 x1 = vload2(b * 16 + lane, xr1);
+      const float xe1 = 0.5f * bf16f(x1.s0), xo1 = 0.5f * bf16f(x1.s1);
       float blk0 = 0.0f, blk1 = 0.0f;
 #define M5_U2_STEP(BY, J)                                                               \
   {                                                                                     \
@@ -424,9 +412,12 @@ __kernel void m5_mxfp4_expert_w1_union(__global const ushort* restrict x_lat,
         q_cur = intel_sub_group_block_read_uc16(q_tile + (size_t)(b + 1) * 256);
         sc_cur = ue8m0_f32(s_tile[(b + 1) * 16 + lane]);
       }
-      const float xe0 = sm_x[0][b * 32 + 2 * lane], xo0 = sm_x[0][b * 32 + 2 * lane + 1];
-      const float xe1 = sm_x[1][b * 32 + 2 * lane], xo1 = sm_x[1][b * 32 + 2 * lane + 1];
-      const float xe2 = sm_x[2][b * 32 + 2 * lane], xo2 = sm_x[2][b * 32 + 2 * lane + 1];
+      const ushort2 x0 = vload2(b * 16 + lane, xr0);
+      const float xe0 = 0.5f * bf16f(x0.s0), xo0 = 0.5f * bf16f(x0.s1);
+      const ushort2 x1 = vload2(b * 16 + lane, xr1);
+      const float xe1 = 0.5f * bf16f(x1.s0), xo1 = 0.5f * bf16f(x1.s1);
+      const ushort2 x2 = vload2(b * 16 + lane, xr2);
+      const float xe2 = 0.5f * bf16f(x2.s0), xo2 = 0.5f * bf16f(x2.s1);
       float blk0 = 0.0f, blk1 = 0.0f, blk2 = 0.0f;
 #define M5_U3_STEP(BY, J)                                                               \
   {                                                                                     \
@@ -456,10 +447,14 @@ __kernel void m5_mxfp4_expert_w1_union(__global const ushort* restrict x_lat,
         q_cur = intel_sub_group_block_read_uc16(q_tile + (size_t)(b + 1) * 256);
         sc_cur = ue8m0_f32(s_tile[(b + 1) * 16 + lane]);
       }
-      const float xe0 = sm_x[0][b * 32 + 2 * lane], xo0 = sm_x[0][b * 32 + 2 * lane + 1];
-      const float xe1 = sm_x[1][b * 32 + 2 * lane], xo1 = sm_x[1][b * 32 + 2 * lane + 1];
-      const float xe2 = sm_x[2][b * 32 + 2 * lane], xo2 = sm_x[2][b * 32 + 2 * lane + 1];
-      const float xe3 = sm_x[3][b * 32 + 2 * lane], xo3 = sm_x[3][b * 32 + 2 * lane + 1];
+      const ushort2 x0 = vload2(b * 16 + lane, xr0);
+      const float xe0 = 0.5f * bf16f(x0.s0), xo0 = 0.5f * bf16f(x0.s1);
+      const ushort2 x1 = vload2(b * 16 + lane, xr1);
+      const float xe1 = 0.5f * bf16f(x1.s0), xo1 = 0.5f * bf16f(x1.s1);
+      const ushort2 x2 = vload2(b * 16 + lane, xr2);
+      const float xe2 = 0.5f * bf16f(x2.s0), xo2 = 0.5f * bf16f(x2.s1);
+      const ushort2 x3 = vload2(b * 16 + lane, xr3);
+      const float xe3 = 0.5f * bf16f(x3.s0), xo3 = 0.5f * bf16f(x3.s1);
       float blk0 = 0.0f, blk1 = 0.0f, blk2 = 0.0f, blk3 = 0.0f;
 #define M5_U4_STEP(BY, J)                                                               \
   {                                                                                     \
