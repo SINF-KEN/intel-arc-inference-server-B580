@@ -41,6 +41,11 @@ void quantise_funnel_q2_from_int8(const int8_t* w_i8, const float* s8, uint32_t 
                                   uint32_t* out_q2_tiled, float* out_s2,
                                   bool kmajor = true, unsigned threads = 0);
 
+// Build Stage-1 2-bit tiled weights directly from row-major bf16 [N][K] without retaining an int8 copy in RAM.
+void quantise_funnel_q2_from_bf16(const uint16_t* w_bf16, uint32_t K, uint32_t N,
+                                  uint32_t* out_q2_tiled, float* out_s2,
+                                  bool kmajor = true, unsigned threads = 0);
+
 // Stage-2 exact W8A16 CPU rescore of `n_cand` unique vocabulary IDs `cand_ids[0..n_cand)`
 // against `M` bf16 hidden rows `x_bf16[M][K]`, writing fp32 `out_scores[m * n_cand + u]`.
 // Runs in parallel across `pool` when non-null.
