@@ -20,7 +20,8 @@ OpenCL C kernels and serves OpenAI and Anthropic API requests.
 
 Measured on one 12 GiB Intel Arc B580 (`bmg-g21`, 20 Xe-cores) and a Ryzen 5 7600 on Linux (`xe` driver). Full run
 conditions, spreads, paired intervals and reproduction scripts live in [docs/benchmarks.md](docs/benchmarks.md) and
-[docs/qwen4-b580.md](docs/qwen4-b580.md).
+[docs/qwen4-b580.md](docs/qwen4-b580.md). See [per-commit benchmarks](docs/commit-benchmarks.md) for the
+CPU expert measurements and Qwen3 GPU checkpoints across the fork.
 
 ### Qwen4-35B-A3B
 
