@@ -472,7 +472,7 @@ cpu::Mxfp4ExpertView M5HostExpertStore::make_view(uint32_t slot, float weight) c
   v.w2_q = base + w1_q_bytes_ + w1_s_bytes_;
   v.w2_s = base + w1_q_bytes_ + w1_s_bytes_ + w2_q_bytes_;
   v.route_weight = weight;
-  v.w2_transposed = layout_[slot] != Layout::Raw;
+  v.w2_transposed = layout_[slot] == Layout::TransposedW2 || layout_[slot] == Layout::PairedW1TransposedW2;
   v.w1_paired = layout_[slot] == Layout::PairedW1TransposedW2;
   return v;
 }
@@ -513,23 +513,36 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
         continue;
       }
       const uint32_t slot = it->second->second;
-      bool promoted_now = false;
-      if (layout_[slot] == Layout::Raw) {
-        // Keep this hit out of the eviction tail until its transpose commits.
+      if (layout_[slot] == Layout::Raw || layout_[slot] == Layout::RawWarm) {
+        // Keep this hit out of the eviction tail until any deferred transpose commits.
         probation_.splice(probation_.begin(), probation_, it->second);
-        // Defer w2 transpose until after io_uring submit so it runs in parallel across all
-        // workers overlapped with NVMe DMA instead of stalling a single core up front.
-        // Mark the slot transposed only on success.
         eval_promote_.push_back({slot, it->second});
-        promoted_now = true;
       } else {
         lru_.splice(lru_.begin(), lru_, it->second);
       }
       eval_index_[id] = int32_t(eval_views_.size());
-      cpu::Mxfp4ExpertView view = make_view(slot, 1);
-      if (promoted_now) view.w2_transposed = true;
-      eval_views_.push_back(view);
+      eval_views_.push_back(make_view(slot, 1));
       ++ram_hits_;
+    }
+  }
+  // When NVMe misses are in flight, W2 transpose runs overlapped with DMA for free.
+  // On zero-miss layers, defer second-touch transposes (Raw -> RawWarm) so one-off
+  // revisits do not stall the GPU with a synchronous transpose; promote on third touch.
+  if (!eval_promote_.empty()) {
+    const bool has_io = !eval_cold_.empty();
+    size_t keep = 0;
+    for (size_t pi = 0; pi < eval_promote_.size(); ++pi) {
+      const auto& p = eval_promote_[pi];
+      if (has_io || layout_[p.slot] == Layout::RawWarm) {
+        eval_promote_[keep++] = p;
+      } else {
+        layout_[p.slot] = Layout::RawWarm;
+      }
+    }
+    eval_promote_.resize(keep);
+    for (const auto& p : eval_promote_) {
+      const uint32_t id = uint32_t(p.it->first);
+      eval_views_[eval_index_[id]].w2_transposed = true;
     }
   }
   const uint32_t ready = uint32_t(eval_views_.size());
@@ -729,7 +742,13 @@ M5EmbedReader::~M5EmbedReader() {
 }
 
 M5EmbedReader::M5EmbedReader(M5EmbedReader&& o) noexcept
-    : fd_(o.fd_), base_off_(o.base_off_), vocab_(o.vocab_), dim_(o.dim_), cache_(std::move(o.cache_)) {
+    : fd_(o.fd_),
+      base_off_(o.base_off_),
+      vocab_(o.vocab_),
+      dim_(o.dim_),
+      hot_count_(o.hot_count_),
+      hot_table_(std::move(o.hot_table_)),
+      cache_(std::move(o.cache_)) {
   o.fd_ = -1;
 }
 
@@ -747,17 +766,28 @@ void M5EmbedReader::init(const std::string& shard_path, uint64_t base_offset, ui
   base_off_ = base_offset;
   vocab_ = vocab;
   dim_ = dim;
+  // Preload the first 4,096 token embeddings (~24 MiB) sequentially at load time so frequent
+  // low-ID tokens avoid synchronous 120-140 us NVMe reads between decode bursts.
+  hot_count_ = std::min<uint32_t>(vocab, 4096u);
+  hot_table_.resize(size_t(hot_count_) * dim_);
+  if (hot_count_ > 0) {
+    pread_all(fd_, hot_table_.data(), hot_table_.size() * sizeof(uint16_t), base_off_);
+  }
 }
 
 void M5EmbedReader::read_row(uint32_t token_id, uint16_t* dst_bf16) {
   if (token_id >= vocab_) throw std::out_of_range("token_id out of range in M5EmbedReader");
+  const size_t row_bytes = size_t(dim_) * sizeof(uint16_t);
+  if (token_id < hot_count_) {
+    std::memcpy(dst_bf16, hot_table_.data() + size_t(token_id) * dim_, row_bytes);
+    return;
+  }
   auto it = cache_.find(token_id);
   if (it != cache_.end()) {
-    std::memcpy(dst_bf16, it->second.data(), size_t(dim_) * sizeof(uint16_t));
+    std::memcpy(dst_bf16, it->second.data(), row_bytes);
     return;
   }
   std::vector<uint16_t> row(dim_);
-  const size_t row_bytes = size_t(dim_) * sizeof(uint16_t);
   pread_all(fd_, row.data(), row_bytes, base_off_ + uint64_t(token_id) * row_bytes);
   std::memcpy(dst_bf16, row.data(), row_bytes);
   if (cache_.size() < 4096) cache_.emplace(token_id, std::move(row));
