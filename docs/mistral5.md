@@ -82,4 +82,6 @@ build/tests/mistral5_inference_test "$MODEL"
 build/tests/mistral5_inference_test "$MODEL" l0-int8
 ```
 
-The first invocation compares single-step and chunked prompt logits. The second enables XMX and both optional weight formats and checks the first greedy ID on the test prompt. Each checks snapshot restoration and compares 24 generated IDs and final logits between plain and speculative decoding on the same weights. The single-step prompt runs first and warms caches for the chunked pass. These short timings include both effects and do not establish sustained throughput.
+The first invocation compares single-step and chunked prompt logits. The second enables XMX, the INT8 router and the INT4 head and checks the first greedy ID on the test prompt. Each checks snapshot restoration and compares 24 generated IDs and final logits between plain and speculative decoding on the same weights. The single-step prompt runs first and warms caches for the chunked pass. These short timings include both effects and do not establish sustained throughput.
+
+Each invocation also ingests the same sequence one row at a time and then in chunks of 1 through 8 and 16 rows. At every chunk boundary all 262,144 logits must match the single-row result byte for byte within that prompt backend.

@@ -1,4 +1,5 @@
 // End-to-end prompt, snapshot and speculative equivalence on one checkpoint load.
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -42,6 +43,7 @@ int main(int argc, char** argv) {
   auto model = loader::load_mistral5(ctx, snap, len, model::M5DenseWeights::Int4, 0, 0, snap + "m5_profile.bin", opt);
   runtime::mistral5::Mistral5Engine eng(ctx, std::move(model), len);
   std::vector<float> logits(eng.vocab()), restored(eng.vocab());
+  const size_t logit_bytes = logits.size() * sizeof(float);
   auto start = Clock::now();
   for (auto id : ids) eng.step(id);
   const double serial = elapsed(start);
@@ -57,7 +59,7 @@ int main(int argc, char** argv) {
   check(std::all_of(restored.begin(), restored.end(), [](float v) { return std::isfinite(v); }), "non-finite logits");
   std::print(stderr, "prompt {} rows, serial {:.1f} ms, chunked {:.1f} ms ({:.2f} tok/s), first {} vs {}\n",
              ids.size(), serial, batch, 1000 * ids.size() / batch, next, eng.pending());
-  if (!opt.dpas) check(logits == restored, "chunking changed prompt logits");
+  if (!opt.dpas) check(std::memcmp(logits.data(), restored.data(), logit_bytes) == 0, "chunking changed prompt logits");
   else check(eng.pending() == next, "XMX changed the first greedy ID on this prompt");
 
   l0::Mem state(ctx, l0::MemKind::Host, eng.state_bytes());
@@ -84,7 +86,8 @@ int main(int argc, char** argv) {
   const double restore = elapsed(start);
   std::vector<float> cached(eng.vocab());
   eng.read_logits_into(cached.data());
-  check(cached == restored && eng.pending() == plain.front(), "whole prompt restore changed the head");
+  check(std::memcmp(cached.data(), restored.data(), logit_bytes) == 0 && eng.pending() == plain.front(),
+        "whole prompt restore changed the head");
   eng.reset_stats();
   start = Clock::now();
   std::vector<uint32_t> burst;
@@ -104,7 +107,27 @@ int main(int argc, char** argv) {
              restore, count * 1000 / decode, count * 1000 / spec, st.accepted, st.drafted);
   check(plain == burst && eng.pos() == ids.size() + count, "speculative IDs or position differ");
   eng.read_logits_into(restored.data());
-  check(std::memcmp(logits.data(), restored.data(), logits.size() * sizeof(float)) == 0,
+  check(std::memcmp(logits.data(), restored.data(), logit_bytes) == 0,
         "speculative suffix changed target logits");
+
+  // Each prompt backend supplies its own single-row reference. Compare
+  // the full vocabulary at every boundary of the same token sequence.
+  constexpr std::array widths{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u};
+  ids.insert(ids.end(), plain.begin(), plain.end());
+  std::vector<float> single(widths.size() * eng.vocab());
+  eng.reset();
+  for (size_t i = 0; i < widths.size(); ++i) {
+    for (uint32_t j = 0; j < widths[i]; ++j) eng.ingest({ids.at(eng.pos())});
+    eng.read_logits_into(single.data() + i * eng.vocab());
+  }
+  eng.reset();
+  for (size_t i = 0; i < widths.size(); ++i) {
+    const auto begin = ids.begin() + eng.pos();
+    eng.ingest({begin, begin + widths[i]});
+    eng.read_logits_into(restored.data());
+    if (std::memcmp(single.data() + i * eng.vocab(), restored.data(), logit_bytes) != 0)
+      throw std::runtime_error("prompt logits changed at width " + std::to_string(widths[i]));
+  }
+  std::print(stderr, "Bitwise prompt logits match at widths 1 through 8 and 16\n");
   std::print("PASS mistral5 inference: {}\n", tokenizer.decode(plain, false));
 }
