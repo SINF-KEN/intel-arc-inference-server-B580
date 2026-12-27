@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
       else if (a == "--n") n_gen = uint32_t(std::stoul(next("--n")));
       else if (a == "--max-len") max_len = uint32_t(std::stoul(next("--max-len")));
       else if (a == "--layers") blocks_lim = uint32_t(std::stoul(next("--layers")));
-      else if (a == "--ram-gb") ram_budget = size_t(std::stod(next("--ram-gb")) * 1e9);
+      else if (a == "--ram-gb") ram_budget = cli::mistral5::ram_budget_bytes(next("--ram-gb"));
       else if (a == "--dense-weights") {
         std::string v = next("--dense-weights");
         if (v == "int4") dw = model::M5DenseWeights::Int4;
@@ -74,7 +74,7 @@ int main(int argc, char** argv) {
     if (backend != "l0" && backend != "l0-int8") throw std::invalid_argument("invalid --prefill-backend");
     const auto opt = cli::mistral5::options(spec, drafts, chunk, backend == "l0-int8", int8_gate, int4_head, threads, funnel_head);
     if (plan) {
-      return cli::mistral5::run_plan(path, cli::MaxLenArg{false, max_len}, dw, blocks_lim, opt);
+      return cli::mistral5::run_plan(path, cli::MaxLenArg{false, max_len}, dw, blocks_lim, opt, ram_budget);
     }
 
     const std::string snap = loader::resolve_snapshot(path, "params.json");

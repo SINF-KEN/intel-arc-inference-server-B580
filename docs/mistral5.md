@@ -16,6 +16,16 @@ The server reserves 1 GiB of host memory for prefix reuse by default. `--prefix-
 
 ## Reduce expert reads on new prompts
 
+`b70-serve`, `b70-decode` and `b70-mistral5` accept `--ram-gb` in decimal GB. The budget covers host
+experts, the prediction head's experts, the server prefix cache and the optional funnel rescorer.
+Omit it or pass zero for automatic sizing. The two decoding tools also honor an explicit budget with
+`--plan`. The server's default 1 GiB prefix cache leaves fewer slots than the CLI at the same budget.
+
+On the 30.5 GiB B580 host, `--ram-gb 27.5` kept 7,392 target experts in server RAM at 8,192 positions
+with the INT8 head and three drafts. This overrides the automatic reserve. Leave room for the OS,
+driver, temporary load buffers and other processes. Check available RAM and process swap before raising
+the budget. The Linux loader requests small pages for the expert slabs to avoid compaction during preload.
+
 Keep the general frequency profile for GPU placement. Save the expert counts from a representative request
 to a separate file and set `B70_M5_RAM_PROFILE` on the next load. The loader gives those experts priority
 in host RAM, using the general frequencies to break ties. This works across restarts and does not require a
@@ -53,7 +63,11 @@ Loading the model and fetching uncached token embeddings can still read storage.
 
 The server's `--spec auto` uses the checkpoint's prediction head when it fits. `--spec mtp --spec-max 3` requests three drafts explicitly. The target evaluates the current token and the drafts together. Each accepted draft must match the target's choice at that position, including the request's sampling filters. A rejection restores the recurrent state at the last accepted row. Grammar-constrained requests use single steps. Use `--spec off` for plain decoding.
 
-The prediction head keeps its 512 experts in host memory, using 1,632 MiB of the expert budget. A first read of a cold target expert uses its original row layout. Reuse promotes it to the protected queue and repacks its second projection. By default the CPU uses the available hardware thread count. For example, `--m5-cpu-threads 6` pins six workers, picking one thread per physical core first. Changing the worker count can change floating-point reductions.
+The prediction head keeps its 512 experts in host memory, using 1,632 MiB of the expert budget. A first read of a cold target expert uses its original row layout. Reuse promotes it to the protected queue and repacks its second projection. On AVX-512 BF16 hosts, preload also pairs neighboring output rows of the first projection. Two weights for the same input share a byte. The dot products prefetch the next four rows as they consume the current four. As the activations become available, workers also prefetch the active rows of the transposed second projection. This layout uses the same number of bytes and leaves the order of the sums unchanged. By default the CPU uses the available hardware thread count. For example, `--m5-cpu-threads 6` pins six workers, picking one thread per physical core first. Changing the worker count can change floating-point reductions.
+
+During prefill, rows that share an expert run in groups of up to four. One worker handles all groups
+for a given 512-row band of weights so it can reuse them in the same core's cache. Each input row
+still accumulates its bands in the same order.
 
 ## Optional arithmetic changes
 
