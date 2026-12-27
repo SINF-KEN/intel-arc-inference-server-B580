@@ -1,4 +1,4 @@
-// b70-mistral5: fast-rebuild CLI for Mistral 5 Nano on Arc B580 (links only the 5 m5_* kernels).
+// b70-mistral5: fast-rebuild CLI for Mistral 5 Nano on Arc B580.
 #include <chrono>
 #include <cstdint>
 #include <print>

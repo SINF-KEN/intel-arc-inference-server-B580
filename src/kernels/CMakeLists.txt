@@ -8147,6 +8147,8 @@ b70_write_variant_table(qwen3_prefill kernels::qwen3 kPrefillVariants B70_QWEN3_
 
 # ==== Mistral 5 (NemoChonk) ====================================================
 set(M5_CL ${CMAKE_CURRENT_SOURCE_DIR}/mistral5)
+add_custom_target(m5_kernels)
+add_dependencies(m5_kernels kernel_m5_wide_res kernel_m5_gdp kernel_m5_dsa kernel_m5_moe kernel_m5_linear)
 add_ocloc_kernel(m5_wide_res SOURCE ${M5_CL}/m5_wide_res.cl)
 add_ocloc_kernel(m5_gdp SOURCE ${M5_CL}/m5_gdp.cl OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(m5_dsa SOURCE ${M5_CL}/m5_dsa.cl OPTIONS -cl-intel-256-GRF-per-thread)
@@ -8155,6 +8157,7 @@ add_ocloc_kernel(m5_linear SOURCE ${M5_CL}/m5_linear.cl)
 foreach(MM 1 2 3 4)
   add_ocloc_kernel(m5_funnel_q2_M${MM} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q2_funnel.cl
                    DEFINES M=${MM} K=3072 N=262144 GEMV_KMAJOR=1 GEMV_KMAJOR_B=4 GEMV_AHEAD=2)
+  add_dependencies(m5_kernels kernel_m5_funnel_q2_M${MM})
 endforeach()
 # ==== Mistral 5 (NemoChonk) ========================================= (end) ====
 
