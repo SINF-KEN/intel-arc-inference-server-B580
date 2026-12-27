@@ -114,12 +114,8 @@ local.*
 # packs still hold everything a rewrite was meant to remove.
 .git.pre-rewrite-*
 
-# ---- Agent scaffolding -----------------------------------------------------
-# Session notes and per-plan working files from the agent harness. Useful while
-# a change is in flight, noise afterwards.
-.superpowers/
+# Local worktrees and private notes
 .claude/
-
-# Private working notes: probe records, specs and plans stay on disk, out of git
+.superpowers/
 docs/probes/
 docs/superpowers/
