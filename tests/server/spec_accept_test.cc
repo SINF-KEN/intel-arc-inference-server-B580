@@ -1256,6 +1256,125 @@ int main() {
   // fails, the draws, the tree and the head's drafts.
   penalised_fallback_rows_case();
   ++cases;
-  std::printf("spec_accept_test: %d/18 cases passed\n", cases);
-  return cases == 18 ? 0 : 1;
+  // 18. Full-vocab (top_k == 0) two-stage cutoff fast path vs exact full-sort reference over realistic peaked
+  // distributions, min_p, softcap, banned ids, presence penalty, and flat fallback distributions.
+  {
+    auto ref_filter = [](const float* raw, uint32_t V, const Sampling& s, std::span<const uint32_t> tail) {
+      std::vector<float> l(raw, raw + V);
+      if (s.banning())
+        for (uint32_t id : *s.banned)
+          if (id < V) l[id] = -std::numeric_limits<float>::infinity();
+      if (s.penalised() && (s.seen || !tail.empty())) {
+        if (s.repetition_penalty != 1.0f) {
+          std::vector<uint32_t> ids;
+          if (s.seen) ids = s.seen->distinct();
+          ids.insert(ids.end(), tail.begin(), tail.end());
+          server::apply_repetition_penalty(l.data(), V, ids, s.repetition_penalty);
+        }
+        server::apply_additive_penalties(l.data(), V, s.seen, tail, s.presence_penalty, s.frequency_penalty,
+                                         s.presence_exempt, s.frequency_exempt);
+      }
+      std::vector<uint32_t> idx(V);
+      for (uint32_t i = 0; i < V; ++i) idx[i] = i;
+      std::sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) {
+        return l[a] > l[b] || (l[a] == l[b] && a < b);
+      });
+      while (s.banning() && idx.size() > 1 && l[idx.back()] == -std::numeric_limits<float>::infinity()) idx.pop_back();
+      const float T = s.temperature > 0.0f ? s.temperature : 1.0f;
+      const bool shaped = s.softcap > 0.0f || s.logit_mult != 1.0f;
+      auto shape = [&](float z) {
+        const float x = z * s.logit_mult;
+        return s.softcap > 0.0f ? s.softcap * std::tanh(x / s.softcap) : x;
+      };
+      const float top = shaped ? shape(l[idx[0]]) : l[idx[0]];
+      std::vector<double> probs(idx.size());
+      double sum = 0.0;
+      for (size_t i = 0; i < idx.size(); ++i) {
+        const float z = shaped ? shape(l[idx[i]]) : l[idx[i]];
+        probs[i] = std::exp(double((z - top) / T));
+        sum += probs[i];
+      }
+      for (double& p : probs) p /= sum;
+      if (s.min_p > 0.0f) {
+        const double floor = double(s.min_p) * probs[0];
+        uint32_t keep = uint32_t(probs.size());
+        while (keep > 1 && probs[keep - 1] < floor) --keep;
+        if (keep < probs.size()) {
+          probs.resize(keep);
+          idx.resize(keep);
+          double s2 = 0.0;
+          for (double p : probs) s2 += p;
+          for (double& p : probs) p /= s2;
+        }
+      }
+      double cum = 0.0;
+      uint32_t kept = uint32_t(probs.size());
+      const double top_p = std::clamp(double(s.top_p), 0.0, 1.0);
+      for (uint32_t i = 0; i < probs.size(); ++i) {
+        cum += probs[i];
+        if (cum >= top_p) { kept = i + 1; break; }
+      }
+      kept = std::max(kept, 1u);
+      probs.resize(kept);
+      idx.resize(kept);
+      double mass = 0.0;
+      for (double p : probs) mass += p;
+      return server::FilteredProbs{std::move(idx), std::move(probs), mass};
+    };
+
+    auto check_same = [&](const server::FilteredProbs& got, const server::FilteredProbs& want) {
+      CHECK(got.ids == want.ids);
+      CHECK_EQ(got.probs.size(), want.probs.size());
+      for (size_t i = 0; i < got.probs.size(); ++i) CHECK(std::fabs(got.probs[i] - want.probs[i]) < 1e-12);
+      CHECK(std::fabs(got.mass - want.mass) < 1e-12);
+      for (uint64_t k = 0; k < 20; ++k) CHECK_EQ(server::draw(got, {k + 100, 7}), server::draw(want, {k + 100, 7}));
+    };
+
+    // Peaked 262,144-vocab row matching Mistral 5 decode (top_k=0, top_p=0.95, T=0.7, presence_penalty=0.5).
+    constexpr uint32_t V = 262144;
+    std::mt19937 g(1337);
+    std::normal_distribution<float> bg(-6.0f, 2.0f);
+    std::vector<float> peaked(V);
+    for (float& x : peaked) x = bg(g);
+    for (uint32_t i = 0; i < 40; ++i) peaked[i * 5003u % V] = 14.0f - 0.35f * float(i);
+    server::SeenIds seen;
+    for (uint32_t i = 0; i < 10; ++i) seen.add_output(i * 5003u % V);
+    const uint32_t tail[] = {0u, 5003u};
+    const std::vector<uint32_t> banned{0u, 10006u};
+
+    Sampling s;
+    s.greedy = false;
+    s.temperature = 0.7f;
+    s.top_k = 0;
+    s.top_p = 0.95f;
+    s.presence_penalty = 0.5f;
+    s.seen = &seen;
+    check_same(server::filter_probs(peaked.data(), V, s, tail), ref_filter(peaked.data(), V, s, tail));
+
+    // With min_p > 0 and banned ids.
+    s.min_p = 0.05f;
+    s.banned = &banned;
+    check_same(server::filter_probs(peaked.data(), V, s, tail), ref_filter(peaked.data(), V, s, tail));
+
+    // With softcap + logit_mult.
+    s.min_p = 0.0f;
+    s.banned = nullptr;
+    s.softcap = 30.0f;
+    s.logit_mult = 0.5f;
+    check_same(server::filter_probs(peaked.data(), V, s, tail), ref_filter(peaked.data(), V, s, tail));
+
+    // Flat distribution (forces fallback past hot_delta).
+    std::vector<float> flat(2048, 0.0f);
+    for (uint32_t i = 0; i < flat.size(); ++i) flat[i] = 0.001f * float(i % 17);
+    Sampling sf;
+    sf.greedy = false;
+    sf.temperature = 1.0f;
+    sf.top_k = 0;
+    sf.top_p = 0.95f;
+    check_same(server::filter_probs(flat.data(), uint32_t(flat.size()), sf),
+               ref_filter(flat.data(), uint32_t(flat.size()), sf, {}));
+    ++cases;
+  }
+  std::printf("spec_accept_test: %d/19 cases passed\n", cases);
+  return cases == 19 ? 0 : 1;
 }
