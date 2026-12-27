@@ -201,6 +201,11 @@ __kernel void m5_mtp_input(__global const ushort* embedding, __global const usho
     out[(2 * row + part) * D + j] = rne_bf16(bf16f(x[j]) * inv * bf16f(w[j]));
 }
 
+// Bit-exact signed 4-bit decode (nib in 0..15 -> -8.0f..+7.0f) via magic float 2^23.
+inline float i4_sym_f32(uint nib) {
+  return as_float(0x4B000000u | nib) - 8388616.0f;
+}
+
 // Short serial projections. Each group normalizes the same input in local
 // memory, then owns 16 BF16 gate rows or 64 tiled output columns. The
 // reduction tree is the same as the separate normalization and linear.
@@ -278,7 +283,7 @@ __kernel void m5_shortcut(__global ushort* streams, __global const float* read,
         const uint q = qs[i];
 #pragma unroll
         for (uint j = 0; j < 8; ++j)
-          sum = fma((float)((int)((q >> (4 * j)) & 15) - 8), x[g * 64 + i * 8 + j], sum);
+          sum = fma(i4_sym_f32((q >> (4 * j)) & 15u), x[g * 64 + i * 8 + j], sum);
       }
       acc = fma(sum, vload_half(lane, (__global const half*)(tile + 128)), acc);
     }

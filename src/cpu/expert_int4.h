@@ -40,13 +40,13 @@ struct ExpertInt4 {
   size_t bytes() const { return gate_up.bytes() + down.bytes(); }
 };
 
-// A fixed set of spinning workers, asleep once idle for ~2 ms (a per-expert call is hundreds of microseconds; a condition variable's wake-up is not
-// small beside that). run() executes fn(ctx, tid, n) on n = threads() threads, the caller being tid 0, and returns when
-// all are done. Not re-entrant; one caller at a time.
+// Workers sleep after ~2 ms idle. run() executes fn(ctx, tid, n) on n = threads() threads
+// and returns when all are done. One caller at a time.
 class Pool {
  public:
-  // cpus: thread i runs on cpus[i] (none: the scheduler's); pin_caller=false leaves the constructing thread's
-  // affinity untouched so server threads spawned later do not inherit a single-core mask.
+  // With a complete CPU list, thread i runs on cpus[i]. By default the caller runs job 0.
+  // With pin_caller=false and multiple CPUs, a worker runs job 0 too, so server threads
+  // inherit the caller's original affinity and the caller sleeps through worker barriers.
   explicit Pool(unsigned threads, std::vector<int> cpus = {}, bool pin_caller = true);
   ~Pool();
   Pool(const Pool&) = delete("runs its own threads; pass it by reference");

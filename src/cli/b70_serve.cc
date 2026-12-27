@@ -249,7 +249,7 @@ struct Flags {
   bool m5_funnel_head = false;
   [[=Help("", "Mistral 5: quantize the router to INT8 (can change expert choices).")]]
   bool m5_int8_gate = false;
-  [[=Help("N", "Mistral 5 expert threads including the caller (0 uses the physical core count).")]]
+  [[=Help("N", "Mistral 5 expert workers, physical cores first (0 uses the physical core count).")]]
   uint32_t m5_cpu_threads = 0;
   [[=Help("GB", "Mistral 5 host budget in decimal GB, including prefix cache, draft experts\n"
                 "and the optional funnel head (0 for automatic).")]]

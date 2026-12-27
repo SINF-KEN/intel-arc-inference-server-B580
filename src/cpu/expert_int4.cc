@@ -43,7 +43,10 @@ Pool::Pool(unsigned threads, std::vector<int> cpus, bool pin_caller) : n_(thread
   };
   const bool pin = cpus.size() >= n_;
   if (pin && pin_caller) pin_to(cpus[0]);
-  for (unsigned t = 1; t < n_; ++t) workers_.emplace_back([this, t, pin, cpu = pin ? cpus[t] : 0, pin_to] {
+  // A roaming caller can spin at a barrier on the same logical CPU as
+  // the worker it needs. Give job 0 its own core when the caller must stay free.
+  const unsigned first = pin && !pin_caller && n_ > 1 ? 0 : 1;
+  for (unsigned t = first; t < n_; ++t) workers_.emplace_back([this, t, pin, cpu = pin ? cpus[t] : 0, pin_to] {
     if (pin) pin_to(cpu);
     worker(t);
   });
@@ -76,7 +79,7 @@ void Pool::worker(unsigned tid) {
     seen = gen_.load(std::memory_order_acquire);
     if (stop_.load(std::memory_order_acquire)) return;
     fn_(ctx_, tid, n_);
-    done_.fetch_add(1, std::memory_order_release);
+    if (done_.fetch_add(1, std::memory_order_release) + 1 == n_) done_.notify_one();
   }
 }
 void Pool::run(void (*fn)(void*, unsigned, unsigned), void* ctx) {
@@ -86,6 +89,11 @@ void Pool::run(void (*fn)(void*, unsigned, unsigned), void* ctx) {
   done_.store(0, std::memory_order_relaxed);
   gen_.fetch_add(1, std::memory_order_release);
   if (sleepers_.load(std::memory_order_acquire)) gen_.notify_all();
+  if (workers_.size() == n_) {
+    for (unsigned n = done_.load(std::memory_order_acquire); n != n_; n = done_.load(std::memory_order_acquire))
+      done_.wait(n, std::memory_order_relaxed);
+    return;
+  }
   fn(ctx, 0, n_);
   unsigned spins = 0;
   while (done_.load(std::memory_order_acquire) != n_ - 1) {
