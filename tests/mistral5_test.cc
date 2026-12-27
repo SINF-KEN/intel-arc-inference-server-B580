@@ -1,9 +1,12 @@
+#include <sched.h>
+
 #include <cmath>
 #include <cstring>
 #include <cstdint>
 #include <print>
 #include <random>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "common/bf16.h"
@@ -337,6 +340,27 @@ void test_mxfp4_cpu_kernel() {
   }
 }
 
+void test_worker_placement() {
+  cpu_set_t before{}, after{};
+  check(sched_getaffinity(0, sizeof before, &before) == 0, "read caller affinity");
+  std::vector<int> cpus;
+  for (int i = 0; i < CPU_SETSIZE && cpus.size() < 2; ++i)
+    if (CPU_ISSET(i, &before)) cpus.push_back(i);
+  if (cpus.size() < 2) return;
+
+  cpu::Pool pool(2, cpus, false);
+  struct Worker {
+    std::thread::id id;
+    int cpu;
+  } workers[2]{};
+  pool.run([](void* ctx, unsigned tid, unsigned) {
+    static_cast<Worker*>(ctx)[tid] = {std::this_thread::get_id(), sched_getcpu()};
+  }, workers);
+  check(sched_getaffinity(0, sizeof after, &after) == 0 && CPU_EQUAL(&before, &after), "caller affinity changed");
+  for (unsigned i = 0; i < 2; ++i)
+    check(workers[i].id != std::this_thread::get_id() && workers[i].cpu == cpus[i], "worker placement");
+}
+
 void test_pending_promotion() {
   // At ten first touches the probation queue fills its quarter of a 40-slot
   // store. Its oldest entry is also a hit in the next batch of reads.
@@ -365,6 +389,7 @@ void test_pending_promotion() {
 int main() {
   test_params_and_plan();
   test_mxfp4_cpu_kernel();
+  test_worker_placement();
   test_pending_promotion();
   return 0;
 }

@@ -75,7 +75,12 @@ and only 19 of 146 follow-on guesses matched when the first prediction was below
 includes only candidates sent for verification. For benchmarking, `b70-serve --spec-fixed-k` skips
 confidence scoring and drafts the full count up to the remaining context limit.
 
-The prediction head keeps its 512 experts in host memory, using 1,632 MiB of the expert budget. A first read of a cold target expert uses its original row layout. Reuse promotes it to the protected queue and repacks its second projection. On AVX-512 BF16 hosts, preload also pairs neighboring output rows of the first projection. Two weights for the same input share a byte. The dot products prefetch the next four rows as they consume the current four. As the activations become available, workers also prefetch the active rows of the transposed second projection. This layout uses the same number of bytes and leaves the order of the sums unchanged. By default the CPU uses the available hardware thread count. For example, `--m5-cpu-threads 6` pins six workers, picking one thread per physical core first. Changing the worker count can change floating-point reductions.
+The prediction head keeps its 512 experts in host memory, using 1,632 MiB of the expert budget. A first read of a cold target expert uses its original row layout. Reuse promotes it to the protected queue and repacks its second projection. On AVX-512 BF16 hosts, preload also pairs neighboring output rows of the first projection. Two weights for the same input share a byte. The dot products prefetch the next four rows as they consume the current four. As the activations become available, workers also prefetch the active rows of the transposed second projection. This layout uses the same number of bytes and leaves the order of the sums unchanged.
+
+The pool uses one worker per physical core by default. With `--m5-cpu-threads 6`, six workers handle
+the expert jobs and the caller waits without changing its CPU affinity. This keeps a spinning caller
+from blocking a worker on the same logical CPU. A single worker runs on the caller. Changing the
+worker count can change floating-point reductions.
 
 During prefill, rows that share an expert run in groups of up to four. One worker handles all groups
 for a given 512-row band of weights so it can reuse them in the same core's cache. Each input row
