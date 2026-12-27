@@ -206,109 +206,345 @@ inline float i4_sym_f32(uint nib) {
   return as_float(0x4B000000u | nib) - 8388616.0f;
 }
 
-// Short serial projections. Each group normalizes the same input in local
-// memory, then owns 16 BF16 gate rows or 64 tiled output columns. The
-// reduction tree is the same as the separate normalization and linear.
+// Tiled projection helper over 32-bit float SLM activations x[R_MAX][K_DIM]
+// with 4-way K-split across subgroups (part = sg % 4), 1-block prefetching for INT4,
+// and exact FMA reduction order matching m5_linear(..., split=1).
+#define M5_SC_I4_LOOP(W_PTR, K_DIM, NT, DECL_A, DECL_S, BODY_J, UPD_A, STORE_OUT)        \
+  do {                                                                                   \
+    const uint g0 = part * (width / 64u);                                                \
+    const uint g1 = (part + 1u) * (width / 64u);                                         \
+    __global const uint* tile = (__global const uint*)(W_PTR) + ((NT) * ((K_DIM) / 64u) + g0) * 136u; \
+    uint8 q8_cur = intel_sub_group_block_read8(tile);                                    \
+    float sc_cur = vload_half(lane, (__global const half*)(tile + 128u));                \
+    DECL_A                                                                               \
+    for (uint g = g0; g < g1; ++g) {                                                     \
+      const uint8 q8 = q8_cur;                                                           \
+      const float sc = sc_cur;                                                           \
+      if (g + 1u < g1) {                                                                 \
+        __global const uint* nt_p = (__global const uint*)(W_PTR) + ((NT) * ((K_DIM) / 64u) + g + 1u) * 136u; \
+        q8_cur = intel_sub_group_block_read8(nt_p);                                      \
+        sc_cur = vload_half(lane, (__global const half*)(nt_p + 128u));                  \
+      }                                                                                  \
+      const uint qs[8] = {q8.s0, q8.s1, q8.s2, q8.s3, q8.s4, q8.s5, q8.s6, q8.s7};      \
+      DECL_S                                                                             \
+      _Pragma("unroll")                                                                  \
+      for (uint i = 0; i < 8u; ++i) {                                                    \
+        const uint q = qs[i];                                                            \
+        _Pragma("unroll")                                                                \
+        for (uint j = 0; j < 8u; ++j) {                                                  \
+          const float wv = i4_sym_f32((q >> (4u * j)) & 15u);                            \
+          const uint xj = g * 64u + i * 8u + j;                                          \
+          BODY_J                                                                         \
+        }                                                                                \
+      }                                                                                  \
+      UPD_A                                                                              \
+    }                                                                                    \
+    STORE_OUT                                                                            \
+  } while (0);
+
+#define M5_SC_I8_LOOP(W_PTR, K_DIM, NT, DECL_A, BODY_I, STORE_OUT)                       \
+  do {                                                                                   \
+    DECL_A                                                                               \
+    for (uint k = part * width; k < (part + 1u) * width; k += 16u) {                     \
+      const char16 q = as_char16(intel_sub_group_block_read_uc16((W_PTR) + ((NT) * (K_DIM) + k) * 16u)); \
+      _Pragma("unroll")                                                                  \
+      for (uint i = 0; i < 16u; ++i) {                                                   \
+        const float wv = (float)q[i];                                                    \
+        BODY_I                                                                           \
+      }                                                                                  \
+    }                                                                                    \
+    STORE_OUT                                                                            \
+  } while (0);
+
+// Fused 2-row Step-A shortcut: normalizes up to 2 rows of the 3-stream wide residual
+// into 32-bit float SLM (24 KB = 2 WGs/Xe-core), then runs BOTH router gate (groups
+// 0..gate_groups-1) AND latent down_proj (groups gate_groups..gate_groups+11) in one
+// parallel wave, writing both fp32 latent and bf16 latent_bf16.
+// Grid: (gate_groups + 12, ceil(rows / 2), 1), WG: (256, 1, 1).
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(256, 1, 1)))
-__kernel void m5_shortcut(__global ushort* streams, __global const float* read,
-                          __global const ushort* norm, __global const uchar* w,
-                          __global const float* scales, __global const float* gpu,
-                          __global const float* cpu, __global const float* shared,
-                          __global const float* write, __global const float* retain,
-                          __global ushort* shortcut, __global float* logits,
-                          float eps, float forget, uint up, uint has_cpu, uint bits) {
+__kernel void m5_shortcut_gate_down(__global const ushort* restrict streams,
+                                    __global const float* restrict read,
+                                    __global const ushort* restrict norm,
+                                    __global const uchar* restrict w_gate,
+                                    __global const float* restrict sc_gate,
+                                    __global const uchar* restrict w_down,
+                                    __global const float* restrict sc_down,
+                                    __global float* restrict logits,
+                                    __global float* restrict latent,
+                                    __global ushort* restrict latent_bf16,
+                                    float eps,
+                                    uint rows,
+                                    uint gate_bits,
+                                    uint down_bits) {
   const uint lid = get_local_id(0);
-  const uint lane = lid & 15;
-  const uint sg = lid / 16;
+  const uint lane = lid & 15u;
+  const uint sg = lid >> 4;
   const uint group = get_group_id(0);
-  const uint r = get_group_id(1);
-  const uint K = up ? 768 : 3072;
-  streams += r * 3 * 3072;
-  __local float x[3072];
-  __local float sums[16];
-  float ss = 0.0f;
-  float3 mix = 0;
-  if (!up) {
-    mix.s0 = bf16f(rne_bf16(sigmoid_f32(read[0])));
-    mix.s1 = bf16f(rne_bf16(sigmoid_f32(read[1])));
-    mix.s2 = bf16f(rne_bf16(sigmoid_f32(read[2])));
-  }
-  for (uint j = lid; j < K; j += 256) {
-    const uint off = r * 768 + j;
-    const float v = up ? gpu[off] + (has_cpu ? cpu[off] : 0.0f)
-                       : mix.s0 * bf16f(streams[j]) + mix.s1 * bf16f(streams[3072 + j])
-                         + mix.s2 * bf16f(streams[6144 + j]);
-    const float a = bf16f(rne_bf16(v));
-    x[j] = a;
-    ss += a * a;
-  }
-  ss = sub_group_reduce_add(ss);
-  if (!lane) sums[sg] = ss;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  const float inv = rsqrt(sub_group_reduce_add(sums[lane]) / (float)K + eps);
-  for (uint j = lid; j < K; j += 256) {
-    const ushort a = rne_bf16(x[j] * inv * bf16f(norm[j]));
-    x[j] = bf16f(a);
-    if (!up && !group) shortcut[r * K + j] = a;
+  const uint r0 = get_group_id(1) * 2u;
+  const uint rc = min(2u, rows - r0);
+  const uint gate_groups = (gate_bits == 16u) ? 32u : 8u;
+
+  __local float x[2][3072];
+  __local float sums[2][16];
+  __local float2 partial[16][16];
+
+  const float m0 = bf16f(rne_bf16(sigmoid_f32(read[0])));
+  const float m1 = bf16f(rne_bf16(sigmoid_f32(read[1])));
+  const float m2 = bf16f(rne_bf16(sigmoid_f32(read[2])));
+
+  for (uint r = 0; r < rc; ++r) {
+    __global const ushort* st = streams + (size_t)(r0 + r) * 3u * 3072u;
+    float ss = 0.0f;
+    for (uint j = lid; j < 3072u; j += 256u) {
+      const float v = m0 * bf16f(st[j]) + m1 * bf16f(st[3072u + j]) + m2 * bf16f(st[6144u + j]);
+      const float a = bf16f(rne_bf16(v));
+      x[r][j] = a;
+      ss += a * a;
+    }
+    ss = sub_group_reduce_add(ss);
+    if (!lane) sums[r][sg] = ss;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
 
-  if (bits == 16) {
-    const uint n = group * 16 + sg;
-    __global const ushort* row = (__global const ushort*)w + n * K;
-    float4 a = 0;
-    for (uint j = lane; j < K; j += 64) {
-#pragma unroll
-      for (uint i = 0; i < 4; ++i) a[i] = fma(bf16f(row[j + 16 * i]), x[j + 16 * i], a[i]);
+  const float inv0 = rsqrt(sub_group_reduce_add(sums[0][lane]) / 3072.0f + eps);
+  const float inv1 = (rc > 1u) ? rsqrt(sub_group_reduce_add(sums[1][lane]) / 3072.0f + eps) : 0.0f;
+  for (uint j = lid; j < 3072u; j += 256u) {
+    const float nw = bf16f(norm[j]);
+    x[0][j] = bf16f(rne_bf16(x[0][j] * inv0 * nw));
+    if (rc > 1u) x[1][j] = bf16f(rne_bf16(x[1][j] * inv1 * nw));
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  if (group < gate_groups) {
+    if (gate_bits == 16u) {
+      const uint n = group * 16u + sg;
+      __global const ushort* row = (__global const ushort*)w_gate + (size_t)n * 3072u;
+      if (rc == 1u) {
+        float4 a0 = (float4)0.0f;
+        for (uint j = lane; j < 3072u; j += 64u) {
+          _Pragma("unroll")
+          for (uint i = 0; i < 4u; ++i) a0[i] = fma(bf16f(row[j + 16u * i]), x[0][j + 16u * i], a0[i]);
+        }
+        const float y0 = sub_group_reduce_add((a0.s0 + a0.s1) + (a0.s2 + a0.s3));
+        if (!lane) logits[(size_t)r0 * 512u + n] = y0;
+      } else {
+        float4 a0 = (float4)0.0f, a1 = (float4)0.0f;
+        for (uint j = lane; j < 3072u; j += 64u) {
+          _Pragma("unroll")
+          for (uint i = 0; i < 4u; ++i) {
+            const float wv = bf16f(row[j + 16u * i]);
+            a0[i] = fma(wv, x[0][j + 16u * i], a0[i]);
+            a1[i] = fma(wv, x[1][j + 16u * i], a1[i]);
+          }
+        }
+        const float y0 = sub_group_reduce_add((a0.s0 + a0.s1) + (a0.s2 + a0.s3));
+        const float y1 = sub_group_reduce_add((a1.s0 + a1.s1) + (a1.s2 + a1.s3));
+        if (!lane) {
+          logits[(size_t)r0 * 512u + n] = y0;
+          logits[(size_t)(r0 + 1u) * 512u + n] = y1;
+        }
+      }
+      return;
     }
-    const float y = sub_group_reduce_add((a.s0 + a.s1) + (a.s2 + a.s3));
-    if (!lane) logits[r * 512 + n] = y;
+
+    const uint nt = group * 4u + (sg >> 2);
+    const uint n = nt * 16u + lane;
+    const uint part = sg & 3u;
+    const uint width = 3072u / 4u;
+    float2 acc = (float2)0.0f;
+    if (gate_bits == 4u) {
+      if (rc == 1u) {
+        M5_SC_I4_LOOP(w_gate, 3072u, nt, float a0 = 0.0f;, float s0 = 0.0f;,
+                      s0 = fma(wv, x[0][xj], s0);, a0 = fma(s0, sc, a0);, acc.s0 = a0;)
+      } else {
+        M5_SC_I4_LOOP(w_gate, 3072u, nt, float a0 = 0.0f; float a1 = 0.0f;,
+                      float s0 = 0.0f; float s1 = 0.0f;,
+                      s0 = fma(wv, x[0][xj], s0); s1 = fma(wv, x[1][xj], s1);,
+                      a0 = fma(s0, sc, a0); a1 = fma(s1, sc, a1);,
+                      acc = (float2)(a0, a1);)
+      }
+    } else {
+      if (rc == 1u) {
+        M5_SC_I8_LOOP(w_gate, 3072u, nt, float a0 = 0.0f;,
+                      a0 = fma(wv, x[0][k + i], a0);, acc.s0 = a0;)
+      } else {
+        M5_SC_I8_LOOP(w_gate, 3072u, nt, float a0 = 0.0f; float a1 = 0.0f;,
+                      a0 = fma(wv, x[0][k + i], a0); a1 = fma(wv, x[1][k + i], a1);,
+                      acc = (float2)(a0, a1);)
+      }
+    }
+    partial[sg][lane] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if ((sg & 3u) != 0u) return;
+    float2 y = partial[sg][lane] + partial[sg + 1u][lane] + partial[sg + 2u][lane] + partial[sg + 3u][lane];
+    if (gate_bits == 8u) y *= sc_gate[n];
+    logits[(size_t)r0 * 512u + n] = y.s0;
+    if (rc > 1u) logits[(size_t)(r0 + 1u) * 512u + n] = y.s1;
     return;
   }
 
-  const uint nt = group * 4 + sg / 4;
-  const uint n = nt * 16 + lane;
-  const uint part = sg % 4;
-  const uint width = K / 4;
-  float acc = 0;
-  if (bits == 4) {
-    for (uint g = part * (width / 64); g < (part + 1) * (width / 64); ++g) {
-      __global const uint* tile = (__global const uint*)w + (nt * (K / 64) + g) * 136;
-      const uint8 q8 = intel_sub_group_block_read8(tile);
-      const uint qs[8] = {q8.s0, q8.s1, q8.s2, q8.s3, q8.s4, q8.s5, q8.s6, q8.s7};
-      float sum = 0;
-#pragma unroll
-      for (uint i = 0; i < 8; ++i) {
-        const uint q = qs[i];
-#pragma unroll
-        for (uint j = 0; j < 8; ++j)
-          sum = fma(i4_sym_f32((q >> (4 * j)) & 15u), x[g * 64 + i * 8 + j], sum);
-      }
-      acc = fma(sum, vload_half(lane, (__global const half*)(tile + 128)), acc);
+  // Latent down_proj [3072 -> 768]: 12 groups * 4 nt/group * 16 lanes = 768 cols.
+  const uint dg = group - gate_groups;
+  const uint nt = dg * 4u + (sg >> 2);
+  const uint n = nt * 16u + lane;
+  const uint part = sg & 3u;
+  const uint width = 3072u / 4u;
+  float2 acc = (float2)0.0f;
+  if (down_bits == 4u) {
+    if (rc == 1u) {
+      M5_SC_I4_LOOP(w_down, 3072u, nt, float a0 = 0.0f;, float s0 = 0.0f;,
+                    s0 = fma(wv, x[0][xj], s0);, a0 = fma(s0, sc, a0);, acc.s0 = a0;)
+    } else {
+      M5_SC_I4_LOOP(w_down, 3072u, nt, float a0 = 0.0f; float a1 = 0.0f;,
+                    float s0 = 0.0f; float s1 = 0.0f;,
+                    s0 = fma(wv, x[0][xj], s0); s1 = fma(wv, x[1][xj], s1);,
+                    a0 = fma(s0, sc, a0); a1 = fma(s1, sc, a1);,
+                    acc = (float2)(a0, a1);)
     }
   } else {
-    for (uint k = part * width; k < (part + 1) * width; k += 16) {
-      const char16 q = as_char16(intel_sub_group_block_read_uc16(w + (nt * K + k) * 16));
-#pragma unroll
-      for (uint i = 0; i < 16; ++i) acc = fma((float)q[i], x[k + i], acc);
+    if (rc == 1u) {
+      M5_SC_I8_LOOP(w_down, 3072u, nt, float a0 = 0.0f;,
+                    a0 = fma(wv, x[0][k + i], a0);, acc.s0 = a0;)
+    } else {
+      M5_SC_I8_LOOP(w_down, 3072u, nt, float a0 = 0.0f; float a1 = 0.0f;,
+                    a0 = fma(wv, x[0][k + i], a0); a1 = fma(wv, x[1][k + i], a1);,
+                    acc = (float2)(a0, a1);)
     }
   }
-  __local float partial[16][16];
   partial[sg][lane] = acc;
   barrier(CLK_LOCAL_MEM_FENCE);
-  if (part != 0) return;
-  float y = partial[sg][lane] + partial[sg + 1][lane] + partial[sg + 2][lane] + partial[sg + 3][lane];
-  if (bits == 8) y *= scales[n];
-  if (!up) {
-    logits[r * 512 + n] = y;
-    return;
-  }
-  const float u = bf16f(rne_bf16(y)) + bf16f(rne_bf16(shared[r * 3072 + n]));
-  for (uint s = 0; s < 3; ++s) {
-    const float gain = 2.0f * sigmoid_f32(write[s]);
-    const float keep = 1.0f - forget * sigmoid_f32(-retain[s]);
-    const uint j = s * 3072 + n;
-    streams[j] = rne_bf16(bf16f(streams[j]) * keep + u * gain);
+  if ((sg & 3u) != 0u) return;
+  float2 y = partial[sg][lane] + partial[sg + 1u][lane] + partial[sg + 2u][lane] + partial[sg + 3u][lane];
+  if (down_bits == 8u) y *= sc_down[n];
+  const size_t o0 = (size_t)r0 * 768u + n;
+  latent[o0] = y.s0;
+  latent_bf16[o0] = rne_bf16(y.s0);
+  if (rc > 1u) {
+    const size_t o1 = (size_t)(r0 + 1u) * 768u + n;
+    latent[o1] = y.s1;
+    latent_bf16[o1] = rne_bf16(y.s1);
   }
 }
+
+// Multi-row routed MoE tail: RMSNorm(gpu + cpu) [768] in 32-bit float SLM (12 KB for 4 rows),
+// up_proj [768 -> 3072] sharing weights across up to 4 rows with 1-block INT4 prefetching,
+// + shared_out + 3-stream wide residual write.
+// Grid: (48, ceil(rows / 4), 1), WG: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void m5_shortcut_up(__global ushort* restrict streams,
+                             __global const ushort* restrict norm,
+                             __global const uchar* restrict w_up,
+                             __global const float* restrict sc_up,
+                             __global const float* restrict gpu,
+                             __global const float* restrict cpu,
+                             __global const float* restrict shared,
+                             __global const float* restrict write,
+                             __global const float* restrict retain,
+                             float eps,
+                             float forget,
+                             uint rows,
+                             uint has_cpu,
+                             uint bits) {
+  const uint lid = get_local_id(0);
+  const uint lane = lid & 15u;
+  const uint sg = lid >> 4;
+  const uint group = get_group_id(0);
+  const uint r0 = get_group_id(1) * 4u;
+  const uint rc = min(4u, rows - r0);
+
+  __local float x[4][768];
+  __local float sums[4][16];
+  __local float4 partial[16][16];
+
+  for (uint r = 0; r < rc; ++r) {
+    const size_t base = (size_t)(r0 + r) * 768u;
+    float ss = 0.0f;
+    for (uint j = lid; j < 768u; j += 256u) {
+      const float v = gpu[base + j] + (has_cpu ? cpu[base + j] : 0.0f);
+      const float a = bf16f(rne_bf16(v));
+      x[r][j] = a;
+      ss += a * a;
+    }
+    ss = sub_group_reduce_add(ss);
+    if (!lane) sums[r][sg] = ss;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  float inv[4];
+  for (uint r = 0; r < rc; ++r)
+    inv[r] = rsqrt(sub_group_reduce_add(sums[r][lane]) / 768.0f + eps);
+
+  for (uint j = lid; j < 768u; j += 256u) {
+    const float nw = bf16f(norm[j]);
+    for (uint r = 0; r < rc; ++r) x[r][j] = bf16f(rne_bf16(x[r][j] * inv[r] * nw));
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  const uint nt = group * 4u + (sg >> 2);
+  const uint n = nt * 16u + lane;
+  const uint part = sg & 3u;
+  const uint width = 768u / 4u;
+  float4 acc = (float4)0.0f;
+  if (bits == 4u) {
+    if (rc == 1u) {
+      M5_SC_I4_LOOP(w_up, 768u, nt, float a0 = 0.0f;, float s0 = 0.0f;,
+                    s0 = fma(wv, x[0][xj], s0);, a0 = fma(s0, sc, a0);, acc.s0 = a0;)
+    } else if (rc == 2u) {
+      M5_SC_I4_LOOP(w_up, 768u, nt, float a0 = 0.0f; float a1 = 0.0f;,
+                    float s0 = 0.0f; float s1 = 0.0f;,
+                    s0 = fma(wv, x[0][xj], s0); s1 = fma(wv, x[1][xj], s1);,
+                    a0 = fma(s0, sc, a0); a1 = fma(s1, sc, a1);,
+                    acc.s0 = a0; acc.s1 = a1;)
+    } else if (rc == 3u) {
+      M5_SC_I4_LOOP(w_up, 768u, nt, float a0 = 0.0f; float a1 = 0.0f; float a2 = 0.0f;,
+                    float s0 = 0.0f; float s1 = 0.0f; float s2 = 0.0f;,
+                    s0 = fma(wv, x[0][xj], s0); s1 = fma(wv, x[1][xj], s1); s2 = fma(wv, x[2][xj], s2);,
+                    a0 = fma(s0, sc, a0); a1 = fma(s1, sc, a1); a2 = fma(s2, sc, a2);,
+                    acc.s0 = a0; acc.s1 = a1; acc.s2 = a2;)
+    } else {
+      M5_SC_I4_LOOP(w_up, 768u, nt, float4 a = (float4)0.0f;, float4 s = (float4)0.0f;,
+                    s.s0 = fma(wv, x[0][xj], s.s0); s.s1 = fma(wv, x[1][xj], s.s1);
+                    s.s2 = fma(wv, x[2][xj], s.s2); s.s3 = fma(wv, x[3][xj], s.s3);,
+                    a = fma(s, (float4)sc, a);, acc = a;)
+    }
+  } else {
+    if (rc == 1u) {
+      M5_SC_I8_LOOP(w_up, 768u, nt, float a0 = 0.0f;, a0 = fma(wv, x[0][k + i], a0);, acc.s0 = a0;)
+    } else if (rc == 2u) {
+      M5_SC_I8_LOOP(w_up, 768u, nt, float a0 = 0.0f; float a1 = 0.0f;,
+                    a0 = fma(wv, x[0][k + i], a0); a1 = fma(wv, x[1][k + i], a1);,
+                    acc.s0 = a0; acc.s1 = a1;)
+    } else if (rc == 3u) {
+      M5_SC_I8_LOOP(w_up, 768u, nt, float a0 = 0.0f; float a1 = 0.0f; float a2 = 0.0f;,
+                    a0 = fma(wv, x[0][k + i], a0); a1 = fma(wv, x[1][k + i], a1); a2 = fma(wv, x[2][k + i], a2);,
+                    acc.s0 = a0; acc.s1 = a1; acc.s2 = a2;)
+    } else {
+      M5_SC_I8_LOOP(w_up, 768u, nt, float4 a = (float4)0.0f;,
+                    a.s0 = fma(wv, x[0][k + i], a.s0); a.s1 = fma(wv, x[1][k + i], a.s1);
+                    a.s2 = fma(wv, x[2][k + i], a.s2); a.s3 = fma(wv, x[3][k + i], a.s3);,
+                    acc = a;)
+    }
+  }
+  partial[sg][lane] = acc;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if ((sg & 3u) != 0u) return;
+
+  float4 y = partial[sg][lane] + partial[sg + 1u][lane] + partial[sg + 2u][lane] + partial[sg + 3u][lane];
+  if (bits == 8u) y *= sc_up[n];
+
+  const float g0 = 2.0f * sigmoid_f32(write[0]), k0 = 1.0f - forget * sigmoid_f32(-retain[0]);
+  const float g1 = 2.0f * sigmoid_f32(write[1]), k1 = 1.0f - forget * sigmoid_f32(-retain[1]);
+  const float g2 = 2.0f * sigmoid_f32(write[2]), k2 = 1.0f - forget * sigmoid_f32(-retain[2]);
+  for (uint r = 0; r < rc; ++r) {
+    const size_t row = (size_t)(r0 + r);
+    const float u = bf16f(rne_bf16(y[r])) + bf16f(rne_bf16(shared[row * 3072u + n]));
+    __global ushort* st = streams + row * 3u * 3072u + n;
+    st[0] = rne_bf16(bf16f(st[0]) * k0 + u * g0);
+    st[3072u] = rne_bf16(bf16f(st[3072u]) * k1 + u * g1);
+    st[6144u] = rne_bf16(bf16f(st[6144u]) * k2 + u * g2);
+  }
+}
+#undef M5_SC_I8_LOOP
+#undef M5_SC_I4_LOOP

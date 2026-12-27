@@ -6,6 +6,7 @@
 //   - m5_mxfp4_expert_w2_union + combine: coalesced subgroup-16 native OCP MXFP4 4096 -> 768
 //     weighted combine with uniform subgroup sparsity skipping on clamped_relu2 zeros
 #pragma OPENCL FP_CONTRACT OFF
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
@@ -26,13 +27,18 @@ inline float ue8m0_f32(uchar s) {
   return as_float(((uint)s) << 23);
 }
 
-// Branchless bit-exact 2 * E2M1 decode: maps nibble 0..15 to
-// {+0, +1, +2, +3, +4, +6, +8, +12, -0, -1, -2, -3, -4, -6, -8, -12}.
-// Combined with 0.5f pre-scaled BF16 inputs, (2*w)*(0.5*x) == w*x bit-for-bit
-// for all finite BF16 inputs while eliminating slow dynamic subgroup shuffles.
-inline float e2m1_x2_f32(uint nib) {
-  const uint x2 = (0xC8643210u >> ((nib & 7u) << 2)) & 0xFu;
-  return as_float(as_uint((float)x2) | ((nib & 8u) << 28));
+// Bit-exact 2^-14 * E2M1 decode via native FP16 conversion (4 ALU ops, zero U2F/variable shift):
+// Every E2M1 value (including 0, subnormal 0.5 -> 0x0200, normals 1..6 -> 0x0400..0x0E00, and signs)
+// equals 2^14 * as_half(((nib & 8) << 12) | ((nib & 7) << 9)). Combined with 16384.0f pre-scaled
+// BF16 inputs, (2^-14 * w) * (2^14 * x) == w * x bit-for-bit for all normal BF16 activations.
+inline float e2m1_lo_h14(uchar byte) {
+  const uint u = (uint)byte;
+  return (float)as_half((ushort)(((u & 8u) << 12) | ((u & 7u) << 9)));
+}
+
+inline float e2m1_hi_h14(uchar byte) {
+  const uint u = (uint)byte;
+  return (float)as_half((ushort)(((u & 0x80u) << 8) | ((u & 0x70u) << 5)));
 }
 
 inline uint ctz16(uint m) {
@@ -204,14 +210,14 @@ __kernel void m5_mxfp4_expert_w1_union(__global const ushort* restrict x_lat,
 
 #define M5_W1_LOAD_X(R)                                                                 \
   const ushort2 x##R = vload2(b * 16 + lane, xr##R);                                    \
-  const float xe##R = 0.5f * bf16f(x##R.s0), xo##R = 0.5f * bf16f(x##R.s1);
+  const float xe##R = 16384.0f * bf16f(x##R.s0), xo##R = 16384.0f * bf16f(x##R.s1);
 #define M5_W1_ACC(R, J)                                                                 \
   blk##R = fma(we, sub_group_broadcast(xe##R, J), blk##R);                              \
   blk##R = fma(wo, sub_group_broadcast(xo##R, J), blk##R);
 #define M5_W1_STEP(BY, J, BODY)                                                         \
   {                                                                                     \
-    const float we = e2m1_x2_f32((BY) & 0x0Fu);                                         \
-    const float wo = e2m1_x2_f32((BY) >> 4);                                            \
+    const float we = e2m1_lo_h14(BY);                                                   \
+    const float wo = e2m1_hi_h14(BY);                                                   \
     BODY(J)                                                                             \
   }
 #define M5_W1_LOOP(LOAD_X, DECL_BLK, BODY, ACC_S)                                       \
@@ -331,33 +337,28 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
 
   float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
 
-#define M5_W2_LOAD_H(R)                                                                 \
-  const uint hp##R = h##R##u[b * 16u + lane];                                           \
-  const float he##R = 0.5f * bf16f((ushort)(hp##R & 0xFFFFu));                          \
-  const float ho##R = 0.5f * bf16f((ushort)(hp##R >> 16));
+#define M5_W2_LOAD_RAW(R) const uint hp##R = h##R##u[b * 16u + lane];
+#define M5_W2_UNPACK_H(R)                                                               \
+  const float he##R = 16384.0f * bf16f((ushort)(hp##R & 0xFFFFu));                      \
+  const float ho##R = 16384.0f * bf16f((ushort)(hp##R >> 16));
 #define M5_W2_ACC_ROW(R, J)                                                             \
-  {                                                                                     \
-    const float a##R = sub_group_broadcast(he##R, J);                                   \
-    const float b##R = sub_group_broadcast(ho##R, J);                                   \
-    if (a##R != 0.0f || b##R != 0.0f) {                                                 \
-      blk##R = fma(we, a##R, blk##R);                                                   \
-      blk##R = fma(wo, b##R, blk##R);                                                   \
-    }                                                                                   \
-  }
+  blk##R = fma(we, sub_group_broadcast(he##R, J), blk##R);                              \
+  blk##R = fma(wo, sub_group_broadcast(ho##R, J), blk##R);
 #define M5_W2_APPLY(BYTE, J, BODY)                                                      \
   {                                                                                     \
-    const float we = e2m1_x2_f32((BYTE) & 0x0Fu);                                       \
-    const float wo = e2m1_x2_f32((BYTE) >> 4);                                          \
+    const float we = e2m1_lo_h14(BYTE);                                                 \
+    const float wo = e2m1_hi_h14(BYTE);                                                 \
     BODY(J)                                                                             \
   }
 #define M5_W2_B(BY, J, BODY) if ((mask >> (J)) & 1u) M5_W2_APPLY(BY, J, BODY)
-#define M5_W2_LOOP(DECL_U, LOAD_H, ANY_EXPR, DECL_BLK, BODY, ACC_P)                     \
+#define M5_W2_LOOP(DECL_U, LOAD_RAW, NZ_EXPR, UNPACK_H, DECL_BLK, BODY, ACC_P)          \
   {                                                                                     \
     DECL_U                                                                              \
     for (uint b = b_start; b < b_end; ++b) {                                            \
-      LOAD_H                                                                            \
-      uint mask = sub_group_reduce_add((ANY_EXPR) ? (1u << lane) : 0u);                 \
+      LOAD_RAW                                                                          \
+      uint mask = sub_group_reduce_add(((NZ_EXPR) & 0x7FFF7FFFu) ? (1u << lane) : 0u);  \
       if (mask == 0u) continue;                                                         \
+      UNPACK_H                                                                          \
       __global const uchar* qb = q_tile + (size_t)b * 256;                              \
       const float sc = ue8m0_f32(s_tile[b * 16 + lane]);                                \
       DECL_BLK                                                                          \
@@ -382,32 +383,29 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
       ACC_P                                                                             \
     }                                                                                   \
   }
-#define M5_W2_B1(J)                                                                     \
-  blk0 = fma(we, sub_group_broadcast(he0, J), blk0);                                    \
-  blk0 = fma(wo, sub_group_broadcast(ho0, J), blk0);
-#define M5_W2_B2(J) M5_W2_ACC_ROW(0, J) M5_W2_ACC_ROW(1, J)
+#define M5_W2_B1(J) M5_W2_ACC_ROW(0, J)
+#define M5_W2_B2(J) M5_W2_B1(J) M5_W2_ACC_ROW(1, J)
 #define M5_W2_B3(J) M5_W2_B2(J) M5_W2_ACC_ROW(2, J)
 #define M5_W2_B4(J) M5_W2_B3(J) M5_W2_ACC_ROW(3, J)
 
   if (cnt == 1u) {
     M5_W2_LOOP(__global const uint* h0u = (__global const uint*)h0p;,
-               M5_W2_LOAD_H(0),
-               he0 != 0.0f || ho0 != 0.0f,
+               M5_W2_LOAD_RAW(0), hp0, M5_W2_UNPACK_H(0),
                float blk0 = 0.0f;, M5_W2_B1,
                p0 = fma(blk0, sc, p0);)
   } else if (cnt == 2u) {
     M5_W2_LOOP(__global const uint* h0u = (__global const uint*)h0p;
                __global const uint* h1u = (__global const uint*)h1p;,
-               M5_W2_LOAD_H(0) M5_W2_LOAD_H(1),
-               he0 != 0.0f || ho0 != 0.0f || he1 != 0.0f || ho1 != 0.0f,
+               M5_W2_LOAD_RAW(0) M5_W2_LOAD_RAW(1), hp0 | hp1,
+               M5_W2_UNPACK_H(0) M5_W2_UNPACK_H(1),
                float blk0 = 0.0f; float blk1 = 0.0f;, M5_W2_B2,
                p0 = fma(blk0, sc, p0); p1 = fma(blk1, sc, p1);)
   } else if (cnt == 3u) {
     M5_W2_LOOP(__global const uint* h0u = (__global const uint*)h0p;
                __global const uint* h1u = (__global const uint*)h1p;
                __global const uint* h2u = (__global const uint*)h2p;,
-               M5_W2_LOAD_H(0) M5_W2_LOAD_H(1) M5_W2_LOAD_H(2),
-               he0 != 0.0f || ho0 != 0.0f || he1 != 0.0f || ho1 != 0.0f || he2 != 0.0f || ho2 != 0.0f,
+               M5_W2_LOAD_RAW(0) M5_W2_LOAD_RAW(1) M5_W2_LOAD_RAW(2), hp0 | hp1 | hp2,
+               M5_W2_UNPACK_H(0) M5_W2_UNPACK_H(1) M5_W2_UNPACK_H(2),
                float blk0 = 0.0f; float blk1 = 0.0f; float blk2 = 0.0f;, M5_W2_B3,
                p0 = fma(blk0, sc, p0); p1 = fma(blk1, sc, p1); p2 = fma(blk2, sc, p2);)
   } else {
@@ -415,9 +413,9 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
                __global const uint* h1u = (__global const uint*)h1p;
                __global const uint* h2u = (__global const uint*)h2p;
                __global const uint* h3u = (__global const uint*)h3p;,
-               M5_W2_LOAD_H(0) M5_W2_LOAD_H(1) M5_W2_LOAD_H(2) M5_W2_LOAD_H(3),
-               he0 != 0.0f || ho0 != 0.0f || he1 != 0.0f || ho1 != 0.0f ||
-               he2 != 0.0f || ho2 != 0.0f || he3 != 0.0f || ho3 != 0.0f,
+               M5_W2_LOAD_RAW(0) M5_W2_LOAD_RAW(1) M5_W2_LOAD_RAW(2) M5_W2_LOAD_RAW(3),
+               hp0 | hp1 | hp2 | hp3,
+               M5_W2_UNPACK_H(0) M5_W2_UNPACK_H(1) M5_W2_UNPACK_H(2) M5_W2_UNPACK_H(3),
                float blk0 = 0.0f; float blk1 = 0.0f; float blk2 = 0.0f; float blk3 = 0.0f;, M5_W2_B4,
                p0 = fma(blk0, sc, p0); p1 = fma(blk1, sc, p1); p2 = fma(blk2, sc, p2); p3 = fma(blk3, sc, p3);)
   }
@@ -429,7 +427,8 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
 #undef M5_W2_B
 #undef M5_W2_APPLY
 #undef M5_W2_ACC_ROW
-#undef M5_W2_LOAD_H
+#undef M5_W2_UNPACK_H
+#undef M5_W2_LOAD_RAW
 
   __local float sm_part[4][4][16];
   sm_part[0][sgid][lane] = p0;
