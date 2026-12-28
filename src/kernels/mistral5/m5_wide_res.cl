@@ -160,9 +160,19 @@ __kernel void m5_clamped_relu2(__global const float* restrict x_in,
                                float clamp_scale) {
   const uint i = get_global_id(0);
   if (i >= N) return;
-  const float c = bf16f(rne_bf16(clamp_scale * tanh(x_in[i] / clamp_scale)));
-  const float r = c > 0.0f ? c : 0.0f;
-  out[i] = rne_bf16(r * r);
+  const float xv = x_in[i];
+  ushort res = (ushort)0;
+  if (xv > 0.0f) {
+    const float sc = xv / clamp_scale;
+    const float cb = bf16f(rne_bf16(clamp_scale));
+    if (sc >= 5.5f && clamp_scale == cb) {
+      res = rne_bf16(cb * cb);
+    } else {
+      const float c = bf16f(rne_bf16(clamp_scale * tanh(sc)));
+      if (c > 0.0f) res = rne_bf16(c * c);
+    }
+  }
+  out[i] = res;
 }
 
 // Convert fp32 vector to bf16.
@@ -322,21 +332,33 @@ __kernel void m5_shortcut_gate_down(__global const ushort* restrict streams,
       __global const ushort* row = (__global const ushort*)w_gate + (size_t)n * 3072u;
       if (rc == 1u) {
         float4 a0 = (float4)0.0f;
-        for (uint j = lane; j < 3072u; j += 64u) {
-          _Pragma("unroll")
-          for (uint i = 0; i < 4u; ++i) a0[i] = fma(bf16f(row[j + 16u * i]), x[0][j + 16u * i], a0[i]);
+        for (uint j = 0u; j < 3072u; j += 128u) {
+          const ushort8 w8 = intel_sub_group_block_read_us8(row + j);
+          a0.s0 = fma(bf16f(w8.s0), x[0][j + lane + 0u], a0.s0);
+          a0.s1 = fma(bf16f(w8.s1), x[0][j + lane + 16u], a0.s1);
+          a0.s2 = fma(bf16f(w8.s2), x[0][j + lane + 32u], a0.s2);
+          a0.s3 = fma(bf16f(w8.s3), x[0][j + lane + 48u], a0.s3);
+          a0.s0 = fma(bf16f(w8.s4), x[0][j + lane + 64u], a0.s0);
+          a0.s1 = fma(bf16f(w8.s5), x[0][j + lane + 80u], a0.s1);
+          a0.s2 = fma(bf16f(w8.s6), x[0][j + lane + 96u], a0.s2);
+          a0.s3 = fma(bf16f(w8.s7), x[0][j + lane + 112u], a0.s3);
         }
         const float y0 = sub_group_reduce_add((a0.s0 + a0.s1) + (a0.s2 + a0.s3));
         if (!lane) logits[(size_t)r0 * 512u + n] = y0;
       } else {
         float4 a0 = (float4)0.0f, a1 = (float4)0.0f;
-        for (uint j = lane; j < 3072u; j += 64u) {
-          _Pragma("unroll")
-          for (uint i = 0; i < 4u; ++i) {
-            const float wv = bf16f(row[j + 16u * i]);
-            a0[i] = fma(wv, x[0][j + 16u * i], a0[i]);
-            a1[i] = fma(wv, x[1][j + 16u * i], a1[i]);
-          }
+        for (uint j = 0u; j < 3072u; j += 128u) {
+          const ushort8 w8 = intel_sub_group_block_read_us8(row + j);
+          const float w0 = bf16f(w8.s0), w1 = bf16f(w8.s1), w2 = bf16f(w8.s2), w3 = bf16f(w8.s3);
+          const float w4 = bf16f(w8.s4), w5 = bf16f(w8.s5), w6 = bf16f(w8.s6), w7 = bf16f(w8.s7);
+          a0.s0 = fma(w0, x[0][j + lane + 0u], a0.s0);   a1.s0 = fma(w0, x[1][j + lane + 0u], a1.s0);
+          a0.s1 = fma(w1, x[0][j + lane + 16u], a0.s1);  a1.s1 = fma(w1, x[1][j + lane + 16u], a1.s1);
+          a0.s2 = fma(w2, x[0][j + lane + 32u], a0.s2);  a1.s2 = fma(w2, x[1][j + lane + 32u], a1.s2);
+          a0.s3 = fma(w3, x[0][j + lane + 48u], a0.s3);  a1.s3 = fma(w3, x[1][j + lane + 48u], a1.s3);
+          a0.s0 = fma(w4, x[0][j + lane + 64u], a0.s0);  a1.s0 = fma(w4, x[1][j + lane + 64u], a1.s0);
+          a0.s1 = fma(w5, x[0][j + lane + 80u], a0.s1);  a1.s1 = fma(w5, x[1][j + lane + 80u], a1.s1);
+          a0.s2 = fma(w6, x[0][j + lane + 96u], a0.s2);  a1.s2 = fma(w6, x[1][j + lane + 96u], a1.s2);
+          a0.s3 = fma(w7, x[0][j + lane + 112u], a0.s3); a1.s3 = fma(w7, x[1][j + lane + 112u], a1.s3);
         }
         const float y0 = sub_group_reduce_add((a0.s0 + a0.s1) + (a0.s2 + a0.s3));
         const float y1 = sub_group_reduce_add((a1.s0 + a1.s1) + (a1.s2 + a1.s3));

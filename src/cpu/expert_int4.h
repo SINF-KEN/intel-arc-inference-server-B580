@@ -47,7 +47,7 @@ class Pool {
   // With a complete CPU list, thread i runs on cpus[i]. By default the caller runs job 0.
   // With pin_caller=false and multiple CPUs, a worker runs job 0 too, so server threads
   // inherit the caller's original affinity and the caller sleeps through worker barriers.
-  explicit Pool(unsigned threads, std::vector<int> cpus = {}, bool pin_caller = true);
+  explicit Pool(unsigned threads, std::vector<int> cpus = {}, bool pin_caller = true, bool lazy_pin_caller = false);
   ~Pool();
   Pool(const Pool&) = delete("runs its own threads; pass it by reference");
   Pool& operator=(const Pool&) = delete("runs its own threads; pass it by reference");
@@ -57,6 +57,8 @@ class Pool {
  private:
   void worker(unsigned tid);
   unsigned n_;
+  int caller_cpu_ = -1;
+  std::atomic<bool> caller_pinned_{true};
   std::vector<std::thread> workers_;
   // The job (read by every worker) and the two counters (written by the caller / by each worker) on lines of their own.
   alignas(64) void (*fn_)(void*, unsigned, unsigned) = nullptr;

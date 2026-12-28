@@ -36,9 +36,11 @@ Mistral5Engine::Mistral5Engine(l0::Context& ctx, loader::Mistral5LoadedModel mod
   const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
   const auto& opt = model_.plan.options;
   if (opt.cpu_threads > hw) throw std::invalid_argument("Mistral 5 CPU thread count exceeds hardware threads");
-  // Default to physical cores with worker threads pinned one-per-core without altering caller thread affinity.
-  const unsigned threads = opt.cpu_threads ? opt.cpu_threads : std::max(1u, cpu::physical_cores());
-  cpu_pool_ = std::make_unique<cpu::Pool>(threads, cpu::pick_cpus(), false);
+  // Default to physical cores + 2 SMT threads (hides vpermw/vdpbf16ps latency and raises DDR5 bandwidth)
+  // with lazy caller pinning so caller runs job 0 directly without altering server thread affinity at construction.
+  const unsigned phys = std::max(1u, cpu::physical_cores());
+  const unsigned threads = opt.cpu_threads ? opt.cpu_threads : std::min(hw, phys + 2u);
+  cpu_pool_ = std::make_unique<cpu::Pool>(threads, cpu::pick_cpus(), false, true);
   cpu_isa_ = cpu::best_isa();
   if (common::chrome_trace::enabled()) {
     gpu_trace_ = std::make_unique<l0::GpuTraceRing>(ctx_, common::chrome_trace::kTidGpuCompute);
@@ -846,9 +848,11 @@ void Mistral5Engine::forward(std::span<const uint32_t> ids, bool prompt, bool he
   trace_block_ = -1;
   auto* h = d_hidden_.as<uint16_t>();
   if (head || max_drafts()) read_norm(model_.final_read_logit, model_.final_norm_w, h + d.dim, rows, "final_read_norm");
-  if (max_drafts()) {
+  if (max_drafts() && !verifying_) {
     // Rewrite the speculative keys with target hidden rows. Only the next
     // pair depends on the preceding chunk, whose hidden row lives at h[0].
+    // During speculative verification (verifying_), defer this until step_many()
+    // knows `keep` so rejected rows do zero draft_kv work and lm_head starts earlier.
     const uint32_t skip = pos_ == 0;
     if (rows > skip) {
       trace_block_ = 99;
@@ -956,6 +960,22 @@ std::vector<uint32_t> Mistral5Engine::step_many(uint32_t k, uint32_t anchor, con
   }
   drafted_ += last_drafts_;
   accepted_ += keep - 1;
+  if (verifying_) {
+    // Update draft KV cache only for the `keep` accepted rows (skips rejected suffix work)
+    // and advance h[0] = h[keep] asynchronously on imm_ before the next draft step.
+    auto* h = d_hidden_.as<uint16_t>();
+    const uint32_t skip = verify_start_ == 0;
+    if (keep > skip) {
+      trace_block_ = 99;
+      project_draft(d_embed_.as<uint16_t>() + skip * d.dim, h + skip * d.dim, keep - skip);
+      read_norm(draft.attn_conn.read_logit, draft.attn_norm_w, d_h_attn_.ptr(), keep - skip, "draft_kv_read_norm");
+      run_mixer(draft, verify_start_ + skip, keep - skip, true);
+      trace_block_ = -1;
+    }
+    if (keep == ids.size()) {
+      trace_copy(h, h + keep * d.dim, d.dim * 2, "copy_last_hidden");
+    }
+  }
   truncate_to(verify_start_ + keep);
   if (common::chrome_trace::enabled()) {
     const double t1 = common::chrome_trace::now_us();

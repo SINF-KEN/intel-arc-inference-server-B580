@@ -205,8 +205,17 @@ __kernel void m5_mxfp4_expert_w1_union(__global const ushort* restrict x_lat,
   __global const uchar* s_tile = base + M5_W1_Q_BYTES + (size_t)nt * 24 * 16;
 
   float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+  const uchar16 w1_sc_lo = intel_sub_group_block_read_uc16(s_tile);
+  const uchar8 w1_sc_hi = intel_sub_group_block_read_uc8(s_tile + 256u);
+  const uchar w1_scs[24] = {
+    w1_sc_lo.s0, w1_sc_lo.s1, w1_sc_lo.s2, w1_sc_lo.s3,
+    w1_sc_lo.s4, w1_sc_lo.s5, w1_sc_lo.s6, w1_sc_lo.s7,
+    w1_sc_lo.s8, w1_sc_lo.s9, w1_sc_lo.sa, w1_sc_lo.sb,
+    w1_sc_lo.sc, w1_sc_lo.sd, w1_sc_lo.se, w1_sc_lo.sf,
+    w1_sc_hi.s0, w1_sc_hi.s1, w1_sc_hi.s2, w1_sc_hi.s3,
+    w1_sc_hi.s4, w1_sc_hi.s5, w1_sc_hi.s6, w1_sc_hi.s7
+  };
   uchar16 q_cur = intel_sub_group_block_read_uc16(q_tile);
-  float sc_cur = ue8m0_f32(s_tile[lane]);
 
 #define M5_W1_LOAD_X(R)                                                                 \
   const ushort2 x##R = vload2(b * 16 + lane, xr##R);                                    \
@@ -223,10 +232,9 @@ __kernel void m5_mxfp4_expert_w1_union(__global const ushort* restrict x_lat,
 #define M5_W1_LOOP(LOAD_X, DECL_BLK, BODY, ACC_S)                                       \
   for (uint b = 0; b < 24; ++b) {                                                       \
     const uchar16 q = q_cur;                                                            \
-    const float sc = sc_cur;                                                            \
+    const float sc = ue8m0_f32(w1_scs[b]);                                              \
     if (b + 1 < 24) {                                                                   \
       q_cur = intel_sub_group_block_read_uc16(q_tile + (size_t)(b + 1) * 256);          \
-      sc_cur = ue8m0_f32(s_tile[(b + 1) * 16 + lane]);                                  \
     }                                                                                   \
     LOAD_X                                                                              \
     DECL_BLK                                                                            \
@@ -335,6 +343,14 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
   __global const ushort* h2p = h_buf + idx2 * M5_INTER;
   __global const ushort* h3p = h_buf + idx3 * M5_INTER;
 
+  const uchar16 sc_lo = intel_sub_group_block_read_uc16(s_tile + (size_t)b_start * 16u);
+  const uchar16 sc_hi = intel_sub_group_block_read_uc16(s_tile + (size_t)(b_start + 16u) * 16u);
+  const uchar sc_arr[32] = {
+    sc_lo.s0, sc_lo.s1, sc_lo.s2, sc_lo.s3, sc_lo.s4, sc_lo.s5, sc_lo.s6, sc_lo.s7,
+    sc_lo.s8, sc_lo.s9, sc_lo.sa, sc_lo.sb, sc_lo.sc, sc_lo.sd, sc_lo.se, sc_lo.sf,
+    sc_hi.s0, sc_hi.s1, sc_hi.s2, sc_hi.s3, sc_hi.s4, sc_hi.s5, sc_hi.s6, sc_hi.s7,
+    sc_hi.s8, sc_hi.s9, sc_hi.sa, sc_hi.sb, sc_hi.sc, sc_hi.sd, sc_hi.se, sc_hi.sf,
+  };
   float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
 
 #define M5_W2_LOAD_RAW(R) const uint hp##R = h##R##u[b * 16u + lane];
@@ -360,9 +376,9 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
       if (mask == 0u) continue;                                                         \
       UNPACK_H                                                                          \
       __global const uchar* qb = q_tile + (size_t)b * 256;                              \
-      const float sc = ue8m0_f32(s_tile[b * 16 + lane]);                                \
+      const float sc = ue8m0_f32(sc_arr[b - b_start]);                                  \
       DECL_BLK                                                                          \
-      if (popcount(mask) >= 6u) {                                                       \
+      if (popcount(mask) >= 4u) {                                                       \
         const uchar16 qv = intel_sub_group_block_read_uc16(qb);                         \
         M5_W2_B(qv.s0, 0, BODY)  M5_W2_B(qv.s1, 1, BODY)                                \
         M5_W2_B(qv.s2, 2, BODY)  M5_W2_B(qv.s3, 3, BODY)                                \
