@@ -26,8 +26,8 @@ model::Mistral5Desc mistral5_checkpoint_desc(const std::string& snapshot_dir, ui
 struct M5Linear {
   uint32_t K = 0, N = 0;
   model::M5DenseWeights kind = model::M5DenseWeights::Int8;
-  l0::Mem weight;   // INT8: [N/16][K/16][256B] or [K/64][N/16][1KiB] for wide, K64-aligned weights; INT4: [N/16][K/64][544B]
-  l0::Mem scales;   // INT8: fp32 [N]; INT4: empty (scales inline)
+  l0::Mem weight;   // INT8: [N/16][K/16][256B] or [K/64][N/16][1KiB]; INT4: 512B-aligned tiles ([K/256][N/16][4][512B] for wide N>=3072, else [N/16][K/64][512B])
+  l0::Mem scales;   // INT8: fp32 [N]; INT4: coalesced fp16 [tile][16] matching weight tile order
 };
 
 // Small BF16 row-major linear on device (e.g. gate, w_decay_beta, indexer projections).

@@ -98,7 +98,8 @@ void upload_linear_int8(l0::Context& ctx, l0::CmdList& cl, const uint16_t* bf16_
   out.scales.swap(s);
 }
 
-// Quantize BF16 [N][K] into symmetric INT4 g64 tiled [N/16][K/64][136 u32].
+// Quantize BF16 [N][K] into 512B-aligned symmetric INT4 g64 tiles + separate coalesced fp16 scales.
+// Wide projections (N >= 3072, ng % 4 == 0) use K-major 2 KiB runs ([g/4][nt][g%4]) for GDDR6 coalescing.
 void upload_linear_int4(l0::Context& ctx, l0::CmdList& cl, const uint16_t* bf16_w, uint32_t K, uint32_t N,
                         M5Linear& out) {
   out.K = K;
@@ -107,13 +108,16 @@ void upload_linear_int4(l0::Context& ctx, l0::CmdList& cl, const uint16_t* bf16_
 
   const uint32_t ng = K / 64;
   const size_t n_tiles = N / 16;
-  const size_t total_u32 = n_tiles * ng * 136;
-  std::vector<uint32_t> packed(total_u32, 0);
+  const bool kmajor = (N >= 3072) && ((ng & 3u) == 0u);
+  const size_t n_blocks = n_tiles * ng;
+  std::vector<uint32_t> packed(n_blocks * 128, 0);
+  std::vector<uint16_t> scales(n_blocks * 16, 0);
 
   common::parallel_for(n_tiles, 0, [&](size_t nt) {
     for (uint32_t g = 0; g < ng; ++g) {
-      uint32_t* blk = packed.data() + (size_t(nt) * ng + g) * 136;
-      auto* sc_f16 = reinterpret_cast<uint16_t*>(blk + 128);
+      const size_t tidx = kmajor ? ((size_t(g >> 2) * n_tiles + nt) * 4u + (g & 3u)) : (nt * ng + g);
+      uint32_t* blk = packed.data() + tidx * 128;
+      uint16_t* sc_f16 = scales.data() + tidx * 16;
       for (uint32_t lane = 0; lane < 16; ++lane) {
         const uint32_t n = nt * 16 + lane;
         const uint16_t* row = bf16_w + size_t(n) * K + size_t(g) * 64;
@@ -139,8 +143,10 @@ void upload_linear_int4(l0::Context& ctx, l0::CmdList& cl, const uint16_t* bf16_
     }
   });
 
-  l0::Mem w = make_dev_upload(ctx, cl, packed.data(), total_u32 * sizeof(uint32_t));
+  l0::Mem w = make_dev_upload(ctx, cl, packed.data(), packed.size() * sizeof(uint32_t));
+  l0::Mem s = make_dev_upload(ctx, cl, scales.data(), scales.size() * sizeof(uint16_t));
   out.weight.swap(w);
+  out.scales.swap(s);
 }
 
 void upload_linear(l0::Context& ctx, l0::CmdList& cl, const uint16_t* bf16_w, uint32_t K, uint32_t N,
@@ -932,7 +938,7 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
     std::print(stderr, "mistral5: using RAM preload profile {}\n", path);
   }
 
-  const size_t reserve = 1500ULL << 20;   // 1.5 GB VRAM reserve
+  const size_t reserve = model::mistral5_vram_reserve();
   out.plan = model::plan_mistral5(out.desc, max_len, ctx.memory_bytes(), reserve, host_ram_budget, dense_weights, options);
   if (out.plan.ram_draft + out.plan.ram_funnel_head + options.prefix_bytes > host_ram_budget)
     throw std::runtime_error("Mistral 5 prefix cache, draft experts and funnel head exceed the host RAM budget");

@@ -30,6 +30,10 @@ enum class M5DenseWeights : uint8_t { Int8, Int4 };
 
 const char* m5_dense_weights_name(M5DenseWeights w);
 
+// Default VRAM safety reserve on top of Level Zero's reported device memory (which already excludes
+// Xe GuC/firmware overhead). Overridable via B70_M5_VRAM_RESERVE_MIB.
+size_t mistral5_vram_reserve();
+
 struct M5BlockSpec {
   uint32_t block_idx = 0;
   uint32_t mixer_sublayer = 0;   // `layers.<mixer_sublayer>.*` holds mixer (and MoE when ffn == Moe)

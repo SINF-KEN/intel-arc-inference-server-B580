@@ -2766,7 +2766,7 @@ int run(int argc, char** argv) {
                                      f.m5_int8_gate, f.m5_int4_head, f.m5_cpu_threads, f.m5_funnel_head);
     const uint32_t cache_gb = prefix_auto ? 1u : prefix_cache_gb;
     opt.prefix_bytes = size_t(cache_gb) << 30;
-    if (auto_mtp && !model::plan_mistral5(desc, max_len, ctx.memory_bytes(), 1500ULL << 20,
+    if (auto_mtp && !model::plan_mistral5(desc, max_len, ctx.memory_bytes(), model::mistral5_vram_reserve(),
                                            m5_ram_budget ? m5_ram_budget : cli::host_memory().available, dw, opt).fits)
       opt.drafts = 0;
     options.mtp_auto = false;
