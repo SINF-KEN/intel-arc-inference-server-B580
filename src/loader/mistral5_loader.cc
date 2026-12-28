@@ -83,7 +83,7 @@ void upload_linear_int8(l0::Context& ctx, l0::CmdList& cl, const uint16_t* bf16_
       const uint32_t n = nt * 16 + lane;
       scales[n] = quantise_row_int8(bf16_w + size_t(n) * K, K, row_q.data());
       for (uint32_t kb = 0; kb < k16; ++kb) {
-        const size_t tile = N > 12288 && K % 64 == 0 ? (size_t(kb / 4) * (N / 16) + nt) * 4 + kb % 4 : nt * k16 + kb;
+        const size_t tile = ((N >= 4096 || (N >= 3072 && K >= 1536)) && K % 64 == 0) ? (size_t(kb / 4) * (N / 16) + nt) * 4 + kb % 4 : nt * k16 + kb;
         int8_t* dst = q_tiled.data() + tile * 256 + lane;
         for (uint32_t j = 0; j < 16; ++j) {
           dst[j * 16] = row_q[kb * 16 + j];
@@ -1044,18 +1044,11 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
   const size_t w2_s_b = out.desc.mxfp4_w2_s_bytes();
   const size_t vram_slot_stride = align_up_page(exp_bytes + (kPage - 1u));
 
-  // Reusable 4096-aligned staging buffers for batched O_DIRECT VRAM expert upload (32 experts/wave = ~214 MiB).
-  constexpr uint32_t kVramWave = 32;
-  const uint32_t wave_cap = std::min(kVramWave, out.plan.vram_experts_per_layer);
-  std::unique_ptr<uint8_t, decltype(&std::free)> vram_raw(
-      wave_cap ? static_cast<uint8_t*>(std::aligned_alloc(kPage, size_t(wave_cap) * vram_slot_stride)) : nullptr,
-      &std::free);
-  std::vector<uint8_t> vram_swiz(size_t(wave_cap) * exp_bytes);
-
-  // Global frequency-ranked RAM preload across all MoE layers when a frequency profile is present:
-  // keeps VRAM uniform per layer, then allocates the shared host RAM slab to the highest-frequency
-  // remaining (layer, expert) pairs globally so wide early layers (L0..L5) are not starved by dead
-  // zero-count experts in concentrated middle layers.
+  // Soft-minimax VRAM allocation + global frequency-ranked RAM preload across all MoE layers
+  // when a frequency profile is present: shifts VRAM slots from concentrated middle layers
+  // (where CPU is already hidden behind GPU) to wide early layers (L0..L5) to reduce exposed
+  // max(GPU, CPU) stalls without using any additional VRAM.
+  std::vector<uint32_t> layer_vram_count(out.desc.moe_layers, out.plan.vram_experts_per_layer);
   std::vector<int32_t> global_vram_slot;
   std::vector<uint8_t> global_ram_flag;
   if (!profile_counts.empty() && out.desc.moe_layers > 0) {
@@ -1063,16 +1056,61 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
     const uint32_t L = out.desc.moe_layers;
     global_vram_slot.assign(size_t(L) * E, -1);
     global_ram_flag.assign(size_t(L) * E, 0);
-    std::vector<uint32_t> ram_cands;
-    ram_cands.reserve(size_t(L) * (E - out.plan.vram_experts_per_layer));
-    std::vector<uint32_t> order(E);
+
+    std::vector<std::vector<uint32_t>> orders(L, std::vector<uint32_t>(E));
+    std::vector<double> layer_tot(L, 0.0);
+    bool has_nonzero_profile = false;
     for (uint32_t l = 0; l < L; ++l) {
-      std::iota(order.begin(), order.end(), 0u);
+      std::iota(orders[l].begin(), orders[l].end(), 0u);
       const uint32_t* cnt = profile_counts.data() + size_t(l) * E;
-      std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return cnt[a] > cnt[b]; });
+      std::stable_sort(orders[l].begin(), orders[l].end(), [&](uint32_t a, uint32_t b) { return cnt[a] > cnt[b]; });
+      double tot = 0.0;
+      for (uint32_t e = 0; e < E; ++e) tot += double(cnt[e]);
+      layer_tot[l] = tot;
+      if (tot > 0.0) has_nonzero_profile = true;
+    }
+
+    // Soft-minimax greedy allocation: maximizes sum_l (miss_rate_l)^p * delta_hit_rate_l (p=3)
+    // with a per-layer floor of 16 experts. Preserves exact vram_experts_total.
+    if (has_nonzero_profile && out.plan.vram_experts_total > 0) {
+      const uint32_t floor_k = std::min<uint32_t>(out.plan.vram_experts_per_layer, 16u);
+      layer_vram_count.assign(L, floor_k);
+      std::vector<double> cum_hits(L, 0.0);
+      for (uint32_t l = 0; l < L; ++l) {
+        const uint32_t* cnt = profile_counts.data() + size_t(l) * E;
+        for (uint32_t r = 0; r < floor_k; ++r) cum_hits[l] += double(cnt[orders[l][r]]);
+      }
+      const uint32_t rem = out.plan.vram_experts_total - L * floor_k;
+      for (uint32_t step = 0; step < rem; ++step) {
+        uint32_t best_l = 0;
+        double best_score = -1.0;
+        for (uint32_t l = 0; l < L; ++l) {
+          const uint32_t k = layer_vram_count[l];
+          if (k >= E) continue;
+          double score = 0.0;
+          if (layer_tot[l] > 0.0) {
+            const double miss = std::max(0.0, 1.0 - cum_hits[l] / layer_tot[l]);
+            const double marg = double(profile_counts[size_t(l) * E + orders[l][k]]) / layer_tot[l];
+            score = miss * miss * miss * marg;
+          }
+          if (score > best_score) {
+            best_score = score;
+            best_l = l;
+          }
+        }
+        const uint32_t k = layer_vram_count[best_l];
+        cum_hits[best_l] += double(profile_counts[size_t(best_l) * E + orders[best_l][k]]);
+        ++layer_vram_count[best_l];
+      }
+    }
+
+    std::vector<uint32_t> ram_cands;
+    ram_cands.reserve(size_t(L) * E - out.plan.vram_experts_total);
+    for (uint32_t l = 0; l < L; ++l) {
+      const uint32_t nv = layer_vram_count[l];
       for (uint32_t rank = 0; rank < E; ++rank) {
-        const uint32_t gid = l * E + order[rank];
-        if (rank < out.plan.vram_experts_per_layer) global_vram_slot[gid] = int32_t(rank);
+        const uint32_t gid = l * E + orders[l][rank];
+        if (rank < nv) global_vram_slot[gid] = int32_t(rank);
         else ram_cands.push_back(gid);
       }
     }
@@ -1088,6 +1126,16 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
     const size_t n_take = std::min<size_t>(ram_cands.size(), out.plan.ram_experts_total);
     for (size_t i = 0; i < n_take; ++i) global_ram_flag[ram_cands[i]] = 1;
   }
+
+  // Reusable 4096-aligned staging buffers for batched O_DIRECT VRAM expert upload (32 experts/wave = ~214 MiB).
+  constexpr uint32_t kVramWave = 32;
+  uint32_t max_layer_vram = 0;
+  for (uint32_t c : layer_vram_count) max_layer_vram = std::max(max_layer_vram, c);
+  const uint32_t wave_cap = std::min(kVramWave, max_layer_vram);
+  std::unique_ptr<uint8_t, decltype(&std::free)> vram_raw(
+      wave_cap ? static_cast<uint8_t*>(std::aligned_alloc(kPage, size_t(wave_cap) * vram_slot_stride)) : nullptr,
+      &std::free);
+  std::vector<uint8_t> vram_swiz(size_t(wave_cap) * exp_bytes);
 
   out.blocks.resize(out.desc.blocks.size());
   for (size_t bi = 0; bi < out.blocks.size() + (options.drafts != 0); ++bi) {
@@ -1183,7 +1231,7 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
       upload_linear(ctx, cl, sw2.data(), sh_inter, out.desc.dim, dense_weights, bw.moe.shared_w2);
 
       // Populate Tier 1 (VRAM) + Tier 2 (Host RAM) + Tier 3 (NVMe disk offsets)
-      const uint32_t n_vram = draft ? 0 : out.plan.vram_experts_per_layer;
+      const uint32_t n_vram = draft ? 0 : layer_vram_count[spec.moe_idx];
       const uint32_t n_ram = draft ? out.desc.num_experts : out.plan.ram_experts_per_layer;
       bw.moe.host_vram_slot_map.assign(out.desc.num_experts, -1);
       if (n_vram > 0) {

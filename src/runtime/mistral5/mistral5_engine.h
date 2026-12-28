@@ -115,7 +115,7 @@ class Mistral5Engine {
   void trace_fill(void* dst, uint32_t pattern, size_t bytes, const char* name, uint64_t flow_out = 0);
   void trace_drain();
   void linear(const loader::M5Linear& lin, const void* x, void* out, uint32_t rows, bool split,
-              const char* label = "m5_linear");
+              const char* label = "m5_linear", float clamp_scale = 0.0f);
   void bf16_linear(const loader::M5Bf16Linear& lin, const void* x, void* out, uint32_t rows,
                    const char* label = "m5_gemv_bf16");
   void read_norm(const l0::Mem& read, const l0::Mem& norm, void* dst, uint32_t rows,
@@ -150,7 +150,7 @@ class Mistral5Engine {
   // Compiled GPU modules & kernels
   std::unique_ptr<l0::Module> mod_wide_, mod_gdp_, mod_dsa_, mod_moe_, mod_lin_;
   std::unique_ptr<l0::Module> mod_funnel_q2_[4];
-  std::unique_ptr<l0::Kernel> k_wide_init_, k_wide_read_, k_wide_write_, k_shortcut_gate_down_, k_shortcut_up_,
+  std::unique_ptr<l0::Kernel> k_wide_init_, k_wide_read_, k_wide_write_, k_wide_write_read_, k_shortcut_gate_down_, k_shortcut_up_,
       k_rmsnorm_add_, k_clamped_relu2_, k_f32_to_bf16_;
   std::unique_ptr<l0::Kernel> k_gdp_conv_, k_gdp_step_;
   std::unique_ptr<l0::Kernel> k_dsa_ln_, k_dsa_idx_k_, k_dsa_kv_store_, k_dsa_idx_score_, k_dsa_attn_;

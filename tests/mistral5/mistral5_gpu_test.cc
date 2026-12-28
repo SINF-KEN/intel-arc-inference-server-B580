@@ -38,7 +38,7 @@ void test_int8(l0::Context& ctx, bool split) {
     scale[n] = float(n % 7 + 1) / 16;
     for (uint32_t k = 0; k < K; ++k) {
       const int8_t q = int(rng() % 255) - 127;
-      const uint32_t tile = split ? (n / 16) * (K / 64) + k / 64 : (k / 64) * (N / 16) + n / 16;
+      const uint32_t tile = (N >= 4096 && K % 64 == 0) ? (k / 64) * (N / 16) + n / 16 : (n / 16) * (K / 64) + k / 64;
       w[tile * 1024 + (k % 64) * 16 + n % 16] = q;
       for (uint32_t m = 0; m < M; ++m) ref[m * N + n] += q * common::bf16_to_f32(x[m * K + k]);
     }
@@ -61,7 +61,7 @@ void test_int8(l0::Context& ctx, bool split) {
     kernel.arg(4, K);
     kernel.arg(5, N);
     kernel.arg(7, 0u);
-    if (!dpas) kernel.arg(8, uint32_t(split));
+    if (!dpas) { kernel.arg(8, uint32_t(split)); kernel.arg(9, 0.0f); } else { kernel.arg(8, 0.0f); }
     const uint32_t batch = dpas ? 8 : 4;
     for (uint32_t rows : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u}) {
       kernel.arg(6, rows);
@@ -537,6 +537,7 @@ void test_int4(l0::Context& ctx, bool split) {
   kernel.arg(5, N);
   kernel.arg(7, 1u);
   kernel.arg(8, uint32_t(split));
+  kernel.arg(9, 0.0f);
   std::vector<float> ref(M * N), out(M * N);
   for (uint32_t r = 0; r < M; ++r) {
     kernel.arg_ptr(2, dx.as<uint16_t>() + r * K);
@@ -632,7 +633,7 @@ void test_shortcut_fused(l0::Context& ctx) {
   auto kl = mod_lin.kernel("m5_linear");
   kl.group_size(64);
   kl.arg_ptr(0, d_wd.ptr()); kl.arg_ptr(1, d_wd.ptr()); kl.arg_ptr(2, d_h.ptr()); kl.arg_ptr(3, d_lat_ref.ptr());
-  kl.arg(4, D); kl.arg(5, LAT); kl.arg(6, R); kl.arg(7, 1u); kl.arg(8, 1u);
+  kl.arg(4, D); kl.arg(5, LAT); kl.arg(6, R); kl.arg(7, 1u); kl.arg(8, 1u); kl.arg(9, 0.0f);
   cl.launch(kl, LAT / 16, (R + 3) / 4);
 
   auto kf = mod_w.kernel("m5_f32_to_bf16");
@@ -669,7 +670,7 @@ void test_shortcut_fused(l0::Context& ctx) {
   cl.launch(kna, 1, R);
 
   kl.arg_ptr(0, d_wu.ptr()); kl.arg_ptr(1, d_wu.ptr()); kl.arg_ptr(2, d_hn.ptr()); kl.arg_ptr(3, d_up_ref.ptr());
-  kl.arg(4, LAT); kl.arg(5, D); kl.arg(6, R); kl.arg(7, 1u); kl.arg(8, 1u);
+  kl.arg(4, LAT); kl.arg(5, D); kl.arg(6, R); kl.arg(7, 1u); kl.arg(8, 1u); kl.arg(9, 0.0f);
   cl.launch(kl, D / 16, (R + 3) / 4);
 
   auto kw = mod_w.kernel("m5_wide_write_f32");

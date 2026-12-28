@@ -23,7 +23,18 @@ inline float4 broadcast_x(float4 v, uint j) {
 
 // Match upload_linear_int8. The wide projections never split K.
 inline uint i8_tile(uint nt, uint g, uint K, uint N) {
-  return N > 12288 && K % 64 == 0 ? ((g / 4) * (N / 16) + nt) * 4 + g % 4 : nt * (K / 16) + g;
+  return ((N >= 4096 || (N >= 3072 && K >= 1536)) && K % 64 == 0)
+             ? ((g / 4) * (N / 16) + nt) * 4 + g % 4
+             : nt * (K / 16) + g;
+}
+
+inline ushort m5_clamped_relu2_val(float xv, float clamp_scale) {
+  if (xv <= 0.0f) return (ushort)0;
+  const float sc = xv / clamp_scale;
+  const float cb = bf16f(rne_bf16(clamp_scale));
+  if (sc >= 5.5f && clamp_scale == cb) return rne_bf16(cb * cb);
+  const float c = bf16f(rne_bf16(clamp_scale * tanh(sc)));
+  return c > 0.0f ? rne_bf16(c * c) : (ushort)0;
 }
 
 // Bit-exact signed 4-bit decode (nib in 0..15 -> -8.0f..+7.0f) via magic float 2^23.
@@ -35,7 +46,7 @@ __attribute__((intel_reqd_sub_group_size(SG)))
 __attribute__((reqd_work_group_size(64, 1, 1)))
 __kernel void m5_linear(__global const uchar* w, __global const float* scales,
                         __global const ushort* x, __global float* out, uint K, uint N,
-                        uint rows, uint int4_w, uint split) {
+                        uint rows, uint int4_w, uint split, float clamp_scale) {
   const uint sg = get_local_id(0) >> 4;
   const uint lane = get_local_id(0) & 15;
   const uint nt = split ? get_group_id(0) : get_group_id(0) * 4 + sg;
@@ -64,7 +75,7 @@ __kernel void m5_linear(__global const uchar* w, __global const float* scales,
       SUM_DECL                                                                          \
       _Pragma("unroll")                                                                 \
       for (uint t = 0; t < 4; ++t) {                                                    \
-        const uint xoff = g * 64 + t * 16 + lane;                                       \
+        const uint xbase = g * 64 + t * 16;                                       \
         LOAD_V                                                                          \
         _Pragma("unroll")                                                               \
         for (uint i = 0; i < 2; ++i) {                                                  \
@@ -89,7 +100,7 @@ __kernel void m5_linear(__global const uchar* w, __global const float* scales,
     for (uint t = 0; t < 4; ++t) q[t] = as_char16(intel_sub_group_block_read_uc16(tile + t * 256)); \
     _Pragma("unroll")                                                                   \
     for (uint t = 0; t < 4; ++t) {                                                      \
-      const uint xoff = (g + t) * 16 + lane;                                            \
+      const uint xbase = (g + t) * 16;                                            \
       LOAD_V                                                                            \
       const float16 wf = convert_float16(q[t]);                                         \
       _Pragma("unroll")                                                                 \
@@ -100,23 +111,23 @@ __kernel void m5_linear(__global const uchar* w, __global const float* scales,
     }                                                                                   \
   }
 
-  const bool i8_fast = (N > 12288 ? K % 64 == 0 : K % 256 == 0);
+  const bool i8_fast = (split ? (K % 256 == 0) : (K % 64 == 0));
   if (int4_w) {
     if (rows == 1) {
       M5_I4_LOOP(float sum = 0.0f;,
-                 const float v0 = bf16f(x[xoff]);,
+                 const float v0 = bf16f(intel_sub_group_block_read_us(x + xbase));,
                  sum = fma(a, sub_group_broadcast(v0, bj), sum);,
                  acc.s0 = fma(sum, sc, acc.s0);)
     } else if (rows == 2) {
       M5_I4_LOOP(float2 sum = 0.0f;,
-                 const float v0 = bf16f(x[xoff]); const float v1 = bf16f(x[K + xoff]);,
+                 const float v0 = bf16f(intel_sub_group_block_read_us(x + xbase)); const float v1 = bf16f(intel_sub_group_block_read_us(x + K + xbase));,
                  sum.s0 = fma(a, sub_group_broadcast(v0, bj), sum.s0);
                  sum.s1 = fma(a, sub_group_broadcast(v1, bj), sum.s1);,
                  acc.s0 = fma(sum.s0, sc, acc.s0); acc.s1 = fma(sum.s1, sc, acc.s1);)
     } else if (rows == 3) {
       M5_I4_LOOP(float3 sum = 0.0f;,
-                 const float v0 = bf16f(x[xoff]); const float v1 = bf16f(x[K + xoff]);
-                 const float v2 = bf16f(x[2 * K + xoff]);,
+                 const float v0 = bf16f(intel_sub_group_block_read_us(x + xbase)); const float v1 = bf16f(intel_sub_group_block_read_us(x + K + xbase));
+                 const float v2 = bf16f(intel_sub_group_block_read_us(x + 2 * K + xbase));,
                  sum.s0 = fma(a, sub_group_broadcast(v0, bj), sum.s0);
                  sum.s1 = fma(a, sub_group_broadcast(v1, bj), sum.s1);
                  sum.s2 = fma(a, sub_group_broadcast(v2, bj), sum.s2);,
@@ -124,8 +135,8 @@ __kernel void m5_linear(__global const uchar* w, __global const float* scales,
                  acc.s2 = fma(sum.s2, sc, acc.s2);)
     } else {
       M5_I4_LOOP(float4 sum = 0.0f;,
-                 const float v0 = bf16f(x[xoff]); const float v1 = bf16f(x[K + xoff]);
-                 const float v2 = bf16f(x[2 * K + xoff]); const float v3 = bf16f(x[3 * K + xoff]);,
+                 const float v0 = bf16f(intel_sub_group_block_read_us(x + xbase)); const float v1 = bf16f(intel_sub_group_block_read_us(x + K + xbase));
+                 const float v2 = bf16f(intel_sub_group_block_read_us(x + 2 * K + xbase)); const float v3 = bf16f(intel_sub_group_block_read_us(x + 3 * K + xbase));,
                  sum.s0 = fma(a, sub_group_broadcast(v0, bj), sum.s0);
                  sum.s1 = fma(a, sub_group_broadcast(v1, bj), sum.s1);
                  sum.s2 = fma(a, sub_group_broadcast(v2, bj), sum.s2);
@@ -135,21 +146,21 @@ __kernel void m5_linear(__global const uchar* w, __global const float* scales,
   } else if (i8_fast) {
     // Each of the four K slices must end on a whole group of four reads.
     if (rows == 1) {
-      M5_I8_LOOP(const float v0 = bf16f(x[xoff]);,
+      M5_I8_LOOP(const float v0 = bf16f(intel_sub_group_block_read_us(x + xbase));,
                  acc.s0 = fma(wj, sub_group_broadcast(v0, j), acc.s0);)
     } else if (rows == 2) {
-      M5_I8_LOOP(const float v0 = bf16f(x[xoff]); const float v1 = bf16f(x[K + xoff]);,
+      M5_I8_LOOP(const float v0 = bf16f(intel_sub_group_block_read_us(x + xbase)); const float v1 = bf16f(intel_sub_group_block_read_us(x + K + xbase));,
                  acc.s0 = fma(wj, sub_group_broadcast(v0, j), acc.s0);
                  acc.s1 = fma(wj, sub_group_broadcast(v1, j), acc.s1);)
     } else if (rows == 3) {
-      M5_I8_LOOP(const float v0 = bf16f(x[xoff]); const float v1 = bf16f(x[K + xoff]);
-                 const float v2 = bf16f(x[2 * K + xoff]);,
+      M5_I8_LOOP(const float v0 = bf16f(intel_sub_group_block_read_us(x + xbase)); const float v1 = bf16f(intel_sub_group_block_read_us(x + K + xbase));
+                 const float v2 = bf16f(intel_sub_group_block_read_us(x + 2 * K + xbase));,
                  acc.s0 = fma(wj, sub_group_broadcast(v0, j), acc.s0);
                  acc.s1 = fma(wj, sub_group_broadcast(v1, j), acc.s1);
                  acc.s2 = fma(wj, sub_group_broadcast(v2, j), acc.s2);)
     } else {
-      M5_I8_LOOP(const float v0 = bf16f(x[xoff]); const float v1 = bf16f(x[K + xoff]);
-                 const float v2 = bf16f(x[2 * K + xoff]); const float v3 = bf16f(x[3 * K + xoff]);,
+      M5_I8_LOOP(const float v0 = bf16f(intel_sub_group_block_read_us(x + xbase)); const float v1 = bf16f(intel_sub_group_block_read_us(x + K + xbase));
+                 const float v2 = bf16f(intel_sub_group_block_read_us(x + 2 * K + xbase)); const float v3 = bf16f(intel_sub_group_block_read_us(x + 3 * K + xbase));,
                  acc.s0 = fma(wj, sub_group_broadcast(v0, j), acc.s0);
                  acc.s1 = fma(wj, sub_group_broadcast(v1, j), acc.s1);
                  acc.s2 = fma(wj, sub_group_broadcast(v2, j), acc.s2);
@@ -180,7 +191,12 @@ __kernel void m5_linear(__global const uchar* w, __global const float* scales,
     acc = sm[0][lane] + sm[1][lane] + sm[2][lane] + sm[3][lane];
   }
   if (!int4_w) acc *= scales[n];
-  for (uint i = 0; i < rows; ++i) out[(row + i) * N + n] = acc[i];
+  if (clamp_scale > 0.0f) {
+    __global ushort* ob = (__global ushort*)out;
+    for (uint i = 0; i < rows; ++i) ob[(row + i) * N + n] = m5_clamped_relu2_val(acc[i], clamp_scale);
+  } else {
+    for (uint i = 0; i < rows; ++i) out[(row + i) * N + n] = acc[i];
+  }
 }
 
 // Opt-in prompt pass. The integer weights are exact BF16 operands. DPAS
@@ -190,7 +206,7 @@ __attribute__((intel_reqd_sub_group_size(SG)))
 __attribute__((reqd_work_group_size(64, 1, 1)))
 __kernel void m5_dpas(__global const uchar* w, __global const float* scales,
                       __global const ushort* x, __global float* out, uint K, uint N,
-                      uint rows, uint int4_w) {
+                      uint rows, uint int4_w, float clamp_scale) {
   const uint lane = get_local_id(0) & 15;
   const uint nt = get_group_id(0) * 4 + get_local_id(0) / 16;
   const uint n = nt * 16 + lane;
@@ -235,7 +251,12 @@ __kernel void m5_dpas(__global const uchar* w, __global const float* scales,
     acc = fma(sum, (float8)sc, acc);
   }
   if (!int4_w) acc *= scales[n];
-  for (uint i = 0; i < min(8u, rows - row); ++i) out[(row + i) * N + n] = acc[i];
+  if (clamp_scale > 0.0f) {
+    __global ushort* ob = (__global ushort*)out;
+    for (uint i = 0; i < min(8u, rows - row); ++i) ob[(row + i) * N + n] = m5_clamped_relu2_val(acc[i], clamp_scale);
+  } else {
+    for (uint i = 0; i < min(8u, rows - row); ++i) out[(row + i) * N + n] = acc[i];
+  }
 }
 
 // Row-major BF16 GEMV: w [N][K] bf16, x [K] bf16 -> out [N] fp32.
@@ -484,7 +505,7 @@ __kernel void m5_lm_head_rescore_i8(__global const uchar* restrict w,
   const uint end = (sg == 3u) ? groups : (first + qg);
 
   float acc = 0.0f;
-  if (N > 12288u && (K & 255u) == 0u) {
+  if (N >= 4096u && (K & 255u) == 0u) {
     for (uint g = first; g < end; g += 4u) {
       __global const uchar* base = w + (size_t)i8_tile(nt, g, K, N) * 256u + lane * 16u + col;
 #pragma unroll
