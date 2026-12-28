@@ -2767,7 +2767,7 @@ int run(int argc, char** argv) {
     const uint32_t cache_gb = prefix_auto ? 1u : prefix_cache_gb;
     opt.prefix_bytes = size_t(cache_gb) << 30;
     if (auto_mtp && !model::plan_mistral5(desc, max_len, ctx.memory_bytes(), 1500ULL << 20,
-                                           m5_ram_budget ? m5_ram_budget : loader::detect_safe_host_ram_budget(), dw, opt).fits)
+                                           m5_ram_budget ? m5_ram_budget : cli::host_memory().available, dw, opt).fits)
       opt.drafts = 0;
     options.mtp_auto = false;
     options.prefix_split_last = f.prefix_split_last;
@@ -2788,11 +2788,7 @@ int run(int argc, char** argv) {
     options.sampling_defaults = defaults;
     options.chat_format = server::ChatFormat::mistral5();
     options.queue_depth = 16;
-    const cpu::Isa m5_isa = cpu::selected_isa();
-    options.parallel_desc = cpu::mxfp4_bf16(m5_isa)
-                                ? "1 card + CPU AVX-512 BF16 hybrid"
-                                : (m5_isa == cpu::Isa::Avx512 ? "1 card + CPU AVX-512 hybrid"
-                                                              : "1 card + CPU AVX2 hybrid");
+    options.parallel_desc = "1 card + CPU AVX-512 hybrid";
     cli::ReplicaEngine requests({{&engine_adapter, engine_adapter.block()}}, options.prefix_cache_bytes != 0, true);
     server::Server server({tokenizer, chat_template, engine_adapter}, options, &requests);
     std::print(stderr, "b70-serve: {} on http://{}:{:d}, max_len {:d}, eos [2], Mistral 5 ({}, dense={})\n",

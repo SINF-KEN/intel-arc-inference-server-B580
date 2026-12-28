@@ -395,7 +395,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
             "the n-gram table ({:.3f} GB) + experts {:.3f} GB + the prefix cache {:.3f} GB do not fit MemAvailable {:.3f} GB "
             "less {} GiB, and --n-gram-location ssd cannot read the table from {} ({}, a rotational disk): copy the model to "
             "an SSD, or free host memory", ple_ram / 1e9, mirror / 1e9, a.prefix_bytes / 1e9, avail / 1e9,
-            loader::q4_host_margin_bytes(avail) >> 30, ple_host->dir, dev));
+            loader::q4_host_margin_bytes() >> 30, ple_host->dir, dev));
       } else {
         s.ple_ssd = true;
         ple = ple_ssd;
@@ -409,7 +409,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
                "MemAvailable {:.3f} GB, {} GiB kept{}\n", (ple + mirror + embed + a.prefix_bytes) / 1e9, ple / 1e9,
                s.ple_ssd ? ": its scales and the row cache, the rows on the drive" : "", mirror / 1e9, note,
                embed ? std::format(" + the embedding {:.3f}", embed / 1e9) : std::string(), a.prefix_bytes / 1e9,
-               avail / 1e9, loader::q4_host_margin_bytes(avail) >> 30, why);
+               avail / 1e9, loader::q4_host_margin_bytes() >> 30, why);
   };
   // The startup chart: one VRAM block per card from the plan, then the host memory pinned (zero parts left out).
   const auto bars = [&](const std::vector<rq::DevicePlan>& pl, size_t experts) {
