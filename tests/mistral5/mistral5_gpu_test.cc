@@ -155,8 +155,12 @@ void test_gdp_gpu(l0::Context& ctx) {
   std::vector<uint16_t> o_norm_w(OUT_DIM);
   for (auto& v : o_norm_w) v = common::f32_to_bf16(1.0f + 0.2f * dist(rng));
 
+  std::vector<uint16_t> state_init_bf16(H * DK * DV);
   std::vector<float> state_init(H * DK * DV);
-  for (auto& v : state_init) v = 0.1f * dist(rng);
+  for (size_t i = 0; i < state_init.size(); ++i) {
+    state_init_bf16[i] = common::f32_to_bf16(0.1f * dist(rng));
+    state_init[i] = common::bf16_to_f32(state_init_bf16[i]);
+  }
 
   // CPU reference
   std::vector<float> state_ref = state_init;
@@ -224,7 +228,7 @@ void test_gdp_gpu(l0::Context& ctx) {
   l0::Mem d_a(ctx, l0::MemKind::Device, a_log.size() * 4, 256);
   l0::Mem d_dt(ctx, l0::MemKind::Device, dt_bias.size() * 4, 256);
   l0::Mem d_ow(ctx, l0::MemKind::Device, o_norm_w.size() * 2, 256);
-  l0::Mem d_state(ctx, l0::MemKind::Device, state_init.size() * 4, 256);
+  l0::Mem d_state(ctx, l0::MemKind::Device, state_init_bf16.size() * 2, 256);
   l0::Mem d_out(ctx, l0::MemKind::Device, OUT_DIM * 2, 256);
 
   l0::CmdList cl = l0::CmdList::immediate(ctx);
@@ -234,7 +238,7 @@ void test_gdp_gpu(l0::Context& ctx) {
   cl.copy(d_a.ptr(), a_log.data(), a_log.size() * 4);
   cl.copy(d_dt.ptr(), dt_bias.data(), dt_bias.size() * 4);
   cl.copy(d_ow.ptr(), o_norm_w.data(), o_norm_w.size() * 2);
-  cl.copy(d_state.ptr(), state_init.data(), state_init.size() * 4);
+  cl.copy(d_state.ptr(), state_init_bf16.data(), state_init_bf16.size() * 2);
 
   k_step.arg_ptr(0, d_qkv.ptr());
   k_step.arg_ptr(1, d_qkvg.ptr());
@@ -252,9 +256,9 @@ void test_gdp_gpu(l0::Context& ctx) {
   cl.launch(k_step, H);
 
   std::vector<uint16_t> out_gpu_u16(OUT_DIM);
-  std::vector<float> state_gpu(state_init.size());
+  std::vector<uint16_t> state_gpu_bf16(state_init_bf16.size());
   cl.copy(out_gpu_u16.data(), d_out.ptr(), OUT_DIM * 2);
-  cl.copy(state_gpu.data(), d_state.ptr(), state_gpu.size() * 4);
+  cl.copy(state_gpu_bf16.data(), d_state.ptr(), state_gpu_bf16.size() * 2);
 
   float max_out_err = 0.0f;
   for (uint32_t i = 0; i < OUT_DIM; ++i) {
@@ -262,16 +266,16 @@ void test_gdp_gpu(l0::Context& ctx) {
   }
   float max_st_err = 0.0f;
   for (size_t i = 0; i < state_ref.size(); ++i) {
-    max_st_err = std::max(max_st_err, std::fabs(state_gpu[i] - state_ref[i]));
+    max_st_err = std::max(max_st_err, std::fabs(common::bf16_to_f32(state_gpu_bf16[i]) - rbf(state_ref[i])));
   }
   std::print("PASS test_gdp_gpu (max_out_err={:.2e}, max_state_err={:.2e})\n", max_out_err, max_st_err);
-  check(max_out_err < 2e-2f && max_st_err < 1e-4f, "GDP GPU kernel mismatch vs FP32 ref");
+  check(max_out_err < 2e-2f && max_st_err < 2e-4f, "GDP GPU kernel mismatch vs BF16-stored FP32 ref");
 
   // Also verify O(1) GDP state ring wraparound (4-slot ring: 0 -> 1 -> 2 -> 3 -> 0 -> 1) and rewind.
   constexpr uint32_t kRingSlots = 4;
-  const size_t state_floats = state_init.size();
-  l0::Mem d_ring(ctx, l0::MemKind::Device, kRingSlots * state_floats * 4, 256);
-  cl.copy(d_ring.ptr(), state_init.data(), state_floats * 4);
+  const size_t state_elems = state_init_bf16.size();
+  l0::Mem d_ring(ctx, l0::MemKind::Device, kRingSlots * state_elems * 2, 256);
+  cl.copy(d_ring.ptr(), state_init_bf16.data(), state_elems * 2);
   for (uint32_t step = 0; step < 5; ++step) {
     const uint32_t src_slot = step % kRingSlots;
     k_step.arg_ptr(6, d_ring.ptr());
@@ -282,9 +286,9 @@ void test_gdp_gpu(l0::Context& ctx) {
     cl.launch(k_step, H);
   }
   // Compare ring slot 1 (step 5) and rewound ring slot 3 (step 3) against linear single-slot replay.
-  l0::Mem d_lin(ctx, l0::MemKind::Device, state_floats * 4, 256);
-  cl.copy(d_lin.ptr(), state_init.data(), state_floats * 4);
-  std::vector<float> lin_s3(state_floats), lin_s5(state_floats);
+  l0::Mem d_lin(ctx, l0::MemKind::Device, state_elems * 2, 256);
+  cl.copy(d_lin.ptr(), state_init_bf16.data(), state_elems * 2);
+  std::vector<uint16_t> lin_s3(state_elems), lin_s5(state_elems);
   for (uint32_t step = 0; step < 5; ++step) {
     k_step.arg_ptr(6, d_lin.ptr());
     k_step.arg(9, 1u);
@@ -292,15 +296,15 @@ void test_gdp_gpu(l0::Context& ctx) {
     k_step.arg(11, 0u);
     k_step.arg(12, 1u);
     cl.launch(k_step, H);
-    if (step == 2) cl.copy(lin_s3.data(), d_lin.ptr(), state_floats * 4);
+    if (step == 2) cl.copy(lin_s3.data(), d_lin.ptr(), state_elems * 2);
   }
-  cl.copy(lin_s5.data(), d_lin.ptr(), state_floats * 4);
-  std::vector<float> ring_s1(state_floats), ring_s3(state_floats);
-  cl.copy(ring_s1.data(), static_cast<const uint8_t*>(d_ring.ptr()) + size_t(1) * state_floats * 4, state_floats * 4);
-  cl.copy(ring_s3.data(), static_cast<const uint8_t*>(d_ring.ptr()) + size_t(3) * state_floats * 4, state_floats * 4);
-  check(std::memcmp(ring_s1.data(), lin_s5.data(), state_floats * 4) == 0,
+  cl.copy(lin_s5.data(), d_lin.ptr(), state_elems * 2);
+  std::vector<uint16_t> ring_s1(state_elems), ring_s3(state_elems);
+  cl.copy(ring_s1.data(), static_cast<const uint8_t*>(d_ring.ptr()) + size_t(1) * state_elems * 2, state_elems * 2);
+  cl.copy(ring_s3.data(), static_cast<const uint8_t*>(d_ring.ptr()) + size_t(3) * state_elems * 2, state_elems * 2);
+  check(std::memcmp(ring_s1.data(), lin_s5.data(), state_elems * 2) == 0,
         "GDP ring wraparound step-5 state differs from single-slot replay");
-  check(std::memcmp(ring_s3.data(), lin_s3.data(), state_floats * 4) == 0,
+  check(std::memcmp(ring_s3.data(), lin_s3.data(), state_elems * 2) == 0,
         "GDP ring rewind step-3 slot differs from single-slot replay");
   std::print("PASS test_gdp_gpu_ring_wraparound (bitwise 5-step 4-slot ring + rewind)\n");
 }
@@ -327,6 +331,12 @@ void test_route(l0::Context& ctx) {
   route.arg_ptr(2, i.ptr());
   route.arg_ptr(3, w.ptr());
   route.arg(4, 10.0f);
+  route.arg_ptr(6, i.ptr());
+  route.arg_ptr(7, i.ptr());
+  route.arg_ptr(8, i.ptr());
+  route.arg_ptr(9, i.ptr());
+  route.arg_ptr(10, i.ptr());
+  route.arg(11, 0u);
   for (uint32_t space : {0u, 1u}) {
     route.arg(5, space);
     cl.launch(route, 1, 2);

@@ -197,7 +197,7 @@ void Mistral5Engine::alloc_state() {
   gdp_slots_ = verify;
   capacity_ = std::max(verify, model_.plan.options.chunk);
   conv_bytes_ = size_t(d.gdp_conv_k - 1) * d.gdp_conv_dim() * 2;
-  rec_bytes_ = size_t(d.gdp_v_heads) * d.gdp_k_dim * d.gdp_v_dim * sizeof(float);
+  rec_bytes_ = size_t(d.gdp_v_heads) * d.gdp_k_dim * d.gdp_v_dim * sizeof(uint16_t);
   for (uint32_t i = 0; i < d.gdp_layers; ++i) {
     gdp_conv_state_.push_back(dev_alloc(ctx_, verify * conv_bytes_));
     gdp_rec_state_.push_back(dev_alloc(ctx_, verify * rec_bytes_));
@@ -237,6 +237,13 @@ void Mistral5Engine::alloc_state() {
   const size_t stepA_bytes = size_t(d.top_k) * (sizeof(uint32_t) + sizeof(float)) +
                              size_t(d.expert_latent) * sizeof(float);
   mk(d_stepA_pack_, stepA_bytes);
+  {
+    const size_t max_b = size_t(capacity_) * d.top_k;
+    const size_t stride_u32 = (max_b + 63u) & ~size_t(63u);
+    const size_t meta_bytes = (64u + 2u * stride_u32 + 4u * stride_u32) * sizeof(uint32_t);
+    l0::Mem um = dev_alloc(ctx_, meta_bytes);
+    um.swap(d_vram_union_meta_);
+  }
   mk(d_latent_bf16_, size_t(d.expert_latent) * 2);
   mk(d_exp_h_bf16_, size_t(d.top_k) * d.expert_inter * 2);
   mk(d_gpu_y_f32_, size_t(d.expert_latent) * sizeof(float));
@@ -628,25 +635,26 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
         trace_launch(*k_f32_to_bf16_, cdiv(elements, 256), 1, 1, "moe_vram", "m5_f32_to_bf16", rows);
       }
 
-      // Alias y_part [rows * 10 * 768 f32] and union batch metadata inside d_qkvg_f32_, which is
-      // dead after run_mixer() finishes (18,432 f32/row > 7,680 f32/row + metadata).
+      // Alias y_part [rows * 10 * 768 f32] inside d_qkvg_f32_ (dead after run_mixer);
+      // union metadata lives in dedicated d_vram_union_meta_ so M=1 fuses it into m5_route.
       auto* scratch_bytes = d_qkvg_f32_.as<uint8_t>();
       const size_t max_batches = size_t(rows) * d.top_k;
-      const size_t y_part_bytes = max_batches * d.expert_latent * sizeof(float);
-      const size_t meta_off = (y_part_bytes + 255u) & ~size_t(255u);
-      auto* d_nb = reinterpret_cast<uint32_t*>(scratch_bytes + meta_off);
+      const size_t stride_u32 = (size_t(capacity_) * d.top_k + 63u) & ~size_t(63u);
+      auto* d_nb = d_vram_union_meta_.as<uint32_t>();
       auto* d_bvslot = d_nb + 64;
-      auto* d_bcnt = d_bvslot + ((max_batches + 63u) & ~size_t(63u));
-      auto* d_brs = d_bcnt + ((max_batches + 63u) & ~size_t(63u));
+      auto* d_bcnt = d_bvslot + stride_u32;
+      auto* d_brs = d_bcnt + stride_u32;
 
-      k_vram_union_->arg_ptr(0, ids);
-      k_vram_union_->arg_ptr(1, m.vram_slot_map.ptr());
-      k_vram_union_->arg(2, rows);
-      k_vram_union_->arg_ptr(3, d_nb);
-      k_vram_union_->arg_ptr(4, d_bvslot);
-      k_vram_union_->arg_ptr(5, d_bcnt);
-      k_vram_union_->arg_ptr(6, d_brs);
-      trace_launch(*k_vram_union_, 1, 1, 1, "moe_vram", "m5_vram_union", rows);
+      if (rows > 1) {
+        k_vram_union_->arg_ptr(0, ids);
+        k_vram_union_->arg_ptr(1, m.vram_slot_map.ptr());
+        k_vram_union_->arg(2, rows);
+        k_vram_union_->arg_ptr(3, d_nb);
+        k_vram_union_->arg_ptr(4, d_bvslot);
+        k_vram_union_->arg_ptr(5, d_bcnt);
+        k_vram_union_->arg_ptr(6, d_brs);
+        trace_launch(*k_vram_union_, 1, 1, 1, "moe_vram", "m5_vram_union", rows);
+      }
 
       k_exp_w1_->arg_ptr(0, d_latent_bf16_.ptr());
       k_exp_w1_->arg_ptr(1, d_nb);
@@ -699,13 +707,25 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
       else bf16_linear(m.gate, d_h_shortcut_.ptr(), d_route_logits_.ptr(), rows, "moe_gate_bf16");
       linear(m.down_proj, d_h_shortcut_.ptr(), latent, rows, true, "moe_down_proj");
     }
+    const size_t r_stride_u32 = (size_t(capacity_) * d.top_k + 63u) & ~size_t(63u);
+    auto* r_nb = d_vram_union_meta_.as<uint32_t>();
+    auto* r_bvslot = r_nb + 64;
+    auto* r_bcnt = r_bvslot + r_stride_u32;
+    auto* r_brs = r_bcnt + r_stride_u32;
+    const uint32_t fuse_union = (rows == 1 && !draft) ? 1u : 0u;
     k_route_->arg_ptr(0, d_route_logits_.ptr());
     k_route_->arg_ptr(1, m.router_biases.ptr());
     k_route_->arg_ptr(2, ids);
     k_route_->arg_ptr(3, weights);
     k_route_->arg(4, d.routed_scale);
     k_route_->arg(5, uint32_t(d.router_bias_score_space));
-    trace_launch(*k_route_, 1, rows, 1, "moe", "m5_route", rows);
+    k_route_->arg_ptr(6, m.vram_slot_map.ptr());
+    k_route_->arg_ptr(7, r_nb);
+    k_route_->arg_ptr(8, r_bvslot);
+    k_route_->arg_ptr(9, r_bcnt);
+    k_route_->arg_ptr(10, r_brs);
+    k_route_->arg(11, fuse_union);
+    trace_launch(*k_route_, 1, rows, 1, "moe", fuse_union ? "m5_route_union" : "m5_route", rows);
 
     // In-order submission makes the host-visible stamp follow the entire pack.
     auto* flag = h_stepA_usm_.as<uint32_t>() + h_stepA_usm_.size() / 4 - 1;
