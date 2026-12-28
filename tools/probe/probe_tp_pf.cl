@@ -1,4 +1,4 @@
-// probe_tp_pf.cl - (Review 2026-11-10 point 3): the kernel arms of the 2048-row crossing
+// probe_tp_pf.cl - the kernel arms of the 2048-row crossing
 // rate. A PROBE kernel: no runtime path binds it.
 //
 //   ptpf_copy   n4 uint4 words from `src` to `dst` with a grid-stride loop. Launched on the card that owns `src`

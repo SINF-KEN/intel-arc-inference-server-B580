@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -30,10 +31,9 @@
 // recently used within a set; shared by every request, since a row depends only on the ids and the table is read only.
 namespace loader {
 
-// the queue depth: the box's drive (PCIe 3 x4) reads 4 KiB at random ~700k/s at depth 64, ~830k/s at 128 (the link's
-// 3.4 GB/s); a 4,096-position prompt chunk's 65,536 rows took 102 ms at 64 threads, 89 ms at 128
+// the queue depth: a PCIe 3 x4 drive reads 4 KiB at random ~700k/s at depth 64, ~830k/s at 128 (the link's 3.4 GB/s)
 inline constexpr unsigned kQ4PleReaderThreads = 128;
-inline constexpr size_t kQ4PleCacheRows = size_t(1) << 20;   // the recorded sessions' knee (1M rows, 160 MB)
+inline constexpr size_t kQ4PleCacheRows = size_t(1) << 20;   // 1M rows, 160 MB: more hold few further hits
 
 // Whether the block device holding `path` (symlinks resolved) is rotational; its name into `dev`. False where sysfs
 // does not say (not Linux).
@@ -41,7 +41,7 @@ bool q4_ple_rotational(const std::string& path, std::string* dev);
 
 class Q4PleReader;
 // --n-gram-location ssd at load: refuses a table on a rotational disk (naming the file, the device and both remedies), opens
-// the reader and reads 64 random positions' rows as a probe; `line` the start-up line (the drive, the probe's rows/s,
+// the reader and reads 512 random positions' rows as a probe; `line` the start-up line (the drive, the probe's rows/s,
 // the row cache).
 std::unique_ptr<Q4PleReader> q4_ple_open_reader(const Q4PleHost& h, std::string* line);
 
@@ -54,7 +54,34 @@ class Q4PleReader {
   Q4PleReader& operator=(const Q4PleReader&) = delete("runs its own threads; pass it by reference");
 
   uint64_t issue(const uint64_t* ids, size_t n, uint8_t* dst);
+  // The rows into the row cache alone, for a later issue: no ticket, and a read that fails leaves its rows to it.
+  void warm(const uint64_t* ids, size_t n) { (void)issue(ids, n, nullptr); }
+  // The issues made while one lives wake the pool once, at its end, and only its first few threads (the others wake in
+  // turn): a step of several requests queues a ticket each and up to 768 reads, and a wake of the whole pool costs its
+  // thread 330 us.
+  class Together {
+   public:
+    explicit Together(Q4PleReader* r) : r_(r) {   // null: nothing
+      if (r_) ++r_->together_;
+    }
+    ~Together() {
+      if (r_ && --r_->together_ == 0) r_->wake_first(r_->unwoken_.exchange(0));
+    }
+    Together(const Together&) = delete("wakes the pool at its scope's end");
+    Together& operator=(const Together&) = delete("wakes the pool at its scope's end");
+
+   private:
+    Q4PleReader* r_;
+  };
   void collect(uint64_t ticket);
+  // Whether the ticket's reads have ended, waited for until `until`; collect() still takes the ticket.
+  bool ended(uint64_t ticket, std::chrono::steady_clock::time_point until);
+  // The seconds `rows` rows would take at the pace of the last large ticket (the start's probe, a prompt's chunks:
+  // landed()), were none of them cached. landed: a ticket's reads took `s` seconds; fewer than kPaceReads say nothing
+  // of the pace.
+  double expected_s(size_t rows) const { return double(rows) * read_s_; }
+  void landed(size_t reads, double s);
+  size_t reads(uint64_t ticket);   // of a ticket not collected yet
 
   uint32_t heads() const { return uint32_t(qoff_.size()); }
   uint32_t dim() const { return dim_; }
@@ -64,6 +91,7 @@ class Q4PleReader {
   // collect waited, read latency percentiles (us).
   struct Counters {
     uint64_t rows = 0, hits = 0, reads = 0, bytes = 0;
+    double chunk_max_s = 0;   // the longest landed()
     double collect_wait_s = 0, p50_us = 0, p99_us = 0, p999_us = 0;
   };
   Counters counters() const;
@@ -76,9 +104,10 @@ class Q4PleReader {
   static constexpr uint32_t kWays = 8;
   static constexpr size_t kWakeFirst = 8;   // the threads issue() wakes for a decode list's reads (the rest wake in turn)
   static constexpr uint64_t kPage = 4096;
+  static constexpr size_t kPaceReads = 4096;
   static constexpr size_t kLatBuckets = 100001;   // 1 us each, the last one holds everything slower
   struct Target {
-    uint8_t* dst;
+    uint8_t* dst;   // null: the cache alone (warm)
     uint32_t at;   // the row's byte in the read
     uint64_t id;   // its global id (the cache key)
   };
@@ -90,6 +119,8 @@ class Q4PleReader {
   };
   struct Ticket;
   void run();
+  void wake(size_t jobs);   // for `jobs` reads just queued: the pool for a prompt chunk's
+  void wake_first(size_t jobs);
   void read(Ticket& t, const Job& j, uint8_t* buf);
   bool cache_get(uint64_t id, uint8_t* dst);
   void cache_put(uint64_t id, const uint8_t* src);
@@ -113,6 +144,9 @@ class Q4PleReader {
   uint64_t next_ticket_ = 1;
   std::vector<std::thread> pool_;
   std::atomic<unsigned> delay_us_{0};
+  std::atomic<double> read_s_{0}, chunk_max_s_{0};
+  std::atomic<uint32_t> together_{0};   // the live Together scopes
+  std::atomic<size_t> unwoken_{0};      // the reads queued under them
 
   std::atomic<uint64_t> rows_n_{0}, hits_{0}, reads_{0}, bytes_{0}, wait_ns_{0};
   std::vector<std::atomic<uint32_t>> lat_;

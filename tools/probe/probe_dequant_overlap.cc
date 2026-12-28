@@ -1,29 +1,9 @@
-// Does the int4->bf16 dequant hide behind the GEMM? (
-// promoted to a standalone probe.)
+// The int4->bf16 dequant alone (control A) on either of two command queues, and the card's queue groups.
 //
-// The question is NOT whether double-buffering removes a data dependency --
-// it obviously does -- but whether the driver runs an L0 immediate command
-// list and a SYCL in-order queue CONCURRENTLY on one compute engine. Two
-// queues on one engine may serialise; this probe measures whether they do.
-// A measured recovery of 0.0 is a finding, not a failure.
-//
-// (recovers
-// 0.6-0.9 of the dequant time; accept at >= 0.3), committed before this file.
-//
-// 2026-09-05 EXTENSION (PROBE B, the same document's second dated section).
-// The battery below ran the dequant on prefill::Context's own immediate list --
-// src/sycl/context.cc creates it with `qd.ordinal = 0` and no `index` -- and
-// the GEMM on a sycl::queue whose ordinal this project has never inspected. So
-// the verdict "the two queues serialise" is strictly "two queues that may both
-// be queue 0 of group 0 serialise". `--ordinal O [--index I]` binds the
-// dequant to a DIFFERENT hardware queue and re-runs the identical battery;
+// `--ordinal O [--index I]` binds the
+// dequant to a DIFFERENT hardware queue than prefill::Context's own immediate list (ordinal 0) and runs the
+// same battery; `--auto` picks the queue by the binding rule below;
 // `--enumerate-only` prints the queue groups and stops (no timing at all).
-// With no arguments the original single-list path runs unchanged.
-//
-// 2026-10-27: the sycl-tla GEMM is gone from the engine, and with it this
-// probe's GEMM arm - control B and the three batteries, which overlapped the dequant with
-// that GEMM. What stays is the queue-group enumeration, the binding rule and control A (the
-// dequant alone, on either list); the overlap verdict is the recorded one.
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -45,8 +25,7 @@
 
 namespace {
 
-// gate|up -- the largest prefill linear and the one whose dequant P3 measured
-// at 1.5393 ms. Layout 0 is what the model selects for this matrix.
+// gate|up -- the largest prefill linear. Layout 0 is what the model selects for this matrix.
 constexpr uint32_t kK = 5120;
 constexpr uint32_t kN = 34816;
 constexpr size_t kScratchBytes = size_t(kK) * kN * sizeof(uint16_t);  // 356,515,840
@@ -59,7 +38,7 @@ double median(std::vector<double> v) {
   return v[v.size() / 2];
 }
 
-// 8 replays, first 3 discarded, median of the last 5 -- P2's and P3's protocol.
+// 8 replays, first 3 discarded, median of the last 5.
 template <class F>
 double replay(F&& body) {
   body();  // discarded warm-up
@@ -75,10 +54,10 @@ double replay(F&& body) {
 }
 
 
-// --- PROBE B: the queue groups, read verbatim from the driver ---------------
+// --- the queue groups, read verbatim from the driver ---------------
 // This function creates nothing, submits nothing and times nothing. Whatever
-// zeDeviceGetCommandQueueGroupProperties reports IS the record; the probe does
-// not assert in advance how many groups a B70 has.
+// zeDeviceGetCommandQueueGroupProperties reports is printed; the probe does
+// not assume how many groups a B70 has.
 std::vector<ze_command_queue_group_properties_t> queue_groups(l0::Context& ctx) {
   uint32_t n = 0;
   if (zeDeviceGetCommandQueueGroupProperties(ctx.device(), &n, nullptr) != ZE_RESULT_SUCCESS)
@@ -108,11 +87,11 @@ std::string decode_flags(ze_command_queue_group_property_flags_t f) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  // --- PROBE B's arguments. No argument = the original battery, unchanged. ---
-  int opt_ordinal = -1;   // -1 = use prefill::Context's own list (the original)
+  // --- No argument = prefill::Context's own list. ---
+  int opt_ordinal = -1;   // -1 = use prefill::Context's own list
   uint32_t opt_index = 0;
   bool enumerate_only = false;
-  bool auto_bind = false;  // apply the pre-registered binding rule
+  bool auto_bind = false;  // apply the binding rule below
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--enumerate-only") enumerate_only = true;
@@ -170,11 +149,11 @@ int main(int argc, char** argv) {
     }
   }
 
-  // --- PROBE B step 2: the binding rule, fixed in the pre-registration ------
+  // --- the binding rule ----------------------------------------------------
   // 1. a second COMPUTE group  -> that ordinal, index 0
   // 2. else numQueues >= 2     -> the compute ordinal, index 1
-  // 3. else                    -> one compute queue on the device; dead by
-  //                               enumeration, and the probe says so.
+  // 3. else                    -> one compute queue on the device: nothing to
+  //                               bind, and the probe says so.
   if (auto_bind) {
     if (second_compute >= 0) {
       opt_ordinal = second_compute; opt_index = 0;
@@ -256,14 +235,12 @@ int main(int argc, char** argv) {
   l0::Kernel kernel = module.kernel("pf_dequant_tile");
 
   // Appends one dequant of weight copy `i&1` into scratch slot `slot` on the L0
-  // immediate list. Returns immediately: the list is ASYNCHRONOUS (context.cc),
-  // which is the whole premise of the lever.
+  // immediate list. Returns immediately: the list is ASYNCHRONOUS (context.cc).
   //
-  // PROBE B: when `alt` exists the append goes there instead. The two paths do
+  // When `alt` exists the append goes there instead. The two paths do
   // exactly the same three things prefill::Context::launch does -- set three
   // pointer arguments, set the kernel's own reqd_work_group_size, append the
-  // launch -- so the only difference between them is the command list, which is
-  // the whole point of the extension.
+  // launch -- so the only difference between them is the command list.
   auto append_dequant = [&](int i, int slot) {
     void* w = dq[i & 1].ptr();
     void* s = ds[i & 1].ptr();

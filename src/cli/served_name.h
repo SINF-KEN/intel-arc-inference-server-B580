@@ -1,7 +1,6 @@
 #pragma once
 // The model name b70-serve answers to (/v1/models, the responses' `model` field) - derived from the model the
-// user named, as vLLM serves its --model argument (the zero-config cleanup, removed
-// --served-name):
+// user named, as vLLM serves its --model argument:
 //
 //   an HF repo id ("org/name")                          as given
 //   a snapshot in an HF cache (.../models--org--name/snapshots/<rev>)   "org/name"

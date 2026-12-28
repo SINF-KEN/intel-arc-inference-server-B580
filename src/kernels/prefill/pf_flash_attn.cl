@@ -1,9 +1,5 @@
-// pf_flash_attn - the fused bf16 flash attention of prefill.
-// This is winning arm
-// pfa_KT64_R16_H6_Q0 (tools/probe/probe_flash_attn.cl), promoted with its text
-// unchanged except for the entry name, then (docs/12-kernels.md ("How the prefill kernels got here")
-// levers 1-2) moved to 8 rows per work-group, with arm KT64_R8_Q2's `exp2` behind EXP2;
-// built with KT=64 RPW=8 HPW=6 QREG=0 EXP2=<see CMakeLists.txt> and
+// pf_flash_attn - the fused bf16 flash attention of prefill,
+// 8 rows per work-group, built with KT=64 RPW=8 HPW=6 QREG=0 EXP2=<see CMakeLists.txt> and
 // -cl-intel-256-GRF-per-thread. WG = 16 x 6 lanes, grid (ceil(C / 8), 4, 1).
 //
 //   Q   bf16 [C][24][256]    pf_q; q-head h = 6 j + l for kv head j
@@ -20,17 +16,15 @@
 // Numerics (not negotiable, the correctness bar depends on them): fp32 scores times
 // ATTN_SCALE; the mask covers key <= pos + row AND key < depth; fp32 online softmax; P =
 // exp(s - m) rounded to bf16 as the PV operand; O / l at the end. EXP2=0 uses `exp`,
-// never `native_exp`. EXP2=1 is the research form approved on
-// 2026-09-27: scores times ATTN_SCALE * log2(e), so s, the running max m and the masked
+// never `native_exp`. EXP2=1, the default: scores times ATTN_SCALE * log2(e), so s, the running max m and the masked
 // -INF all live in the log2 domain, and `exp2` (one base-2 math.exp in IGC; `exp`'s
-// range-split temporaries are what spill 77 GRF). EXP2=1 moves the rounding point and
-// measured K3a l0 0.999951245 < composed 0.999959889; it was enabled
-// it anyway (default EXP2=1, K3a tol 1e-5 on l0). RPW 8 alone is bitwise neutral (K3a numbers identical to RPW 16).
+// range-split temporaries are what spill 77 GRF).
+// RPW 8 and 16 are bitwise equal.
 // Rows past C in the last 8-row block are computed (finite); rows of blocks wholly past
 // C are not written.
 //
 // SPLIT=1 builds the split-K form for short chunks deep in the cache (the same
-// tile loop; SPLIT unset is the token stream above, unchanged). Grid (ceil(C / 8), kv,
+// tile loop). Grid (ceil(C / 8), kv,
 // (GQA / HPW) x n): work-group span sp walks keys [sp * span, sp * span + span) only - the
 // last span to `last`, its rows' causal end - so every span starts at a key below pos,
 // which every row sees. O is the partials area [n][24][c8][256] (c8 = C rounded up to 8),
@@ -38,7 +32,7 @@
 // pf_flash_merge (FLASH_MERGE=1) folds the spans into pf_o: M = max m_s, w_s = EXPF(m_s - M),
 // O = (sum w_s O_s) * (1 / sum w_s l_s), spans ascending.
 //
-// FOLD=1 (prefill/pf_flash_fold.h is the contract; unset, every token stream above is unchanged): a row's keys in
+// FOLD=1 (prefill/pf_flash_fold.h is the contract): a row's keys in
 // fixed absolute spans of `span` keys (a last argument of the walks; the split's `span`), each span's (m, l, o) from
 // fresh accumulators, the spans folded in ascending order by one fold - so a row's output does not depend on its
 // chunk's start or length. The r8 and PAIR walks fold at every span boundary they cross, their state in pf_o's rows
@@ -57,8 +51,7 @@
 #if RPW % 8
 #error "RPW must be a multiple of 8"
 #endif
-// Unset FA_Q_HEADS / FA_KV_HEADS (every Qwen3.8 and Agnes command line): Qwen3.8's 24 q /
-// 4 kv heads, GQA 6, token for token. Another model's heads, named
+// Unset FA_Q_HEADS / FA_KV_HEADS: Qwen3.8's 24 q / 4 kv heads, GQA 6. Another model's heads, named
 // `_Q<q>KV<kv>` (16 / 2: GQA 8, built at HPW 8 so grid.z stays 1).
 #ifndef FA_Q_HEADS
 #define FA_QH 24

@@ -1,8 +1,8 @@
 #!/bin/bash
-# On the Mac: tap dumps from the Qwen3.8 bf16 CPU reference and teacher-forced
+# On a Docker host: tap dumps from the Qwen3.8 bf16 CPU reference and teacher-forced
 # DFlash acceptance. The bf16 base checkpoint (Qwen/Qwen3.8-27B) layer-streamed in a Linux
 # container capped at 28 GB (tools/oracle/dump_taps.py), then the drafter arms over the dumps
-# (tools/oracle/dflash_accept.py). Run from the repo (or worktree) root on the Mac:
+# (tools/oracle/dflash_accept.py). Run from the repo (or worktree) root:
 #
 #   tools/oracle/dflash_p0.sh                        # everything, resumable
 #   DRY_RUN=1 tools/oracle/dflash_p0.sh              # the plans and estimates; loads no model
@@ -12,13 +12,13 @@
 # then `tail -f $B70_DATA/oracle-out/qwen38/dflash-p0/p0.log`. Every output is in OUT (git-ignored).
 #
 # It refuses to start a model step while the int8-KV repeat (kv8_qwen38_repeat.sh, also 28 GB)
-# runs: Docker has 62.8 GB on this Mac (IGNORE_REPEAT=1 overrides).
+# runs (IGNORE_REPEAT=1 overrides).
 #
 # Steps (each resumable: dumps and accept results already written are skipped):
 #   check    the unit tests of both scripts (tiny models, seconds)
 #   sources  OUT/dumps/sources.json: the golden prompts with their
 #            recorded greedy continuations (GOLDEN_CONT_DIR/{prose,code,cjk}.ids, else the 32
-#            ids of the 2026-08-24 oracle below), the A4 set (34 scenarios, reference text
+#            ids below), the A4 set (34 scenarios, reference text
 #            re-encoded), EXTRA_SOURCES ("corpus/label:PROMPT_IDS:CONT_IDS ...", e.g. a
 #            prose / reasoning set the engine recorded)
 #   dump     dump_taps.py run (one streamed forward per batch of sources)
@@ -66,8 +66,7 @@ mkdir -p "$GOLD"
 if [ -n "${GOLDEN_CONT_DIR:-}" ]; then
   for p in prose code cjk; do cp "$GOLDEN_CONT_DIR/$p.ids" "$GOLD/$p.cont.ids"; done
 else
-  # The 32 greedy ids of the 2026-08-24 oracle run (Qwen3.8 W4A16, bf16 head; tools/oracle/
-  # README.md "Sanity checks"), as kv8_qwen38_repeat.sh teacher-forces them.
+  # Qwen3.8 W4A16's own 32 greedy ids (bf16 head), as kv8_qwen38_repeat.sh teacher-forces them.
   echo "3113 7810 279 1118 479 654 8980 1000 381 1142 440 279 1834 725 2213 13 3113 11292 279 4220 6092 1000 381 6992 11 321 539 5600 279 72103 1000 381" > "$GOLD/prose.cont.ids"
   echo "271 727 40523 17 19490 11 750 11 15131 1590 198 262 460 498 1030 8474 3620 11 750 681 15131 8 364 343 303 2663 60 271 727 40523 18 19490" > "$GOLD/code.cont.ids"
   echo "29545 271 95815 108553 97663 108447 96494 3709 98844 95895 97771 95726 114183 101650 100700 1710 271 550 220 99737 96863 271 99737 96863 95761 105064 97463 95793 100830 98252 96019 115534" > "$GOLD/cjk.cont.ids"

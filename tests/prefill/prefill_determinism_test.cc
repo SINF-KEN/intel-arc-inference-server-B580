@@ -107,9 +107,7 @@ int main(int argc, char** argv) {
   runtime::Engine eng(ctx, std::move(model), kMaxLen);
   eng.set_prefill_backend(backend);
   std::printf("prefill backend: %s\n", runtime::prefill_backend_name(backend));
-  // The scan selector's DISPATCH PROOF. A gate run
-  // under a scan selector (gone since the zero-config cleanup) was not evidence unless it said which kernel it
-  // launched: the 2026-09-21 "green" split record was executing `pf_gdn_scan`.
+  // The scan entry's DISPATCH PROOF: the test says which kernel it launched.
   std::printf("gdn scan entry: %s\n", runtime::prefill::gdn_scan_entry_name());
   l0::CmdList imm = l0::CmdList::immediate(ctx);
 

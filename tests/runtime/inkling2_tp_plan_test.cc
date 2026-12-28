@@ -11,6 +11,7 @@
 #include "cli/pipeline_args.h"
 #include "loader/lm_head_int8.h"
 #include "runtime/inkling2/inkling2_sizes.h"
+#include "runtime/prefill/tp_i8_sums.h"
 #include "runtime/inkling2/inkling2_tp_split.h"
 
 namespace {
@@ -157,6 +158,9 @@ int main(int argc, char** argv) {
     CHECK_EQ(tp[r].draft.draft_tap, solo.draft.draft_tap);
     CHECK(tp[r].tp.tp_landing > 0 && tp[r].tp.tp_part == 8 * size_t(D::hidden) * 4);
     CHECK(tp[r].prefill_b.tp_landing == 2 * size_t(rows) * D::hidden * 2);  // two bf16 halves, one a chunk in flight
+    // the int8 pass's rows and their scales in the place of either half's bf16 rows
+    const size_t i8 = size_t(rows) * D::hidden + size_t(rows) * (D::hidden / runtime::prefill::kTpI8Group) * 4;
+    CHECK(tp[r].prefill_b.tp_landing / 2 >= i8 && tp[r].prefill_b.tp_part - size_t(rows) * D::hidden * 4 >= i8);
     CHECK(tp[r].memory().model < solo.memory().model);
     std::printf("card %u: weights %.2f GB (one card %.2f), total at %u positions %.2f GB (one card %.2f)\n", r,
                 tp[r].memory().model / 1e9, solo.memory().model / 1e9, len, tp[r].memory().total() / 1e9,
@@ -210,7 +214,7 @@ int main(int argc, char** argv) {
     }
   // Four cards, --parallel replica-tp: N in {1, 2, 4, 8, 16} requests as two pairs, each pair the tp plan above for
   // ceil(N / 2) (N = 1 keeps the second pair idle): at --max-len auto every pass, KV form and drafter state starts -
-  // the DFlash 2 drafter up to kDraftSeqs a pair (refused beside more) - and 17 requests are refused.
+  // the DFlash 2 drafter at every count - and 17 requests are refused.
   for (const uint32_t total : {1u, 2u, 4u, 8u, 2 * ink::kMaxTpSeqs}) {
     cli::PipelineArgs args;
     cli::parse_parallel("replica-tp", args);
@@ -224,7 +228,7 @@ int main(int argc, char** argv) {
         } catch (const std::runtime_error&) {
           refused = true;
         }
-        CHECK_EQ(refused, draft && per_pair > ink::kDraftSeqs);
+        CHECK(!refused);
         if (refused) continue;
         if (draft && per_pair > 1) continue;   // the DFlash 2 pools are inkling2_pool_plan_test's (it loads the drafter)
         if (per_pair == 1) {

@@ -482,6 +482,53 @@ void test_int3_tiles_rotation() {
   std::puts("int3 tiles and the rotation OK");
 }
 
+// The W8A16 export's int8 g64 forms (common/repack.h): over a GPTQ 8-bit stream of two column parts (qweight [K/4][N],
+// code q in byte k % 4, weight (q - 128) x scale), layout 4 is the parts' columns concatenated word for word with their
+// scales; the 264-u32 expert tile holds word j of column l at j x 16 + l and the 16 scales two a word from 256, and
+// every weight read back from it - (q - 128) x f16 scale, the CPU dequant - is the stream's; the kernels' signed byte
+// (dot4_i8: the word ^ 0x80808080 sign-extended a byte) is q - 128 for every code, and pair_i8's bf16 of it exact.
+void test_int8_tiles() {
+  constexpr uint32_t K = 128, NA = 32, NB = 16, N = NA + NB;
+  std::mt19937 rng(37);
+  std::vector<uint32_t> qa(size_t(K) / 4 * NA), qb(size_t(K) / 4 * NB);
+  std::vector<uint16_t> sa(size_t(K) / 64 * NA), sb(size_t(K) / 64 * NB);
+  for (uint32_t& w : qa) w = uint32_t(rng());
+  for (uint32_t& w : qb) w = uint32_t(rng());
+  for (uint16_t& v : sa) v = uint16_t(0x1000u + rng() % 0x2000u);   // positive finite f16
+  for (uint16_t& v : sb) v = uint16_t(0x9000u + rng() % 0x2000u);   // negative scales
+  const auto code = [&](uint32_t k, uint32_t n) {
+    return n < NA ? (qa[size_t(k / 4) * NA + n] >> (8 * (k % 4))) & 0xFFu
+                  : (qb[size_t(k / 4) * NB + n - NA] >> (8 * (k % 4))) & 0xFFu;
+  };
+  const auto scale = [&](uint32_t k, uint32_t n) {
+    return n < NA ? sa[size_t(k / 64) * NA + n] : sb[size_t(k / 64) * NB + n - NA];
+  };
+  const std::vector<common::ColSource> cols = common::cols_concat({{qa.data(), sa.data(), NA}, {qb.data(), sb.data(), NB}});
+  std::vector<uint32_t> l4(size_t(K) / 4 * N);
+  std::vector<uint16_t> s4(size_t(K) / 64 * N);
+  common::repack_int8_layout0_cols(K, N, cols, l4.data(), s4.data());
+  const uint32_t tiles = N / 16 * (K / 64);
+  std::vector<uint32_t> t8(size_t(tiles) * common::kInt8TileU32);
+  common::repack_int8_layout1_cols(K, N, cols, t8.data());
+  for (uint32_t k = 0; k < K; ++k)
+    for (uint32_t n = 0; n < N; ++n) {
+      CHECK(((l4[size_t(k / 4) * N + n] >> (8 * (k % 4))) & 0xFFu) == code(k, n));
+      CHECK(s4[size_t(k / 64) * N + n] == scale(k, n));
+      const uint32_t* tile = &t8[(size_t(n / 16) * (K / 64) + k / 64) * common::kInt8TileU32];
+      const uint32_t q = (tile[((k % 64) / 4) * 16 + n % 16] >> (8 * (k % 4))) & 0xFFu;
+      const uint32_t sw = tile[256 + (n % 16) / 2];
+      const uint16_t h = uint16_t(n % 2 == 0 ? sw & 0xFFFFu : sw >> 16);
+      CHECK(q == code(k, n) && h == scale(k, n));
+      CHECK(float(int(q) - 128) * common::f16_to_f32(h) == float(int(code(k, n)) - 128) * common::f16_to_f32(scale(k, n)));
+    }
+  for (uint32_t q = 0; q < 256; ++q) {
+    const uint32_t word = q * 0x01010101u ^ 0x80808080u;
+    for (uint32_t b = 0; b < 4; ++b) CHECK(int(int8_t(uint8_t(word >> (8 * b)))) == int(q) - 128);
+    CHECK(f32(rne(float(int(q) - 128))) == float(int(q) - 128));
+  }
+  std::puts("int8 g64 layout 4, its expert tiles and the signed codes OK");
+}
+
 void test_route_combine_gated() {
   const std::vector<uint32_t> L = qr::hex32(fx::kRouteLogits), W = qr::hex32(fx::kRouteW);
   const std::vector<uint16_t> sg = qr::hex16(fx::kRouteSg);
@@ -540,6 +587,7 @@ int main() {
   test_select();
   test_route_combine_gated();
   test_int3_tiles_rotation();
+  test_int8_tiles();
   std::puts("qwen4exp_ref_test OK");
   return 0;
 }

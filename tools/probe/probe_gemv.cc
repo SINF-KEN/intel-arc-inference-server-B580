@@ -6,13 +6,10 @@
 //
 // The weights are random, not a uniform fill: the B70 compresses device-local
 // memory losslessly, so a repeated word reads back far above the 608 GB/s
-// theoretical peak (doc 01). Model weights are incompressible; so is this.
+// theoretical peak (docs/01-hardware.md). Model weights are incompressible; so is this.
 //
 // `probe_gemv --loads` runs a SECOND, separate thing in the same binary: the
-// P1 load-path battery (`run_loads` below). With no argument this
-// program is byte-for-byte the instrument that produced
-// the earlier record and its output format is unchanged, because
-// that output is a committed record and the battery must not perturb it.
+// load-path battery (`run_loads` below). With no argument the program runs the first only.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -34,10 +31,10 @@
 #include "l0/queue.h"
 
 namespace {
-const double kPeak = 600.0;     // GB/s, doc 01's roofline denominator
+const double kPeak = 600.0;     // GB/s, the roofline denominator
 const double kMeasured = 590.0; // GB/s, what probe_bw reads through this launch path
 
-// --- the P1 load-path battery ----------------------------------------------
+// --- the load-path battery ----------------------------------------------
 // One row per (shape, variant). The variants are compiled from
 // tools/probe/probe_gemv_loads.cl, which states the message-count model each
 // one moves; `msgs` below is that model's number and is printed beside the
@@ -46,8 +43,7 @@ const double kMeasured = 590.0; // GB/s, what probe_bw reads through this launch
 // `base` is gemv.cl verbatim (every PGL_* knob at 0) and every other row is
 // held BYTE-IDENTICAL to it: all of these variants keep the accumulation order
 // exactly, so a differing bit is a bug in the variant and not a tolerance
-// question. That is this battery's TDD equivalent, together with the
-// pre-registered per-shape predictions in the task report.
+// question.
 struct LoadVariant {
   const char* tag;
   uint32_t L;         // layout
@@ -118,10 +114,8 @@ int run_loads(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
     // WARM-UP, discarded. The 8-replay/drop-3 inside `time_list` covers the
     // ramp WITHIN a configuration; it does not cover the device ramping down
     // while the host computes this shape's CPU reference, which takes seconds
-    // of GPU idle. Measured 2026-08-26: without this the first recorded
-    // configuration of a shape read 355 / 475 / 524 GB/s where the same binary
-    // read 534 / 541 / 538 once the device was warm - +50.4% / +13.8% / +2.7%.
-    // That is a clock ramp, not a variant, and it would have been attributed to
+    // of GPU idle: the first configuration after it can read 50 % low.
+    // That is a clock ramp, not a variant, and it would be attributed to
     // whichever variant happened to be first.
     const std::string warm = pgl_name("base", sh.K, sh.N, sh.S_prod, 1);
     const double warm_gbps =
@@ -172,12 +166,12 @@ int run_loads(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
       std::fflush(stdout);
     }
   }
-  // Drift control (the Task-A lesson): re-measure every `base` row at the end
+  // Drift control: re-measure every `base` row at the end
   // of the battery on the same instrument in the same process. A battery whose
   // control has moved has not measured its variants either.
   // The ramp control. `warm` is the discarded warm-up configuration and `base`
   // is the identical binary run immediately after it: the gap between them is
-  // how much of the device's clock ramp this battery would have charged to
+  // how much of the device's clock ramp this battery would charge to
   // whichever variant came first.
   std::puts("\n## ramp control - the discarded warm-up beside the recorded `base`\n");
   std::printf("| shape | warm-up (discarded) GB/s | recorded `base` GB/s | ramp |\n|---|---|---|---|\n");
@@ -212,8 +206,8 @@ int run_loads(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
 }
 // --- k-major tiles ---------------------------------------------------
 // `probe_gemv --tiles`: each layout-1 / head gemv against its GEMV_KMAJOR (and GEMV_AHEAD) builds, A B A B. The
-// control is the production binary over today's [n_tile][k] tiles; each variant reads the same tiles reordered
-// [k][n_tile] (common::tiles_k_major) or, for `_A4`, today's order. Every variant must match the control byte for
+// control is the production binary over the [n_tile][k] tiles; each variant reads the same tiles reordered
+// [k][n_tile] (common::tiles_k_major) or, for `_A4`, the n-major order. Every variant must match the control byte for
 // byte (same arithmetic, same order). GB/s counts weight bytes; ~604 is probe_bw's grid-stride read. The int8
 // head's control is the explicit n-major build (production follows loader::kInt8HeadKMajor).
 struct TileShape {
@@ -222,7 +216,7 @@ struct TileShape {
   uint32_t K, N;
   int launches;
   const char* control;
-  std::vector<const char*> variants;  // names ending in _A4 read today's order; every other one k-major
+  std::vector<const char*> variants;  // names ending in _A4 read the n-major order; every other one k-major
 };
 
 int run_tiles(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
@@ -239,7 +233,7 @@ int run_tiles(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
   bool all_ok = true;
   std::puts("# probe_gemv --tiles - k-major tiles\n");
   for (const TileShape& sh : shapes) {
-    // Today's tiles and scales as bytes; the k-major copy is the same tiles reordered.
+    // The n-major tiles and scales as bytes; the k-major copy is the same tiles reordered.
     std::vector<uint8_t> w, scales;
     size_t tile_bytes = 256, k_steps = sh.K / 16;
     if (sh.kind == '4') {
@@ -349,7 +343,7 @@ int run_tiles(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
 }
 // `probe_gemv --tiles i8head` (also the last part of `--tiles`): every int8 output head at the M its model binds -
 // gemv_i8w at decode and where a verify list binds it, gemm_sm_i8w where kSmallMTuning puts the verify rows - in
-// today's n-major order (_NM, the control) and k-major (_KM), both built with the order spelled out
+// the n-major order (_NM, the control) and k-major (_KM), both built with the order spelled out
 // (tools/probe/CMakeLists.txt PI8H_CELLS, this table's order). One weight a shape, random int8 and scales, the
 // k-major copy by common::tiles_k_major; M random activation rows. Warm-up, then NM KM NM KM; the KM output must be
 // the NM output byte for byte. The gate: no regression at any M a model's verify binds.
@@ -401,7 +395,7 @@ int run_i8head(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
   // An order whose block does not divide the K walk is not built (n/a).
   const auto fits = [&](size_t o) { return orders[o].block <= 1 || (K / 16) % uint32_t(orders[o].block) == 0; };
   for (const I8HeadCell& c : kI8HeadCells) {
-    if (c.K != K || c.N != N) {   // a new shape: today's tiles and each reordered copy, NB copies of each
+    if (c.K != K || c.N != N) {   // a new shape: the n-major tiles and each reordered copy, NB copies of each
       K = c.K;
       N = c.N;
       for (auto& v : wb) v.clear();

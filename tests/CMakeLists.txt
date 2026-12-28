@@ -39,6 +39,7 @@ include(cmake/mistral5.cmake)
 
 # Assign host labels and collect build targets after all suites exist.
 include(cmake/host.cmake)
+include(cmake/wait_rounds.cmake)
 
 # Line-buffer test output so a crash preserves the last phase in the log.
 get_property(_b70_test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)

@@ -1,20 +1,18 @@
 // probe_dpas_rate - what rate does this B70's XMX/DPAS actually sustain for
 // each data type the compiler exposes?
 //
-// This is a DIAGNOSTIC rate probe,
-// not a benchmark series row: it answers "is a W4A8 / W4A4 / FP4 kernel worth
-// designing at all" before anyone designs one.
+// A DIAGNOSTIC rate probe: the upper bound of any kernel over a given data type.
 //
 // It drives `tools/probe/probe_dpas_rate.cl`, one binary per data type, each a
 // straight chain of 64 independent register-resident `matrix_mad` calls per
 // loop iteration. See the .cl header for why the loop cannot be deleted; the
-// assembly dump quoted in the record is the proof.
+// binary's disassembly is the proof.
 //
 // Plain g++ / Level Zero, exactly like probe_bw: Queue + Fence + a closed
-// regular command list, timed with the wall clock around execute+wait. No
-// SYCL, no prefill runtime, no production file touched.
+// regular command list, timed with the wall clock around execute+wait, no
+// prefill runtime.
 //
-// Protocol (the project standard, as probe_pf_gemm): per cell, calibrate the
+// Protocol (as probe_pf_gemm): per cell, calibrate the
 // trip count to ~40 ms, one discarded warm-up, then 8 replays of `kEnqueues`
 // launches each, first 3 discarded, median of the last 5.
 //
@@ -60,7 +58,7 @@ constexpr uint32_t kScaleBits = 127u | (127u << 8);
 
 struct Variant {
   const char* tag;       // ocloc binary name
-  const char* name;      // the builtin family, as the record's table spells it
+  const char* name;      // the builtin family
   uint32_t k;            // the builtin's k-suffix
   const char* unit;      // "FLOP" or "IOP" -- what 2*M*N*K counts
 };
@@ -68,8 +66,7 @@ struct Variant {
 // Only the types whose binaries this device's backend actually produces are
 // listed. The ones it refuses (FP4 `e2m1_*`: "FP4 Dpas instruction is not
 // supported on this device!"; every `*_scaled_matrix_mad_*`: IGC internal
-// compiler error) have no binary and no row -- the record carries the verbatim
-// ocloc output instead.
+// compiler error) have no binary and no row.
 constexpr Variant kVariants[] = {
     {"pdr_bf16", "bf16_bf16_k16", 16, "FLOP"},
     {"pdr_f16", "f16_f16_k16", 16, "FLOP"},

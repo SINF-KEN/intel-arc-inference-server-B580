@@ -17,7 +17,12 @@
 // two cards up to 8: past 4 the drafter's lists and the row lists two groups of requests) a step of all N requests, each its own prompt, at K 3 against each
 // alone the same way; then three of them with the middle one at the deepest K (8 rows, the other two 4) against each
 // alone at its K; on tp with two groups, requests of both groups in one step (the 32-row list) at K 3 against each
-// alone, and a request idle through those steps alone against itself alone.
+// alone, and a request idle through those steps alone against itself alone. Past 4 requests a step at K 0 or K <= 1
+// takes the narrow lists (1 or 2 rows a request) where they are built: all, all but one and past 8 six of them, the same
+// way.
+// On tp past 8 requests a batched draft of all of them at K 3 is one list: every request's drafts, candidates and scores
+// are bitwise those of its session group drafted alone (a list of up to eight requests).
+// With seqs:N a request's end snapshot copied beside the others' steps is the bytes of one taken alone.
 // With seqs:N (N > 2) all N prompts - short completions beside long tool-call conversations - in one prefill_runs
 // call as b70-serve packs a burst (tp: passes of the scratch's rows, the run that crosses a pass cut on the 64-position
 // grid), each head after it: each request's state after its head and its rounds bitwise itself alone.
@@ -25,7 +30,13 @@
 // the next round; K 3, and K mixed 0..7), every kept logits row against the plain steps alone over the same ids.
 // Request 0's rounds alone keep at least floor=PCT % of their drafts (greedy ids stay right whatever the drafter
 // drafts, so only its acceptance shows a broken one).
-//   qwen4exp_dflash_seqs_test <checkpoint> <drafter> <prompt.ids> one|tp [weights-cache-dir] [seqs:N] [floor=PCT]
+//   qwen4exp_dflash_seqs_test <checkpoint> <drafter> <prompt.ids> one|tp [weights-cache-dir] [seqs:N] [floor=PCT] [refused|full|cuts|pause|behind]
+// `full` (nothing else run): run_full_pool. `cuts` (nothing else run): run_cuts. `pause` (nothing else run): a request
+// paused in its answer and resumed through cli::SlotsEngineT (pause_check.h). `drive` (nothing else run): run_drive. `behind` (nothing else
+// run): run_behind.
+// `refused` (tp, nothing else run): one card's submit refused by the driver in a request's own split draft, in the batched
+// draft and in the verify over both requests, beside the other card's list where the pair runs together. Each call throws
+// that error, and both requests restored from their snapshots without a reset go on with the clean run's ids.
 // The real checkpoint and drafter (the drafter taps target layers 5..45, so no synthetic checkpoint carries it), planned
 // and loaded as b70-serve does (cli::qwen4exp::settle with the drafter, max_len 16384, --host-experts gpu). One card
 // runs Qwen4ExpEngine (Flash-Next does not fit one card, Qwen4-35B-A3B does). SKIP 77 without
@@ -34,12 +45,14 @@
 #include <array>
 #include <barrier>
 #include <cmath>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <exception>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <thread>
@@ -51,10 +64,15 @@
 #include "cli/hardware_gate.h"
 #include "cli/qwen4exp_decode.h"
 #include "cli/qwen4exp_dflash.h"
+#include "cli/qwen4exp_slots.h"
 #include "loader/flash_next_dflash.h"
 #include "runtime/qwen4exp/qwen4exp_engine.h"
 #include "runtime/qwen4exp/qwen4exp_tp_engine.h"
+#include "runtime/behind_rounds.h"
+#include "runtime/cut_calls.h"
+#include "runtime/pause_check.h"
 #include "runtime/qwen4exp_rig.h"
+#include "runtime/refuse_submit.h"
 
 namespace {
 namespace rq = runtime::qwen4exp;
@@ -162,9 +180,12 @@ int compare(const Run* rows, const Run* alone_k, uint32_t requests, uint32_t k) 
 // each request's k + 1 logits rows bitwise its one-row verifies alone over the same ids (teacher-forced: row j's id
 // the step's draft j - 1, so a row's inputs are the step's whatever the argmaxes). The number of requests that differ.
 template <class E>
-int row_logits(E& e, const std::vector<Ids>& prompts, const std::vector<uint32_t>& ks,
-               const std::vector<uint32_t>& slots, const char* what) {
+int row_logits(E& e, const std::vector<Ids>& prompts, std::vector<uint32_t> ks, const std::vector<uint32_t>& slots,
+               const char* what) {
   const uint32_t n = uint32_t(ks.size()), V = e.model().desc.vocab;
+  if constexpr (std::is_same_v<E, rq::Qwen4ExpTpEngine>)   // the list's deepest (past 8 requests the 64-row list's 3)
+    if (n > 1)
+      for (uint32_t r = 0; r < n; ++r) ks[r] = std::min(ks[r], e.run_max_k(slots, slots[r]));
   std::vector<typename E::DraftRun> d;
   std::vector<typename E::Run> v;
   std::vector<uint32_t> pend(n);
@@ -299,6 +320,62 @@ int rounds_logits(E& e, const std::vector<Ids>& prompts, const std::vector<uint3
                 first < 0 ? "" : (" from kept row " + std::to_string(first)).c_str());
     if (first >= 0) ++bad;
   }
+  return bad;
+}
+
+// The batched draft of every request at K 3 in one list (tp past 8 requests; a drafter whose one pass takes eight: the
+// first four of each session group) against the same requests drafted a session group at a time from the same state: each
+// request's readback word for word. The number of requests that differ.
+int one_list_drafts(rq::Qwen4ExpTpEngine& e, const std::vector<Ids>& prompts) {
+  constexpr uint32_t K = 3;
+  const uint32_t N = uint32_t(prompts.size()), g1 = rq::rows_group1(N);
+  std::vector<rq::Qwen4ExpTpEngine::DraftRun> all;
+  std::vector<runtime::TapDrafter::DraftRun> runs;
+  for (uint32_t r = 0; r < N; ++r) {
+    e.select(r);
+    e.reset();
+    e.prefill(prompts[r]);
+    runs.push_back({r, K, 0.0f, 0});
+  }
+  // one pass over both session groups: every request, or four of each group
+  if (e.tap_drafter()->draft_passes_of(runs).size() != 1)
+    std::erase_if(runs, [&](const auto& x) { return x.slot >= g1 ? x.slot - g1 >= 4 : x.slot >= 4; });
+  CHECK_EQ(e.tap_drafter()->draft_passes_of(runs).size(), size_t(1));
+  for (const auto& x : runs) all.push_back({x.slot, K, 0.0f, 0});
+  const uint32_t n = uint32_t(all.size());
+  const auto split = std::find_if(all.begin(), all.end(), [&](const auto& x) { return x.slot >= g1; });
+  const auto words = [&](uint32_t r) {   // k, anchor and pos, then each draft's id, choice, candidates and scores
+    const runtime::dflash::DFlashDraftOut& o = e.tap_readback(r);
+    std::vector<uint32_t> w{o.k, o.anchor, o.pos};
+    for (uint32_t j = 0; j < K; ++j) {
+      w.insert(w.end(), {o.ids[j], o.chosen[j]});
+      w.insert(w.end(), o.cand[j], o.cand[j] + o.kTopK);
+      for (const float* f : {o.unary[j], o.scores[j]}) {
+        std::array<uint32_t, runtime::dflash::DFlashDraftOut::kTopK> bits;
+        std::memcpy(bits.data(), f, sizeof bits);
+        w.insert(w.end(), bits.begin(), bits.end());
+      }
+    }
+    return w;
+  };
+  std::vector<std::vector<uint32_t>> one(n);
+  e.draft_tap_rows(all);
+  for (uint32_t i = 0; i < n; ++i) one[i] = words(all[i].slot);
+  e.draft_tap_rows({all.begin(), split});
+  e.draft_tap_rows({split, all.end()});
+  int bad = 0;
+  for (uint32_t i = 0; i < n; ++i) bad += one[i] != words(all[i].slot);
+  std::printf("dflash seqs: %u requests' drafts at K %u in one list: %s\n", n, K,
+              bad ? "DIFFER from their groups' lists" : "bitwise their groups' lists");
+  std::vector<Run> on(n);
+  std::vector<uint32_t> slots;
+  for (const auto& x : all) slots.push_back(x.slot);
+  rows_round(e, on.data(), std::vector<uint32_t>(n, K), slots);   // the step goes on from them
+  for (uint32_t r = 0; r < N; ++r) {
+    e.select(r);
+    e.reset();
+  }
+  e.select(0);
   return bad;
 }
 
@@ -474,6 +551,51 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
       }
     }
   }
+  // one short prompt alone in a call with its snapshot point on the 64-position grid (b70-serve's cold prompt beside
+  // the prefix cache: one pass, its two parts split there): its state after its head and its rounds bitwise the prompt
+  // prefilled alone, and request 1 restored from the point's snapshot (the prefix cache hit) then given the rest
+  // bitwise too
+  {
+    const Ids p(base.begin(), base.begin() + 94);
+    std::vector<uint8_t> whole(e.state_bytes()), got(e.state_bytes());
+    Run alone_s, pass_s, hit_s;
+    e.select(0);
+    e.reset();
+    e.prefill(p);
+    e.save_state(whole.data());
+    rounds(e, alone_s);
+    e.reset();
+    const std::vector<typename E::PrefillRunIn> in{{0, p.data(), uint32_t(p.size()), true, 64}};
+    e.prefill_runs(in);
+    Snapshot snap;
+    snap.at = 64;
+    snap.state.resize(e.state_bytes());
+    snap.kv.resize(e.kv_bytes(64));
+    e.snap_view(true);
+    e.save_state(snap.state.data());
+    e.save_kv(0, 64, snap.kv.data());
+    e.snap_view(false);
+    e.prefill_head(0);
+    e.save_state(got.data());
+    const bool end_ok = got == whole;
+    rounds(e, pass_s);
+    e.reset();
+    e.select(1);
+    e.reset();
+    restore(e, snap, p);
+    rounds(e, hit_s);
+    e.reset();
+    e.select(0);
+    const char* w = differs(pass_s, alone_s);
+    const char* wh = differs(hit_s, alone_s);
+    std::printf("dflash seqs: one 94-id prompt in a call with its snapshot point at 64: its state after its head %s, "
+                "its rounds %s; restored at 64 in another request, its rounds %s\n", end_ok ? "bitwise" : "DIFFERS",
+                w ? "DIFFER from itself alone" : "bitwise itself alone", wh ? "DIFFER from it alone" : "bitwise it alone");
+    if (!end_ok || w || wh) {
+      std::fprintf(stderr, "dflash seqs: the call with a snapshot point differs from the prompt alone\n");
+      ++bad;
+    }
+  }
   // all N requests' prompts in one call as b70-serve packs a burst (prefill_runs; on tp passes of the scratch's rows,
   // a run that crosses from one pass to the next cut on the 64-position grid), each head after it: short completions
   // beside long tool-call conversations, the lengths cut to the room the scheduler leaves and to each request's share
@@ -618,7 +740,9 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
     // all N requests in one step at K 3, each its own prompt
     const uint32_t n = e.seqs();
     if (n > 2) {
-      const auto prompt = [&](uint32_t r) { return Ids(base.begin() + r * 256, base.begin() + r * 256 + 1500); };
+      // (past 8 requests closer starts and shorter depths: sixteen prompts within the 4096 ids)
+      const uint32_t step = n > 8 ? 128 : 256, grow = n > 8 ? 80 : 190;
+      const auto prompt = [&](uint32_t r) { return Ids(base.begin() + r * step, base.begin() + r * step + 1500); };
       // each row list's rows against the plain steps alone, logits bitwise: all N at K 3, two at K 3 and at their
       // deepest K, three with the middle one at its deepest
       {
@@ -629,23 +753,58 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
           all[r] = r;
         }
         bad += row_logits(e, ps, std::vector<uint32_t>(n, 3), all, "all at K 3");
+        if constexpr (std::is_same_v<E, rq::Qwen4ExpTpEngine>)
+          if (n > 8) bad += one_list_drafts(e, ps);
         bad += row_logits(e, {ps[0], ps[1]}, {3, 3}, {0, 1}, "two at K 3");
         bad += row_logits(e, {ps[0], ps[1]}, {e.rows_max_k(2), e.rows_max_k(2)}, {0, 1}, "two at their deepest K");
         bad += row_logits(e, {ps[0], ps[1], ps[2]}, {3, e.rows_max_k(3), 3}, {0, 1, 2}, "three, one at its deepest K");
         if constexpr (std::is_same_v<E, rq::Qwen4ExpTpEngine>)
           if (rq::rows_group1(n) != 0)
-            bad += row_logits(e, {ps[1], ps[3], ps[n - 1]}, {3, 3, 3}, {1, 3, n - 1}, "both groups, the 32-row list");
+            bad += row_logits(e, {ps[1], ps[3], ps[n - 1]}, {3, 3, 3}, {1, 3, n - 1},
+                              n > 8 ? "both groups, the 16-row row card" : "both groups, the 32-row list");
+        // past 8 requests a step of 2..4 on the 16-row row card (two on the top slots, two across the halves at their
+        // deepest K), a step of up to 8 not all in 0..7 the 32-row list over its own requests (eight on the top slots)
+        if constexpr (std::is_same_v<E, rq::Qwen4ExpTpEngine>)
+          if (n > 8) {
+            bad += row_logits(e, {ps[n - 2], ps[n - 1]}, {3, 3}, {n - 2, n - 1}, "two on the top slots, the 16-row row card");
+            bad += row_logits(e, {ps[3], ps[n - 4]}, {e.rows_max_k(2), e.rows_max_k(2)}, {3, n - 4},
+                              "two across the halves at their deepest K, the 16-row row card");
+            std::vector<Ids> top(ps.end() - 8, ps.end());
+            std::vector<uint32_t> top_slots(8);
+            std::iota(top_slots.begin(), top_slots.end(), n - 8);
+            bad += row_logits(e, top, std::vector<uint32_t>(8, 3), top_slots, "eight on the top slots, a list of their own");
+          }
         // the served deal's mixes (each request's K by its drafts' kept odds, down to its pending id alone) and
         // requests at different depths
         std::vector<Ids> deep;
         std::vector<uint32_t> mixed(n);
         for (uint32_t r = 0; r < n; ++r) {
-          deep.push_back(Ids(base.begin() + r * 256, base.begin() + r * 256 + 700 + r * 190));   // within a page each
+          deep.push_back(Ids(base.begin() + r * step, base.begin() + r * step + 700 + r * grow));   // within a page each
           mixed[r] = (r * 3 + 1) % 4;
         }
         bad += row_logits(e, ps, mixed, all, "all, K mixed 0..3");
         bad += row_logits(e, deep, mixed, all, "all at their own depths, K mixed 0..3");
         bad += row_logits(e, deep, std::vector<uint32_t>(n, 0), all, "all at K 0");
+        // past 4 requests (a step over both groups) the narrow lists where they are built: every request at 1 or 2 rows,
+        // all at K 1, K mixed 0..1, all but the last (it idles in the list); past 8 six in 0..5 (the lists over 0..7)
+        bad += row_logits(e, deep, std::vector<uint32_t>(n, 1), all, "all at K 1");
+        {
+          std::vector<uint32_t> low(n);
+          for (uint32_t r = 0; r < n; ++r) low[r] = r % 2;
+          bad += row_logits(e, deep, low, all, "all, K mixed 0..1");
+        }
+        if (n > 4) {
+          const std::vector<Ids> head(deep.begin(), deep.end() - 1);
+          const std::vector<uint32_t> heads(all.begin(), all.end() - 1);
+          bad += row_logits(e, head, std::vector<uint32_t>(n - 1, 0), heads, "all but the last at K 0");
+          bad += row_logits(e, head, std::vector<uint32_t>(n - 1, 1), heads, "all but the last at K 1");
+        }
+        if (n > 8) {
+          const std::vector<Ids> six(deep.begin(), deep.begin() + 6);
+          const std::vector<uint32_t> sixs(all.begin(), all.begin() + 6);
+          bad += row_logits(e, six, std::vector<uint32_t>(6, 0), sixs, "six in 0..5 at K 0");
+          bad += row_logits(e, six, {1, 0, 1, 1, 0, 1}, sixs, "six in 0..5, K mixed 0..1");
+        }
         if (n >= 4) bad += row_logits(e, {deep[0], deep[1], deep[2], deep[3]}, {0, 2, 3, 1}, {0, 1, 2, 3}, "four, K mixed");
         bad += row_logits(e, {deep[0], deep[1]}, {e.rows_max_k(2), 0}, {0, 1}, "two, one at K 0");
         bad += row_logits(e, {deep[0], deep[1]}, {5, 2}, {0, 1}, "two at K 5 and 2");
@@ -673,6 +832,69 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
       }
       e.select(0);
       bad += compare(rows_n.data(), alone_n.data(), n, 3);
+      // the lists captured again to reach just past the requests' positions (rows_reach): the same ids
+      {
+        std::vector<Run> again(n);
+        uint32_t deepest = 0;
+        for (uint32_t r = 0; r < n; ++r) {
+          e.select(r);
+          e.prefill(prompt(r));
+          again[r].ids.push_back(e.pending());
+          deepest = std::max(deepest, e.pos());
+        }
+        e.set_rows_reach(1024);
+        double ms[2] = {};   // the round that captures, the next one
+        for (uint32_t i = 0; i < kRounds; ++i) {
+          const auto t0 = std::chrono::steady_clock::now();
+          rows_round(e, again.data(), std::vector<uint32_t>(n, 3));
+          if (i < 2) ms[i] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        std::printf("dflash seqs: the lists captured again to %u positions, the requests' deepest %u: that round %.0f ms, "
+                    "the next %.0f\n", e.rows_reached(), deepest, ms[0], ms[1]);
+        bad += e.rows_reached() < deepest || e.rows_reached() >= e.max_len();
+        for (uint32_t r = 0; r < n; ++r) {
+          e.select(r);
+          e.reset();
+        }
+        e.select(0);
+        bad += compare(again.data(), alone_n.data(), n, 3);
+      }
+      // request 0 ends: its snapshot's copies run beside the others' next steps (snap_beside) - the bytes a snapshot
+      // taken with nothing beside it reads, and each of the others against itself alone
+      {
+        std::vector<Run> on(n);
+        for (uint32_t r = 0; r < n; ++r) {
+          e.select(r);
+          e.prefill(prompt(r));
+          on[r].ids.push_back(e.pending());
+        }
+        rows_round(e, on.data(), std::vector<uint32_t>(n, 3));   // its commit deferred, its rows not yet in its state
+        e.select(0);
+        const uint32_t at = e.pos();
+        std::array<Snapshot, 2> snap;
+        for (Snapshot& x : snap) x = {at, std::vector<uint8_t>(e.state_bytes()), std::vector<uint8_t>(e.kv_bytes(at))};
+        e.snap_beside(true);
+        e.save_state(snap[0].state.data());
+        e.save_kv(0, at, snap[0].kv.data());
+        e.snap_beside(false);
+        std::vector<uint32_t> rest(n - 1);
+        std::iota(rest.begin(), rest.end(), 1u);
+        for (uint32_t i = 1; i < kRounds; ++i) rows_round(e, on.data() + 1, std::vector<uint32_t>(n - 1, 3), rest);
+        e.snap_beside_wait();
+        e.select(0);
+        e.save_state(snap[1].state.data());
+        e.save_kv(0, at, snap[1].kv.data());
+        const bool same = snap[0].state == snap[1].state && snap[0].kv == snap[1].kv;
+        std::printf("dflash seqs: request 0's end snapshot at %u beside the others' steps: %s\n", at,
+                    same ? "the bytes of one alone" : "DIFFERS from one alone");
+        bad += !same;
+        for (uint32_t r = 0; r < n; ++r) {
+          e.select(r);
+          e.reset();
+        }
+        e.select(0);
+        bad += compare(on.data() + 1, alone_n.data() + 1, n - 1, 3);
+      }
       // three requests: request 1 at its deepest K (8 rows), 0 and 2 at K 3 (4 rows) - each against itself alone at
       // its K (the 3-request list with one 8-row run, rows_max_k(3))
       if (n >= 3 && e.rows_max_k(3) > rq::kMaxDraft) {
@@ -731,12 +953,315 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
   std::printf("dflash seqs %s\n", bad ? "FAILED" : "OK");
   return bad;
 }
+// A step of n - 1 requests with no page free (the other requests hold the rest), request 0's k + 1 rows ending at its
+// page's end - the pages the scheduler took for its K - and the rows its list pads it to past it: no request fails, no
+// page is taken, and each request's argmaxes are its own verify's. Then two more rounds once the pages are free.
+template <class E>
+int run_full_pool(E& e, const Ids& base) {
+  const uint32_t n = e.seqs(), some = n - 1;
+  int bad = 0;
+  std::vector<std::vector<uint32_t>> mixes = {std::vector<uint32_t>(some, 2), std::vector<uint32_t>(some, 1),
+                                              std::vector<uint32_t>(some, 0)};
+  if (some == 2) mixes.push_back({5, 7});   // the lists of 8 rows a request
+  if (some == 2) mixes.push_back({2, 5});
+  for (const std::vector<uint32_t>& ks : mixes) {
+    const auto run = [&](bool rows) {
+      std::vector<Ids> got(some);
+      for (uint32_t r = 0; r < n; ++r) {
+        e.select(r);
+        e.reset();
+      }
+      for (uint32_t r = 0; r < some; ++r) {
+        const uint32_t len = r == 0 ? runtime::kKvPage - ks[0] - 1 : 300 + 20 * r;
+        e.select(r);
+        e.prefill(Ids(base.begin() + 100 * r, base.begin() + 100 * r + len));
+        CHECK(e.take_pages(e.pos() + ks[r] + 1));
+      }
+      for (uint32_t r = n - 1; r > 0; --r) {   // a request holds its context's pages at most
+        e.select(r);
+        CHECK(e.take_pages(std::min(e.max_len(), (e.pages_held(r) + e.pages_free()) * runtime::kKvPage)));
+      }
+      e.select(0);   // the deepest a lookup's drafts may go there, whatever K the drafter was dealt
+      CHECK_EQ(e.max_verify_k(), ks[0]);
+      for (uint32_t step = 0; step < 3; ++step) {
+        if (step == 0) CHECK_EQ(e.pages_free(), 0u);
+        std::vector<typename E::Run> v;
+        for (uint32_t r = 0; r < some; ++r) {
+          e.select(r);
+          CHECK(e.take_pages(e.pos() + ks[r] + 1));
+          for (uint32_t i = 0; i < ks[r]; ++i) e.set_draft_input(i, base[100 * r + 7 * i + step]);
+          v.push_back({r, ks[r]});
+        }
+        if (rows) e.verify_rows(v);
+        for (uint32_t r = 0; r < some; ++r) {
+          e.select(r);
+          if (!rows) e.verify(ks[r]);
+          got[r].insert(got[r].end(), e.verify_ids(), e.verify_ids() + ks[r] + 1);
+        }
+        for (uint32_t r = 0; r < some; ++r) {
+          e.select(r);
+          e.commit(0, e.verify_ids()[0], true);
+        }
+        if (step == 0) {
+          bad += e.pages_held(0) != 1 || e.pages_free() != 0;
+          e.select(n - 1);
+          e.reset();
+        }
+      }
+      return got;
+    };
+    const std::vector<Ids> alone = run(false), got = run(true);
+    for (uint32_t r = 0; r < some; ++r) bad += got[r] != alone[r];
+    std::printf("full pool: %u requests, request 0 at K %u at its page's end with no page free: %s\n", some, ks[0],
+                bad ? "DIFFERS" : "each its own verify's ids");
+  }
+  for (uint32_t r = 0; r < n; ++r) {
+    e.select(r);
+    e.reset();
+  }
+  std::printf("full pool: %s\n", bad ? "FAILED" : "OK");
+  return bad;
+}
+int run_refused(rq::Qwen4ExpTpEngine& e, const Ids& base) {
+  const std::vector<uint32_t> ks{3, 3};
+  std::array<Snapshot, 2> snap;
+  std::array<uint32_t, 2> pend{};
+  for (uint32_t r = 0; r < 2; ++r) {
+    e.select(r);
+    e.reset();
+    e.prefill(Ids(base.begin() + r * 256, base.begin() + r * 256 + 1500));
+    snap[r] = {e.pos(), std::vector<uint8_t>(e.state_bytes()), std::vector<uint8_t>(e.kv_bytes(e.pos()))};
+    pend[r] = e.pending();
+    e.save_state(snap[r].state.data());
+    e.save_kv(0, snap[r].at, snap[r].kv.data());
+  }
+  const auto restored = [&] {   // both requests at their prompts' ends
+    for (uint32_t r = 0; r < 2; ++r) {
+      e.select(r);
+      e.load_state(snap[r].state.data(), snap[r].at);
+      e.load_kv(0, snap[r].at, snap[r].kv.data());
+      e.set_token(pend[r]);
+    }
+    e.select(0);
+  };
+  const auto go_on = [&] {
+    restored();
+    std::array<Run, 2> got;
+    for (uint32_t i = 0; i < 8; ++i) rows_round(e, got.data(), ks);
+    return got;
+  };
+  const std::array<Run, 2> clean = go_on();
+  int bad = 0;
+  const auto check = [&](const char* what, int main, int side, const std::function<void()>& call) {
+    bad += !submit_refused(what, main, side, call);
+    const std::array<Run, 2> got = go_on();
+    for (uint32_t r = 0; r < 2; ++r) {
+      const char* d = differs(got[r], clean[r]);
+      std::printf("refused: request %u restored after it: %s%s\n", r, d ? "DIFFERS: " : "the clean run's ids and drafts",
+                  d ? d : "");
+      bad += d != nullptr;
+    }
+  };
+  const std::vector<rq::Qwen4ExpTpEngine::DraftRun> d{{0, 3, 0.0f, 0}, {1, 3, 0.0f, 0}};
+  const std::vector<rq::Qwen4ExpTpEngine::Run> v{{0, 3}, {1, 3}};
+  for (int card = 0; card < 2; ++card) {   // the drafts' two submits come from one thread, card 0's first
+    const std::string on = " on card " + std::to_string(card);
+    restored();
+    check(("a request's draft" + on).c_str(), 1 + card, 0, [&] { e.draft_tap(3, 0.0f, 0); });
+    restored();
+    check(("the batched draft" + on).c_str(), 1 + card, 0, [&] { e.draft_tap_rows(d); });
+    restored();
+    e.draft_tap_rows(d);
+    check(("the verify over both requests" + on).c_str(), card == 0, card == 1, [&] { e.verify_rows(v); });
+  }
+  // a verify over both that outlasts its wait: while it runs neither request is reset nor steps, and restored after it
+  // both write the clean run's ids
+  restored();
+  e.draft_tap_rows(d);
+  const auto error = [](const std::function<void()>& call) {
+    try {
+      call();
+    } catch (const std::exception& x) {
+      return std::string(x.what());
+    }
+    return std::string("NO ERROR");
+  };
+  const uint32_t ms = e.set_timeout(1);
+  const std::string late = error([&] { e.verify_rows(v); }), held = error([&] { e.reset(); });
+  e.set_timeout(ms);
+  bad += late.find("did not finish within 1 ms") == std::string::npos;
+  bad += held.find("is still running after 1 ms") == std::string::npos;
+  const std::array<Run, 2> got = go_on();
+  for (uint32_t r = 0; r < 2; ++r) {
+    const char* x = differs(got[r], clean[r]);
+    std::printf("late: request %u restored after it: %s%s\n", r, x ? "DIFFERS: " : "the clean run's ids and drafts", x ? x : "");
+    bad += x != nullptr;
+  }
+  std::printf("late: the verify: %s\nlate: a reset beside it: %s\n", late.c_str(), held.c_str());
+  std::printf("dflash seqs refused: %s\n", bad ? "FAILED" : "OK");
+  return bad;
+}
+
+// A prompt read in cut calls beside a decoding request (tests/runtime/cut_calls.h): one pass of at most and of more than
+// the small GEMM's rows, and on two cards two passes in flight.
+template <class E>
+int run_cuts(E& e, const Ids& base) {
+  constexpr bool tp = std::is_same_v<E, rq::Qwen4ExpTpEngine>;
+  const Ids ids(base.begin(), base.begin() + 4032);
+  e.select(1);
+  e.reset();
+  e.prefill(Ids(base.begin(), base.begin() + 500));
+  Run other;
+  CutHooks<E> h;
+  h.prefill = [&](std::span<const uint32_t> s) {
+    e.prefill(Ids(s.begin(), s.end()));
+    return e.pending();
+  };
+  h.run = [&](const typename E::PrefillRunIn& r, uint32_t cap) {
+    if constexpr (tp) e.prefill_runs(std::span(&r, 1), cap);
+    else e.prefill_runs(std::span(&r, 1));
+    if (!r.last) return 0u;
+    e.prefill_head(r.slot);
+    e.select(r.slot);
+    return e.pending();
+  };
+  h.follow = [&](uint32_t) {
+    Run r;
+    rounds(e, r);
+    r.ids.insert(r.ids.end(), r.drafts.begin(), r.drafts.end());
+    return r.ids;
+  };
+  h.beside = [&] { round(e, other); };
+  std::vector<CutCase> cases{{448, 0}, {1344, 0}};
+  if (tp) cases.push_back({2688, 1344});
+  const int bad = cut_calls(e, 0, ids, cases, h);
+  std::printf("dflash seqs cuts: %s\n", bad ? "FAILED" : "OK");
+  return bad;
+}
+template <class E>
+int run_pause(E& e, uint32_t vocab, const Ids& base) {
+  cli::SlotsEngineT<E> se(e, vocab, std::min(7u, e.max_draft()), /*lookup=*/false, /*hooked=*/false, E::kMaxRows, true);
+  const bool ok = pause_check::run(se, Ids(base.begin(), base.begin() + 1500), Ids(base.begin() + 1500, base.begin() + 2200),
+                                   std::min(7u, e.max_draft()));
+  std::printf("qwen4exp_dflash_seqs_test pause: %s\n", ok ? "OK" : "FAILED");
+  return ok ? 0 : 1;
+}
+
+// The drive holds the n-gram reads back longer than a step or a prompt chunk waits for its rows, under server::Scheduler
+// as b70-serve runs it: a prompt's, about 6 s for all of them, and a step's, 2.5 s each, once each request has 20 ids. The
+// call is given up, its requests are computed again, and every id is the one of the run without it, which comes second: a
+// row read once is in the reader's cache. One request on the plain step, then two on the drafts' and the verify's lists.
+template <class E>
+int run_drive(E& e, uint32_t vocab, const Ids& base) {
+  loader::Q4PleReader* const drive = e.model().ple_reader.get();
+  if (!drive) {
+    std::printf("SKIP: the n-gram table is in host memory\n");
+    return 77;
+  }
+  const uint32_t k = std::min(7u, e.max_draft());
+  struct Watched : cli::SlotsEngineT<E> {
+    using cli::SlotsEngineT<E>::SlotsEngineT;
+    uint32_t lost = 0;
+    loader::Q4PleReader* drive = nullptr;
+    bool state_lost(uint32_t slot) override {   // from the first lost request on the drive is fast again
+      const bool l = cli::SlotsEngineT<E>::state_lost(slot);
+      if (l) ++lost, drive->set_read_delay_us(0);
+      return l;
+    }
+  } se(e, vocab, k, /*lookup=*/false, /*hooked=*/true, E::kMaxRows, true);
+  se.drive = drive;
+  constexpr uint32_t kPrompt = 900;
+  pause_check::MallocAlloc alloc;
+  struct Out {
+    std::vector<Ids> ids = std::vector<Ids>(2);
+    std::string error;
+  };
+  enum class Held { No, Prompt, Step };
+  const auto run = [&](uint32_t n, uint32_t text, Held held) {
+    Out r;
+    server::PrefixSlots cache(se, size_t(8) << 30, alloc);
+    server::SchedulerOptions o;
+    o.spec.max_k = n == 1 ? 0 : k;
+    se.set_spec(o.spec.max_k);
+    se.lost = 0;
+    if (held == Held::Prompt) {
+      drive->landed(8192, 0.1);   // the pace of a fast drive: the lists are submitted before the rows have landed
+      drive->set_read_delay_us(unsigned(6'000'000ull * drive->threads() / (uint64_t(kPrompt) * drive->heads())));
+    }
+    server::Scheduler s(se, o, &cache);
+    for (uint32_t i = 0; i < n; ++i) {
+      server::SchedRequest q;
+      const auto at = base.begin() + 400 * text + 200 * i;
+      q.prompt = Ids(at, at + kPrompt);
+      q.max_tokens = 64;
+      q.ignore_eos = true;
+      q.sampling.greedy = true;
+      q.on_token = [&r, i](uint32_t id) {
+        r.ids[i].push_back(id);
+        return true;
+      };
+      q.on_done = [&r](const server::Finish& f) { r.error += f.error; };
+      CHECK(s.submit(std::move(q)) != nullptr);
+    }
+    bool armed = held != Held::Step;
+    while (s.waiting() != 0 || s.active() != 0) {
+      if (!armed && r.ids[0].size() >= 20 && (n == 1 || r.ids[1].size() >= 20)) {
+        drive->set_read_delay_us(2'500'000);
+        armed = true;
+      }
+      s.tick();
+    }
+    drive->set_read_delay_us(0);
+    return r;
+  };
+  bool ok = true;
+  uint32_t text = 0;
+  for (const uint32_t n : {1u, 2u})
+    for (const Held held : {Held::Prompt, Held::Step}) {
+      const Out got = run(n, text, held);
+      const uint32_t lost = se.lost;
+      const Out want = run(n, text, Held::No);
+      ++text;
+      CHECK(want.error.empty() && want.ids[0].size() == 64 && want.ids[1].size() == (n == 1 ? 0u : 64u));
+      const bool same = got.error.empty() && got.ids == want.ids;
+      std::printf("drive: %u request%s, the rows of %s too late: %s, %s%s%s\n", n, n == 1 ? "" : "s",
+                  held == Held::Prompt ? "a prompt" : "a step", lost ? "computed again" : "NOT GIVEN UP",
+                  same ? "the same ids" : "OTHER IDS",
+                  got.error.empty() ? "" : ": ", got.error.c_str());
+      ok &= same && lost != 0;
+    }
+  std::printf("qwen4exp_dflash_seqs_test drive: %s\n", ok ? "OK" : "FAILED");
+  return ok ? 0 : 1;
+}
+
+// run_behind's requests: a 700-id prompt each (tests/runtime/behind_rounds.h).
+template <class E>
+int run_behind(E& e, const Ids& base) {
+  const uint32_t n = e.seqs();
+  std::vector<std::vector<uint32_t>> mixes = {std::vector<uint32_t>(n, 3), std::vector<uint32_t>(n, 1)};
+  if (n == 2) mixes.push_back({7, 7});   // the lists of 8 rows a request
+  if (n == 3) mixes.push_back({3, 7, 3});
+  using Runs = std::vector<runtime::TapDrafter::DraftRun>;
+  const auto runs = [](const Runs& d) {
+    std::vector<typename E::DraftRun> v;
+    for (const auto& x : d) v.push_back({x.slot, x.k, x.temperature, x.seed});
+    return v;
+  };
+  return runtime::behind_rounds(
+      e, n, mixes, e.tap_drafter()->ring_bytes(), e.model().desc.vocab, e.model().desc.vocab_used,
+      [&](uint32_t r) {
+        const uint32_t from = (n > 8 ? 128 : 256) * r;
+        e.prefill(Ids(base.begin() + from, base.begin() + from + 700));
+      },
+      [&](const Runs& d) { e.draft_tap_rows(runs(d)); }, [&](const Runs& d) { return e.draft_behind(runs(d)); },
+      [&](uint32_t r) -> const runtime::dflash::DFlashDraftOut& { return e.tap_readback(r); });
+}
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 5) {
     std::fprintf(stderr, "usage: %s <checkpoint> <drafter> <prompt.ids> one|tp [weights-cache-dir] [seqs:N] [kv8] "
-                 "[floor=PCT]\n",
+                 "[int8] [floor=PCT] [refused|full|cuts|pause|behind]\n",
                  argv[0]);
     return 2;
   }
@@ -766,25 +1291,45 @@ int main(int argc, char** argv) {
   a.max_len = cli::MaxLenArg{false, 16384};
   a.host_experts = rq::CpuExperts::Mode::Off;
   double floor = 0;
+  bool refused = false, full_pool = false, cuts = false, pause = false, slow_drive = false, behind = false;
   for (int i = 5; i < argc; ++i) {
     const std::string x = argv[i];
     if (x.rfind("seqs:", 0) == 0)
       a.seqs = uint32_t(std::atoi(x.c_str() + 5));
     else if (x.rfind("floor=", 0) == 0)
       floor = std::atof(x.c_str() + 6);
+    else if (x == "refused")
+      refused = true;
+    else if (x == "full")
+      full_pool = true;
+    else if (x == "cuts")
+      cuts = true;
+    else if (x == "pause")
+      pause = true;
+    else if (x == "drive")
+      slow_drive = true;
+    else if (x == "behind")
+      behind = true;
     else if (x == "kv8")
       a.kv8 = true;
+    else if (x == "int8")
+      a.pp_backend = runtime::PrefillBackend::L0Int8;
     else
       a.weights_cache = x;
   }
+  // the KV page pool is max_len's pages, shared: one page a request at least (each request's rows stay within a page)
+  a.max_len = cli::MaxLenArg{false, std::max<uint32_t>(16384, a.seqs * runtime::kKvPage)};
   const model::Qwen4ExpDesc full = cq::checkpoint_desc(a.path, a.kv8, a.pf_int8());
   loader::flash_next::check(*ck, {full.name, full.layers, full.hidden, full.vocab});
   a.dflash = ck->desc();
   a.df_format = f;
   const Ids base = qwen4exp_rig::read_ids(argv[3], full.vocab);
-  CHECK(base.size() >= std::max<size_t>(3000, a.seqs * 256 + 1500));
+  {   // the ids the prompts read: the N requests' 1500-id prompts and their deepest rows (the step's starts and growth)
+    const size_t step = a.seqs > 8 ? 128 : 256, grow = a.seqs > 8 ? 80 : 190, last = a.seqs - 1;
+    CHECK(base.size() >= std::max<size_t>({3000, last * step + 1500, last * (step + grow) + 700}));
+  }
   const loader::Q4PleHost ple(loader::q4_ple_dir(snap));
-  a.cards = mode == "one" ? 1 : cli::hardware_gate().cards;
+  a.cards = mode == "one" ? 1 : cli::hardware_gate(cli::Parallel::Tp).cards;
   if (a.cards < 2 && mode != "one") {
     std::printf("SKIP: two cards\n");
     return 77;
@@ -815,6 +1360,12 @@ int main(int argc, char** argv) {
       CHECK(e.rows_built());
     }
     e.prepare_prefill();
+    if (refused) return run_refused(e, base) ? 1 : 0;
+    if (full_pool) return run_full_pool(e, base) ? 1 : 0;
+    if (cuts) return run_cuts(e, base) ? 1 : 0;
+    if (pause) return run_pause(e, full.vocab, base) ? 1 : 0;
+    if (slow_drive) return run_drive(e, full.vocab, base);
+    if (behind) return run_behind(e, base) ? 1 : 0;
     return run(e, drafter.d, ck->desc(), f, base, floor) ? 1 : 0;
   }
   runtime::PipelineOptions opt;
@@ -823,5 +1374,10 @@ int main(int argc, char** argv) {
   e.build_rows();   // b70-serve's several requests on one card
   CHECK(e.rows_built());
   e.prepare_prefill();
+  if (full_pool) return run_full_pool(e, base) ? 1 : 0;
+  if (cuts) return run_cuts(e, base) ? 1 : 0;
+  if (pause) return run_pause(e, full.vocab, base) ? 1 : 0;
+  if (slow_drive) return run_drive(e, full.vocab, base);
+  if (behind) return run_behind(e, base) ? 1 : 0;
   return run(e, drafter.d, ck->desc(), f, base, floor) ? 1 : 0;
 }

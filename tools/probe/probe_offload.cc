@@ -1,15 +1,15 @@
-// probe_offload - everything the expert-offload tier depends on, measured on the GPU machine
-// before any engine work. One Level Zero binary on the repo's l0:: wrappers; device 1 is a view of device 0's
+// probe_offload - what the expert-offload tier depends on, measured on the GPU machine.
+// One Level Zero binary on the repo's l0:: wrappers; device 1 is a view of device 0's
 // context (one context over both cards), so a host-USM range pinned once is read by both.
 //
 //   probe_offload <mode> [--dev 0|1|both] [options]      every result is one line `po <mode> dev=<d> key=value ...`
 //
-//   copy    P0.2  pinned host -> device copies: 0.87 MB (one down), 1.74 MB (gate||up), 2.61 MB (an expert), 16 / 64 /
+//   copy    pinned host -> device copies: 0.87 MB (one down), 1.74 MB (gate||up), 2.61 MB (an expert), 16 / 64 /
 //                 256 experts as one copy and as per-expert copies, 1 GiB; on an immediate list and inside a regular
 //                 list replayed; on the compute ordinal and on the copy-only queue group (COPY without COMPUTE,
 //                 `copy_ordinal=none` when absent); the first-byte latency of one 2.6 MB and of one 4-byte copy
 //                 (submit to fence). `--dev both`: one thread per card behind a start barrier, each and the aggregate.
-//   zc      P0.3  M = 1, a regular list of P launch pairs (gate||up then down, pair j routed to 10 distinct experts of
+//   zc      M = 1, a regular list of P launch pairs (gate||up then down, pair j routed to 10 distinct experts of
 //                 the card's 512-expert layer image, the pairs' experts disjoint); arms: A binary over the VRAM
 //                 image (control); B the table kernel (probe_offload_moe.cl) with an identity table over the same
 //                 VRAM; C every routed slot's entry a host-USM pointer (a byte copy of the image, pinned); D1-D3 1 / 2
@@ -19,29 +19,29 @@
 //                 buffer, then B's kernel over the launch table); the ceiling po_read_sum over the same bytes, host
 //                 and VRAM. A-vs-each as interleaved pairs after a ~0.5 s warm-up, median of --reps with the range;
 //                 every run's y compared bitwise with A's. Then the mixed-launch law (sum: serial; max: overlapped).
-//   replay  P0.3  arms D2 and C in a regular list replayed --n (10^4) times: y read back and compared every replay;
+//   replay  arms D2 and C in a regular list replayed --n (10^4) times: y read back and compared every replay;
 //                 every 100th replay the host rewrites one host expert with a new pattern (its expected y computed
 //                 once by arm A over a VRAM copy) and the next replay must match; the host image's page words read
 //                 back by po_page_check every 1000 replays. Any mismatch prints the replay and page and stops the arm.
-//   hostbw  P0.4  a STREAM triad over 3 x 2 GiB on 1 and on all hardware threads (GPUs idle); then arm C on both
+//   hostbw  a STREAM triad over 3 x 2 GiB on 1 and on all hardware threads (GPUs idle); then arm C on both
 //                 cards (the zero-copy aggregate) with the CPU idle, beside a 64 MiB copy loop on one thread
-//                 (PROPOSED stand-in for the server's per-token host work), and beside the all-thread triad.
-//   pin     P0.5  the largest pinned host allocation as one range (doubling from 1 GiB, then bisection to 1 GiB) -
-//                 one card only (--dev 0 or 1): a range above 4 GiB that both cards map hung the driver (2026-11-11),
+//                 (a stand-in for the server's per-token host work), and beside the all-thread triad.
+//   pin     the largest pinned host allocation as one range (doubling from 1 GiB, then bisection to 1 GiB) -
+//                 one card only (--dev 0 or 1): a range above 4 GiB that both cards map can hang the driver,
 //                 so with --dev both this arm is skipped; then the whole model's host side in pieces of at most
 //                 2 GiB - the PLE's 16 + 16 shards and 48 per-layer mirrors of the experts not in VRAM (--resident-f,
 //                 0.80: 102 experts a layer, 266,342,400 B): where it fails, MemAvailable before / after, seconds per
 //                 GB; every piece tagged per 2 MiB page by the host and read back by po_page_check on each card.
-//                 Never above MemAvailable - 16 GiB (rule).
-//   alias   P0.5  a model-sized allocation history on the card (18 layers' allocations at sizes, the int8 head,
+//                 Never above MemAvailable - 16 GiB.
+//   alias   a model-sized allocation history on the card (18 layers' allocations at sizes, the int8 head,
 //                 the PLE pointer table; then freed), then one device arena of --arena-gb (22): po_page_tag writes a
 //                 salted tag at every 2 MiB page, po_page_check gathers them, the host compares; a second salt
 //                 confirms. A page holding another page's tag is an alias, printed with both addresses.
-//   peer    P0.2  (always both cards) card 0 and card 1 read 1 / 10 / 64 / 256 experts and 1 GiB in place with po_read_sum
+//   peer    (always both cards) card 0 and card 1 read 1 / 10 / 64 / 256 experts and 1 GiB in place with po_read_sum
 //                 from their own VRAM, pinned host USM and the other card's VRAM over P2P (one card, then both at once);
 //                 the copy engine moving the same bytes card 1 -> card 0, card 0 -> card 1 and host -> card 0, on the
 //                 compute ordinal and the copy-only group. Arms interleaved, median of --reps. Host ranges: 2 x 1 GiB.
-//   hold    P0.1  copy's 1 GiB copy in a loop for --seconds on the named cards (offload_links.sh's LnkSta under load)
+//   hold    copy's 1 GiB copy in a loop for --seconds on the named cards (offload_links.sh's LnkSta under load)
 //
 // Options: --dev 0|1|both (0), --pairs 1,2,7,26, --reps 5, --n 10000, --replay-pairs 7, --arena-gb 22, --seconds 20,
 // --max-gb G (pin: a cap below MemAvailable - 16 GiB), --timeout-s 20 (every wait; a hang is a FAIL line).
@@ -875,7 +875,7 @@ long page_check(Card& c, l0::Module& helper, const std::vector<const uint8_t*>& 
   k.arg(3, pages);
   k.arg(4, uint32_t(ranges.size()));
   // The ranges are reached through the pointer table, not as arguments: without the flag the driver need not make the
-  // host USM resident on this card - and on card 1 it did not (r36.pin: DEVICE_LOST on the first 1 GiB range).
+  // host USM resident on this card, and card 1 then loses the device at its first read.
   ZE_CHECK(zeKernelSetIndirectAccess(k.handle(), ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST));
   l0::CmdList l = l0::CmdList::regular(c.ctx, c.ord.compute);
   l.launch(k, (pages + 63) / 64);
@@ -902,7 +902,7 @@ long page_check(Card& c, l0::Module& helper, const std::vector<const uint8_t*>& 
   return first_bad;
 }
 
-// --- copy (P0.2) and hold (P0.1) -------------------------------------------------------------------------------------
+// --- copy and hold -------------------------------------------------------------------------------------
 struct CopyShape {
   std::string name;
   size_t bytes = 0;    // one copy's bytes
@@ -1097,7 +1097,7 @@ int hold_mode() {
   return 0;
 }
 
-// --- hostbw (P0.4) ---------------------------------------------------------------------------------------------------
+// --- hostbw ---------------------------------------------------------------------------------------------------
 struct Triad {
   std::vector<double> a, b, c;
   explicit Triad(size_t n) : a(n, 0.0), b(n, 1.0), c(n, 2.0) {}
@@ -1190,7 +1190,7 @@ int hostbw_mode() {
   return 0;
 }
 
-// --- pin (P0.5) ------------------------------------------------------------------------------------------------------
+// --- pin ------------------------------------------------------------------------------------------------------
 uint64_t host_tag(uint32_t range, uint64_t page) { return 0x504F48505400000ull ^ (uint64_t(range) << 40) ^ page; }
 
 int pin_mode() {
@@ -1336,7 +1336,7 @@ int pin_mode() {
   return g_fail ? 1 : 0;
 }
 
-// --- alias (P0.5) ----------------------------------------------------------------------------------------------------
+// --- alias ----------------------------------------------------------------------------------------------------
 int alias_mode() {
   const model::Qwen4ExpDesc& md = model::qwen4exp();
   Devices dv = open_devices(g_opt.dev);

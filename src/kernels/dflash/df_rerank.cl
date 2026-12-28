@@ -30,9 +30,8 @@ __kernel void df_rerank_merge(__global const uint* restrict c0, __global const f
 //   df_rerank_top  grid (R), a work-item a candidate: the top 16 by rank - each candidate counts the ones better than
 //                  it (larger value, then the lower id, then the earlier place).
 // A candidate's 16 bytes a tile span the tile's four 64-byte lines: 7 rows x 64 candidates at K 2048 fetch 14.7 MB.
-// One work-group a row (7 of the card's 32 Xe cores) fetched it at ~300 GB/s (48 us, a list of 40); a work-group of
-// RR_CANDS candidates spreads the rows' 448 sub-groups over every core. The same sums in the same order: bitwise the
-// one-launch form. `score` is the caller's scratch (the candidate select's parts, spent by then). The original head
+// A work-group of RR_CANDS candidates spreads the rows' 448 sub-groups over every Xe core. The same sums in the same
+// order: bitwise the one-launch form. `score` is the caller's scratch (the candidate select's parts, spent by then). The original head
 // stays shared with verify.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL FP_CONTRACT OFF

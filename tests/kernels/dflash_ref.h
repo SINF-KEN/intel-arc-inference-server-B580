@@ -71,9 +71,8 @@ constexpr uint32_t kDraftNoiseSalt = 1u << 30;
 
 // attn_exp - df_attn.cl's df_exp, the attention's softmax exp: Cephes' expf (n = rint(x · log2 e), a
 // two-constant Cody-Waite reduction, a degree-5 polynomial, the 2^n scale by the exponent field) from + - · only, so
-// the kernel and this twin are bitwise. The device's `exp` is not libm's: on the card 2026-10-27 it differed from
-// glibc's expf in ~45 % of the softmax arguments by 1-2 fp32 ulps, and an attention output that cancels toward 0
-// (random V, ~2048 keys: |out| ~ 1e-8 against a head RMS ~ 0.014) carried that into 2-45 bf16 ulps. Domain: the
+// the kernel and this twin are bitwise. The device's `exp` is not libm's (they differ by 1-2 fp32 ulps on about half
+// of the arguments), and an attention output that cancels toward 0 would carry that into tens of bf16 ulps. Domain: the
 // softmax's x <= 0 (larger x are handled to 88); below -86 it returns 0 (exp(-86) = 4.4e-38 - the result stays a
 // normal float, so no denormal behaviour enters); NaN passes through. Within 2 fp32 ulps of exp (dflash_ref_test).
 inline float attn_exp(float x) {

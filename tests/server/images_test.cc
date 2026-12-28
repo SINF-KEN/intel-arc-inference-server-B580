@@ -8,7 +8,7 @@
 // image in the same place keyed alike and another apart from 8 positions before it, two one-token images whose digests
 // differ only in the last byte keyed apart at each of those 8 positions, and a prompt whose pads are not one an image
 // refused; then Inkling 2 Mini's expansion (expand_inkling_images: the grid's merged tokens in the ordinary positions,
-// rows and keys, no positions).
+// rows and keys, no positions) and Muse Glimmer 1.5's (the same between its two image markers).
 //
 // usage: images_test <repo root>
 #include <algorithm>
@@ -209,6 +209,44 @@ int main(int argc, char** argv) {
       }
       CHECK(refused);
     }
+    ++checked;
+  }
+  // Muse Glimmer 1.5: one <|patch|> an image part; the pad becomes <|image_start|>, the image's t * h * w / merge^2
+  // tokens and <|image_end|> (MuseGlimmerProcessor.replace_image_token) - the markers text ids and keys, the rows at
+  // the first token after the start marker, the key window over the 8 keys before it (the start marker's among them)
+  {
+    constexpr uint32_t kPatch = 200092, kImageStart = 200080, kImageEnd = 200081;
+    const std::pair<uint32_t, uint32_t> wrap{kImageStart, kImageEnd};
+    const std::vector<uint32_t> ids = {1, 2, 3, 4, 5, 6, 7, 8, 9, kPatch, 10, kPatch, 11};
+    const std::vector<server::VisionIface::Image> images = {image(1, 6, 4, 3), image(1, 4, 4, 5)};
+    const server::ImagePrompt p = server::expand_inkling_images(ids, images, kPatch, merge, wrap);
+    std::vector<uint32_t> want = {1, 2, 3, 4, 5, 6, 7, 8, 9, kImageStart};
+    want.insert(want.end(), 6, kPatch);
+    want.insert(want.end(), {kImageEnd, 10, kImageStart});
+    want.insert(want.end(), 4, kPatch);
+    want.insert(want.end(), {kImageEnd, 11});
+    CHECK(p.ids == want);
+    CHECK(p.ids == server::expand_pads(ids, {6, 4}, kPatch, wrap));   // /tokenize's, from the headers
+    CHECK(p.media->pos.empty());
+    CHECK_EQ(p.media->shift, 0);
+    CHECK_EQ(p.media->rows.size(), size_t(2));
+    CHECK_EQ(p.media->rows[0].at, 10u);
+    CHECK_EQ(p.media->rows[1].at, 19u);
+    CHECK(std::ranges::equal(p.media->rows[0].bf16, *images[0].features));
+    CHECK(std::ranges::equal(p.media->rows[1].bf16, *images[1].features));
+    std::vector<uint32_t> keys;
+    for (size_t i = 0; i < p.ids.size(); ++i) {
+      const uint32_t n = i < 16 ? 3 : 5;
+      keys.push_back(p.ids[i] != kPatch ? p.ids[i] : 0x80000000u | (n << 24 | n << 16 | n << 8 | n));
+    }
+    CHECK(p.keys == windowed(keys, {{10, images[0].digest}, {19, images[1].digest}}));
+    // two pictures of one size in the same place: the same ids, keys apart from 8 positions before the first token
+    const server::ImagePrompt a = server::expand_inkling_images(ids, {image(1, 6, 4, 3), image(1, 4, 4, 5)}, kPatch, merge, wrap);
+    const server::ImagePrompt b = server::expand_inkling_images(ids, {image(1, 6, 4, 4), image(1, 4, 4, 5)}, kPatch, merge, wrap);
+    CHECK(a.ids == b.ids && a.keys == p.keys);
+    CHECK(a.keys[0] == b.keys[0] && a.keys[1] == b.keys[1]);
+    for (size_t i = 2; i < 16; ++i) CHECK(a.keys[i] != b.keys[i]);   // the window (2 to 9) and the image's 6 tokens
+    CHECK(a.keys[16] == b.keys[16]);                                  // <|image_end|>
     ++checked;
   }
   std::printf("images_test: %zu prompts laid out as transformers lays them out\n", checked);

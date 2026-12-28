@@ -1,14 +1,17 @@
 #include "runtime/engine.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <numeric>
 #include <string>
 #include <utility>
 
+#include "common/round_parts.h"
 #include "kernels/kernels.h"
 #include "model/qwen35.h"
 #include "runtime/qwen4exp/qwen4exp_media.h"
@@ -165,8 +168,8 @@ Engine::Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len, bo
         s.flush = std::make_unique<CapturedStep>(build_gdn_flush(ctx, model_, buffers_, s.bind));
       }
       if (slots() == 1) seqs_[0].tv.gdn_pend = own_.gdn_pend.get();
-      // several slots' row lists bind the deferred row build over the same pending rows.
-      if (slots() > 1) rows_bind_.pend = own_.gdn_pend->ptr();
+      // the row lists bind the deferred row build over the same pending rows.
+      rows_bind_.pend = own_.gdn_pend->ptr();
     }
   }
   // the int8 head's 2-bit copy - the CLI's beside the MTP head, else a DFlash drafter's own - and the word
@@ -178,8 +181,8 @@ Engine::Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len, bo
   }
   if (drafter) {
     // a drafter session per slot; slot 0's verify lists here, the further slots' in capture_slot.
-    if (slots() > 1) {
-      drafter->add_sessions(ctx, slots());
+    if (slots() > 1) drafter->add_sessions(ctx, slots());
+    if (slots() > 1 || !drafter->wide_block()) {
       rows_bind_.taps = &drafter->rows_taps();   // the row lists copy every row's taps
       rows_bind_.tap_layers = drafter->tap_layers();
     }
@@ -199,7 +202,7 @@ Engine::Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len, bo
     for (uint32_t i = 0; i < kMaxDraft; ++i)   // slot 0 of several binds its KV pages
       seqs_[0].draft_steps.push_back(build_draft(ctx, model_, buffers_, *mtp_, i, seqs_[0].bind));
     // the same lists ending with the draft's probability, for the per-step K (every
-    // slot's too - a lone request under the scheduler chooses its drafts as the serial server's does).
+    // slot's too).
     for (uint32_t i = 0; i < kMaxDraft; ++i)
       seqs_[0].draft_prob_steps.push_back(build_draft(ctx, model_, buffers_, *mtp_, i, seqs_[0].bind, true));
     for (uint32_t M = 1; M <= MtpBuffers::kSlots; ++M) capture_verify(M, {});
@@ -218,8 +221,7 @@ Engine::Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len, bo
   if (slots() > 1) {
     BatchRowsBind nb = rows_bind_;
     // the 2..8-row lists' attention on the DPAS row build at the pool's one form (verify_attn.h, pool_attn): attn_v2's
-    // row build read a run's keys once a row - 8.00 of the 8-row step's 41.15 ms (2 sequences x 4 rows, depth 4096,
-    // DFlash) - and rounded apart from the slots' own lists.
+    // row build reads a run's keys once a row and rounds apart from the slots' own lists.
     if (pool_attn(kMaxRows, model_.desc->fa_q_heads, model_.desc->fa_kv_heads)) {
       nb.dpas = true;
       nb.attn_blocks = kRowsAttnBlocks;
@@ -227,6 +229,7 @@ Engine::Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len, bo
     for (uint32_t M = 2; M <= kMaxRows; ++M) rows_steps_.push_back(build_rows(ctx, model_, buffers_, nb, M));
   }
   if (wide) build_rows_wide();
+  build_rows_tree();
   if (slots() > 1 && mtp_)
     for (uint32_t M = 2; M <= std::min(slots(), kMaxDraftRows); ++M)
       draft_rows_steps_.push_back(build_draft_rows(ctx, model_, buffers_, *mtp_, draft_bind_, M));
@@ -247,6 +250,49 @@ void Engine::build_rows_wide() {
   b.attn_blocks = kRowsAttnBlocks;
   rows_wide_[0] = std::make_unique<CapturedStep>(build_rows(ctx_, model_, buffers_, b, 16));
   rows_wide_[1] = std::make_unique<CapturedStep>(build_rows(ctx_, model_, buffers_, b, kMaxWideRows));
+}
+
+void Engine::build_rows_tree() {
+  const model::ModelDesc& d = *model_.desc;
+  if (!drafter_ || drafter_->wide_block() || !rows_bind_.pend || !rows_bind_.pages ||
+      !pool_attn(kMaxRows, d.fa_q_heads, d.fa_kv_heads) || !RowMover::built() ||
+      !rows_trees_built(d, kv_cache() == KvCache::Int8))
+    return;
+  KeptPaths::Buffers k;
+  k.pend = own_.gdn_pend->as<uint8_t>();
+  k.pend_each = own_.gdn_pend->size() / slots();
+  k.ring = seqs_[0].ring;
+  k.rings = slots() > 1 ? slot_bufs_->rings->as<uint8_t>() : nullptr;
+  k.ring_bytes = persist_.conv_ring.size();
+  k.taps = drafter_->rows_taps().as<uint8_t>();
+  k.tap_row = drafter_->tap_layers().size() * hid_bytes(d);
+  k.kv = persist_.kv_lay;
+  k.kv_k = persist_.kv_k.ptr();
+  k.kv_v = persist_.kv_v.ptr();
+  kept_ = std::make_unique<KeptPaths>(ctx_, d, k);
+  BatchRowsBind b = rows_bind_;
+  b.dpas = true;
+  b.attn_blocks = kRowsAttnBlocks;
+  b.tree = slot_bufs_->control_block(SlotDims::tree_table_at(slots()));
+  const bool int8_head =
+      model_.linears.at({loader::kTopLevel, model::LinearId::LmHead}).kind == model::WeightKind::Int8;
+  b.tree_x = buffers_.logits.ptr();   // written by the list's head, after the last layer
+  for (uint32_t i = 0; i < 3; ++i) {
+    const uint32_t M = kMaxRows << i;
+    // past 8 rows where several requests have their lists, one request's at 16 rows with the same int8 head
+    if (i > 0 && !(slots() > 1 ? rows_wide_[i - 1] != nullptr : i == 1 && int8_head)) break;
+    if (buffers_.logits.size() < tree_states_bytes(d, M)) break;
+    rows_tree_[i] = std::make_unique<CapturedStep>(build_rows(ctx_, model_, buffers_, b, M));
+  }
+}
+
+void Engine::flush_moves() const {
+  if (!kept_ || kept_->moves().empty()) return;
+  if (held_.on_cards()) draft_end();   // the draft behind a step runs the same list
+  const common::RoundCommit commit_part;
+  kept_->moves().fill();
+  queue_.execute(kept_->moves().list(), &fence_);
+  fence_.wait();
 }
 
 void Engine::setup_slots(const std::vector<uint32_t>& lens, uint32_t pool_pages) {
@@ -270,7 +316,7 @@ void Engine::setup_slots(const std::vector<uint32_t>& lens, uint32_t pool_pages)
     s.states = mtp_slots ? MtpBuffers::kSlots : slot_build ? TapVerifyDims::kSlots : 1;
     s.first = q == 0 ? 0 : seqs_[q - 1].first + seqs_[q - 1].states;
   }
-  Seq& z = seqs_[0];   // slot 0: the buffers' own state, today's binding (bind all null but, of several, its pages)
+  Seq& z = seqs_[0];   // slot 0: the buffers' own state (bind all null but, of several, its pages)
   z.control = control_;
   z.state0 = persist_.gdn_state.as<uint8_t>();
   z.ring = persist_.conv_ring.as<uint8_t>();
@@ -280,7 +326,20 @@ void Engine::setup_slots(const std::vector<uint32_t>& lens, uint32_t pool_pages)
     z.hh = mtp_->hh.as<uint8_t>();
   }
   if (slot_build) z.spec = own_.df_slots->as<uint8_t>();
-  if (S == 1) return;
+  if (S == 1) {
+    if (!drafter_ || !EngineDims::deferred(d)) return;
+    // the row lists of draft trees read a page table: one request's KV is not paged, so page p is page p
+    const uint32_t n = kv_pages(lens[0]);
+    slot_bufs_ = std::make_unique<SlotBuffers>(ctx_, d, 1, false, n);
+    std::vector<uint32_t> same(n);
+    std::iota(same.begin(), same.end(), 0);
+    imm_.copy(slot_bufs_->pages.ptr(), same.data(), size_t(n) * 4);
+    rows_bind_.rows = slot_bufs_->control_block(SlotDims::rows_table_at(1));
+    rows_bind_.control = slot_bufs_->control_block(SlotDims::rows_control_at(1));
+    rows_bind_.pages = slot_bufs_->pages.as<uint32_t>();
+    rows_bind_.seqs = 1;
+    return;
+  }
   // the KV page pool's table: every sequence's region of kv_pages(cap) entries (its base, layout_'s), all
   // page 0 until it takes pages.
   const uint32_t n_pages = layout_.total() / kKvPage;
@@ -299,7 +358,7 @@ void Engine::setup_slots(const std::vector<uint32_t>& lens, uint32_t pool_pages)
     Seq& s = seqs_[q];
     s.control = reinterpret_cast<Control*>(slot_bufs_->control_block(SlotDims::control_at(S, q)));
     s.state0 = pool + (size_t(s.first) - 1) * state;
-    s.ring = slot_bufs_->rings.as<uint8_t>() + size_t(q - 1) * ring;
+    s.ring = slot_bufs_->rings->as<uint8_t>() + size_t(q - 1) * ring;
     if (s.states > 1) s.spec = s.state0 + state;
     if (mtp_) {
       s.hctl = reinterpret_cast<Control*>(slot_bufs_->control_block(SlotDims::head_control_at(S, q)));
@@ -321,7 +380,7 @@ void Engine::setup_slots(const std::vector<uint32_t>& lens, uint32_t pool_pages)
   b.rows = slot_bufs_->control_block(SlotDims::rows_table_at(S));
   b.control = slot_bufs_->control_block(SlotDims::rows_control_at(S));
   b.state_pool = pool;
-  b.ring_pool = slot_bufs_->rings.ptr();
+  b.ring_pool = slot_bufs_->rings->ptr();
   b.pages = table;
   b.seqs = S;
   draft_bind_.pages = table;
@@ -362,6 +421,13 @@ void Engine::capture_slot(uint32_t q) {
   for (uint32_t M = 1; M <= MtpBuffers::kSlots; ++M) capture_verify(M, {});
 }
 
+Engine::~Engine() {
+  try {   // never free buffers under a running list
+    draft_end();
+  } catch (...) {
+  }
+}
+
 void Engine::select(uint32_t slot) {
   cur_ = slot;
   control_ = seqs_[slot].control;
@@ -373,7 +439,7 @@ void Engine::zero_slot() {
   // exactly the selected slot's persistent state - what reset() zeroes for one slot.
   Seq& s = seq();
   // what the sequence wrote (bound, as reset() takes it for one slot), read before Control is zeroed.
-  const uint32_t written = s.control->pos + kKvAhead;
+  s.kv_end = std::max(s.kv_end, s.control->pos + kKvAhead);
   const size_t state = persist_.gdn_state.size();
   imm_.fill(s.control, 0u, sizeof(Control));
   s.control->rope_shift = s.media ? s.media->shift : 0;   // the request's images outlive a reset
@@ -391,20 +457,34 @@ void Engine::zero_slot() {
   // Its KV range, every layer (K, V and at int8 the scales; the head's layer too) - its pages.
   // a pool's sequence gives its pages back - only their rows below its written bound are zeroed (the rest are
   // still zero), and its table entries point at page 0 again.
+  if (pool_) give_back(0);
+  else zero_rows(kv_rows(s, 0, s.len));
+}
+
+void Engine::keep_pages(uint32_t upto) {
+  if (!pool_) return;
+  draft_end();
+  Seq& s = seq();
+  s.kv_end = std::max(s.kv_end, s.control->pos + kKvAhead);
+  give_back(kv_pages(upto));
+}
+
+void Engine::give_back(uint32_t keep) {
+  Seq& s = seq();
+  const uint32_t held = uint32_t(pool_->pages_of(cur_).size());
+  const uint32_t bound = uint32_t(std::min<uint64_t>(s.kv_end, uint64_t(held) * kKvPage));
+  if (keep == 0) s.kv_end = 0;
+  if (keep >= held) return;
   std::vector<std::pair<uint32_t, uint32_t>> rows;
-  if (pool_) {
-    const uint32_t held = uint32_t(pool_->pages_of(cur_).size());
-    const uint32_t bound = uint32_t(std::min<uint64_t>(std::max(s.kv_end, written), uint64_t(held) * kKvPage));
-    for (const KvPool::Zero& z : pool_->release(cur_, bound)) rows.push_back({z.page * kKvPage, z.rows});
-    s.kv_end = 0;
-    if (held != 0) {
-      const uint32_t first = s.base / kKvPage;
-      std::fill(pages_.begin() + first, pages_.begin() + first + held, 0u);
-      imm_.copy(slot_bufs_->pages.as<uint32_t>() + first, pages_.data() + first, size_t(held) * 4);
-    }
-  } else {
-    rows = kv_rows(s, 0, s.len);
-  }
+  for (const KvPool::Zero& z : pool_->release(cur_, bound, keep)) rows.push_back({z.page * kKvPage, z.rows});
+  s.kv_end = std::min(bound, keep * kKvPage);
+  const uint32_t first = s.base / kKvPage + keep;
+  std::fill(pages_.begin() + first, pages_.begin() + first + (held - keep), 0u);
+  imm_.copy(slot_bufs_->pages.as<uint32_t>() + first, pages_.data() + first, size_t(held - keep) * 4);
+  zero_rows(rows);
+}
+
+void Engine::zero_rows(const std::vector<std::pair<uint32_t, uint32_t>>& rows) {
   const auto range = [&](const KvLayout& L, l0::Mem& k, l0::Mem& v) {
     for (uint32_t l = 0; l < L.layers; ++l)
       for (const auto& [row, n] : rows) {
@@ -455,6 +535,7 @@ void Engine::write_table(uint32_t slot, uint32_t index, uint32_t n) {
 }
 
 void Engine::copy_rows(uint32_t src_row, uint32_t dst_row, uint32_t n) {
+  flush_moves();
   // Every FA layer's rows (K, V and at int8 the scales; the head's layer too), as zero_slot walks them.
   const auto range = [&](const KvLayout& L, l0::Mem& k, l0::Mem& v) {
     for (uint32_t l = 0; l < L.layers; ++l) {
@@ -511,16 +592,74 @@ void Engine::need_pages(uint32_t slot, uint32_t from, uint32_t upto, const char*
                            " free) - nothing was written");
 }
 
+bool Engine::takes_own_list(const Run& r) const {
+  return drafter_ && !drafter_->wide_block() && is_chain(r.parent) && r.k < seqs_.at(r.slot).verify_steps.size();
+}
+
+void Engine::verify_own(const Run& r) {
+  const uint32_t keep = cur_;
+  select(r.slot);
+  if (!r.ids.empty()) {
+    if (r.ids.size() != r.k + 1)
+      throw std::runtime_error("runtime::Engine::verify_rows: a run's ids are its k + 1 rows'");
+    std::ranges::copy(r.ids, control_->cur_token);
+  }
+  CapturedStep& list = arm_verify(r.k, false);
+  own_ids_ = control_->out_token;
+  held_own_ = true;
+  submit_rows(list.list, r.k + 1, {{r.slot, 0, r.k + 1, control_->pos}});
+  control_->gdn_pend &= ~0xFFu;   // as verify()
+  select(keep);
+}
+
+void Engine::submit_rows(l0::CmdList& list, uint32_t M, std::vector<TapDrafter::RowsCommit> most) {
+  std::array<ze_command_list_handle_t, 2> h{list.handle(), nullptr};
+  uint32_t nh = 1;
+  step_top_.drop();
+  if (rows_top_ && top_)
+    if (l0::CmdList* top = step_top_.list(ctx_, *top_, buffers_.logits.ptr(), buffers_.logits.size(), M,
+                                          buffers_.attn_part.ptr(), buffers_.attn_part.size()))
+      h[nh++] = top->handle();
+  rows_top_read_ = nh == 2;
+  queue_.execute(nh, h.data(), &fence_);
+  std::exception_ptr behind;   // thrown once the verify has ended
+  if (held_.at == HeldDraft::At::Asked) {
+    held_.most = std::move(most);
+    try {
+      submit_behind();
+    } catch (...) {
+      behind = std::current_exception();
+    }
+  }
+  fence_.wait();
+  if (behind) std::rethrow_exception(behind);
+}
+
 void Engine::verify_rows(const std::vector<Run>& runs) {
+  common::round_verify();
   flush_projection();   // the rows' tap buffer is rewritten below
+  if (runs.size() == 1 && takes_own_list(runs[0])) return verify_own(runs[0]);
+  own_ids_ = nullptr;
+  held_own_ = false;
   RowRuns rr;
   // The list's width first (below).
   uint32_t M = 0;
-  for (const Run& r : runs) M += r.k + 1;
+  bool tree = false;   // a chain past a list's 8 rows a run is a tree's list too
+  for (const Run& r : runs) {
+    M += r.k + 1;
+    tree = tree || !is_chain(r.parent) || r.k >= kMaxRows;
+  }
+  if (tree && !takes_trees(M))
+    throw std::runtime_error("runtime::Engine::verify_rows: no lists for draft trees at " + std::to_string(M) + " rows");
   // an 8-row step stays on its own list at any depth: its attention is the 16-row list's DPAS row build (beside the
-  // wide lists), its linears narrower - 36.3 against 43.0 ms at depth 8000 (2 sequences x 4 rows, DFlash).
+  // wide lists), its linears narrower.
   const bool on16 = rows_wide_[0] && rows_wide_from_ && M >= rows_wide_from_;
-  const uint32_t W = M <= kMaxRows && !on16 ? M : M <= 16 ? 16 : kMaxWideRows;
+  const uint32_t W = tree                      ? (M <= kMaxRows ? kMaxRows : M <= kTreeRows ? kTreeRows : kMaxWideRows)
+                     : M <= kMaxRows && !on16 ? M
+                     : M <= 16                ? 16
+                                              : kMaxWideRows;
+  auto* const table_of_trees =
+      tree ? reinterpret_cast<TreeRow*>(slot_bufs_->control_block(SlotDims::tree_table_at(slots()))) : nullptr;
   const bool defer = rows_bind_.pend != nullptr;
   rows_defer_ = defer;
   M = 0;
@@ -528,16 +667,20 @@ void Engine::verify_rows(const std::vector<Run>& runs) {
     const Seq& s = seqs_.at(r.slot);
     const uint32_t pos = s.control->pos;
     // beside the wide lists a sequence's run takes up to kMaxRows - 1 drafts (its rows pending).
-    const uint32_t kmax = rows_wide_[1] ? kMaxRows - 1 : max_draft_of(s);
+    const uint32_t kmax = tree ? kTreeRows - 1 : rows_wide_[1] ? kMaxRows - 1 : max_draft_of(s);
+    if ((!r.ids.empty() && r.ids.size() != r.k + 1) || (!r.parent.empty() && r.parent.size() != r.k + 1) ||
+        (r.ids.empty() && r.k >= kMaxRows))
+      throw std::runtime_error("runtime::Engine::verify_rows: a run's ids and parents are its k + 1 rows'");
     if (r.k > kmax || (mtp_ && pos == 0) || size_t(pos) + r.k + 1 > s.len)
       throw std::runtime_error("runtime::Engine::verify_rows: slot " + std::to_string(r.slot) + ": k " +
                                std::to_string(r.k) + " at pos " + std::to_string(pos) + " (k <= " +
                                std::to_string(kmax) + ", pos >= 1 with the MTP head, pos + k + 1 <= its " +
                                std::to_string(s.len) + " positions)");
+    const uint32_t* ids = r.ids.empty() ? s.control->cur_token : r.ids.data();
     for (uint32_t j = 0; j <= r.k; ++j)
-      if (s.control->cur_token[j] >= Qwen35::kVocab)
+      if (ids[j] >= Qwen35::kVocab)
         throw std::runtime_error("runtime::Engine::verify_rows: slot " + std::to_string(r.slot) + "'s id " +
-                                 std::to_string(s.control->cur_token[j]) + " in row " + std::to_string(j) +
+                                 std::to_string(ids[j]) + " in row " + std::to_string(j) +
                                  " is outside the vocabulary");
     need_pages(r.slot, kv_write_from(r.slot), pos + r.k + 1, "verify_rows");   // the rows' KV (main, head)
     // the deferred row build replays the slot's committed rows itself (state 0, gdn_live 0 - every
@@ -553,6 +696,11 @@ void Engine::verify_rows(const std::vector<Run>& runs) {
     x.shift = s.media ? s.media->shift : 0;   // the rows rope at pos + the request's shift (the _MR row builds)
     for (uint32_t j = 0; j <= r.k; ++j)   // verify()'s; unused by the deferred build
       x.dst.push_back(defer ? x.src : gdn_index(r.slot, (live + j) % s.states));
+    if (tree) {
+      TreeRow* at = table_of_trees + M;
+      tree_rows(r.parent.empty() ? chain_parents(x.rows) : r.parent, at);
+      x.tree = {at, x.rows};
+    }
     rr.push_back(x);
     M += x.rows;
   }
@@ -572,13 +720,14 @@ void Engine::verify_rows(const std::vector<Run>& runs) {
   auto* rc = static_cast<Control*>(rows_bind_.control);
   rc->n_active = M;
   uint32_t m = 0;
-  for (const RowRun& x : rr)
-    for (uint32_t j = 0; j < x.rows; ++j, ++m) {
+  for (size_t i = 0; i < rr.size(); ++i)
+    for (uint32_t j = 0; j < rr[i].rows; ++j, ++m) {
       table->row[m] = t[m];
-      ids_in(rc)[m] = seqs_[x.slot].control->cur_token[j];
+      ids_in(rc)[m] = (runs[i].ids.empty() ? seqs_[rr[i].slot].control->cur_token : runs[i].ids.data())[j];
     }
   BatchRow pad = t[0];
   pad.pos = 0;
+  if (tree) tree_pad(table_of_trees, M, W);
   for (; m < W; ++m) {
     table->row[m] = pad;
     ids_in(rc)[m] = 0;
@@ -604,8 +753,19 @@ void Engine::verify_rows(const std::vector<Run>& runs) {
       ids_in(gc)[i] = first ? t[i].slot * row_hh : saved + i - 1;
     }
   }
-  queue_.execute(W <= kMaxRows ? rows_steps_.at(M - 2).list : rows_wide_[W > 16]->list, &fence_);
-  fence_.wait();
+  held_trees_ = tree;
+  std::vector<TapDrafter::RowsCommit> most;   // of a tree a path is kept, moved to its request's first rows
+  uint32_t row0 = 0;
+  for (const RowRun& x : rr) {
+    uint32_t deep = tree ? 0 : x.rows - 1;
+    for (const TreeRow& r : x.tree) deep = std::max(deep, uint32_t(r.depth));
+    most.push_back({x.slot, row0, deep + 1, x.pos});
+    row0 += x.rows;
+  }
+  submit_rows(tree            ? rows_tree_[std::countr_zero(W / kMaxRows)]->list
+              : W <= kMaxRows ? rows_steps_.at(M - 2).list
+                              : rows_wide_[W > 16]->list,
+              M, std::move(most));
   // Per run: committable as after its own verify(k) - row j's hidden is the saved row r0 + j.
   const size_t hid = size_t(model_.desc->hidden) * 2;
   uint32_t r0 = 0;
@@ -683,10 +843,18 @@ void Engine::draft_rows(const std::vector<Run>& runs,
 }
 
 const uint32_t* Engine::rows_ids() const {
+  if (own_ids_) return own_ids_;
   const Control* c = static_cast<const Control*>(rows_bind_.control);
   return rows_w_ > 16 ? c->deep_out : rows_w_ > kMaxRows ? c->wide_out : c->out_token;
 }
 const float* Engine::rows_logits_device() const { return buffers_.logits.as<float>(); }
+
+void Engine::read_rows_logits_into(float* host, uint32_t r0, uint32_t n) {
+  constexpr size_t V = model::Qwen35::kVocab;
+  const float* rows = rows_logits_device() + size_t(r0) * V;
+  if (draft_shut()) gate_->read(0, host, rows, n * V * sizeof(float));
+  else imm_.copy(host, rows, n * V * sizeof(float));
+}
 
 // --- the single-sequence calls, on the selected slot -----------------------------------------------------------------
 
@@ -792,8 +960,11 @@ void Engine::capture_wide(const CaptureOptions& opt) {
 uint32_t Engine::max_wide_k() const {
   const uint32_t pos = control_->pos;
   if (!seq().wide || pos == 0) return 0;
+  // with a pool, no further than the pages the sequence holds and the free ones (max_verify_k's bound)
+  const uint64_t room = pool_ ? std::min<uint64_t>(max_len(), (uint64_t(pages_held(cur_)) + pages_free()) * kKvPage)
+                              : max_len();
   for (const uint32_t k : {kDeepK64, kDeepK32, kWideK})   // 64 rows up to kDeep64MaxKeys (verify_attn.h)
-    if ((k == kWideK || deep_built(k)) && k + 1 <= deep_rows_ && size_t(pos) + k + 1 <= max_len() &&
+    if ((k == kWideK || deep_built(k)) && k + 1 <= deep_rows_ && size_t(pos) + k + 1 <= room &&
         (k != kDeepK64 || pos + 1 <= kDeep64MaxKeys))
       return k;
   return 0;
@@ -834,6 +1005,7 @@ const CapturedStep& Engine::verify_step_at(uint32_t M, uint32_t keys) const {
 }
 
 void Engine::reset() {
+  draft_end();
   seq().pending = nullptr;
   drop_rows_commits();
   if (slots() > 1) {
@@ -862,6 +1034,8 @@ void Engine::reset() {
 }
 
 void Engine::replay() {
+  draft_end();
+  common::round_verify();
   const size_t pos = control_->pos, n = control_->n_active;
   if (pos + n > size_t(max_len()))
     throw std::runtime_error(
@@ -953,9 +1127,11 @@ void Engine::drop_rows_commits() {
   rows_commits_.erase(std::remove_if(rows_commits_.begin(), rows_commits_.end(),
                                      [&](const TapDrafter::RowsCommit& c) { return c.slot == cur_; }),
                       rows_commits_.end());
+  if (kept_) kept_->moves().drop(cur_);
 }
 
 void Engine::replay_aux(l0::CmdList& list) {
+  draft_end();
   Seq& s = seq();
   const bool alone = std::ranges::all_of(seqs_, [&](const Seq& o) { return &o == &s || !o.pending; });
   if (alone && rows_commits_.empty() && s.pending) {   // the pending projection in the same submission
@@ -971,6 +1147,9 @@ void Engine::replay_aux(l0::CmdList& list) {
 }
 
 void Engine::flush_projection() const {
+  flush_moves();
+  const common::RoundCommit commit_part;
+  if (held_.on_cards()) draft_end();
   for (const Seq& s : seqs_) {   // every slot's - each reads only its own session
     if (!s.pending) continue;
     queue_.execute(*s.pending, &fence_);
@@ -1029,7 +1208,8 @@ bool Engine::read_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t r0
   if (top_variant_.empty() || n == 0 || TopLogits::scratch_bytes(V, n) > buffers_.attn_part.size()) return false;
   if ((r0 + n) * V * 4 > buffers_.logits.size())
     throw std::out_of_range("read_rows_top_logits_into: rows " + std::to_string(r0) + " + " + std::to_string(n));
-  read_top_logits_at(rows_logits_device() + size_t(r0) * V, n, ids, logits);
+  if (step_top_.has(r0 + n)) step_top_.take(*top_, r0, n, 0, ids, logits, kTopLogits);
+  else read_top_logits_at(rows_logits_device() + size_t(r0) * V, n, ids, logits);
   return true;
 }
 
@@ -1093,8 +1273,31 @@ void Engine::draft(uint32_t k, std::optional<std::function_ref<uint32_t(uint32_t
 bool Engine::draft_probs() const { return mtp_ && !seq().draft_prob_steps.empty(); }
 
 void Engine::verify(uint32_t k, l0::CmdList* draft) {
+  common::round_verify();
+  draft_end();
+  step_top_.drop();   // a row step's candidates: the rows are rewritten
+  rows_top_read_ = false;
+  own_ids_ = nullptr;
   require_spec("verify");
   if (!draft || !rows_commits_.empty()) flush_projection();
+  CapturedStep& list = arm_verify(k, draft != nullptr);
+  Seq& s = seq();
+  if (draft) {
+    ze_command_list_handle_t lists[3];
+    uint32_t count = 0;
+    if (s.pending) lists[count++] = (profile_projection_ ? profile_projection_ : s.pending)->handle();
+    lists[count++] = draft->handle();
+    lists[count++] = list.list.handle();
+    queue_.execute(count, lists, &fence_);
+  } else {
+    queue_.execute(list.list, &fence_);
+  }
+  fence_.wait();
+  s.pending = nullptr;
+  control_->gdn_pend &= ~0xFFu;   // the list replayed the committed rows: a second replay must not (gdn_step.cl, DEFERRED)
+}
+
+CapturedStep& Engine::arm_verify(uint32_t k, bool draft) {
   Seq& s = seq();
   const uint32_t pos = control_->pos;
   // the 16-row list; the 32- and 64-row lists. A drafter's k 8..15: its 16-row tap list (rows past k verify stale
@@ -1143,22 +1346,8 @@ void Engine::verify(uint32_t k, l0::CmdList* draft) {
   s.from_rows = false;
   s.verify_hidden = mtp_ ? s.hh + hid_bytes(*model_.desc) : nullptr;   // hh row 1 + j: row j's hidden
   // the deep list (DPAS bound) once row 0's keys reach the table's threshold.
-  CapturedStep& list = wide ? *wl
-                       : s.verify_deep[k] && pos + 1 >= s.verify_deep_from[k] ? *s.verify_deep[k]
-                                                                              : s.verify_steps[k];
-  if (draft) {
-    ze_command_list_handle_t lists[3];
-    uint32_t count = 0;
-    if (s.pending) lists[count++] = (profile_projection_ ? profile_projection_ : s.pending)->handle();
-    lists[count++] = draft->handle();
-    lists[count++] = list.list.handle();
-    queue_.execute(count, lists, &fence_);
-  } else {
-    queue_.execute(list.list, &fence_);
-  }
-  fence_.wait();
-  s.pending = nullptr;
-  control_->gdn_pend &= ~0xFFu;   // the list replayed the committed rows: a second replay must not (gdn_step.cl, DEFERRED)
+  if (wide) return *wl;
+  return s.verify_deep[k] && pos + 1 >= s.verify_deep_from[k] ? *s.verify_deep[k] : s.verify_steps[k];
 }
 
 void Engine::build_tree_move() {
@@ -1209,6 +1398,7 @@ void Engine::build_tree_move() {
 }
 
 void Engine::verify_tree() {
+  common::round_verify();
   require_spec("verify_tree");
   Seq& s = seq();
   if (!s.tree) throw std::runtime_error("runtime::Engine::verify_tree: no draft tree list (tree_built())");
@@ -1251,6 +1441,22 @@ void Engine::commit_tree(const std::vector<uint8_t>& path, uint32_t next_token, 
                                std::to_string(path[d - 1]));
   for (size_t d = 0; d < path.size(); ++d) control_->tree.path[d] = path[d];
   control_->tree.path_n = uint32_t(path.size());
+  commit(uint32_t(path.size()) - 1, next_token, defer_projection);
+}
+
+void Engine::commit_path(std::span<const uint8_t> path, uint32_t next_token, bool defer_projection) {
+  Seq& s = seq();
+  bool chain = true;
+  for (uint32_t d = 0; d < path.size(); ++d) chain = chain && path[d] == d;
+  if (!chain) {
+    if (!kept_ || !s.from_rows || s.verify_k == kNoVerify || path[0] != 0 || path.back() > s.verify_k ||
+        !std::ranges::is_sorted(path, std::less_equal<>{}))
+      throw std::runtime_error("runtime::Engine::commit_path: rows of the last verify_rows' tree, the anchor's first");
+    mark_kept(*static_cast<BatchRowTable*>(rows_bind_.rows), s.rows_row0, path);
+    // the parity the list wrote, the one commit() makes current
+    kept_->add(cur_, path, s.verify_pos, s.rows_row0, ((control_->gdn_pend >> 8) & 1u) ^ 1u,
+               [&](uint32_t p) { return kv_row(cur_, p); });
+  }
   commit(uint32_t(path.size()) - 1, next_token, defer_projection);
 }
 
@@ -1303,12 +1509,113 @@ void Engine::commit(uint32_t j, uint32_t next_token, bool defer_projection) {
   // projection list reads only the taps and its own control block, so Control's new pos / cur_token above do not
   // reach it; it runs before anything can rewrite the taps (the next verify).
   if (drafter_) {
-    if (s.from_rows)   // its rows' taps are in the row lists' buffer - the rows projection
+    if (s.from_rows && s.rows_row0 + j + 1 <= drafter_->rows_projection_rows()) {
+      // its rows' taps are in the row lists' buffer - the rows projection
       rows_commits_.push_back({cur_, s.rows_row0, j + 1, s.verify_pos});
-    else
+    } else if (!s.from_rows && draft_shut()) {   // the draft behind its own list holds its projection
+      own_commit_ = {cur_, 0, j + 1, s.verify_pos};
+    } else {
+      if (s.from_rows) {   // past the rows projection's rows (DSpine: none built): its rows into its session's taps
+        const size_t row = drafter_->tap_layers().size() * hid_bytes(*model_.desc);
+        flush_moves();
+        imm_.copy(drafter_->taps().ptr(), drafter_->rows_taps().as<uint8_t>() + s.rows_row0 * row,
+                  (size_t(j) + 1) * row);
+      }
       s.pending = &drafter_->projection(s.verify_pos, j + 1);
+    }
     if (!defer_projection) flush_projection();
   }
+}
+
+// --- the next round's draft behind the running verify (runtime/held_draft.h) ----------------------------------------
+bool Engine::draft_behind(const std::vector<TapDrafter::DraftRun>& runs) {
+  draft_end();
+  if (!drafter_ || (slots() == 1 && drafter_->wide_block()) || runs.empty()) return false;
+  held_ = {.at = HeldDraft::At::Asked, .passes = {runs}};
+  return true;
+}
+
+void Engine::submit_behind() {
+  held_.at = HeldDraft::At::None;
+  for (const TapDrafter::RowsCommit& c : held_.most)
+    if (!held_own_ && c.row0 + c.n > drafter_->rows_projection_rows()) return;
+  const TapDrafter::SplitRows l = drafter_->rows_lists(held_.passes[0]);
+  if (!l.layers) return;   // no batched draft, or the runs take more than one pass
+  if (!gate_) gate_ = std::make_unique<l0::Gate>(std::vector<l0::Context*>{&ctx_});
+  std::vector<ze_command_list_handle_t> h{gate_->list(0)};
+  own_commit_ = {};
+  if (held_own_) {
+    h.push_back(own_projection({held_.most[0].slot, 0, 0, 0}).handle());
+  } else {
+    if (held_trees_) h.push_back(kept_->moves().list().handle());   // the kept paths before the projection reads their taps
+    for (l0::CmdList* p : drafter_->rows_projection_lists(held_.most)) h.push_back(p->handle());
+  }
+  h.push_back(l.layers->handle());
+  if (!held_fence_) held_fence_.emplace(queue_);
+  gate_->shut();
+  queue_.execute(uint32_t(h.size()), h.data(), &*held_fence_);
+  held_.at = HeldDraft::At::Shut;
+}
+
+void Engine::release_draft(bool empty) const {
+  if (!draft_shut()) throw std::logic_error("runtime::Engine: no draft waits behind the verify");
+  const auto at = [&](uint32_t slot) {
+    const Seq& s = seqs_[slot];
+    return TapDrafter::SlotAt{s.control->pos, s.len, s.control->cur_token[0]};
+  };
+  const std::exception_ptr err = held_.release(*gate_, empty, [&](bool none) {
+    if (held_own_) {
+      own_projection(none ? TapDrafter::RowsCommit{held_.most[0].slot, 0, 0, 0} : own_commit_);
+    } else {
+      if (held_trees_) kept_->moves().fill(none);
+      drafter_->rows_projection_fill(held_.most, none ? std::vector<TapDrafter::RowsCommit>{} : rows_commits_);
+    }
+    drafter_->rows_fill(held_.passes[0], at, none);
+  });
+  if (err) {
+    draft_end();
+    if (own_commit_.n) seqs_[own_commit_.slot].pending = &own_projection(own_commit_);
+    std::rethrow_exception(err);
+  }
+  if (!empty) rows_commits_.clear();
+}
+
+l0::CmdList& Engine::own_projection(const TapDrafter::RowsCommit& c) const {
+  drafter_->select(c.slot);
+  l0::CmdList& list = c.n ? drafter_->projection(c.pos, c.n) : drafter_->projection_none();
+  drafter_->select(cur_);
+  return list;
+}
+
+void Engine::draft_end() const {
+  if (held_.at == HeldDraft::At::None) return;
+  if (draft_shut()) release_draft(true);
+  if (std::exchange(held_.at, HeldDraft::At::None) == HeldDraft::At::Asked) return;
+  held_fence_->wait();
+  if (held_.empty) return;
+  drafter_->split_rows_done(held_.passes[0]);
+  take_drafts(held_.passes[0]);
+}
+
+void Engine::take_drafts(const std::vector<TapDrafter::DraftRun>& runs) const {
+  for (const TapDrafter::DraftRun& r : runs) {
+    const dflash::DFlashDraftOut& o = drafter_->readback(r.slot);
+    for (uint32_t t = 0; t < r.k; ++t) seqs_[r.slot].control->cur_token[1 + t] = o.id(t);
+  }
+}
+
+void Engine::recommit(uint32_t j, uint32_t next_token) {
+  draft_end();
+  Seq& s = seq();
+  const uint32_t kept = control_->pos - s.verify_pos;   // the rows the commit kept
+  if (s.verify_k != kNoVerify || !(s.from_rows || own_ids_) || j >= kept)
+    throw std::logic_error("runtime::Engine::recommit: no commit of a row step to shorten to " + std::to_string(j + 1) +
+                           " rows");
+  if (s.pend && (!s.from_rows || rows_defer_)) control_->gdn_pend = (j + 1) | (control_->gdn_pend & 0x100u);
+  else control_->gdn_live = (control_->gdn_live + gdn_slots() - (kept - 1 - j) % gdn_slots()) % gdn_slots();
+  control_->pos = s.verify_pos + j + 1;
+  control_->n_active = 1;
+  control_->cur_token[0] = next_token;
 }
 
 void Engine::mtp_step1() {
@@ -1330,6 +1637,8 @@ void Engine::mtp_step1() {
 }
 
 void Engine::flush_gdn(const Seq& s) const {
+  flush_moves();
+  const common::RoundCommit commit_part;
   if (!s.pend || (s.control->gdn_pend & 0xFFu) == 0) return;
   const uint32_t n = s.control->n_active;
   s.control->n_active = 0;
@@ -1381,17 +1690,59 @@ void Engine::snap_wait() const {
   snap_pending_ = false;
 }
 
+l0::CmdList& Engine::snap_end() const {
+  if (!snap_end_) snap_end_ = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(ctx_));
+  return *snap_end_;
+}
+
+l0::CmdList& Engine::snap_rows() const {
+  if (!snap_rows_) snap_rows_ = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(ctx_));
+  return *snap_rows_;
+}
+
+void Engine::snap_beside_wait() const {
+  if (snap_end_) snap_end_->host_synchronize();
+  if (snap_rows_) snap_rows_->host_synchronize();
+}
+
+void Engine::snap_state_wait() const {
+  if (mtp_) return snap_beside_wait();   // the next call rewrites the head's last K/V row
+  if (snap_end_) snap_end_->host_synchronize();
+}
+
+bool Engine::snap_beside_done() const {
+  return (!snap_end_ || snap_end_->host_synchronize(0)) && (!snap_rows_ || snap_rows_->host_synchronize(0));
+}
+
+void Engine::snap_view(bool on) {
+  if (on && !seq().snapped)
+    throw std::logic_error("runtime::Engine::snap_view: the last pass had no snapshot point inside the slot's run");
+  seq().snap_view = on;
+}
+
+uint8_t* Engine::snap_image() {
+  if (std::exchange(image_saving_, false)) snap_rows().host_synchronize();
+  std::unique_ptr<l0::Mem>& m = seq().snap_sh;
+  if (!m) m = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, state_bytes());
+  return m->as<uint8_t>();
+}
+
 void Engine::save_state(void* host) const {
-  flush_projection();
   auto* h = static_cast<uint8_t*>(host);
   const Seq& s = seq();
+  if (s.snap_view) {   // the point inside the last pass: its image, already in the host layout
+    if (!snap_beside_) return void(std::memcpy(h, s.snap_sh->ptr(), state_bytes()));
+    snap_rows().copy(h, s.snap_sh->ptr(), state_bytes());
+    image_saving_ = true;
+    return;
+  }
+  flush_projection();
   // inside a mid-prompt hook with the MTP head or a one-sequence drafter the next chunk rewrites the state, the ring
   // and hh row 0 or the drafter's ring, so they are copied in the host layout into a staging - the MTP head's
   // (EngineSizes::snap_stage, one for every sequence: a hook waits for the last one's copies first), else the
   // sequence's verify slots (from state 1 on; a prefill keeps slot 0 live, mtp_normalise_live), or the drafter's
-  // (EngineSizes::df_slots) - and go to the host from there on the copy engine, beside the next chunk. Qwen3.8 +
-  // DFlash one card, 32k cold served: the synchronous copies cost ~100 ms to the first id (the cards wait for each
-  // hook's ~150 MB device-to-host copy).
+  // (EngineSizes::df_slots) - and go to the host from there on the copy engine, beside the next chunk. With
+  // synchronous copies the cards wait for each hook's device-to-host copy (~150 MB on Qwen3.8 + DFlash).
   if (snap_async_ && (mtp_ || (drafter_ && own_.df_slots && state_bytes() <= own_.df_slots->size()))) {
     const size_t gdn = persist_.gdn_state.size(), ring = persist_.conv_ring.size();
     uint8_t* const stage = own_.snap_stage ? own_.snap_stage->as<uint8_t>()
@@ -1404,20 +1755,21 @@ void Engine::save_state(void* host) const {
     snap_copy(h, stage, state_bytes());
     return;
   }
-  // The LIVE GDN slot (after a commit it may be one of gdn_spec's; of the
-  // drafter's slots). (as ruled there): with a drafter its whole ring
+  // The LIVE GDN slot (after a commit it may be one of gdn_spec's, or of the
+  // drafter's slots). With a drafter its whole ring
   // follows, so a restore resumes the drafter bitwise where this snapshot found it.
   // on the copy engine, as Inkling's (the device-to-host runs at ~2/3 of the compute list's time) - its own
   // list, so the wait is for these copies only, not for a hook's still in flight on snap_bcs_.
-  l0::CmdList list = l0::CmdList::immediate_copy(ctx_);
+  l0::CmdList& list = snap_end();
   list.copy(h, live_gdn_slot(), persist_.gdn_state.size());
   list.copy(h + persist_.gdn_state.size(), s.ring, persist_.conv_ring.size());
   if (mtp_) list.copy(h + persist_.gdn_state.size() + persist_.conv_ring.size(), s.hh, hid_bytes(*model_.desc));
   if (drafter_) drafter_->save_ring(list, h + persist_.gdn_state.size() + persist_.conv_ring.size());
-  list.host_synchronize();
+  if (!snap_beside_) list.host_synchronize();
 }
 
 void Engine::load_state(const void* host, uint32_t pos) {
+  draft_end();
   seq().pending = nullptr;
   drop_rows_commits();
   const auto* h = static_cast<const uint8_t*>(host);
@@ -1487,10 +1839,12 @@ void Engine::save_kv(uint32_t begin, uint32_t end, void* host) const {
   auto* h = static_cast<uint8_t*>(host);
   const std::vector<KvRun> runs = kv_runs(persist_, mtp_.get(), kv_rows(seq(), begin, end));
   if (!snap_async_) {
+    l0::CmdList& list = snap_rows();
     for (const KvRun& r : runs) {
-      imm_.copy(h, r.dev, r.bytes);
+      list.copy(h, r.dev, r.bytes);
       h += r.bytes;
     }
+    if (!snap_beside_) list.host_synchronize();
     return;
   }
   // inside a mid-prompt hook: later chunks write rows from the hook's end on, so the runs go to the host on

@@ -27,7 +27,7 @@ struct ChunkMedia {
   std::span<const std::array<uint32_t, 2>> runs;   // the chunk rows the media's rows replace: {first, count}, ascending
 };
 
-// The buffers one chunk in flight stages its media in: the positions of up to kMaxPassRuns runs back to back, written
+// The buffers one chunk in flight stages its media in: the positions of up to kMaxPassParts parts back to back, written
 // in host memory and copied once a chunk to the device copy the writers read (upload: every attention prep of every
 // layer reads them, so none reads host memory), and, made on the first request with rows, the bf16 rows of a chunk at
 // the chunk cap in host memory (copied once over the embedding's rows). Outside the device plan: the positions' device
@@ -63,12 +63,12 @@ class MediaStage {
   void upload(Context& cx) { cx.copy(pos3_dev_.ptr(), pos3_.ptr(), size_t(pos_off_) * 3 * 4); }
 
  private:
-  static size_t pos3_bytes(uint32_t cap) { return size_t(cap + qwen4exp::kMediaBlock * (kMaxPassRuns + 1)) * 3 * 4; }
+  static size_t pos3_bytes(uint32_t cap) { return size_t(cap + qwen4exp::kMediaBlock * (kMaxPassParts + 1)) * 3 * 4; }
   l0::Context& ctx_;
   uint32_t cap_, hidden_;
   l0::Mem pos3_, pos3_dev_;
   std::unique_ptr<l0::Mem> rows_;
-  std::array<qwen4exp::MediaRuns, kMaxPassRuns> runs_;
+  std::array<qwen4exp::MediaRuns, kMaxPassParts> runs_;
   uint32_t pos_off_ = 0, nruns_ = 0;
 };
 

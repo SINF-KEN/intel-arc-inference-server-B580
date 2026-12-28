@@ -2,8 +2,6 @@
 
 usage: python mk_ids.py '<snapshot glob>' <out.ids> <text file>...
 The snapshot's own tokenizer.json is used; the first 2048 ids are written.
-The held-out evaluation text is docs/05-perf-model.md and
-src/runtime/prefill/context.cc.
 """
 import sys, glob
 from tokenizers import Tokenizer

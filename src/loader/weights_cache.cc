@@ -63,7 +63,7 @@ WeightsCache::WeightsCache(const std::string& dir, const std::string& name, cons
   hit_ = fs::exists(fs::path(path_) / "complete") && read_text(fs::path(path_) / "key.txt") == key_;
   if (hit_) return;
   // a miss: this checkpoint and layout's entries out (a partial one, an older key), and those named without a
-  // checkpoint (`<caller's name>-<hex>`, written before entries named one), then this one's key
+  // checkpoint (`<caller's name>-<hex>`), then this one's key
   fs::create_directories(dir_);
   for (const fs::directory_entry& e : fs::directory_iterator(dir_)) {
     const std::string n = e.path().filename().string();

@@ -14,7 +14,7 @@ the next user task when the model answers without a call. Sampling: the card's T
 Per turn it records the finish reason, reasoning / content sizes, the calls, and a verdict:
   answer   - content, no call, finish stop
   call     - one or more parsed tool calls, finish tool_calls
-  STALL    - reasoning but no content and no call (the community report's symptom)
+  STALL    - reasoning but no content and no call
   LEFTOVER - "<tool_call>" text left in content (a call the parser could not read)
   LENGTH   - finish length (the max_tokens budget hit)
 The summary also counts the calls: valid (a known tool, arguments a JSON object with every required key) or invalid,

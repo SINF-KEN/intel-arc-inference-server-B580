@@ -10,24 +10,24 @@
 namespace loader {
 
 // A mmapped tensor is reinterpret_cast to uint32_t/uint16_t/float; the
-// safetensors data section is 8-aligned on every file seen so far, but a loud
-// failure beats undefined behaviour if a future checkpoint pads differently.
+// safetensors format does not promise the alignment of its data section, and a loud
+// failure beats undefined behaviour on a file that pads differently.
 // Every such cast in the loader goes through this first.
 void check_align(const void* p, size_t a, const std::string& name);
 
 // **Two spellings of the same quantisation, and the loader accepts both.**
-// Measured against the two checkpoints this project runs (2026-08-26):
+// Two checkpoints of the same model, one in each:
 //
 //   Vishva007/Qwen3.8-27B-W4A16-AutoRound-GPTQ  (published, bf16 lm_head)
 //     quant_method "gptq", provider "auto-round", desc_act false,
 //     `dynamic` = 98 regex rules, all "-:", 400 `g_idx` tensors shipped.
-//   qwen38-27b-w4g64-rtn/Qwen3.8-27B-w4g64      (ours, int4 lm_head)
+//   an AutoRound export with an int4 lm_head
 //     quant_method "auto-round", packing_format "auto_round:auto_gptq",
 //     **no `desc_act` key at all**, **no `dynamic` key** - the exclusions are
 //     `extra_config`, a per-module object - and **no `g_idx` tensor anywhere**.
 //
 // Nothing here is trusted to decide what a tensor *is*: that is
-// `LinearSrc::classify` on the shipped suffixes (docs/02's rule). What this
+// `LinearSrc::classify` on the shipped suffixes (docs/02-formats.md). What this
 // parse does is refuse a checkpoint whose *arithmetic* differs from the one the
 // kernels implement - a different group size, an asymmetric zero point, an
 // activation-order permutation - and it has to read two vocabularies to do it.
@@ -38,7 +38,7 @@ struct QuantConfig {
   // it was inferred rather than read. `loader::load` then proves it from the
   // bytes: an undeclared desc_act with any `g_idx` tensor in the checkpoint is
   // a throw, because `g_idx` is the only mechanism an activation-order
-  // permutation has (docs/13, "The three data asserts").
+  // permutation has (docs/13-loader.md, "Data checks").
   bool desc_act_declared = false;
   std::string quant_method, packing_format;
   size_t dynamic_rule_count = 0;   // GPTQ `dynamic`: "-:" exclusion regexes
@@ -55,6 +55,9 @@ struct QuantConfig {
   // block (128), both 0 when the export has none.
   size_t extra_int3 = 0;
   uint32_t expert_rot_block = 0;
+  // Also set there only: `bits` 8 is the W8A16 export's top level (every quantised module int8 g64 sym, extra_config
+  // entries bits 16 or 8), counted in extra_int8; parse itself reads 4 only.
+  size_t extra_int8 = 0;
   // Takes the whole config.json value and reads its quantization_config.
   // Throws unless bits==4, group_size is 64 or 128, sym, and desc_act is false
   // or absent; throws on any "+:" dynamic rule that is not an exact restatement
@@ -68,10 +71,9 @@ struct QuantConfig {
   // linear's scales at load: g64 group 2j and 2j+1 both take g128 group j's
   // scale. The dequant is scale * (q - 8) per weight, so the expanded tensor
   // dequantises to exactly the g128 checkpoint's weights; it costs g64's bytes
-  // (4.25 bits, not 4.125). A dedicated g128 kernel is a recorded future idea
-  // (docs/13-loader.md, "g128 checkpoints").
+  // (4.25 bits, not 4.125; docs/13-loader.md).
   //
-  // **The third spelling: llm-compressor's compressed-tensors** (docs/13
+  // **The third spelling: llm-compressor's compressed-tensors** (docs/13-loader.md
   // "compressed-tensors symmetric checkpoints"). `quant_method: compressed-tensors`,
   // `format: pack-quantized`, and per `config_groups.*.weights` {num_bits 4, type int,
   // symmetric true, strategy group, group_size 64 | 128, actorder}. Accepted only when
@@ -108,7 +110,8 @@ enum class Int4Packing { Gptq, CompressedTensors };
 struct LinearSrc {
   WKind kind;
   uint32_t K = 0, N = 0;
-  const uint32_t* qweight = nullptr;  // Int4: [K/8][N]
+  uint32_t bits = 4;                  // Int4 (GPTQ): 4, or 8 (qweight [K/4][N], zero point 128)
+  const uint32_t* qweight = nullptr;  // Int4: [K/8][N] ([K/4][N] at bits 8)
   const uint16_t* scales = nullptr;   // Int4: [K/64][N] f16, always g64 (see below)
   // The checkpoint's own group size: 64, or 128 when `scales` points at the
   // g64 expansion held by `expanded_scales` (QuantConfig::parse's comment).
@@ -125,12 +128,15 @@ struct LinearSrc {
   bool ct_g_idx = false;              // compressed-tensors: a weight_g_idx was read (identity)
   const uint16_t* weight = nullptr;   // Bf16: [N][K] row-major
   std::string name;
-  // Suffix presence decides the kind; labels are never trusted (doc 02). Int4 is
+  // Suffix presence decides the kind; labels are never trusted (docs/02-formats.md). Int4 is
   // `.qweight` + `.scales` (GPTQ v1) or `.weight_packed` + `.weight_scale` +
   // `.weight_shape` (compressed-tensors pack-quantized, symmetric; converted here -
   // the ONE conversion point every loader path goes through: dense,
   // the MoE experts, the MTP head's MoE layer); Bf16 is `.weight`.
-  static LinearSrc classify(const SafetensorsSet& set, const std::string& prefix);
+  // `bits` 8: the qweight is GPTQ's 8-bit [K/4][N] (the W8A16 export, loader::q4_forms reads the width) - K from its
+  // rows at four codes a word; the caller knows the width, the tensor's shape alone cannot tell an int8 g64 linear from
+  // an int4 g128 one of twice the K.
+  static LinearSrc classify(const SafetensorsSet& set, const std::string& prefix, uint32_t bits = 4);
   // The kind alone, from the same suffixes, without reading or converting a byte.
   static WKind kind_of(const SafetensorsSet& set, const std::string& prefix);
   // The checkpoint tensors (suffixes of `name`) this linear was read from - what a
@@ -144,7 +150,7 @@ struct LinearSrc {
 
 // An Int4 linear's checkpoint bytes: the GPTQ qweight [K/8][N] u32 plus the scales [K/group][N] f16.
 inline size_t int4_src_bytes(const LinearSrc& s) {
-  return size_t(s.K / 8) * s.N * 4 + size_t(s.K / s.group) * s.N * 2;
+  return size_t(s.K / (32 / s.bits)) * s.N * 4 + size_t(s.K / s.group) * s.N * 2;
 }
 
 // What the scan counted but did not reject.
@@ -169,15 +175,16 @@ struct QuantScan {
 };
 
 // Scans every .qzeros word (must be 0x77777777 - GPTQ v1 stores zero-1, i.e.
-// symmetric zero point 8), every .g_idx (the identity k / group, the group
+// symmetric zero point 8; a tensor whose first word is 0x7F7F7F7F is int8's,
+// zero point 128, and every word must be that), every .g_idx (the identity k / group, the group
 // read from the module's own .scales shape: 64, or 128; 64 when the module
 // ships no .scales), and every
 // .scales f16 (must be finite - the dequant is scale*(q-8) with no guard, so a
 // NaN/Inf scale poisons a whole group of 64). Throws with tensor name, element
 // index and value on the first violation.
 //
-// Subnormal f16 scales are **counted, not rejected**: this checkpoint really
-// has them (measured 2026-08-25). The device reads the f16 word natively and
+// Subnormal f16 scales are **counted, not rejected**: shipped checkpoints
+// have them. The device reads the f16 word natively and
 // common::f16_to_f32 decodes subnormals exactly, so they are reported rather
 // than treated as corruption.
 //

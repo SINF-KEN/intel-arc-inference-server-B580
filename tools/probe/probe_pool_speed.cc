@@ -22,9 +22,9 @@
 // every slot prefilled with `depth` ids of tests/golden/prompts/long32k.ids (each from its own offset). Then, per
 // round, every arm in a rotated order, `steps` steps each, greedy - real drafts, real acceptance:
 //
-//   1 plain        slot 0 alone, its own lists: verify(0) + commit (today's --spec off step with the head loaded)
+//   1 plain        slot 0 alone, its own lists: verify(0) + commit (the --spec off step with the head loaded)
 //   1 plain s<q>   the same on slot q >= 1 (its own depth, --depths)
-//   1 mtp K=k      slot 0 alone, its own lists: draft(k) + verify(k) + the longest agreeing prefix (today's --spec mtp)
+//   1 mtp K=k      slot 0 alone, its own lists: draft(k) + verify(k) + the longest agreeing prefix (--spec mtp)
 //   n plain        n slots, one verify_rows step of n rows (k = 0 each) + n commits
 //   n K=a,b,..     n slots at those K: the drafts of every slot with K > 0 - ONE draft_rows step per draft index
 //                  (build_draft_rows: the head and lm_head read once for all of them; a lone drafting slot its own
@@ -457,7 +457,7 @@ int main(int argc, char** argv) {
     arms.push_back(arm("1 plain s" + std::to_string(q), 1, 0));
     arms.back().slot = q;
   }
-  // n slots: plain; K the same everywhere (rows draft and, for the record, own drafts) within the engine's rows; and the
+  // n slots: plain; K the same everywhere (rows draft and own drafts) within the engine's rows; and the
   // 8-row budget's two
   // allocations at 3 / 4 slots - the oldest request first (3, then what is left) or one at a time round the rows.
   for (uint32_t n = 2; n <= S; ++n) {

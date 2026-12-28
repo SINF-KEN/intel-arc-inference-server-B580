@@ -1,0 +1,9053 @@
+{
+ "root": {
+  "$defs": {
+   "M": {
+    "type": "string",
+    "enum": [
+     "fast",
+     "1"
+    ]
+   },
+   "I": {
+    "type": "integer"
+   },
+   "Loop": {
+    "$ref": "#/$defs/Loop"
+   },
+   "N": {
+    "$defs": {
+     "X": {
+      "type": "string"
+     }
+    }
+   }
+  }
+ },
+ "text": [
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "text": "\"q\"",
+   "want": "\"\\\"q\\\"\""
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "text": "true",
+   "want": "true"
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "text": "{\"a\": 1}",
+   "want": "{\"a\": 1}"
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "text": " null",
+   "want": "null"
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "text": "true",
+   "want": "true"
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "text": "{\"a\": 1}",
+   "want": "{\"a\": 1}"
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "text": " null",
+   "want": "null"
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "text": "true",
+   "want": "true"
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "text": "True",
+   "want": "true"
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "text": "{\"a\": 1}",
+   "want": "{\"a\": 1}"
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "text": " null",
+   "want": "null"
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "text": "true",
+   "want": "true"
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "text": "None",
+   "want": "null"
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "text": "{\"a\": 1}",
+   "want": "{\"a\": 1}"
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "text": " null",
+   "want": "null"
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "text": "true",
+   "want": "true"
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "text": "{\"a\": 1}",
+   "want": "{\"a\": 1}"
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "text": " null",
+   "want": "null"
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "text": "true",
+   "want": "true"
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "text": "{\"a\": 1}",
+   "want": "{\"a\": 1}"
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "text": " null",
+   "want": "null"
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "text": "None",
+   "want": "null"
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"\\\"q\\\"\""
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "text": "true",
+   "want": "true"
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "text": "true",
+   "want": "true"
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "{\"a\": 1}"
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "text": "true",
+   "want": "true"
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "{\"a\": 1}"
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "text": " null",
+   "want": "null"
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "None",
+   "want": "null"
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"\\\"q\\\"\""
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "None",
+   "want": "null"
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"\\\"q\\\"\""
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "true",
+   "want": "true"
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "None",
+   "want": "null"
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "{\"a\": 1}"
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": " null",
+   "want": "null"
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "{\"a\": 1}"
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "None",
+   "want": "null"
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": " null",
+   "want": "null"
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "None",
+   "want": "null"
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": " null",
+   "want": "null"
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"\\\"q\\\"\""
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "text": "None",
+   "want": "null"
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"\\\"q\\\"\""
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "enum None|null",
+   "schema": {
+    "enum": [
+     "None",
+     null
+    ]
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "enum None|null",
+   "schema": {
+    "enum": [
+     "None",
+     null
+    ]
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"\\\"q\\\"\""
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"\\\"q\\\"\""
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "text": "\"q\"",
+   "want": "\"\\\"q\\\"\""
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "text": "\"q\"",
+   "want": "\"\\\"q\\\"\""
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "text": "true",
+   "want": "true"
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "text": "{\"a\": 1}",
+   "want": "{\"a\": 1}"
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "text": " null",
+   "want": "null"
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "text": "\"q\"",
+   "want": "\"\\\"q\\\"\""
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "text": "true",
+   "want": "true"
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "text": "{\"a\": 1}",
+   "want": "{\"a\": 1}"
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "text": " null",
+   "want": "null"
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "text": "true",
+   "want": "true"
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "text": "{\"a\": 1}",
+   "want": "{\"a\": 1}"
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "text": " null",
+   "want": "null"
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "text": "true",
+   "want": "true"
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "text": "{\"a\": 1}",
+   "want": "{\"a\": 1}"
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "text": " null",
+   "want": "null"
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "text": "\"q\"",
+   "want": "\"\\\"q\\\"\""
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"\\\"q\\\"\""
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "text": "null",
+   "want": "\"null\""
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "text": "\"q\"",
+   "want": "\"\\\"q\\\"\""
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "text": "true",
+   "want": "true"
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "text": "{\"a\": 1}",
+   "want": "{\"a\": 1}"
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "text": " null",
+   "want": "null"
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "text": "123",
+   "want": "\"123\""
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "text": "1.0",
+   "want": "\"1.0\""
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "text": "1.10",
+   "want": "\"1.10\""
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "text": "1e5",
+   "want": "\"1e5\""
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "text": "true",
+   "want": "\"true\""
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "text": "None",
+   "want": "null"
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "text": "[1]",
+   "want": "\"[1]\""
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "text": "{\"a\": 1}",
+   "want": "\"{\\\"a\\\": 1}\""
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "text": "\"q\"",
+   "want": "\"\\\"q\\\"\""
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "text": " null",
+   "want": "\" null\""
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "text": "100000000000000000000",
+   "want": "\"100000000000000000000\""
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "text": "abc",
+   "want": "\"abc\""
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "text": "123",
+   "want": "123"
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "text": "1.0",
+   "want": "1.0"
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "text": "1.10",
+   "want": "1.1"
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "text": "1e5",
+   "want": "100000.0"
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "text": "true",
+   "want": "true"
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "text": "True",
+   "want": "\"True\""
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "text": "null",
+   "want": "null"
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "text": "None",
+   "want": "\"None\""
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "text": "[1]",
+   "want": "[1]"
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "text": "{\"a\": 1}",
+   "want": "{\"a\": 1}"
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "text": "\"q\"",
+   "want": "\"q\""
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "text": "",
+   "want": "\"\""
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "text": " null",
+   "want": "null"
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "text": "100000000000000000000",
+   "want": "100000000000000000000"
+  }
+ ],
+ "json": [
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "value": 5,
+   "want": "5"
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "value": true,
+   "want": "true"
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "value": null,
+   "want": "null"
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "value": [
+    1
+   ],
+   "want": "[1]"
+  },
+  {
+   "name": "str",
+   "schema": {
+    "type": "string"
+   },
+   "value": {
+    "a": 1
+   },
+   "want": "{\"a\":1}"
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "int",
+   "schema": {
+    "type": "integer"
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "number",
+   "schema": {
+    "type": "number"
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "bool",
+   "schema": {
+    "type": "boolean"
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "null",
+   "schema": {
+    "type": "null"
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "array",
+   "schema": {
+    "type": "array"
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "object",
+   "schema": {
+    "type": "object"
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "value": 5,
+   "want": "5"
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "value": true,
+   "want": "true"
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": "[1]"
+  },
+  {
+   "name": "[string,null]",
+   "schema": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": "{\"a\":1}"
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "[string,integer]",
+   "schema": {
+    "type": [
+     "string",
+     "integer"
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "[string,number]",
+   "schema": {
+    "type": [
+     "string",
+     "number"
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "enum a|1|2",
+   "schema": {
+    "enum": [
+     "a",
+     1,
+     2
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "[string,number,boolean]",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean"
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "5 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array"
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "6 types",
+   "schema": {
+    "type": [
+     "string",
+     "number",
+     "boolean",
+     "object",
+     "array",
+     "null"
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": 5,
+   "want": "5"
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": true,
+   "want": "true"
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": "[1]"
+  },
+  {
+   "name": "Optional[str]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": "{\"a\":1}"
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": 5,
+   "want": "5"
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": true,
+   "want": "true"
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": "[1]"
+  },
+  {
+   "name": "oneOf str|null",
+   "schema": {
+    "oneOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": "{\"a\":1}"
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "Optional[int]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "Union[str,list]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     }
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "Union[str,dict]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "object"
+     }
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "str|list|None",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "Union[str,int,None]",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "value": 5,
+   "want": "5"
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "value": true,
+   "want": "true"
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "value": null,
+   "want": "null"
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": "[1]"
+  },
+  {
+   "name": "enum strnum",
+   "schema": {
+    "enum": [
+     "1",
+     "2"
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": "{\"a\":1}"
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "value": 5,
+   "want": "5"
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "value": true,
+   "want": "true"
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": "[1]"
+  },
+  {
+   "name": "enum str|null",
+   "schema": {
+    "enum": [
+     "a",
+     null
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": "{\"a\":1}"
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "value": 5,
+   "want": "5"
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "value": true,
+   "want": "true"
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "value": null,
+   "want": "null"
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": "[1]"
+  },
+  {
+   "name": "string+enum ints",
+   "schema": {
+    "type": "string",
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": "{\"a\":1}"
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "value": 5,
+   "want": "5"
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "value": true,
+   "want": "true"
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "value": null,
+   "want": "null"
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": "[1]"
+  },
+  {
+   "name": "string+enum bools",
+   "schema": {
+    "type": "string",
+    "enum": [
+     true,
+     false
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": "{\"a\":1}"
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "value": 5,
+   "want": "5"
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "value": true,
+   "want": "true"
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "value": null,
+   "want": "null"
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "value": [
+    1
+   ],
+   "want": "[1]"
+  },
+  {
+   "name": "string+const int",
+   "schema": {
+    "type": "string",
+    "const": 42
+   },
+   "value": {
+    "a": 1
+   },
+   "want": "{\"a\":1}"
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "value": 5,
+   "want": "5"
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "value": true,
+   "want": "true"
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "value": null,
+   "want": "null"
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "value": [
+    1
+   ],
+   "want": "[1]"
+  },
+  {
+   "name": "const str",
+   "schema": {
+    "const": "42"
+   },
+   "value": {
+    "a": 1
+   },
+   "want": "{\"a\":1}"
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "const int",
+   "schema": {
+    "const": 42
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "value": 5,
+   "want": "5"
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "value": true,
+   "want": "true"
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "value": null,
+   "want": "null"
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "value": [
+    1
+   ],
+   "want": "[1]"
+  },
+  {
+   "name": "$ref enum",
+   "schema": {
+    "$ref": "#/$defs/M"
+   },
+   "value": {
+    "a": 1
+   },
+   "want": "{\"a\":1}"
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "$ref int",
+   "schema": {
+    "$ref": "#/$defs/I"
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "$ref loop",
+   "schema": {
+    "$ref": "#/$defs/Loop"
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "$ref missing",
+   "schema": {
+    "$ref": "#/$defs/Q"
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "value": 5,
+   "want": "5"
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "value": true,
+   "want": "true"
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "value": null,
+   "want": "null"
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "value": [
+    1
+   ],
+   "want": "[1]"
+  },
+  {
+   "name": "$ref nested",
+   "schema": {
+    "$ref": "#/$defs/N/$defs/X"
+   },
+   "value": {
+    "a": 1
+   },
+   "want": "{\"a\":1}"
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "value": 5,
+   "want": "5"
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "value": true,
+   "want": "true"
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "value": null,
+   "want": "null"
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": "[1]"
+  },
+  {
+   "name": "allOf[ref]",
+   "schema": {
+    "allOf": [
+     {
+      "$ref": "#/$defs/M"
+     }
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": "{\"a\":1}"
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "value": 5,
+   "want": "5"
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "value": true,
+   "want": "true"
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "value": null,
+   "want": "null"
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "value": [
+    1
+   ],
+   "want": "[1]"
+  },
+  {
+   "name": "allOf[union,str]",
+   "schema": {
+    "allOf": [
+     {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     {
+      "type": "string"
+     }
+    ]
+   },
+   "value": {
+    "a": 1
+   },
+   "want": "{\"a\":1}"
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "untyped",
+   "schema": {},
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "value": 5,
+   "want": "5"
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "value": true,
+   "want": "true"
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "value": [
+    1
+   ],
+   "want": "[1]"
+  },
+  {
+   "name": "str nullable",
+   "schema": {
+    "type": "string",
+    "nullable": true
+   },
+   "value": {
+    "a": 1
+   },
+   "want": "{\"a\":1}"
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "value": "x",
+   "want": "x"
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "value": 5,
+   "want": 5
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "value": true,
+   "want": true
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "value": null,
+   "want": null
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "value": [
+    1
+   ],
+   "want": [
+    1
+   ]
+  },
+  {
+   "name": "type str (odd name)",
+   "schema": {
+    "type": "str"
+   },
+   "value": {
+    "a": 1
+   },
+   "want": {
+    "a": 1
+   }
+  }
+ ]
+}

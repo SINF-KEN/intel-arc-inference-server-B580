@@ -17,9 +17,7 @@ class Context;
 // The prefill path's module/kernel cache - `kernel(variant,
 // entry)`, living **beside** `Context` rather than on it.
 //
-// **Why it is not a member of `Context`.** It was placed here while `Context` was
-// compiled into a separate shared library (the sycl-tla backend's, gone since
-// 2026-10-27), and it stays: `l0::Module` and `l0::Kernel` are `b70_l0` symbols
+// **Why it is not a member of `Context`.** `l0::Module` and `l0::Kernel` are `b70_l0` symbols
 // with out-of-line constructors, and this class hands `Context` a
 // `ze_kernel_handle_t` through `l0::Kernel::handle()`, which is inline.
 //
@@ -45,6 +43,9 @@ class KernelCache {
     return get(variant, entry);
   }
 
+  // The use whose second binaries (kernels::variant_for) `get` hands out from here on; "": every variant's own.
+  void use(const std::string& name) { use_ = name; }
+
   // The SiLU epilogues' table (SILU_SIG: pf_gemm.cl's pf_silu_table), bf16 [65536], entry h the epilogue's own
   // rne(silu(bf16 h)): written on this cache's device by the first call, on `cx`'s list ahead of the launch that
   // reads it (an in-order list), and kept for the cache's lifetime. 128 KiB.
@@ -55,8 +56,11 @@ class KernelCache {
   l0::Context& l0() const { return ctx_; }
 
  private:
+  l0::Kernel& load(const std::string& variant, const char* entry);
   l0::Context& ctx_;
-  std::map<std::string, std::unique_ptr<l0::Module>> modules_;
+  std::string use_;
+  std::map<std::string, std::string> second_;   // "<use>/<variant>" -> kernels::variant_for
+  std::map<std::string, std::shared_ptr<l0::Module>> modules_;
   std::map<std::string, std::unique_ptr<l0::Kernel>> kernels_;
   std::unique_ptr<l0::Mem> silu_;
 };

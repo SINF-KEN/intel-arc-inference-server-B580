@@ -3,6 +3,7 @@
 #include <bit>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <initializer_list>
 #include <span>
 #include <string>
@@ -612,6 +613,56 @@ int main(int argc, char** argv) {
       const auto up8_bits = read(up_r, float{});
       for (size_t i = 0; i < up_rows.size(); ++i) CHECK_EQ(bits(up8_bits[i]), bits(up_rows[i]));
     }
+    // A controller as one launch (ink_controller) at each row count and stream count the build holds that kernel for,
+    // against its four launches (the mix and its A row, the down and the up projection, the blend and its norm): the
+    // normed rows' bits at 1 / 3 / 5 states, a shared and a per-stream query.
+    for (uint32_t R = 1; R <= 16; ++R)
+      for (const uint32_t ss : {3u, 1u}) {
+        const auto one_name = ink::controller_one(R, ss);
+        if (!std::filesystem::exists(kernels::path(one_name))) continue;
+        constexpr uint32_t rank = ink::D::controller_rank, C = 5;
+        std::vector<l0::Mem> dw, fw_, gw;
+        for (uint32_t i = 0; i < ss; ++i) {
+          std::vector<uint16_t> d(rank * 2 * H), f(H * rank), g_(H * rank);
+          for (auto& x : d) x = common::f32_to_bf16(next(.1f));
+          for (auto* v : {&f, &g_})
+            for (auto& x : *v) x = common::f32_to_bf16(next(.5f));
+          dw.push_back(upload(d));
+          fw_.push_back(upload(f));
+          gw.push_back(upload(g_));
+        }
+        auto ost = upload(values((C - 1) * R * H, 4.f)), ola = upload(values(R * H, 4.f));
+        auto oqu = upload(values(ss * H, 1.f)), ome = upload(values(ss * R * H, 3.f));
+        l0::Mem omixed(ctx, l0::MemKind::Device, ss * R * H * 4), ocat(ctx, l0::MemKind::Device, ss * R * 2 * H * 2);
+        l0::Mem olow(ctx, l0::MemKind::Device, ss * R * rank * 2), ofg(ctx, l0::MemKind::Device, 2 * ss * R * H * 4);
+        l0::Mem four(ctx, l0::MemKind::Device, ss * R * H * 2), one(ctx, l0::MemKind::Device, ss * R * H * 2);
+        l0::Module dn(ctx, kernels::path(ink::controller(R, true))), up(ctx, kernels::path(ink::controller(R, false)));
+        l0::Module one_module(ctx, kernels::path(one_name));
+        const uint32_t dg = ink::kControllerDown.cols * ink::kControllerDown.ksplit, dx = rank / ink::kControllerDown.cols;
+        const void* none = nullptr;
+        const auto of = [&](const std::vector<l0::Mem>& w, uint32_t i) -> const void* { return i < ss ? w[i].ptr() : nullptr; };
+        const void* n1 = ss > 1 ? g1.ptr() : nullptr, *n2 = ss > 1 ? g2.ptr() : nullptr;
+        for (const uint32_t states : {1u, 3u, 5u})
+          for (const uint32_t shared : {0u, 1u}) {
+            list.fill(four.ptr(), 0xA5A5A5A5u, four.size());
+            list.fill(one.ptr(), 0xA5A5A5A5u, one.size());
+            run(split_glue, "ink_fused_mix_cat", fw, 1, R, ss, ost.ptr(), ola.ptr(), oqu.ptr(), ome.ptr(), omixed.ptr(),
+                ocat.ptr(), states, R, shared, eps);
+            run(dn, "gemv_bf16", dg, dx, ss, 1, of(dw, 0), of(dw, 1), of(dw, 2), none, none, none, ocat.ptr(), olow.ptr());
+            run(up, "gemv_bf16", 64, H / 64, ss, 2, of(fw_, 0), of(fw_, 1), of(fw_, 2), of(gw, 0), of(gw, 1), of(gw, 2),
+                olow.ptr(), ofg.ptr());
+            run(split_glue, "ink_fused_blend_norm", fw, 1, R, ss, omixed.ptr(), ome.ptr(), ofg.ptr(), four.ptr(), R, ss,
+                eps, g0.ptr(), n1, n2);
+            run(one_module, "ink_controller", fw, 1, R, ss, ost.ptr(), ola.ptr(), oqu.ptr(), ome.ptr(), one.ptr(), states,
+                shared, eps, of(dw, 0), of(dw, 1), of(dw, 2), of(fw_, 0), of(fw_, 1), of(fw_, 2), of(gw, 0), of(gw, 1),
+                of(gw, 2), g0.ptr(), n1, n2);
+            const auto got = read(one, uint16_t{});
+            same(read(four, uint16_t{}), got);
+            CHECK(std::none_of(got.begin(), got.end(), [](uint16_t v) { return v == 0xA5A5; }));
+          }
+        std::printf("The controller as one launch matches its four launches' bits at %u row%s of %u stream%s.\n", R,
+                    R > 1 ? "s" : "", ss, ss > 1 ? "s" : "");
+      }
   }
 
   std::puts("Inkling GPU depth mix, controller blend, short convolution, KV, relative attention and routing match host bits. Expert unions (2, 12 and 16 rows) match per-row bits. Split mixes and norms match the one-work-group kernels' bits. The candidate-ranked routing matches kol_route's bits. The controllers' verify rows (8, 12 and 16) match the one-row GEMVs' bits.");

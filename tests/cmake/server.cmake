@@ -20,6 +20,7 @@ add_executable(images_test server/images_test.cc)
 target_include_directories(images_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(images_test PRIVATE b70_server)
 add_test(NAME images_test COMMAND images_test ${CMAKE_SOURCE_DIR})
+b70_unit_test(images_allocation_test server/images_allocation_test.cc b70_server)
 # host: chat requests with images over HTTP on the mock engines and a fake vision side - the serial server and the
 # scheduler, the prefix cache on and off (restores past an unchanged image only), /tokenize, the refusals.
 b70_unit_test(images_server_test server/images_server_test.cc b70_server)
@@ -68,6 +69,10 @@ b70_unit_test(mtp_lookup_server_test server/mtp_lookup_server_test.cc b70_server
 
 # the --spec mtp policy on synthetic acceptance sequences, host only.
 b70_unit_test(adaptive_k_test server/adaptive_k_test.cc b70_server)
+# what a drafting round verifies: the drafts' odds, the steps' costs, chains or trees, one request or several (host only)
+b70_unit_test(round_planner_test server/round_planner_test.cc b70_server)
+# which of two ways a round runs, learned from the server's own rounds (host only)
+b70_unit_test(round_ways_test server/round_ways_test.cc b70_server)
 
 # --session-record (server::SessionRecord), host only.
 b70_unit_test(session_record_test server/session_record_test.cc b70_server)
@@ -93,6 +98,16 @@ b70_unit_test(step_k_test server/step_k_test.cc b70_server)
 
 # the batching scheduler over a mock batched engine, host only.
 b70_unit_test(scheduler_test server/scheduler_test.cc b70_server)
+# the shared KV memory as one component: the scheduler, the prefix cache per slot and the mock engine's page pool
+# under random sequences of requests, against the invariants of pages, positions, the store's budget and each
+# request's ids, and a request whose slot's idle session shares pages with a running chat on a full pool (host only).
+b70_unit_test(kv_component_test server/kv_component_test.cc b70_server)
+# a decode round's parts (common::RoundParts, B70_STEP_LOG): the arithmetic on given times, and the scheduler's lines over
+# mock engines - one card, several requests and one, each card stepping on its own. Host only.
+b70_unit_test(round_parts_test server/round_parts_test.cc b70_server)
+
+# Both cards' work at once (runtime::SideThread::both). Host only.
+b70_unit_test(side_thread_test runtime/side_thread_test.cc)
 
 # cli::ReplicaEngine (b70-serve --parallel replica: one engine per card behind the scheduler) over
 # two host mock engines - threads, bitwise per card, a card's failure, a restore across cards, the prefill cut. Host only.
@@ -100,6 +115,10 @@ b70_unit_test(replica_engine_test cli/replica_engine_test.cc b70_server)
 # the server's scheduler path over HTTP (cli::ReplicaEngine over two mock cards) against the serial
 # server - replies equal alone and concurrent, streamed, split-last, a disconnect, the 503, the request log. Host only.
 b70_unit_test(replica_server_test server/replica_server_test.cc b70_server)
+# a lost card, work that never ends and a card that stays full under the server: every client's error, the reason on
+# stderr, exit code 1 in bounded time - the driver's calls replaced in the test. Host only.
+b70_unit_test(lost_card_test server/lost_card_test.cc b70_server b70_l0)
+set_tests_properties(lost_card_test PROPERTIES TIMEOUT 120)
 
 # under --parallel replica: lookup inside MTP per request on each card, against the serial server.
 b70_unit_test(replica_lookup_server_test server/replica_lookup_server_test.cc b70_server)
@@ -130,6 +149,17 @@ add_executable(anthropic_test server/anthropic_test.cc)
 target_include_directories(anthropic_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(anthropic_test PRIVATE b70_server)
 add_test(NAME anthropic_test COMMAND anthropic_test ${CMAKE_SOURCE_DIR}/tests/golden/messages)
+
+# A chat's history in the next prompt: numbers digit by digit, the typing of call arguments, roles and parts, the
+# Messages API's assistant turn in the model's order, the shapes clients send, and two thinking blocks in one reply.
+add_executable(chat_history_test server/chat_history_test.cc)
+target_include_directories(chat_history_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(chat_history_test PRIVATE b70_server)
+add_test(NAME chat_history_test COMMAND chat_history_test ${CMAKE_SOURCE_DIR}/tests/golden/history)
+
+# A schema from a client is bounded: references that lead back to themselves, schemas and JSON nested too deep, a
+# grammar too large - each a refusal, never a crash or a run without end.
+b70_unit_test(grammar_bounds_test server/grammar_bounds_test.cc b70_server)
 
 # Structured output: JSON Schema to grammar, the mask, the output grammar, the constrained sampler and the 400s.
 b70_unit_test(structured_output_test server/structured_output_test.cc b70_server)

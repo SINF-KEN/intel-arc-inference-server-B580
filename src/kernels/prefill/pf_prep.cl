@@ -2,26 +2,23 @@
 // SiLU-mul, at **runtime `M`** and **S = 1**. Three entry points in one file,
 // prep.cl's pattern; variants are `-D` and `M` is NOT one of them.
 //
-// This file is `src/kernels/prep.cl:209-335` transcribed with exactly three
-// classes of edit, and nothing else:
+// This file is `src/kernels/prep.cl:209-335` with exactly three differences:
 //
-//   1. `#ifndef M / #define M 1` is gone. Every entry point takes `uint
-//      m_count` as its LAST argument, and every index expression that read `M`
+//   1. Every entry point takes `uint
+//      m_count` as its LAST argument, and every index expression over `M`
 //      reads `m_count`: `partials[((size_t)s * m_count + m) * K + k]`,
 //      `sumsq[(size_t)g * m_count + m]`. The compiled binary is therefore
-//      independent of the chunk width, which is what interfaces.md's
-//      "no per-M compiled variants on the prefill path" asks for.
+//      independent of the chunk width: the prefill path has no per-M compiled variants.
 //   2. `SILU_S` is **1**, not decode's 8. The prefill
 //      linears run without split-K, so `prep_silu_mul`'s `for (s < SILU_S)`
-//      loop -- which is what made the widened decode kernel move eight times
-//      the traffic it needed to -- folds one slice.
+//      loop folds one slice.
 //   3. `m = get_group_id(1)` stays and no mask is added: the grid's y extent
 //      IS `M` (the tile rule is `ceil(M/1)` with tile 1), so there is no tail
 //      tile here to mask. `m_count` is passed only so the strides above can be
 //      computed, and `pf_res_fold` is the one entry that truly needs it -- the
 //      `sumsq` rectangle is `[FOLD_G][m_count]`.
 //
-// **Everything else is the numerics contract and is untouched**: both bf16 RNE
+// **Everything else is the numerics contract**: both bf16 RNE
 // steps, the `fma` square-accumulate, `1.0f / sqrt(x)` (never `rsqrt`), the
 // `red[WG]` pairwise tree with a barrier after every step, and stage B's
 // ascending-`g` fold. `tests/prefill/pf_prep_test.cc` holds the M = 1 output
@@ -41,14 +38,8 @@
 #error "pf_prep: the prefill path is S = 1 -- a wider S_PREV means a producer that still emits decode's split-K rectangle, which at M = C would be a multi-TB buffer (1 slice against a whole split-K rectangle per row). Fix the producer, not this guard."
 #endif
 
-// **Reading `partials` as bf16 was measured and rejected** (parity program
-// S2(b)). At
-// S_PREV = 1 this
-// kernel's first act on `partials` IS `rne_bf16`, so a producer that stored the
-// rounded word would be bitwise free here -- and it was, and it saved 1.7 ms on
-// the `norm` row while costing the producing GEMM 9.3. Left as a note rather
-// than a variant so that nobody re-derives it; the reason is on the producer's
-// side and is recorded in pf_gemm.cl.
+// **`partials` are fp32**, though at S_PREV = 1 this kernel's first act on them is `rne_bf16`: the producing GEMM
+// stores fp32 faster (pf_gemm.cl's epilogue says why).
 
 #ifndef FOLD_G
 #define FOLD_G 20

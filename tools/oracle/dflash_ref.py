@@ -59,7 +59,7 @@ visits 5 / 23 / 41, the final-normed state after visit 47 for 48): `taps_from_sl
 slots to them; vLLM's layer + 1 convention does not apply. The drafter always runs the whole block (SGLang and the
 engine draft 7 and verify a prefix), so K < 7 drafts are the K = 7 block's prefix (`draft_block(..., rows=7)`).
 
-Run in the oracle container (tools/oracle/README.md, "DFlash reference").
+Run in the oracle container (tools/oracle/README.md, "Drafters").
 """
 from __future__ import annotations
 

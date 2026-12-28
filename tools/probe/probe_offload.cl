@@ -1,4 +1,4 @@
-// probe_offload.cl - (P0.3 / P0.5): the expert-offload probe's helper kernels (tools/probe/probe_offload.cc).
+// probe_offload.cl - the expert-offload probe's helper kernels (tools/probe/probe_offload.cc).
 // The expert GEMVs themselves are tools/probe/probe_offload_moe.cl (q4_moe.cl through a pointer table, generated).
 //
 //   po_page_check(ptrs, first_page, out, pages, ranges)   grid (ceil(pages / 64)), WG 64

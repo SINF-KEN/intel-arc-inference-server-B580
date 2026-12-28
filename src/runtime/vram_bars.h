@@ -4,7 +4,7 @@
 //
 //   VRAM, card 0 of 2                                       32.5 GB
 //   ████████████████████████████████▓▓▓▓▓▓▒▒░░░░░▚▚▚▞▞··········|||
-//   weights 18.2 GB, KV cache 3.4, MTP head 0.9, prefill scratch 0.9, free 4.8, reserve 1.0
+//   weights 18.2 GB, KV cache 3.4, MTP head 0.9, prefill scratch 0.9, free 4.8, reserve 1.5
 //
 // The bar is kVramCells cells scaled to the card's total: every used part and the reserve round(bytes / total x 64)
 // cells, at least 1 when above zero; free takes the cells that remain, so every card's bar is 64 cells and they line

@@ -377,7 +377,9 @@ int check_heads(Dev& d, Bins& b, const std::vector<float>& rope, const l0::Mem& 
     c.pos = p;
     l0::Mem ctrl(d.ctx, l0::MemKind::Shared, sizeof c);
     std::memcpy(ctrl.ptr(), &c, sizeof c);
-    const auto input = b.split ? split_input(qkv, 4) : qkv;
+    std::vector<float> parts;
+    if (b.split) parts = split_input(qkv, 4);
+    const std::vector<float>& input = b.split ? parts : qkv;
     l0::Mem bin = d.up(input), q = d.zeros(size_t(M) * QN * 10), kb = d.zeros(size_t(M) * KVN * 4),
             vb = d.zeros(size_t(M) * KVN * 4);
     l0::Kernel k(b.prep, "df_qkv_prep");

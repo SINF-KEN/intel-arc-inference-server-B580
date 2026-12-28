@@ -50,6 +50,14 @@ int main() {
     for (const std::string& s : q) found = found || s == want;
     CHECK(found);
   }
+  // nine to sixteen requests in one pass of 64 rows: the attention part over sixteen rings, the walk over sixteen
+  // Controls
+  for (const std::string& x : kd::seqs_variants(kd::kSeqsRowsWide, false, kd::kFlashNext, kd::kSeqsMost)) built(x);
+  CHECK(kd::seqs_variants(kd::kSeqsRowsWide, false, kd::kFlashNext, kd::kSeqsMost) ==
+        std::vector<std::string>({"df_prep_M64_H2560_I7680_Q32KV8_D128_G16T2_R2048_V248320_SEQS",
+                                  "df_attn_M64_Q32KV8_D128_R2048_W2048_P64_dpas_SEQS16",
+                                  "df_attn_M64_Q32KV8_D128_R2048_W2048_P64_H1_B4_SEQS",
+                                  "df_select_M64_K16_Q16_RK256_V248320_SEQS16"}));
   std::printf("flash_next_dflash_names_test: %zu bindings, every binary compiled: OK\n", n);
   return 0;
 }

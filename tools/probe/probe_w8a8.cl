@@ -1,10 +1,6 @@
-// W8A8 SPEED probe: the i8 x i8 k32 DPAS with PER-CHANNEL int8 weights
-// (2026-09-23).
-//
-// The CPU accuracy study (the appended i8 x i8
-// section) left one candidate standing: per-channel int8 weights requantised
+// W8A8 probe: the i8 x i8 k32 DPAS with PER-CHANNEL int8 weights requantised
 // from the checkpoint's int4 g64, plus per-token int8 activations after a
-// 1024-block Hadamard rotation. This file holds that path's four kernels:
+// 1024-block Hadamard rotation. Four kernels:
 //
 //   pw8_requant     int4 g64 (layout 0) -> int8 per-channel, VNNI-4 packed,
 //                   one 1024-column slab (or the whole N) per launch. The

@@ -1,9 +1,11 @@
 #include "runtime/capture.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -19,19 +21,19 @@
 #include "runtime/control.h"
 #include "runtime/gemv_kind.h"
 #include "runtime/tp_names.h"
+#include "runtime/tp_protocol.h"
 #include "runtime/verify_attn.h"
 #include "kernels/batch_kernels.h"
 #include "runtime/batch_rows.h"
 
-// capture.cc - the 774-kernel decode step, bound once (645 until every
-// `prep_res_norm` site was split into two launches).
+// capture.cc - the 774-kernel decode step, bound once.
 //
 // This is the file where every kernel meets every buffer
 // and every weight, in one fixed order. It is a
 // straight walk with no conditionals on runtime state: what varies per token
 // lives in `runtime::Control` (shared memory, read at execution) and nowhere
-// else, which is what makes a captured list replayable at all (doc 04,
-// "Execution model").
+// else, which is what makes a captured list replayable at all
+// (docs/04-architecture.md).
 //
 // **Every binding site names the kernel source it is honouring.** The argument
 // order of a `__kernel` is not checked by anything at compile time - a swapped
@@ -102,14 +104,15 @@ static_assert(kKvPage == kernels::kKvPage, "the KV page: runtime/buffer_sizes.h 
 // capture. The caller sets `Control::n_active` = M and `cur_token[0..M)`.
 
 constexpr size_t kBf16 = 2, kFp32 = 4;
+constexpr const char* kTreeForm = "_TREE";   // what a list of draft trees' kernels add to the chain list's names
 
 // --- work-group sizes, one per kernel, from each kernel's own contract -------
 constexpr uint32_t kWgEmbed = 256;    // embed_gather.cl WG_EMBED
 constexpr uint32_t kWgGemv = 64;      // gemv.cl WG_N = 16x4; gemv_bf16.cl's
                                       // WG_N is its COLS_PER_WG, per shape (see gemv_bf16 below)
 // prep.cl's WG_RES (the single-work-group `prep_res_norm`) has no constant
-// here any more: the split norm replaced that binding with the pair below,
-// and the kernel is compiled and tested but never captured.
+// here: the lists bind the split pair below,
+// and that kernel is compiled and tested but never captured.
 constexpr uint32_t kWgResFold = 256;  // prep.cl WG_FOLD
 constexpr uint32_t kWgNormFinish = 256;  // prep.cl WG_NORM
 constexpr uint32_t kWgSilu = 256;     // prep.cl WG_SILU
@@ -181,7 +184,17 @@ class Capture {
           ProfileEvents* prof, uint32_t cap_m, const MtpBuffers* mtp = nullptr,
           Mode mode = Mode::Plain, uint32_t draft_i = 0)
       : ctx_(ctx), m_(m), b_(b), tap_(tap), prof_(prof), kCapM(cap_m), mtp_(mtp), mode_(mode),
-        draft_i_(draft_i), step_{l0::CmdList::regular(ctx), 0, {}, {}, {}} {}
+        draft_i_(draft_i),
+        step_{grouped(mode, cap_m) ? l0::CmdList::regular_grouped(ctx) : l0::CmdList::regular(ctx), 0, {}, {}, {}} {}
+
+  // The plain step (one card's and a tp card's) and the verify lists of 2 rows and more (a drafter's taps, several
+  // requests' rows) run independent launches side by side (l0::CmdList::group). The one-row verify lists, the drafts
+  // and the GDN flush stay in-order lists.
+  static bool grouped(Mode mode, uint32_t m) {
+    if (mode == Mode::Plain || mode == Mode::Tp) return true;
+    return m >= 2 && (mode == Mode::Verify || mode == Mode::VerifyTaps || mode == Mode::Rows || mode == Mode::TpVerify ||
+                      mode == Mode::TpVerifyTaps || mode == Mode::TpRows);
+  }
 
   // a tap drafter's verify list at M rows.
   Capture(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const TapVerify& tv,
@@ -442,7 +455,7 @@ class Capture {
     require(m_.max_len == b_.max_len, "model max_len " + std::to_string(m_.max_len) +
                                           " != buffers max_len " + std::to_string(b_.max_len));
     // decode attention v2 bakes no MAXLEN (one binary per M, `_T<kAttnV2Blocks>`); the
-    // int8 cache is read by its kv8 twin. (v1, which baked MAXLEN, was removed in the zero-config cleanup.)
+    // int8 cache is read by its kv8 twin.
     // (a draft tree's list binds only the one form's TREE pair, below)
     std::vector<std::string> attn_bins =
         tree() ? std::vector<std::string>{}
@@ -568,8 +581,9 @@ class Capture {
     // the one-card wide list (DecodeScratchDims::kWideM rows) needs no slot a row - it binds the
     // DEFERRED GDN build, which keeps the state once whatever M.
     // the deep lists (32 / 64 rows) too, with the chain's scratch.
-    // a row draft list's rows are sequences, not GDN states (a TP pair's up to kTpDraftRows).
+    // a row draft list's rows are sequences, not GDN states (up to kM: a card's, a TP pair's up to kTpDraftRows).
     require(kCapM <= mtp_->slots || mode_ == Mode::TpDraftRows ||
+                (mode_ == Mode::DraftRows && kCapM <= DecodeScratchDims::kM) ||
                 ((kCapM == DecodeScratchDims::kWideM || (deep() && sb_.gdn_x && sb_.conv_x)) && mode_ == Mode::Verify &&
                  sb_.gdn_pend),
             "an MTP verify list has at most MtpBuffers::slots rows (the wide and deep lists: the deferred GDN build)");
@@ -711,6 +725,11 @@ class Capture {
                 (br_->pend && kernels::gdn_defer_built(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads)),
             "a row list past " + std::to_string(DecodeScratchDims::kM) +
                 " rows needs the deferred delta-net rows (Qwen3.8's shapes)");
+    if (br_->tree)
+      require(rows_dpas() && br_->pend && !mtp_ && br_->tree_x && rows_trees_built(d_, kv8_) &&
+                  (kCapM == DecodeScratchDims::kM || kCapM == DecodeScratchDims::kWideM ||
+                   kCapM == DecodeScratchDims::kWideRowsM),
+              "a list of draft trees: 8, 16 or 32 rows on DPAS with the pending rows, no MTP head, and its kernels");
     if (!mtp_) return;
     // The head's KV fill: its buffers in the main cache's form and length, its table and Control, the gather.
     require(m_.mtp != nullptr, "a row list with the head needs the loaded MTP head");
@@ -783,8 +802,8 @@ class Capture {
     // is that plus (s - 1) whole slots - gdn_step.cl, SPEC_SLOTS).
     const bool slots = mode_ == Mode::Verify || mode_ == Mode::VerifyTaps || mode_ == Mode::TpVerify ||   // TP's too
                        mode_ == Mode::TpVerifyTaps;
-    // the slot count is the buffers' (kSlots on every engine: the historical
-    // names); a tap drafter's verify list binds its own TapVerifyDims::kSlots (8).
+    // the slot count is the buffers' (kSlots on every engine); a tap drafter's verify list binds its own
+    // TapVerifyDims::kSlots (8).
     const uint32_t n_slots = mode_ == Mode::Verify || mode_ == Mode::TpVerify ? mtp_->slots
                              : mode_ == Mode::VerifyTaps || mode_ == Mode::TpVerifyTaps ? tv_->slots
                                                                                         : MtpBuffers::kSlots;
@@ -812,7 +831,7 @@ class Capture {
   void gdn_step_rows(uint32_t layer, uint32_t g) {
     const bool wide = kCapM > DecodeScratchDims::kM;
     if (wide) {   // the 16- and 32-row build's prep launch first (gdn_step.cl, GDN_PREP), its words after the qkv rows
-      l0::Kernel& p = kernel(kernels::gdn_rows_prep_variant(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads),
+      l0::Kernel& p = kernel(kernels::gdn_rows_prep_variant(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads) + rows_form(),
                              "gdn_rows_prep", kWgGdn);
       p.arg_ptr(0, ctrl());
       p.arg_ptr(1, b_.partials.ptr());
@@ -823,13 +842,14 @@ class Capture {
                        size_t(g) * conv_ring_stride());
       p.arg_ptr(6, br_->rows);
       p.arg_ptr(7, gdn_prep());
+      if (br_->tree) p.arg_ptr(8, br_->tree);
       launch(p, d_.gdn_k_heads, DecodeScratchDims::kWideRowsM);
     }
     const std::string v = kernels::gdn_step_rows_variant(kCapM, d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads);
-    l0::Kernel& k = kernel(wide ? kernels::gdn_step_rows_wide_variant(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads)
-                           : br_->pend ? kernels::gdn_step_rows_defer_variant(kCapM, d_.gdn_layers, d_.gdn_k_heads,
-                                                                              d_.gdn_v_heads)
-                                       : v,
+    l0::Kernel& k = kernel((wide ? kernels::gdn_step_rows_wide_variant(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads)
+                            : br_->pend ? kernels::gdn_step_rows_defer_variant(kCapM, d_.gdn_layers, d_.gdn_k_heads,
+                                                                               d_.gdn_v_heads)
+                                        : v) + rows_form(),
                            "gdn_step", kWgGdn);
     k.arg_ptr(0, ctrl());
     k.arg_ptr(1, b_.partials.ptr());
@@ -848,6 +868,10 @@ class Capture {
       k.arg_ptr(10, static_cast<uint8_t*>(br_->pend) +
                         size_t(g) * kernels::gdn_pend_layer_bytes(d_.gdn_k_heads, d_.gdn_v_heads));
     if (wide) k.arg_ptr(11, gdn_prep());   // the prep launch's words (above)
+    if (br_->tree) {
+      k.arg_ptr(wide ? 12 : 11, br_->tree_x);
+      k.arg_ptr(wide ? 13 : 12, br_->tree);
+    }
     launch(k, d_.gdn_v_heads, wide || br_->pend ? gdn_defer_chunks(d_.gdn_v_heads) : kGdnStateChunks,
            wide ? br_->seqs : 1);
   }
@@ -892,14 +916,14 @@ class Capture {
   // Decode attention v2's row build (bf16 or its kv8 twin): the layer's whole cache, each group at its slot's base.
   // where a work-group's SLM at the list's rows - attn_v2.cl's qpack [M x GQA][256] fp32 and sc_x
   // [2][M x GQA][16] fp32 - passes 64 KB, two work-groups no longer share an Xe core's 128 KB and the launch runs in
-  // two waves (8 rows at a GQA group of 8: 72 KB, 5.75 ms against 2.30 at 6 rows, depth 4096): the rows go as two launches of half
+  // two waves (8 rows at a GQA group of 8: 72 KB): the rows go as two launches of half
   // the rows each, the row table, q, gate and output at the half's first row and its partials after the first half's.
   // A row's walk does not depend on the rows beside it (header, BATCH_ROWS), so every row keeps its bits.
   // the 16- and 32-row lists in groups of 8 rows for the reduce, their attention one launch of
   // attn_verify_dpas's row build (rows_dpas): a run of up to 8 rows a work-group, grid (kv heads, blocks, sequences) -
   // each run bitwise the one-sequence DPAS verify of its rows - writing the groups' partials, the padding rows' too
-  // (attn_verify_dpas.cl, BATCH_ROWS). The 8 v2 launches an 8-row group ran one after another were 21 of the 32-row
-  // step's 76 ms at depth 4096.
+  // (attn_verify_dpas.cl, BATCH_ROWS).
+  std::string rows_form() const { return br_->tree ? kTreeForm : ""; }
   bool rows_dpas() const { return rows() && (kCapM > DecodeScratchDims::kM || br_->dpas); }
   // the row lists' key blocks a run (BatchRowsBind::attn_blocks); every other list kAttnV2Blocks.
   uint32_t rows_blocks() const {
@@ -920,7 +944,7 @@ class Capture {
     if (rows_dpas()) {
       require(mh == DecodeScratchDims::kM, "the row lists' DPAS attention writes groups of 8 rows");
       l0::Kernel& k = kernel(kernels::kv_paged(kernels::attn_verify_dpas_rows_variant(T, kv8_, d_.fa_q_heads,
-                                                                                      d_.fa_kv_heads)),
+                                                                                      d_.fa_kv_heads)) + rows_form(),
                              kv8_ ? "attn_verify_dpas_kv8" : "attn_verify_dpas", 0);
       ze_kernel_properties_t p{};
       p.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
@@ -936,45 +960,53 @@ class Capture {
       if (kv8_) k.arg_ptr(i++, kv.vs);
       k.arg_ptr(i++, b_.attn_part.ptr());
       k.arg_ptr(i++, rows_table());
-      k.arg_ptr(i, sb_.pages);
-      launch(k, d_.fa_kv_heads, T, br_->seqs);
+      k.arg_ptr(i++, sb_.pages);
+      if (br_->tree) k.arg_ptr(i, br_->tree);
+      // a request of more than 8 rows, which only a tree has, is two runs
+      const uint32_t runs = br_->tree ? std::min(kCapM, br_->seqs + kCapM / DecodeScratchDims::kM - 1) : br_->seqs;
+      launch(k, d_.fa_kv_heads, T, runs);
     }
-    for (uint32_t r0 = 0; r0 < kCapM; r0 += mh) {
-      split_launches_ += r0 > 0 ? (rows_dpas() ? 1 : 2) : 0;
-      uint8_t* const table = static_cast<uint8_t*>(rows_table()) + size_t(r0) * kBatchRowWords * 4;
-      uint8_t* const part = static_cast<uint8_t*>(b_.attn_part.ptr()) +
-                            (r0 / mh) * size_t(ad.fa_q_heads) * T * mh * (Qwen35::kFaHeadDim + 2) * kFp32;
-      if (!rows_dpas()) {
-        l0::Kernel& k = kernel(v, kv8_ ? "attn_decode_v2_kv8" : "attn_decode_v2", kWgAttn);
-        uint32_t i = 0;
-        k.arg_ptr(i++, ctrl);
-        k.arg_ptr(i++, static_cast<uint8_t*>(b_.attn_q.ptr()) + r0 * q_row * kFp32);
-        k.arg_ptr(i++, kv.k);
-        if (kv8_) k.arg_ptr(i++, kv.ks);
-        k.arg_ptr(i++, kv.v);
-        if (kv8_) k.arg_ptr(i++, kv.vs);
-        k.arg_ptr(i++, part);
-        k.arg_ptr(i++, table);
-        if (sb_.pages) k.arg_ptr(i, sb_.pages);
-        launch(k, ad.fa_kv_heads, DecodeBuffers::kAttnV2Blocks);
-      }
-      {
+    const auto table = [&](uint32_t r0) { return static_cast<uint8_t*>(rows_table()) + size_t(r0) * kBatchRowWords * 4; };
+    const auto part = [&](uint32_t r0) {
+      return static_cast<uint8_t*>(b_.attn_part.ptr()) +
+             (r0 / mh) * size_t(ad.fa_q_heads) * T * mh * (Qwen35::kFaHeadDim + 2) * kFp32;
+    };
+    if (!rows_dpas())
+      step_.list.group([&] {   // each row group's walk reads its own q rows and writes its own partials
+        for (uint32_t r0 = 0; r0 < kCapM; r0 += mh) {
+          split_launches_ += r0 > 0;
+          l0::Kernel& k = kernel(v, kv8_ ? "attn_decode_v2_kv8" : "attn_decode_v2", kWgAttn);
+          uint32_t i = 0;
+          k.arg_ptr(i++, ctrl);
+          k.arg_ptr(i++, static_cast<uint8_t*>(b_.attn_q.ptr()) + r0 * q_row * kFp32);
+          k.arg_ptr(i++, kv.k);
+          if (kv8_) k.arg_ptr(i++, kv.ks);
+          k.arg_ptr(i++, kv.v);
+          if (kv8_) k.arg_ptr(i++, kv.vs);
+          k.arg_ptr(i++, part(r0));
+          k.arg_ptr(i++, table(r0));
+          if (sb_.pages) k.arg_ptr(i, sb_.pages);
+          launch(k, ad.fa_kv_heads, DecodeBuffers::kAttnV2Blocks);
+        }
+      });
+    step_.list.group([&] {   // each row group's reduce reads its own partials and gate rows, writes its own output rows
+      for (uint32_t r0 = 0; r0 < kCapM; r0 += mh) {
+        split_launches_ += r0 > 0;
         l0::Kernel& k = kernel(v, kv8_ ? "attn_reduce_v2_kv8" : "attn_reduce_v2", kWgAttn);
         k.arg_ptr(0, ctrl);
-        k.arg_ptr(1, part);
+        k.arg_ptr(1, part(r0));
         k.arg_ptr(2, static_cast<uint8_t*>(b_.attn_gate.ptr()) + r0 * q_row * kFp32);
         k.arg_ptr(3, static_cast<uint8_t*>(b_.attn_out.ptr()) + r0 * q_row * kBf16);
-        k.arg_ptr(4, table);
+        k.arg_ptr(4, table(r0));
         launch(k, ad.fa_q_heads, mh);
       }
-    }
+    });
   }
 
   // the DPAS verify attention's decode kernel. Its work-group is the binary's own
-  // reqd_work_group_size (the CMake lever line decides it: 16 x row blocks x dim halves x key slices).
-  // verify-cost-m8 probe: the DPAS verify attention's key blocks a row (CaptureOptions::probe_attn_tgt; 16 at M = 8:
-  // -0.5 ms, not merged - it moves pp_dflash_test's two-card rows off the one card's). v2 keeps kAttnV2Blocks.
-  // a one-card deep verify list (32 or 64 rows: the attention in row chunks, the delta-net step a chain).
+  // reqd_work_group_size (src/kernels/CMakeLists.txt sets it: 16 x row blocks x dim halves x key slices).
+  // CaptureOptions::probe_attn_tgt overrides its key blocks a row; v2 keeps kAttnV2Blocks.
+  // `deep`: a one-card deep verify list (32 or 64 rows: the attention in row chunks, the delta-net step a chain).
   bool deep() const { return mode_ == Mode::Verify && kCapM > DecodeScratchDims::kWideM; }
   // The wide and deep lists (16 / 32 / 64 rows, Qwen3.8 one card) bind their bf16 GEMVs' ROWG builds, kRowG
   // rows a group.
@@ -1028,7 +1060,7 @@ class Capture {
     auto it = step_.modules.find(variant);
     if (it == step_.modules.end())
       it = step_.modules
-               .emplace(variant, std::make_unique<l0::Module>(ctx_, kernels::path(variant)))
+               .emplace(variant, ctx_.module(kernels::path(variant)))
                .first;
     step_.kernels.push_back(std::make_unique<l0::Kernel>(*it->second, entry));
     l0::Kernel& k = *step_.kernels.back();
@@ -1110,8 +1142,7 @@ class Capture {
     launch(k, 1, kCapM);
   }
 
-  // The residual add + RMSNorm site - **TWO launches since lever
-  // L1**, src/kernels/prep.cl:
+  // The residual add + RMSNorm site - **TWO launches**, src/kernels/prep.cl:
   //
   //   prep_res_fold(partials, resid, sumsq)        grid (kNormGroups, M), WG 256
   //   prep_norm_finish(sumsq, resid, norm_w, x)    grid (kNormGroups, M), WG 256
@@ -1122,26 +1153,17 @@ class Capture {
   // output). `norm_w` is fp32 `1 + w` (loader/small_layout.h - the RMSNorm
   // family is fp32 on device) and only stage B reads it.
   //
-  // **This is the one binding site in the file that appends two commands**, so
-  // it is the one that moved the launch count: 129 sites x 2 = 258 launches
-  // where there were 129, and the walk is 645 + 129 = **774** (the constant
+  // **This is the one binding site in the file that appends two commands**: 129 sites, 258 of the
+  // walk's **774** launches (the constant
   // pinned by tests/runtime/replay_determinism_test.cc and
-  // tests/runtime/profile_capture_test.cc, and the count docs/04 and docs/12
-  // quote). `ProfileEvents::kProfileCapacity` is 1024 and did not have to move.
+  // tests/runtime/profile_capture_test.cc; `ProfileEvents::kProfileCapacity` is 1024).
   //
   // Why two: RMSNorm's mean is over the whole row, so ONE kernel's reduction
-  // domain is one work-group - 16 subgroups on one Xe-core, measured at 22.3 µs
-  // and 17.0 GB/s in situ. The split makes it 320 subgroups on both passes at
-  // the cost of a launch (0.73 µs derived, docs/15).
+  // domain would be one work-group - 16 subgroups on one Xe-core. The split makes it
+  // 320 subgroups on both passes at the cost of a launch.
   //
-  // The per-element fold chain is unchanged, so `resid` out of one launch is
-  // bit-identical for the same inputs; the global Σx² tree is NOT, so `x` can
-  // move in the last bf16 ulp and everything downstream of it moves with it.
-  // The golden gate's per-layer tap diagnostics were **measured to move in both
-  // directions** across this lever while the token ids stayed 96/96 exact
-  // (docs/14). That is why this lever's acceptance ran the gate before as well
-  // as after - the gate is the arbiter, not the bit-identity of `resid`
-  // (prep.cl states the tree, docs/12 "Rounding discipline" the contract).
+  // `resid` is the per-element fold chain's result; the global Σx² tree's order decides `x`'s last bf16 ulp
+  // (prep.cl states the tree, docs/12-kernels.md the rounding rules).
   //
   // `b_.norm_sumsq` is a single 640-byte allocation shared by all 129 sites:
   // the list is in-order, so a site's stage B has consumed its own stage A's
@@ -1182,8 +1204,8 @@ class Capture {
   // gemv(w, scales, x, out) - src/kernels/gemv.cl, grid (N/64, S),
   // WG 64. Layout 0 reads GPTQ-native qweight and f16 scales from two distinct
   // allocations owned by DeviceWeight. Layout 1 carries scales inline and does
-  // not dereference the scales argument, so it retains the historical binding
-  // of w.mem there. The requires below make either ownership mistake loud.
+  // not dereference the scales argument, so w.mem is bound
+  // there. The requires below make either ownership mistake loud.
   //
   // **The shape and the kind come from the LOADED weight, not from the model
   // table**. For seven of the eight rows the two are the same
@@ -1303,11 +1325,11 @@ class Capture {
     k.arg_ptr(3, b_.norm_sumsq.ptr());
     k.arg_ptr(4, tp_->fold_ctr);
     k.arg_ptr(5, tp_->state);
-    k.arg(6, tp_->spin_limit);
+    k.arg(6, tp::spin_rounds(tp::flag_wait(kCapM), tp_->spin_limit));
     launch(k, DecodeBuffers::kNormGroups, kCapM);
   }
   // a list past the 8-row landing crosses on the 32-row one (TpLink's landing and counters are then those), its wire
-  // in bf16: the 32-row step's sends and folds were 16.0 of its 46.1 ms (8.4 GB/s over 655 KB a crossing). Under
+  // in bf16, half the bytes a crossing: at 32 rows the link is a large part of the step. Under
   // --deterministic the 8-row landing's wire is bf16 too, so a row's sums are the same at every row count.
   std::string tp_cross() const {
     const bool wide = kCapM > kernels::kTpMRows;
@@ -1317,7 +1339,7 @@ class Capture {
   }
   void check_tp() {
     require(tp_ != nullptr && tp_->peer_land && tp_->land && tp_->send_ctr && tp_->fold_ctr && tp_->state &&
-                (!tp_->folded || tp_->own) && tp_->spin_limit != 0 && tp_->rank < model::kTpSize,
+                (!tp_->folded || tp_->own) && tp_->rank < model::kTpSize,
             "a TP list needs both landing buffers, the counters, the state words, the spin bound (and the folded "
             "row for the folded form)");
     // a tap verify list and a row list take per-launch events (the crossings' share).
@@ -1393,21 +1415,15 @@ class Capture {
   // binding in this file the grid divisor is not a constant: it comes from
   // `kernels::gemv_bf16_tiling(N)`, the same function
   // tests/kernels/kernel_table_test.cc uses to name the binary that must exist.
-  // `lm_head` (N = 248320) takes `{64, 1}` and is untouched - 3880 work-groups,
-  // 98.5% of measured bandwidth in situ (docs/15), same binary as before the
-  // knob existed. `a‖b` (N = 128) takes `{16, 16}`: 8
-  // work-groups of 16 K-slice subgroups, 128 hardware threads against 8. The
-  // launch COUNT is unchanged either way - one launch per site, so the
-  // 774-kernel walk and every ripple rule that counts it are unaffected - but
-  // the split DOES reorder the summation (gemv_bf16.cl names the tree), which
-  // is why this lever's acceptance runs the golden gate.
+  // `lm_head` (N = 248320) takes `{64, 1}`: 3880 work-groups. `a‖b` (N = 128) takes `{16, 16}`: 8
+  // work-groups of 16 K-slice subgroups, 128 hardware threads against 8. One launch per site either way;
+  // the split reorders the summation (gemv_bf16.cl names the tree).
   void gemv_bf16(uint32_t layer, LinearId id, const void* x, const l0::Mem& out) {
     const loader::DeviceWeight& w = m_.linears.at({layer, id});
     const model::GemvShape& s = w.shape;
     require(w.kind == model::WeightKind::Bf16, "gemv_bf16 bound to an int4 weight");
     kernels::GemvBf16Tiling t = kernels::gemv_bf16_tiling(s.N);
-    // verify-cost-m8 probe: a||b's K split at M >= 2 (CaptureOptions::probe_ab_ksplit; 64 at M = 8: -0.25 ms, not
-    // merged with the 16-block attention).
+    // CaptureOptions::probe_ab_ksplit overrides a||b's K split at M >= 2 (probes only).
     if (id == LinearId::AB && kCapM >= 2 && s.K == 5120 && s.N == 128 && opt_.probe_ab_ksplit)
       t.ksplit = opt_.probe_ab_ksplit;
     require(s.N % t.cols == 0, "gemv_bf16 N is not a multiple of its work-group width");
@@ -1425,8 +1441,8 @@ class Capture {
       launch(k, kCapM / kRowG, s.N / t.cols);
       return;
     }
-    // a||b at 64 rows runs as two 32-row launches - the 64-row build ran 6x the 32-row one (14.8 against
-    // 2.4 ms a token, measured); a row's arithmetic does not depend on M, so every row keeps its bits.
+    // a||b at 64 rows runs as two 32-row launches - the 64-row build is slower; a
+    // row's arithmetic does not depend on M, so every row keeps its bits.
     const uint32_t mr = kCapM == 64 && id == LinearId::AB ? 32 : kCapM;
     for (uint32_t r0 = 0; r0 < kCapM; r0 += mr) {
       split_launches_ += r0 > 0;
@@ -1574,21 +1590,29 @@ class Capture {
     // Layer 0 leads the whole step, so there are no previous partials to fold
     // and `resid` is exactly embed_gather's output: the SP0 variant. Every
     // other layer folds the previous layer's `down` (S = 4).
-    res_norm(layer == 0 ? 0u : d_.ffn_fold_s(),
-             at(small_of(layer).norms, sl_.norms_off_input), norm_x_row(layer, LinearId::QkvZ));
+    const bool nx = norm_x_row(layer, LinearId::QkvZ);
+    res_norm(layer == 0 ? 0u : d_.ffn_fold_s(), at(small_of(layer).norms, sl_.norms_off_input), nx);
     tap_copy(layer);   // layer - 1's output, when a drafter taps it
-    gemv(layer, LinearId::QkvZ, b_.x.ptr());
     // a||b in the checkpoint's form (ModelDesc::ab): bf16 through gemv_bf16
     // ({16, 16}), or - when the checkpoint quantised in_proj_a / in_proj_b - int4 g64 through gemv.cl at S 1. Either writes fp32 [M][128]
     // straight at ab_out (gemv.cl's out[(s*M + m)*N + n] at s = 0), the layout gdn_step
     // reads at AB_STRIDE; one launch either way, so every launch count is unchanged.
-    if (m_.linears.at({layer, LinearId::AB}).kind == model::WeightKind::Int4) {
-      require(m_.linears.at({layer, LinearId::AB}).shape.S == 1,
-              "an int4 a||b must be an S = 1 GEMV: gdn_step reads ab_out, not partials");
-      gemv(layer, LinearId::AB, b_.x.ptr(), b_.ab_out);
-    } else {
-      gemv_bf16(layer, LinearId::AB, b_.x.ptr(), b_.ab_out);
-    }
+    const auto qkvz_ab = [&] {
+      gemv(layer, LinearId::QkvZ, b_.x.ptr());
+      if (m_.linears.at({layer, LinearId::AB}).kind == model::WeightKind::Int4) {
+        require(m_.linears.at({layer, LinearId::AB}).shape.S == 1,
+                "an int4 a||b must be an S = 1 GEMV: gdn_step reads ab_out, not partials");
+        gemv(layer, LinearId::AB, b_.x.ptr(), b_.ab_out);
+      } else {
+        gemv_bf16(layer, LinearId::AB, b_.x.ptr(), b_.ab_out);
+      }
+    };
+    // side by side: qkv||z into partials, a||b into ab_out, both from x - unless qkv||z's NORM_X build writes the x
+    // a||b reads
+    if (nx)
+      qkvz_ab();
+    else
+      step_.list.group(qkvz_ab);
     if (rows()) gdn_step_rows(layer, g); else gdn_step(layer, g);   // the BATCH_ROWS build
     // prep_gated_head(qkvz_partials, gdn_o, gated_w, x_out) - prep.cl,
     // grid (48 v-heads, M), WG 128. `gated_w` is the GDN block's RMSNormGated
@@ -1688,7 +1712,7 @@ class Capture {
   // direct-out variant of `gemv.cl`: the S = 1 that the shape needs for
   // occupancy reasons is the same S = 1 that makes this legal.
   //
-  // **The sizes, exactly.** At the shipped `kCapM = 1` the launch
+  // **The sizes, exactly.** At `kCapM = 1` the launch
   // writes `S*kCapM*N*4` = 1*1*248320*4 = **993 280 B**. `logits` is allocated
   // for `DecodeBuffers::kM = 8` tokens in flight - 8*248320*4 = **7 946 240 B**
   // - so there is **8x headroom, not an exact fit**. The `require` in `gemv()`
@@ -1818,9 +1842,11 @@ class Capture {
     if (mode_ != Mode::VerifyTaps && mode_ != Mode::TpVerifyTaps && !rows) return;
     l0::Mem& taps = rows ? *br_->taps : *tv_->taps;
     const size_t row = size_t(d_.hidden) * kBf16, n = rows ? br_->tap_layers.size() : tv_->layers.size();
-    for (uint32_t t : sites_.at(site))
-      for (uint32_t m = 0; m < kCapM; ++m)
-        step_.list.copy(at(taps, (size_t(m) * n + t) * row), at(b_.resid, size_t(m) * row), row);
+    step_.list.group([&] {   // each copy reads `resid` and writes its own (row, tap) slot
+      for (uint32_t t : sites_.at(site))
+        for (uint32_t m = 0; m < kCapM; ++m)
+          step_.list.copy(at(taps, (size_t(m) * n + t) * row), at(b_.resid, size_t(m) * row), row);
+    });
   }
 
   // A layer's small blocks: m_.layer_small is indexed by layer.
@@ -1874,17 +1900,19 @@ class Capture {
       launch(k, kCapM / kRowG, s.N / t.cols);
       return;
     }
-    // in a deep list, 16-row launches - the 32- and 64-row builds ran 4.2 / 8.9x the 16-row one (5.2 / 11.0
-    // against 1.24 ms a token, measured); a row's arithmetic does not depend on M, so every row keeps its bits.
+    // in a deep list, 16-row launches - the 32- and 64-row builds are slower; a
+    // row's arithmetic does not depend on M, so every row keeps its bits.
     const uint32_t mr = deep() ? DecodeScratchDims::kWideM : kCapM;
-    for (uint32_t r0 = 0; r0 < kCapM; r0 += mr) {
-      split_launches_ += r0 > 0;
-      l0::Kernel& k = kernel(kernels::gemv_bf16_variant(mr, s.K, s.N, t), "gemv_bf16", t.cols * t.ksplit);
-      k.arg_ptr(0, w.mem.ptr());
-      k.arg_ptr(1, static_cast<const uint8_t*>(x) + size_t(r0) * s.K * 2);
-      k.arg_ptr(2, static_cast<uint8_t*>(out) + size_t(r0) * s.N * sizeof(float));
-      launch(k, s.N / t.cols);
-    }
+    step_.list.group([&] {   // each row chunk reads its own rows of `x` and writes its own rows of `out`
+      for (uint32_t r0 = 0; r0 < kCapM; r0 += mr) {
+        split_launches_ += r0 > 0;
+        l0::Kernel& k = kernel(kernels::gemv_bf16_variant(mr, s.K, s.N, t), "gemv_bf16", t.cols * t.ksplit);
+        k.arg_ptr(0, w.mem.ptr());
+        k.arg_ptr(1, static_cast<const uint8_t*>(x) + size_t(r0) * s.K * 2);
+        k.arg_ptr(2, static_cast<uint8_t*>(out) + size_t(r0) * s.N * sizeof(float));
+        launch(k, s.N / t.cols);
+      }
+    });
   }
 
   // The head from its input to its K/V at M rows: embed(hctl.cur_token[m]) and hidden
@@ -2088,7 +2116,6 @@ class Capture {
   // The layer a launch belongs to, for its label. `kBoundary` is the six
   // launches outside the layer loop (embed_gather, the final norm's
   // prep_res_fold + prep_norm_finish, lm_head and the two argmax stages).
-  // It was five until that norm was split.
   static constexpr int kBoundary = -1;
   // the MTP head's launches are labelled "L<layers>" - the layer after the
   // last ("L64" on Qwen3.8).
@@ -2200,6 +2227,28 @@ size_t decode_launches(const model::ModelDesc& d) {
 size_t verify_launches(const model::ModelDesc& d) { return decode_launches(d) + 8; }
 
 // the row list - the decode list, and with the head its KV fill plus the gather (capture.h, build_rows).
+std::vector<std::string> rows_tree_names(const model::ModelDesc& d, bool kv8) {
+  std::vector<std::string> names = {
+      kernels::kv_paged(kernels::attn_verify_dpas_rows_variant(kPoolAttnBlocks, kv8, d.fa_q_heads, d.fa_kv_heads)),
+      kernels::gdn_rows_prep_variant(d.gdn_layers, d.gdn_k_heads, d.gdn_v_heads),
+      kernels::gdn_step_rows_wide_variant(d.gdn_layers, d.gdn_k_heads, d.gdn_v_heads),
+      kernels::gdn_step_rows_defer_variant(DecodeScratchDims::kM, d.gdn_layers, d.gdn_k_heads, d.gdn_v_heads)};
+  for (std::string& n : names) n += kTreeForm;
+  return names;
+}
+
+bool rows_trees_built(const model::ModelDesc& d, bool kv8) {
+  return kernels::gdn_defer_built(d.gdn_layers, d.gdn_k_heads, d.gdn_v_heads) &&
+         std::ranges::all_of(rows_tree_names(d, kv8),
+                             [](const std::string& n) { return std::filesystem::exists(kernels::path(n)); });
+}
+
+// A request of n rows keeps at most n / 3 states at once, those of a request whose first row is m0 from slot m0 / 3 on.
+size_t tree_states_bytes(const model::ModelDesc& d, uint32_t M) {
+  constexpr size_t kD = Qwen35::kGdnHeadDim;
+  return size_t(M / 3) * d.gdn_v_heads * kD * kD * kFp32;
+}
+
 size_t rows_launches(const model::ModelDesc& d, bool head, uint32_t M) {
   // past 8 rows the delta-net step's prep launch a layer
   return (head ? verify_launches(d) + 1 : decode_launches(d)) + (M > DecodeScratchDims::kM ? d.gdn_layers : 0);

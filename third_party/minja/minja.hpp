@@ -192,9 +192,17 @@ private:
       // b70 patch (spec 24e): a float inside a list / dict / tojson is Python's repr too (nlohmann writes
       // 1e+15 where Python and Jinja's tojson write 1000000000000000.0).
       out << python_float_repr(primitive_.get<double>());
+    } else if (primitive_.is_binary()) {
+      // b70 patch: an integer of more than 64 bits, held as its digits (JSON text has no binary values): printed as
+      // Python prints the int.
+      out << big_integer_digits();
     } else {
       out << primitive_.dump();
     }
+  }
+  std::string big_integer_digits() const {
+    const auto & bytes = primitive_.get_binary();
+    return std::string(bytes.begin(), bytes.end());
   }
 
 public:
@@ -559,6 +567,10 @@ public:
   }
   std::string to_str() const {
     if (is_string()) return get<std::string>();
+    // b70 patch: str(int) of an unsigned value above 2^63 - 1 (upstream read it as signed and printed it negative),
+    // and of an integer of more than 64 bits held as its digits.
+    if (primitive_.is_number_unsigned()) return std::to_string(primitive_.get<uint64_t>());
+    if (primitive_.is_binary()) return big_integer_digits();
     if (is_number_integer()) return std::to_string(get<int64_t>());
     if (is_number_float()) return python_float_repr(get<double>());
     if (is_boolean()) return get<bool>() ? "True" : "False";
@@ -3126,18 +3138,48 @@ inline std::shared_ptr<Context> Context::builtins() {
   globals.set("in", simple_function("in", { "item", "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       return in(args.at("item"), args.at("items"));
   }));
-  globals.set("unique", simple_function("unique", { "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+  // b70 patch: Jinja's unique(items, case_sensitive=False) and sort(value, reverse=False, case_sensitive=False).
+  globals.set("unique", simple_function("unique", { "items", "case_sensitive" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       auto & items = args.at("items");
       if (!items.is_array()) throw std::runtime_error("object is not iterable");
+      const bool case_sensitive = args.contains("case_sensitive") && args.at("case_sensitive").to_bool();
       std::unordered_set<Value> seen;
       auto result = Value::array();
       for (size_t i = 0, n = items.size(); i < n; i++) {
-        auto pair = seen.insert(items.at(i));
+        Value item = items.at(i);
+        Value key = item;
+        if (!case_sensitive && key.is_string()) {
+          std::string s = key.get<std::string>();
+          for (char & c : s) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+          key = Value(s);
+        }
+        auto pair = seen.insert(key);
         if (pair.second) {
-          result.push_back(items.at(i));
+          result.push_back(item);
         }
       }
       return result;
+  }));
+  globals.set("sort", simple_function("sort", { "value", "reverse", "case_sensitive" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+      auto & items = args.at("value");
+      if (!items.is_array()) throw std::runtime_error("object is not iterable");
+      const bool reverse = args.contains("reverse") && args.at("reverse").to_bool();
+      const bool case_sensitive = args.contains("case_sensitive") && args.at("case_sensitive").to_bool();
+      const auto folded = [&](const Value & v) -> Value {
+        if (case_sensitive || !v.is_string()) return v;
+        std::string s = v.get<std::string>();
+        for (char & c : s) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+        return Value(s);
+      };
+      std::vector<Value> elems;
+      elems.reserve(items.size());
+      for (size_t i = 0, n = items.size(); i < n; ++i) elems.push_back(items.at(i));
+      std::stable_sort(elems.begin(), elems.end(), [&](const Value & a, const Value & b) {
+        return reverse ? folded(b) < folded(a) : folded(a) < folded(b);
+      });
+      auto out = Value::array();
+      for (auto & e : elems) out.push_back(e);
+      return out;
   }));
   auto make_filter = [](const Value & filter, Value & extra_args) -> Value {
     return simple_function("", { "value" }, [=](const std::shared_ptr<Context> & context, Value & args) {

@@ -4,9 +4,16 @@
 // at --layers 18 when present. The host side (the layouts, round trips across placements) is
 // qwen4exp_snapshot_test's.
 //
-//   qwen4exp_snapshot_gpu_test <checkpoint> <ids> [layers:N] [int8] [mtp] [kv8]
+//   qwen4exp_snapshot_gpu_test <checkpoint> <ids> [layers:N] [int8] [mtp] [kv8] [ssd]
 //
 // `kv8`: the int8 KV cache (its scales ride the snapshots as their own runs) - every check the same.
+//
+// `ssd`: the PLE table's rows read from the drive - every check the same, then f: a prompt pass whose launch the driver
+// refuses while the card's list waits for those rows. The prefill throws that error at once, a restore (b70-serve's
+// next request) and a reset both continue bitwise the cold run, and the engine's destructor returns after another.
+//
+// `stuck`: f's refused launch, then a list the driver never reports ended (as a full card's): this program runs itself
+// (`stuck-child`) and that process must end by itself, with code 1, within 90 s.
 //
 // `mtp`: the head loaded - the snapshots carry its open-block keys, R_{p-1}, its K / V and compressed keys
 // (the head's last), every continuation runs draft / verify / commit at K = 2, and the head's R, K / V
@@ -31,10 +38,13 @@
 //     c. the history before 0: a restore at 1 (one id prefilled) continues bitwise (the PLE ids before 0 are EOS on
 //        the host, the conv rows zeros).
 // Exit 77 (SKIP) when the checkpoint is absent.
+
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <sys/wait.h>
 #include <cstring>
 #include <map>
 #include <string>
@@ -45,6 +55,7 @@
 #include "qwen4exp_rig.h"
 #include "runtime/prefill_chunks.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
+#include "runtime/refuse_launch.h"
 
 namespace {
 
@@ -171,7 +182,25 @@ void print_state_diff(rq::Qwen4ExpEngine& e, const qwen4exp_rig::State& got, con
   }
 }
 
-int run_default(rq::Qwen4ExpEngine& e, const Ids& prompt) {
+// f: the prompt's pass with its n-th launch behind the wait refused. True when prefill threw that error at once.
+bool refused(rq::Qwen4ExpEngine& e, const Ids& prompt, int n) {
+  e.reset();
+  refuse_after = n;
+  const auto t0 = std::chrono::steady_clock::now();
+  std::string what;
+  try {
+    e.prefill(prompt);
+  } catch (const std::exception& x) {
+    what = x.what();
+  }
+  const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  const bool ok = refuse_after == 0 && what.find("0x70000003") != std::string::npos && s < 10.0;
+  std::printf("  f. launch %d behind the wait refused: %s after %.2f s\n", n, what.empty() ? "NO ERROR" : what.c_str(), s);
+  refuse_after = 0;
+  return ok;
+}
+
+int run_default(rq::Qwen4ExpEngine& e, const Ids& prompt, bool ssd) {
   const model::Qwen4ExpDesc& d = e.model().desc;
   bool ok = true;
   CHECK_EQ(e.state_bytes(), rq::state_snapshot_bytes(d, e.mtp()));
@@ -225,11 +254,11 @@ int run_default(rq::Qwen4ExpEngine& e, const Ids& prompt) {
          ok;
   }
 
-  // d. b70-serve's case (r34.serve): a restore with NO reset, over the session of ANOTHER, longer prompt (the same
+  // d. b70-serve's case: a restore with NO reset, over the session of ANOTHER, longer prompt (the same
   //    ids to kDiverge, then others) - what the card holds past the restored position is that prompt's, not zeros.
   //    The continuation must still be the cold run's: the ids and the last logits, routes and selections bitwise.
   {
-    constexpr uint32_t kDiverge = 942;   // r34.serve's t3 / t4 share 942 ids
+    constexpr uint32_t kDiverge = 942;   // the two prompts share 942 ids
     Ids other(kN + 11);
     for (uint32_t i = 0; i < other.size(); ++i)
       other[i] = i < kDiverge ? prompt[i] : prompt[(i * 7 + 3) % kN];
@@ -256,6 +285,23 @@ int run_default(rq::Qwen4ExpEngine& e, const Ids& prompt) {
       if (!diff.empty() || ids != cold.ids) print_state_diff(e, s, cold.state);
     }
   }
+  // f. the refused launches; then what the next request does: a restore without a reset (the state first, as
+  //    server::PrefixSlots), or a cold prompt.
+  for (int n : {1, 40}) {
+    if (!ssd) break;
+    e.set_block_hook([](uint32_t, bool) {});
+    ok = refused(e, prompt, n) && ok;
+    const Saved& s = cold_saves.at(2048);
+    e.load_state(s.state.data(), 2048);
+    e.load_kv(0, 2048, s.kv.data());
+    e.prefill(slice(prompt, 2048, kN));
+    ok = report("f. restore after it", finish(e), cold) && ok;
+    ok = refused(e, prompt, n) && ok;
+    e.reset();
+    e.prefill(prompt);
+    ok = report("f. cold prompt after it", finish(e), cold) && ok;
+  }
+  if (ssd) ok = refused(e, prompt, 1) && ok;   // main destroys the engine as this leaves it
   e.set_block_hook({});
   return ok ? 0 : 1;
 }
@@ -263,6 +309,20 @@ int run_default(rq::Qwen4ExpEngine& e, const Ids& prompt) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  const std::string last = argc > 3 ? argv[argc - 1] : "";
+  if (last == "stuck") {
+    std::string cmd;
+    for (int i = 0; i + 1 < argc; ++i) cmd += "'" + std::string(argv[i]) + "' ";
+    std::fflush(stdout);
+    const auto t0 = std::chrono::steady_clock::now();
+    const int st = std::system((cmd + "stuck-child").c_str());
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    if (rc == 77) return 77;
+    std::printf("qwen4exp_snapshot_gpu_test: a list that never ends: exit code %d after %.1f s: %s\n", rc, s,
+                rc == 1 && s < 90 ? "OK" : "FAILED");
+    return rc == 1 && s < 90 ? 0 : 1;
+  }
   std::string why;
   const std::string snapdir = qwen4exp_rig::qwen4exp_snapshot(argc > 1 ? argv[1] : "", &why);
   if (snapdir.empty()) {
@@ -271,6 +331,7 @@ int main(int argc, char** argv) {
   }
   qwen4exp_rig::Options o;
   o.max_len = kMaxLen;
+  bool stuck = false;
   for (int i = 3; i < argc; ++i) {
     const std::string x = argv[i];
     if (x.rfind("layers:", 0) == 0) {
@@ -281,8 +342,12 @@ int main(int argc, char** argv) {
       o.mtp = true;
     } else if (x == "kv8") {
       o.kv8 = true;
+    } else if (x == "stuck-child") {
+      stuck = true;
+    } else if (x == "ssd") {
+      o.ple_ssd = true;
     } else {
-      std::fprintf(stderr, "qwen4exp_snapshot_gpu_test: unknown flag %s (layers:N, int8, mtp, kv8)\n",
+      std::fprintf(stderr, "qwen4exp_snapshot_gpu_test: unknown flag %s (layers:N, int8, mtp, kv8, ssd)\n",
                    x.c_str());
       return 2;
     }
@@ -296,10 +361,28 @@ int main(int argc, char** argv) {
   qwen4exp_rig::build(rig, snapdir, o);
   rq::Qwen4ExpEngine& e = *rig.eng;
   std::printf("qwen4exp_snapshot_gpu_test: %u ids, %u layers\n", kN, e.model().desc.layers);
+  if (stuck) {
+    end_none = true;
+    refuse_after = 40;
+    bool threw = false;
+    try {
+      e.prefill(ids);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    CHECK(threw && never_ends);
+    rig.eng.reset();
+    std::printf("the engine's destructor returned\n");   // the parent wants code 1
+    return 0;
+  }
   // The restore's bound is a contract: a pos past max_len ends the process before any device work.
   CHECK(dies([&] { e.load_state(nullptr, e.max_len() + 1); }));
   std::printf("  load_state past max_len ends the process (a contract)\n");
-  const int rc = run_default(e, ids);
+  const int rc = run_default(e, ids, o.ple_ssd);
+  const auto t0 = std::chrono::steady_clock::now();
+  rig.eng.reset();
+  std::printf("  the engine destroyed in %.2f s\n",
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
   std::printf("qwen4exp_snapshot_gpu_test %s\n", rc == 0 ? "OK" : "FAILED");
   return rc;
 }

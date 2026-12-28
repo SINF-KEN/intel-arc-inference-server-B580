@@ -1,11 +1,9 @@
 #pragma once
 // `--spec auto|off|mtp|dflash` and its one cap, `--spec-max K` - the speculative proposer
-// (one per server), shared by b70-serve and b70-decode. The zero-config cleanup (
-// 2026-11-06) merged the old `--mtp off|K|auto` into it and dropped the tuning flags (--mtp-max, --mtp-cost,
-// --spec-cost, --spec-min-match, --spec-history, --draft-format): the engine uses the measured defaults.
+// (one per server), shared by b70-serve and b70-decode.
 //
 //   auto           MTP with an adaptive K on the Qwen family (Qwen3.8 - an MTP head and its
-//                  cost table) and on Qwen3.8-Flash-Next (the head beat plain on real text, its own cost table);
+//                  cost table) and on Qwen3.8-Flash-Next (its own cost table);
 //                  b70-serve's Qwen3.8 takes the DFlash 2 drafter instead when it is in the HF cache and a card
 //                  serves at most its slots (auto_keeps_mtp below), as Inkling's auto does.
 //                  b70-serve's default; b70-decode's is off (its auto

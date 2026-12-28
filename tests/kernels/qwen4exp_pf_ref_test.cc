@@ -1,5 +1,5 @@
 // the Qwen3.8-Flash-Next prefill references (tests/kernels/qwen4exp_pf_ref.h) against
-// independent formulas and against decode references (qwen4exp_ref.h) - host only, so the Mac runs it.
+// independent formulas and against decode references (qwen4exp_ref.h) - host only.
 //
 //   (a) the sort: random routes from q4ref::route at C 1 / 37 / 300 / 2048, routes with exact
 //       ties at the 10th (coarse logits), and the adversaries - every token to the same 10 experts (0, 1, 127,

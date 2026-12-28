@@ -68,6 +68,7 @@
 #include "runtime/kolibri_rig.h"
 #include "runtime/control.h"
 #include "runtime/kolibri/kolibri_sizes.h"
+#include "runtime/memory_plan.h"
 
 namespace {
 
@@ -191,7 +192,7 @@ int main(int argc, char** argv) {
     return 77;
   }
   const model::Kolibri1Desc pre = loader::kolibri1_checkpoint_desc(snap);
-  if (!runtime::kolibri::fits_one_card(pre, o.int8_head, size_t(32530000000ull), size_t(1.5e9), prefill)) {
+  if (!runtime::kolibri::fits_one_card(pre, o.int8_head, size_t(32530000000ull), size_t(runtime::kDefaultReserveGb * 1e9), prefill)) {
     std::printf("SKIP: %s does not fit one card\n", snap.c_str());
     return 77;
   }

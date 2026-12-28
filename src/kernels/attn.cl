@@ -5,9 +5,9 @@
 // blocks, divide by the softmax denominator, apply the output gate). 16 of the
 // model's 64 layers run all three.
 //
-// The maths is docs/03-models.md, "Layer math, verified against the modeling file"
+// The maths is docs/03-models.md, "Layer math"
 // (the full-attention block), a transcription of `Qwen3_5Attention.forward`.
-// Doc 03 wins over any other text, this comment included.
+// docs/03-models.md wins over any other text, this comment included.
 // `tests/kernels/attn_ref.h` is the same chain on the host and repeats every
 // ordering statement below verbatim; the two must be edited together.
 //
@@ -31,7 +31,7 @@
 // ---------------------------------------------------------------------------
 // The column map of the fused qkv linear
 // ---------------------------------------------------------------------------
-// `q_proj ‖ k_proj ‖ v_proj` = 12288 + 1024 + 1024 = 14336 columns (doc 03;
+// `q_proj ‖ k_proj ‖ v_proj` = 12288 + 1024 + 1024 = 14336 columns (docs/03-models.md;
 // model::Qwen35's `LinearId::Qkv`, `Fuse::Concat`, S = 2). Inside q_proj the 24
 // heads are **interleaved per head, not two halves**: head `h` is
 // `[h·512, h·512+256)` and its output gate is the next 256. k-head `j` sits at
@@ -56,46 +56,18 @@
 // ATTN_BLOCK-position block of one kv-head and loops over that head's **six**
 // q-heads (GQA 6:1) and the tokens in flight.
 //
-// **The block is 64 positions, and that is the whole.**
-// It was 256. docs/15 part 2's four in-situ points fit `F + fill · P` - F ≈ 90.8 µs
-// of per-launch fixed cost, P ≈ 247.4 µs for one work-group's serial walk of
-// one FULL block - so at depth 4096 roughly 73% of a 361 µs launch was one
-// work-group walking one block, and the same measurement found work-group
-// COUNT nearly free (`nb` 5 → 17 is 3.40× the live work-groups for +6.9% of
-// time). That fit did NOT survive the retile (see ATTN_BLOCK below: it
-// over-predicted the B128 gain by 38%), but its *direction* did, and the block
-// size that pays was then measured at four values rather than extrapolated.
-// Quartering the block shortens that walk and multiplies the grid: at
-// depth 4096, 65 blocks × 4 kv-heads = **260 work-groups**, against 68 before.
-// docs/15 called 264 work-groups "past the point any measurement here reaches";
-// it is measured now, and it is fine. Nothing else about the kernel changed -
-// the wave is still 16 positions, the online-softmax arithmetic inside a wave
-// is untouched, and the order the waves compose in is untouched. What moves is
-// only WHERE the partial-accumulation boundary falls: **4** waves per block
-// instead of 16, with `attn_reduce` merging four times as many blocks in the
-// same fixed ascending order.
-// That reassociation is a real (last-ulp) change to `attn_part` and `attn_out`,
-// which is why the golden gate is run before and after (docs/14).
+// **The block is 64 positions**: 4 waves of 16, so at depth 4096 the live grid is
+// 65 blocks × 4 kv-heads = 260 work-groups. A launch lasts as long as one work-group's serial walk of one block;
+// work-group count is nearly free. The block size decides WHERE the partial-accumulation boundary falls, so
+// another size is a last-ulp change to `attn_part` and `attn_out` (docs/14-golden-gate.md).
 //
-// Register-packed GQA keeps the (kv-head, block) grid but inverts the
-// six q-head walks inside each work-group. For one token, all six q heads occupy
+// Register-packed GQA: a work-group walks its keys once for the six q heads. For one token, all six q heads occupy
 // qpack (6 KB SLM); then each work-item loads its 16 K values and 16 V values for
 // one wave into private registers once and reuses them for six independent
 // (mx, sm, acc) states. The per-head score fma order, 16-lane tree, online
 // softmax order and V fma order remain exactly as stated below. qpack plus dot_red
-// is 7 KB SLM; K/V are deliberately private rather than staged through SLM. The
-// grid, launch count and module count do not move. docs/12 records the probe and
-// in-situ attribution.
-//
-// **Two separate claims, with separate evidence - do not merge them.**
-//   * *Replay determinism*: `replay_determinism_test` proves the captured list
-//     replays byte-identically. That is necessary but it is NOT evidence of
-//     order preservation - it passed before this change too, and would pass for
-//     any deterministic reassociation.
-//   * *Order preservation*: the evidence is the probe's byte-identity **to the
-//     base kernel's output** (the register-GQA probe's `greg6` row reported
-//     "bytes: identical"), which is a comparison ACROSS the change and is the
-//     claim that matters.
+// is 7 KB SLM; K/V are deliberately private rather than staged through SLM.
+
 //
 // **attn_reduce: grid (24, M), work-group 256** - one work-group per (q-head,
 // token), work-item `d` owning dim `d` of the 256-wide output. The merge
@@ -121,7 +93,6 @@
 // exactly `nb(m) = (pos+m)/ATTN_BLOCK + 1` blocks - every one of which starts at or
 // before `pos+m` and therefore ran - so it never reads a block the early-out
 // skipped, and needs no data-dependent skip logic of its own.
-// What that costs at short context is in doc 15 (idle work-groups), measured.
 //
 // ---------------------------------------------------------------------------
 // The orders (stated identically in tests/kernels/attn_ref.h)
@@ -135,10 +106,9 @@
 //     `t = 0..15` **ascending**, with an explicit `fma`, into `dot_red[16s+l]`.
 //     The 16 lane partials collapse with a fixed pairwise tree: for
 //     `stride = 8, 4, 2, 1`, `dot_red[16s+l] += dot_red[16s+l+stride]`.
-//     `dot_red[16s] · 1/16` is the score (1/16 = 1/√256, doc 03).
+//     `dot_red[16s] · 1/16` is the score (1/16 = 1/√256, docs/03-models.md).
 //  3. **The online softmax wave** (`attn_decode`): the block's ATTN_BLOCK
-//     positions are walked in ATTN_BLOCK/16 waves of 16 - 4 waves since lever
-//     L5. With the wave's scores `sc[0..15]` (−INF where
+//     positions are walked in ATTN_BLOCK/16 waves of 16. With the wave's scores `sc[0..15]` (−INF where
 //     the causal bound masks the position),
 //         nmx  = max(mx, sc[0], sc[1], …, sc[15])          (ascending s)
 //         resc = exp(mx − nmx)                              (0 when mx = −INF)
@@ -176,8 +146,7 @@
 //     plus one `fma` per pair. `attn_q` keeps the fp32 result; the k written to
 //     the cache is `rne_bf16` of it. torch reaches the same value through bf16
 //     tensor ops and so rounds once more, inside the cos/sin multiply-add - a
-//     **≤ 1-op difference**, taken deliberately
-//     and recorded in docs/12-kernels.md;
+//     **≤ 1-op difference**;
 //   * `attn_gate[m][h][i] = bf16f(rne_bf16(gate columns))` - the linear's
 //     rounding, widened for the sigmoid that comes at the very end;
 //   * `kv_v` is just `rne_bf16(partials)`: v is never normed and never roped;
@@ -214,9 +183,8 @@
 #error "attn: KNORM_OFF must be defined (loader/small_layout.h kFaOffKNorm / 4)"
 #endif
 
-// The model's dimensions (model::ModelDesc). Unset FA_Q_HEADS / FA_KV_HEADS (every
-// Qwen3.8 and Agnes command line, unchanged) they are Qwen3.8's, token for token.
-// another model's heads come in as -DFA_Q_HEADS / -DFA_KV_HEADS and the
+// The model's dimensions (model::ModelDesc). Unset FA_Q_HEADS / FA_KV_HEADS they are Qwen3.8's.
+// Another model's heads come in as -DFA_Q_HEADS / -DFA_KV_HEADS and the
 // widths follow (16 / 2: GQA 8, q||k||v 9216, out 4096); the binary is
 // `_Q<q>KV<kv>` (kernels::fa_suffix).
 #ifndef FA_Q_HEADS
@@ -268,32 +236,9 @@
 // `attn_part` wrongly - the arrangement `prep_res_fold`'s `G` uses for exactly
 // the same reason (src/kernels/CMakeLists.txt).
 //
-// It was 256 until the block was cut, and it is now **64** - a number that
-// was measured, not derived. docs/15 part 2's `F + fill·P` fit (F ≈ 90.8 µs fixed,
-// P ≈ 247.4 µs per full block, from the `nb` = 1 and 5 points) predicted
-// 214.5 µs/launch at a 128-position block; the retile measured **296.684**,
-// +38%, which is the third model this kernel has falsified - and the refit on
-// the 256/128 pair (F ≈ 223.4 µs, walk ≈ 146.6 µs per 256 positions) then
-// predicted 260.0 µs at a 64-position block and measured **224.046**, −13.8%,
-// which is the fourth. Four block sizes,
-// measured in situ at depth 4096 - `attn_decode` µs/launch, then the attn
-// family's ms/token:
-//
-//     B256  369.988  6.058 | B128  296.684  4.931
-//     B64   224.046  3.839 | B32   203.837  3.769
-//
-// **64 is NOT a knee** - B32's family total is 0.070 ms/token *better*, and the
-// step's Σ difference that once looked like a crossover (+19.5 µs) is inside
-// the +0.283% drift the untouched launches showed between those two runs. 64 is
-// chosen because the marginal gain has collapsed (the three halvings bought
-// −1.127, −1.092 and −0.070 ms/token, the last about a third of one run's
-// drift), because `attn_reduce`'s merge is on a steep ramp (80 → 127 → 196 →
-// 450 µs/step, taking back 254 of `attn_decode`'s 323 at B32), and because
-// `attn_part` would double again to 101.4 MB of device scratch for that
-// 0.070 ms. What is *measured* and not fitted: the three points 256 → 128 → 64 each cost
-// ~73 µs less per launch than the last, which is linear in log2(block) and not
-// in the block; nothing here explains that, and this file does not invent a
-// fifth model to fit it (docs/12 "Decode attention" → Measured).
+// 64: halving the block shortens a work-group's serial walk, but doubles
+// `attn_reduce`'s merge steps and `attn_part`'s size (50.7 MB at 64), which
+// takes the gain back below 64.
 #ifndef ATTN_BLOCK
 #error "attn: ATTN_BLOCK must be defined (src/kernels/CMakeLists.txt); it must equal runtime::DecodeBuffers::kAttnBlock"
 #endif
@@ -319,7 +264,7 @@
 
 // -DMROPE (the Qwen family's M-RoPE, mrope.h): attn_prep ropes row p at p + Control::rope_shift - with BATCH_ROWS, at
 // p + the row's own word BROW_SHIFT of the row table (runtime::BatchRow::shift: each row is its slot's request's).
-// Unset, ROPE_P is the identity and the source below is byte for byte what it was: the one-row and tree forms' call
+// Unset, ROPE_P is the identity: the one-row and tree forms' call
 // sites hold ROPE_P in parentheses of their own, so their shifted form needs none.
 #ifdef MROPE
 #ifdef BATCH_ROWS
@@ -458,7 +403,7 @@ __kernel void attn_prep(__global const uint* restrict ctrl,
   nrm[i] = bf16f(rne_bf16(xf * rstd * nw[i]));
   barrier(CLK_LOCAL_MEM_FENCE);
 
-  // Partial RoPE, rotate_half over the 64-slice (doc 03: non-interleaved
+  // Partial RoPE, rotate_half over the 64-slice (docs/03-models.md: non-interleaved
   // halves, dims 64..255 untouched):
   //   out_i      = x_i·cos_i     − x_{i+32}·sin_i
   //   out_{i+32} = x_{i+32}·cos_i + x_i·sin_i
@@ -546,8 +491,8 @@ __kernel void attn_decode(__global const uint* restrict ctrl,
   const uint bstart = blk * ATTN_BLOCK;
   if (bstart >= pos + n_act) return;
 
-  // Invert the former q-head-outer walk: one private K/V wave feeds all six
-  // heads of kv-head j. Each head retains the base kernel's arithmetic order.
+  // One private K/V wave feeds all six heads of kv-head j. Each head keeps the
+  // q-head-outer walk's arithmetic order.
   for (uint m = 0; m < n_act; ++m) {
     for (uint qhl = 0; qhl < GQA; ++qhl) {
       const uint qh = j * GQA + qhl;
@@ -649,20 +594,9 @@ __kernel void attn_decode(__global const uint* restrict ctrl,
         // (b) `qpack` across the `m` loop: the last `qpack` read of token `m` is
         // head 5's score dot, and the first `qpack` write of token `m+1` is the
         // staging store at the top; this fence lies between them.
-        // A leading fence before `dot_red[lid] = a` closes exactly the same two
-        // and used to be here as well. **At least one of the two must survive.**
-        // The leading one was the one deleted, because it was the redundant
-        // copy: 24 instances per launch. Executed work-group barriers per launch
-        // at M = 1 are now `1 + WAVES·GQA·6` = **145**, against 169 with both and
-        // 156 in the pre-Task-5 kernel.
-        //   It bought **−2.295 µs/launch, −0.037 ms/token** (measured in situ,
-        // iterate/relative, byte-identical output). That is **39% of what
-        // `probe_attn`'s `nobar` row predicted** - 0.242 µs per barrier × 24 =
-        // 5.82 µs/launch - so the fifth model to die on this kernel is
-        // "barriers cost their average": the marginal price of the *redundant*
-        // fence is **0.096 µs**, because the deleted one sat two instructions
-        // before a surviving one and most of the convergence is paid there
-        // anyway. docs/12 records the pair.
+        // A fence before `dot_red[lid] = a` would close the same two; **one of
+        // the two places must hold it.** Work-group barriers a launch at
+        // M = 1: `1 + WAVES·GQA·6` = 145.
         barrier(CLK_LOCAL_MEM_FENCE);
       }
     }
@@ -698,17 +632,10 @@ __kernel void attn_reduce(__global const uint* restrict ctrl,
   const uint h = get_group_id(0);
   const uint m = get_group_id(1);
   const uint d = get_local_id(0);
-  // NBLOCKS went 4x with (ATTN_BLOCK 256 -> 64), so these two arrays
-  // did too: at MAXLEN 16384 they are 256 floats each, **2048 B of SLM
+  // At MAXLEN 16384 these two arrays are 256 floats each, **2048 B of SLM
   // together** against the 64 KB a work-group may have. The merge loop below is
-  // bounded by `nb`, not by NBLOCKS, so the extra length costs nothing at short
-  // context. What it DOES cost at depth 4096 is four times as many merge steps
-  // (nb 17 -> 65), and that is measured: this kernel goes 80.241 -> 196.195
-  // µs/step, +116 µs, against `attn_decode`'s -2336 µs. It is why the lever is
-  // judged on the attn FAMILY's net and not on `attn_decode` alone, and it is
-  // also what stops the retile one step earlier than `attn_decode` would like:
-  // at ATTN_BLOCK 32 this row reaches 450.208 µs/step and eats the whole
-  // remaining gain (docs/12 "Decode attention" -> Measured).
+  // bounded by `nb`, not by NBLOCKS, so the length costs nothing at short
+  // context.
   __local float hmx[NBLOCKS], hsm[NBLOCKS];
 
   const uint pos = ctrl[CTRL_POS];

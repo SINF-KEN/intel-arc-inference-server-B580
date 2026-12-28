@@ -1,7 +1,6 @@
 // cli::SlotsEngineT over Inkling's traits (InklingSlotsTraits) with a mock of the pool engine's calls - the real
 // Inkling2EngineAdapterT per request, a deterministic model (each id a function of the history before it) and a
-// drafter that misses now and then, so a request's ids are known whatever its steps (needs a Level Zero context for
-// the batched engine's pinned rows; no kernel runs):
+// drafter that misses now and then, so a request's ids are known whatever its steps. Opens no card (no_card.h):
 //   S1  three requests decoding together (row steps of three runs, the batched draft) give each request the ids it
 //       gets alone (its own adapter's lone rounds), greedy;
 //   S2  truncate_to inside a row step's run keeps exactly the ids consumed, and the request then continues as alone;
@@ -21,6 +20,16 @@
 //   S11 a greedy request with a mask (tool_choice none: redraw_banned) gives the ids the model gives with the banned
 //       ids replaced by the row's best other id - its first id, inside a lone round and inside a row step of three -
 //       while the other two requests keep their ids alone.
+//   S12 an engine whose drafts are written into each request's own ids and whose lists are priced (the Qwen engines'
+//       form): the row the lookup answers is held to its K, left out of the draft pass, and dealt beside the drafter's
+//       rows by the odds its drafts are kept - all 3 at 0.97, none at 0.05, told through SpecRow::proposed; alone it
+//       verifies all 7. Every request's ids are its ids alone.
+//   S13 an engine that verifies a request of a row step by the request's own list, whose rows move the engine's position
+//       until the commit: the slot's position is the last id kept, what the prefix cache stores the answer at.
+//   S14 set_hooked, which the server calls at its start: a prompt's call then ends at the prompt's grid point.
+//   S15 a KV page shared from a request whose last run's commit waits (share_page): the commit is made first and the
+//       request the page goes to is selected after it; both requests keep their ids alone.
+#include <cstdlib>
 #include <algorithm>
 #include <cstdio>
 #include <functional>
@@ -32,8 +41,10 @@
 #include <vector>
 
 #include "check.h"
+#include "cli/no_card.h"
 #include "cli/slots_engine.h"
 #include "l0/context.h"
+#include "server/qwen4_dflash2_calib_seed.h"
 
 namespace {
 using D = model::Inkling2Desc;
@@ -145,6 +156,10 @@ struct MockInk {
   }
   const runtime::dflash::DFlashDraftOut& draft_out() const { return seqs[cur].out; }
   uint32_t step_drafted(uint32_t, uint32_t, std::vector<uint32_t>&) { throw std::logic_error("not served"); }
+  void snap_beside(bool) {}
+  void snap_beside_wait() const {}
+  void snap_state_wait() const {}
+  bool snap_beside_done() const { return true; }
   void reset() {
     auto media = std::move(s().media);   // reset() keeps the request's images
     s() = Seq{};
@@ -172,11 +187,19 @@ struct MockInk {
   uint32_t slot_len(uint32_t) const { return max_len(); }
   uint32_t pos() const { return position(); }
   uint32_t max_verify_k() const { return kRows - 1; }
-  uint32_t kv_pool_pages() const { return 0; }
+  uint32_t pool = 0;   // S15: KV pages (0: no pool)
+  uint32_t kv_pool_pages() const { return pool; }
   uint32_t pages_free() const { return 0; }
   uint32_t pages_held(uint32_t) const { return 0; }
   bool take_pages(uint32_t) { return true; }
-  bool share_page(uint32_t, uint32_t, uint32_t) { return false; }
+  void keep_pages(uint32_t) {}
+  // the engine's rule: a page is shared whole, the last run of the request that holds it committed
+  uint32_t shared_to = UINT32_MAX;   // the request selected when a page was shared
+  bool share_page(uint32_t, uint32_t, uint32_t from) {
+    CHECK(seqs.at(from).verified.empty());
+    shared_to = cur;
+    return true;
+  }
   uint32_t prefill_rows() const { return 4096; }
   l0::Context& context() { return ctx; }
   bool batched_draft() const { return true; }
@@ -203,10 +226,52 @@ struct MockInk {
   void read_row_logits(uint32_t r, std::span<float> out) { row(row_ids.at(r), out); }
 };
 
+// S12's engine: the drafts a verify reads are the ones in each request's own ids
+struct MockRows : MockInk {
+  using MockInk::MockInk;
+  std::vector<uint32_t> drafted;   // the requests of the last draft pass
+  void draft_rows(std::span<const DraftRun> runs) {
+    drafted.clear();
+    for (const DraftRun& r : runs) drafted.push_back(r.slot);
+    MockInk::draft_rows(runs);
+  }
+  // S13: a verified request's position is past its list's rows (4 or 8) until its commit
+  bool own_lists = false;
+  uint32_t pos() const {
+    const size_t n = seqs[cur].verified.size();
+    return position() + (own_lists && n != 0 ? (n <= 4 ? 4u : 8u) : 0u);
+  }
+};
+struct RowsAdapter : cli::inkling2::Inkling2EngineAdapterT<MockRows> {
+  using Base = cli::inkling2::Inkling2EngineAdapterT<MockRows>;
+  using Base::Base;
+  void set_draft_stop(bool, const server::DraftCalib::SeedTable&) {}
+};
+
 }  // namespace
 
 namespace cli {
 template <> struct SlotsTraits<MockInk> : InklingSlotsTraits<MockInk> {};
+template <> struct SlotsTraits<MockRows> : InklingSlotsTraits<MockRows> {
+  using Adapter = RowsAdapter;
+  static constexpr bool kSpareRows = false;
+  static std::unique_ptr<Adapter> adapter(MockRows& e, uint32_t vocab, uint32_t k, bool lookup, bool) {
+    return std::make_unique<Adapter>(e, vocab, e.prefill_rows(), k, lookup);
+  }
+  static void set_draft(MockRows& e, uint32_t t, uint32_t id) { e.s().cur[1 + t] = id; }
+  static uint32_t row_k(MockRows&, const std::vector<uint32_t>&, uint32_t) { return 3; }
+  static double row_price(MockRows&, const std::vector<uint32_t>&, const std::vector<uint32_t>& ks) {
+    double c = 1;
+    for (uint32_t k : ks) c += 0.2 * k;
+    return c;
+  }
+  static const uint32_t* verify_rows(MockRows& e, const std::vector<Run>& runs, const std::vector<uint32_t>& xs,
+                                     const std::vector<std::vector<uint32_t>>&) {
+    std::vector<std::vector<uint32_t>> own;
+    for (const Run& r : runs) own.emplace_back(e.seqs[r.slot].cur + 1, e.seqs[r.slot].cur + 1 + r.k);
+    return InklingSlotsTraits<MockRows>::verify_rows(e, runs, xs, own);
+  }
+};
 // tp's prompt passes are two chunks in flight (TpEngine::prefill_runs' two lanes of chunk_rows(prefill_rows())): the
 // scheduler's room is both lanes less the 64-grid split, or a call of 4,096 rows overflows the second lane
 static_assert(SlotsTraits<runtime::inkling2::TpEngine>::kPasses == 2);
@@ -283,7 +348,8 @@ std::vector<std::vector<uint32_t>> decode_masked(cli::SlotsEngineT<MockInk>& e, 
 }  // namespace
 
 int main() {
-  l0::Context ctx(0);
+  setenv("B70_ROUND_WAYS", "off", 1);   // every round the way its rule names: the deals below are of those
+  l0::Context& ctx = no_card();
   const server::Sampling greedy;
   // alone: each request through its own adapter's rounds (a one-row step)
   std::vector<std::vector<uint32_t>> alone;
@@ -513,6 +579,99 @@ int main() {
     CHECK(e.lone_steps() > 0);
     std::printf("no-rows fallback: three slots step through their own adapters with greedy parity\n");
   }
+  // S12: the lookup's row beside the drafter's on priced lists
+  for (const double alpha : {0.97, 0.05}) {
+    MockRows m(ctx, 4);
+    cli::SlotsEngineT<MockRows> e(m, D::vocab_used, 7, true, false, kRows, true);
+    e.set_draft_calib(server::kQwen4Dflash2CalibSeed);
+    for (uint32_t s = 0; s < 4; ++s) {
+      const auto p = prompt(s, 40 + 7 * s);
+      e.prefill({{s, p.data(), uint32_t(p.size()), true}});
+    }
+    std::mt19937_64 rng;
+    uint32_t cap = 0, proposed = 0;
+    size_t at = 1;   // the first id of the answer the proposer continues with
+    server::BatchEngineIface::Proposer answer = [&](uint32_t x) {
+      CHECK(x == alone[0][at - 1]);
+      std::vector<uint32_t> d(alone[0].begin() + at, alone[0].begin() + at + 7);
+      d.resize(std::min<size_t>(d.size(), cap));
+      proposed = uint32_t(d.size());
+      return d;
+    };
+    server::BatchEngineIface::SpecRow row{0, &greedy, &rng, 3, &answer};
+    row.dflash_lookup = true;
+    row.lookup_cap = &cap;
+    row.lookup_alpha = alpha;
+    row.proposed = &proposed;
+    const auto runs = e.step_spec({row, {1, &greedy, &rng, 3}, {2, &greedy, &rng, 3}, {3, &greedy, &rng, 3}});
+    CHECK(cap == 3);
+    CHECK((m.drafted == std::vector<uint32_t>{1, 2, 3}));
+    CHECK(proposed == (alpha > 0.5 ? 3u : 0u) && runs[0].size() == proposed + 1);
+    for (uint32_t s = 0; s < 4; ++s) CHECK(std::equal(runs[s].begin(), runs[s].end(), alone[s].begin()));
+    at = runs[0].size() + 1;
+    row.k = 1;
+    const auto lone = e.step_spec({row});
+    CHECK(cap == 7 && proposed == 7 && lone[0].size() == 8);
+    CHECK(std::equal(lone[0].begin(), lone[0].end(), alone[0].begin() + runs[0].size()));
+    std::printf("S12: priced lists, lookup drafts kept at %.2f: %zu of 3 verified beside three drafting rows, 7 "
+                "alone\n", alpha, runs[0].size() - 1);
+  }
+  // S13
+  {
+    MockRows m(ctx, 4);
+    m.own_lists = true;
+    cli::SlotsEngineT<MockRows> e(m, D::vocab_used, 7, false, false, kRows, true);
+    std::mt19937_64 rng;
+    uint32_t n[2];
+    for (uint32_t s = 0; s < 2; ++s) {
+      const auto p = prompt(s, 40 + 7 * s);
+      e.prefill({{s, p.data(), uint32_t(p.size()), true}});
+      n[s] = uint32_t(p.size());
+    }
+    for (int i = 0; i < 4; ++i) {
+      const auto runs = e.step_spec({{0, &greedy, &rng, 3}, {1, &greedy, &rng, 3}});
+      for (uint32_t s = 0; s < 2; ++s) {
+        n[s] += uint32_t(runs[s].size());
+        CHECK_EQ(e.pos(s), n[s]);
+      }
+    }
+    std::printf("S13: a slot's position after a row step is the last id kept, whatever list verified it\n");
+  }
+  // S14
+  {
+    MockInk m(ctx, 2);
+    cli::SlotsEngineT<MockInk> e(m, D::vocab_used, 7, false, /*hooked=*/false, kRows, true);
+    CHECK_EQ(e.prefill_cut(0, 24576, 4000), 4000u);
+    e.set_hooked(true);
+    CHECK_EQ(e.prefill_cut(0, 24576, 4000), 3968u);
+    std::printf("S14: a prompt's call ends at its grid point once the server has a prefix cache\n");
+  }
+  // S15: a row step's run of two requests, and one request's own round
+  for (const uint32_t requests : {2u, 1u}) {
+    MockInk m(ctx, 4);
+    cli::SlotsEngineT<MockInk> e(m, D::vocab_used, 7, false, false, kRows, true);
+    std::vector<uint32_t> slots;
+    for (uint32_t s = 0; s < requests; ++s) {
+      const auto p = prompt(s, 40 + 7 * s);
+      e.prefill({{s, p.data(), uint32_t(p.size()), true}});
+      slots.push_back(s);
+    }
+    auto ids = decode(e, slots, 5);
+    CHECK(!m.seqs[0].verified.empty());   // its last run's commit waits
+    CHECK_EQ(m.row_steps != 0, requests == 2);
+    m.pool = 8;
+    CHECK(e.share_page(2, 0, 0));
+    m.pool = 0;
+    CHECK(m.seqs[0].verified.empty());
+    CHECK_EQ(m.shared_to, 2u);
+    ids = decode(e, slots, 7, ids);
+    for (uint32_t s = 0; s < requests; ++s) {
+      const size_t n = std::min(ids[s].size(), alone[s].size());
+      CHECK(n >= 12 && std::equal(ids[s].begin(), ids[s].begin() + n, alone[s].begin()));
+    }
+  }
+  std::printf("S15: a page is shared from a request after its last run's commit, the other request selected; the "
+              "requests go on with their ids\n");
   std::printf("inkling2_slots_test OK\n");
   return 0;
 }

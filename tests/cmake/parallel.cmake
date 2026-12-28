@@ -12,6 +12,7 @@ b70_unit_test(pipeline_args_test cli/pipeline_args_test.cc b70_plan)
 
 b70_unit_test(hardware_pair_test cli/hardware_pair_test.cc b70_l0)
 b70_unit_test(pcie_link_test cli/pcie_link_test.cc)
+b70_unit_test(ids_before_bench_test cli/ids_before_bench_test.cc)
 
 # b70-decode's --parallel refusals, before any device (cli/pipeline_args.h); the model path does not exist.
 b70_cli_reject(cli_reject_pipeline_value ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 4 --parallel 3
@@ -39,15 +40,9 @@ target_link_libraries(tp_desc_test PRIVATE b70_plan b70_model)
 b70_target_kernel_dir(tp_desc_test)
 add_test(NAME tp_desc_test COMMAND tp_desc_test)
 b70_unit_test(tp_slice_test loader/tp_slice_test.cc b70_loader b70_plan b70_model)
-add_executable(tp_protocol_test runtime/tp_protocol_test.cc)
-target_include_directories(tp_protocol_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(tp_protocol_test PRIVATE b70_model Threads::Threads)
-add_test(NAME tp_protocol_test COMMAND tp_protocol_test)
+b70_unit_test(tp_protocol_test runtime/tp_protocol_test.cc b70_model Threads::Threads)
 set_tests_properties(tp_protocol_test PROPERTIES TIMEOUT 300)
-add_executable(tp_wire_bf16_test runtime/tp_wire_bf16_test.cc)
-target_include_directories(tp_wire_bf16_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(tp_wire_bf16_test PRIVATE b70_model Threads::Threads)
-add_test(NAME tp_wire_bf16_test COMMAND tp_wire_bf16_test)
+b70_unit_test(tp_wire_bf16_test runtime/tp_wire_bf16_test.cc b70_model Threads::Threads)
 set_tests_properties(tp_wire_bf16_test PROPERTIES TIMEOUT 300)
 
 # Every binary Qwen3.8's tp lists bind (runtime::tp_decode_names, tp_prefill_names) is compiled, and every tp build is
@@ -59,6 +54,16 @@ if(B70_TP AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8 AND B70_VERIFY_DPAS)
   b70_target_kernel_dir(qwen38_tp_names_test)
   add_test(NAME qwen38_tp_names_test COMMAND qwen38_tp_names_test)
   set_tests_properties(qwen38_tp_names_test PROPERTIES LABELS tp)
+endif()
+
+# Which binary the prompt pass's intra-chunk GDN launch takes, by model, pass and mode. Host only (names, no device).
+if(B70_TP AND B70_Q4EXP)
+  add_executable(gdn_intra_names_test prefill/gdn_intra_names_test.cc)
+  target_include_directories(gdn_intra_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(gdn_intra_names_test PRIVATE b70_prefill_host b70_runtime b70_qwen4exp_model b70_model)
+  b70_target_kernel_dir(gdn_intra_names_test)
+  set_target_properties(gdn_intra_names_test PROPERTIES CXX_COMPILER_LAUNCHER "")   # #embeds the shape configs: ccache 4.12 does not hash an #embed file
+  add_test(NAME gdn_intra_names_test COMMAND gdn_intra_names_test)
 endif()
 
 # Both cards; SKIP (77) with fewer than two GPUs or without peer access both ways.
@@ -121,8 +126,8 @@ add_test(NAME tp_decode_test COMMAND tp_decode_test ${B70_TEST_SNAPSHOT} both)
 add_executable(tp_fail_test runtime/tp_fail_test.cc)
 target_include_directories(tp_fail_test PRIVATE ${CMAKE_SOURCE_DIR}/src
   ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/golden)
-target_link_libraries(tp_fail_test PRIVATE b70_runtime b70_loader b70_l0 b70_model)
-add_dependencies(tp_fail_test ${TP_TARGETS})
+target_link_libraries(tp_fail_test PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
+add_dependencies(tp_fail_test ${B70_PREFILL_KERNELS} ${TP_TARGETS})
 add_test(NAME tp_fail_test COMMAND tp_fail_test ${B70_TEST_SNAPSHOT})
 set_tests_properties(tp_kernels_test PROPERTIES LABELS tp SKIP_RETURN_CODE 77 TIMEOUT 600)
 set_tests_properties(tp_decode_test tp_fail_test PROPERTIES
@@ -211,7 +216,7 @@ endif()
 add_executable(tp_slots_test runtime/tp_slots_test.cc)
 target_include_directories(tp_slots_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
   ${CMAKE_SOURCE_DIR}/tests/golden ${CMAKE_SOURCE_DIR}/tests/server)
-target_link_libraries(tp_slots_test PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
+target_link_libraries(tp_slots_test PRIVATE b70_server b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
 add_dependencies(tp_slots_test ${TP_TARGETS})
 add_test(NAME tp_slots_test COMMAND tp_slots_test ${B70_TEST_SNAPSHOT})
 set_tests_properties(tp_slots_test PROPERTIES
@@ -223,6 +228,10 @@ if(B70_KV8)
   add_test(NAME tp_slots_kv8_test COMMAND tp_slots_test ${B70_TEST_SNAPSHOT})
   set_tests_properties(tp_slots_kv8_test PROPERTIES
     LABELS "checkpoint;tp;kv8" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" SKIP_RETURN_CODE 77 TIMEOUT 3600
+    ENVIRONMENT "B70_KV_CACHE=int8")
+  add_test(NAME tp_slots_far_kv8_test COMMAND tp_slots_test ${B70_TEST_SNAPSHOT} far)
+  set_tests_properties(tp_slots_far_kv8_test PROPERTIES
+    LABELS "checkpoint;tp;kv8" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" SKIP_RETURN_CODE 77 TIMEOUT 1800
     ENVIRONMENT "B70_KV_CACHE=int8")
 endif()
 # Two tp pairs behind the replica engine and the scheduler, both on cards 0 and 1 (four cards' stand-in): every request's
@@ -247,7 +256,26 @@ set_tests_properties(tp_slots_int8_test PROPERTIES
 if(B70_TP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)   # the drafter's tp kernels (tp_dflash_test's)
   target_link_libraries(tp_slots_test PRIVATE b70_dflash_runtime)
   add_test(NAME tp_slots_dflash_test COMMAND tp_slots_test ${B70_TEST_SNAPSHOT} dflash)
+  add_test(NAME tp_slots_pause_test COMMAND tp_slots_test ${B70_TEST_SNAPSHOT} pause)
+  add_test(NAME tp_slots_late_test COMMAND tp_slots_test ${B70_TEST_SNAPSHOT} late)
+  set_tests_properties(tp_slots_pause_test tp_slots_late_test PROPERTIES LABELS "checkpoint;tp;dflash"
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" SKIP_RETURN_CODE 77 TIMEOUT 900)
   add_test(NAME tp_slots_runs_dflash_test COMMAND tp_slots_test ${B70_TEST_SNAPSHOT} runs dflash)
+  # the next round's draft submitted behind the running row step: four slots one batched list a card, eight two groups
+  foreach(_n 4 8)
+    add_test(NAME tp_slots_behind${_n}_test COMMAND tp_slots_test ${B70_TEST_SNAPSHOT} behind
+      urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound ${_n})
+    set_tests_properties(tp_slots_behind${_n}_test PROPERTIES LABELS "checkpoint;tp;dflash"
+      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  endforeach()
+  # eight requests' draft in one pass on the lists over every request against a pass a group (SKIP: no such lists)
+  add_test(NAME tp_slots_pass_test COMMAND tp_slots_test ${B70_TEST_SNAPSHOT} pass
+    urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound)
+  # sixteen requests at once: their rows' bits, their rounds against each alone, a pause
+  add_test(NAME tp_slots_many_test COMMAND tp_slots_test ${B70_TEST_SNAPSHOT} many
+    urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound)
+  set_tests_properties(tp_slots_pass_test tp_slots_many_test PROPERTIES LABELS "checkpoint;tp;dflash"
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" SKIP_RETURN_CODE 77 TIMEOUT 900)
   set_tests_properties(tp_slots_runs_dflash_test PROPERTIES LABELS "checkpoint;tp;dflash"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" SKIP_RETURN_CODE 77 TIMEOUT 3600
     ENVIRONMENT "B70_FORCED_JUDGE=${B70_QWEN_FORCED_JUDGE_I8HEAD}")
@@ -286,16 +314,16 @@ if(TARGET b70-serve AND COMMAND b70_serve_reject)
   b70_serve_reject(cli_reject_serve_pp_value ${B70_NO_MODEL} --parallel 4096
     EXPECT "--parallel expects auto, 1, tp, replica or replica-tp")
   b70_serve_reject(cli_reject_serve_pp_removed ${B70_NO_MODEL} --parallel replica-pp
-    EXPECT "--parallel replica-pp was removed - use tp, replica or replica-tp")
+    EXPECT "--parallel replica-pp is not supported - use tp, replica or replica-tp")
   b70_serve_reject(cli_reject_serve_pipeline_split_removed ${B70_NO_MODEL} --pipeline-split 20
     EXPECT "unknown option '--pipeline-split'")
-  # Models the engine no longer runs, by name or config.json; Kolibri-1 (its layers split over two cards only).
+  # Models the engine does not run, by name or config.json; Kolibri-1 (its layers split over two cards only).
   b70_serve_reject(cli_reject_serve_dropped_architecture ${CMAKE_CURRENT_SOURCE_DIR}/cli/config_qwen35_moe
     EXPECT "${B70_DROPPED_REFUSAL}")
   b70_serve_reject(cli_reject_serve_dropped_name urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ
     EXPECT "${B70_DROPPED_REFUSAL}")
   b70_serve_reject(cli_reject_serve_kolibri ${CMAKE_CURRENT_SOURCE_DIR}/model/kolibri1
-    EXPECT "Kolibri-1 is not served for now")
+    EXPECT "Kolibri-1 is not supported")
   b70_serve_reject(cli_reject_serve_replica_no_model ${B70_NO_MODEL} --parallel replica
     EXPECT "no readable config.json")
   # A config.json that reads but names no architecture is not "no readable config.json".
@@ -303,5 +331,5 @@ if(TARGET b70-serve AND COMMAND b70_serve_reject)
     --parallel replica EXPECT "its config.json names no architecture or model_type")
 endif()
 b70_cli_reject(cli_reject_decode_kolibri ${CMAKE_CURRENT_SOURCE_DIR}/model/kolibri1 --ids ${B70_OK_IDS} --n 4
-  EXPECT "Kolibri-1 is not served for now")
+  EXPECT "Kolibri-1 is not supported")
 # ==== b70-serve's --parallel refusals ==== (end) ====

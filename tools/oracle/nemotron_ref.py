@@ -9,8 +9,7 @@ for the experts some row routes to. Int4 linears (GPTQ v1 packing, `.qweight` / 
 `(q - 8) x scale`, group 64 - or 128 through the exact g128 -> g64 expansion) are dequantised exactly: the
 ENGINE-FORMAT reference.
 
-The arithmetic is the family's (restored from Nemotron 3.5 Bolt's reference at 55e8923f, which Super shares block
-for block: Bolt is Super compressed):
+The arithmetic:
   norm       fp32 variance, x * rsqrt(var + eps), w * that in fp32, one rounding (NemotronHRMSNorm)
   Mamba-2    in_proj -> z | xBC | dt; the causal conv over raw xBC columns + SiLU; the SSD scan; the gated RMSNorm
              over groups of d_inner / n_groups; out_proj - through nemotron_mamba_ops (the training kernels' reading:
@@ -132,8 +131,8 @@ def kept_shapes(llm: dict, kind: str) -> dict:
 
 
 def mtp_bf16(name: str) -> bool:
-    """The MTP layer's linears our export keeps bf16 (tools/quantize/nemotron/autoround_run.py IGNORE): all but the
-    routed experts."""
+    """The MTP layer's linears our export keeps bf16 (the quantizer repo's tools/quantize/nemotron/autoround_run.py
+    IGNORE): all but the routed experts."""
     return name.startswith("mtp.") and ".experts." not in name
 
 

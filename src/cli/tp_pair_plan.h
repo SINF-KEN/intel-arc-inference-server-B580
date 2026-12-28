@@ -50,7 +50,7 @@ inline TpPairPlan served_tp_pair(const model::ModelDesc& card, model::TpCrossing
   t.dev = runtime::less_vision(card_bytes, vision_bytes);
   t.len = a.value;
   // the prefill chunk a card: one request at 4096 rows - --max-len auto sizes the context for them, an explicit
-  // --max-len takes them when both cards hold them beside it (b70-decode tp l0-int8 32k 3,286 -> 3,630 t/s); several
+  // --max-len takes them when both cards hold them beside it; several
   // requests keep 2048, since a pair stalls every decoding request and a 4096-row pair stalls them twice as long.
   if (pp_asked != 0)
     t.path.chunk_cap = runtime::prefill_chunk_cap_for(pp_asked, card);

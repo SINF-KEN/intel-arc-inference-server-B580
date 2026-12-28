@@ -2,7 +2,7 @@
 // Inkling's draft window: how many DSpark drafts a round verifies, by expected ids per plain step of cost. For K
 // drafts the expected ids are E(K) = 1 + q1 + q1 q2 + ... + q1 ... qK, q_i the
 // request's running acceptance at draft position i given the earlier drafts were accepted; the cost is the draft pass
-// plus the verify of K + 1 rows, both in plain steps from a measured table - a table, not the request's own timings,
+// plus the verify of K + 1 rows, both in plain steps from a table, not the request's own timings,
 // so the same request makes the same rounds (verify rows are not the plain step's arithmetic). The K with the most ids
 // per cost wins; 0 is a plain step, and while 0 wins a one-draft round now and then keeps the rates current.
 // The costs move with the context (the drafter's full layer reads every position, the plain step's full visits too):
@@ -21,10 +21,9 @@ struct WindowCost {
   double draft;                   // the draft pass (all seven drafts at once) over the plain step
 };
 
-// One card, depth 4096 (b70-decode --profile, card 1, 2026-11-26, the glue and router a row over several work-groups).
+// One card, depth 4096 (b70-decode --profile).
 inline constexpr WindowCost kOneCardCost{{1.000, 1.182, 1.380, 1.534, 1.731, 1.870, 2.008, 2.218}, 0.329};
-// `--parallel tp`, depth 4096 (b70-decode --profile --parallel tp, both cards, 2026-11-26, the drafter's layers split;
-// with its head and fold split too the pass is 0.253 / 0.310 at 4k / 32k, not yet served as the table): a verify row
+// `--parallel tp`, depth 4096 (b70-decode --profile --parallel tp): a verify row
 // costs less against tp's plain step (its crossings carry the rows), the drafter more.
 inline constexpr WindowCost kTpCost{{1.000, 1.102, 1.226, 1.328, 1.454, 1.535, 1.640, 1.835}, 0.310};
 
@@ -32,23 +31,21 @@ struct DepthCost {
   uint32_t depth;
   WindowCost cost;
 };
-// One card from 32k on (bf16 cache, card 1): b70-decode --profile, 2026-11-26, the drafter's full layer on DPAS at 128
-// spans. The plain step: 16.9 / 22.2 ms at 32k / 128k.
+// One card from 32k on (bf16 cache).
 inline constexpr std::array<DepthCost, 3> kOneCardCosts{{
     {4096, kOneCardCost},
     {32768, {{1.000, 1.106, 1.337, 1.457, 1.598, 1.712, 1.815, 1.945}, 0.300}},
     {131072, {{1.000, 1.110, 1.407, 1.512, 1.617, 1.703, 1.781, 1.899}, 0.409}},
 }};
-// the DFlash 2 drafter (the packed int4 drafter, the 2-bit candidate head; b70-decode --profile --spec
-// dflash, main 49f34642, 2026-11-27): one card (card 0) plain 11.71 / 13.42 / 18.75 ms at 4k / 32k / 128k, the draft
-// pass flat at 1.70-1.72 ms - every drafter layer slides over its 2048-position ring.
+// the DFlash 2 drafter (b70-decode --profile --spec dflash): the draft pass costs the same at every depth, since
+// every drafter layer slides over its 2048-position ring.
 inline constexpr WindowCost kOneCardDflashCost{{1.000, 1.170, 1.360, 1.476, 1.614, 1.761, 1.872, 1.960}, 0.145};
 inline constexpr std::array<DepthCost, 3> kOneCardDflashCosts{{
     {4096, kOneCardDflashCost},
     {32768, {{1.000, 1.151, 1.429, 1.524, 1.639, 1.776, 1.851, 1.954}, 0.127}},
     {131072, {{1.000, 1.138, 1.488, 1.553, 1.645, 1.745, 1.821, 1.881}, 0.092}},
 }};
-// ... under tp (whole on both cards but its head's rows; plain 9.99 / 10.82 / 13.90 ms, the pass 2.10-2.13 ms).
+// ... under tp (whole on both cards but its head's rows).
 inline constexpr WindowCost kTpDflashCost{{1.000, 1.097, 1.246, 1.363, 1.477, 1.586, 1.663, 1.778}, 0.213};
 inline constexpr std::array<DepthCost, 3> kTpDflashCosts{{
     {4096, kTpDflashCost},

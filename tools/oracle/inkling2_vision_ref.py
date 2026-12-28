@@ -5,7 +5,7 @@ vision tower (src/runtime/vision/inkling_tower.cc, tests/runtime/inkling_vision_
     inkling2_vision_ref.py --weights <snapshot dir | visual.safetensors> --config <snapshot dir | config.json>
                            [--out DIR] [--cases small,wide,tall,mid,screen] [--image FILE ...] [--threads N]
 
-Needs torch, torchvision, transformers >= 5.26 (inkling2), pillow, safetensors, numpy (the b70-vis venv); no card.
+Needs torch, torchvision, transformers >= 5.26 (inkling2), pillow, safetensors, numpy; no card.
 `--weights` is a snapshot directory (its model.safetensors.index.json names the shards holding model.visual.*; only
 those tensors are read) or one safetensors file holding them. `--config` is the snapshot directory (or its config.json):
 its vision_config builds the model, and the processor_config.json beside it the image processor.

@@ -179,6 +179,24 @@ void check_release_zeros() {
   CHECK_EQ(w[0].rows, kKvPage);
   CHECK(pool.release(1, 0).empty());
   CHECK_EQ(pool.pages_free(), 8u);
+  // The pages behind the first two only: those stay in the table, whatever is written on them; a page another sequence
+  // holds too leaves this table alone.
+  {
+    KvPool part(8, 2, 8);
+    CHECK(part.take(0, 5 * kKvPage));
+    const std::vector<uint32_t> t = part.pages_of(0);
+    const std::vector<KvPool::Zero> k = part.release(0, 3 * kKvPage + 7, 2);
+    CHECK_EQ(k.size(), size_t{2});
+    CHECK(k[0].page == t[2] && k[0].rows == kKvPage && k[1].page == t[3] && k[1].rows == 7);
+    CHECK((part.pages_of(0) == std::vector<uint32_t>{t[0], t[1]}));
+    CHECK_EQ(part.pages_free(), 6u);
+    CHECK(part.release(0, 10, 2).empty());
+    part.share(1, 0, 0);
+    part.share(1, 1, 0);
+    CHECK(part.release(0, 2 * kKvPage, 1).empty());
+    CHECK(part.pages_of(0).size() == 1 && part.pages_of(1).size() == 2 && part.refs(t[1]) == 1 && part.refs(t[0]) == 2);
+    check_consistent_shared(part);
+  }
   // A bound past the sequence's pages is a caller's error (a contract violation).
   CHECK(pool.take(1, kKvPage));
   CHECK(dies([&] { pool.release(1, kKvPage + 1); }));

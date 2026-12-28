@@ -24,7 +24,7 @@ namespace runtime::prefill {
 void linear_l0(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::DeviceWeight& w,
                const uint16_t* x, uint32_t M, float* out = nullptr, bool bf16_out = false);
 
-// Parity program S2(a): the SAME walk for gate||up, with `pf_silu_mul` fused
+// The SAME walk for gate||up, with `pf_silu_mul` fused
 // into each slab GEMM's epilogue. `out` is the bf16 x it writes -- [pad256(M)]
 // [N/2] at row pitch `ldx` -- and `partials` is not touched at all, which is the
 // whole saving: the fp32 [M][34816] rectangle is neither written nor read back.

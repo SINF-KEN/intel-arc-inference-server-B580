@@ -16,10 +16,8 @@
 //      the oracle by the gap bf16 itself has to the fp32 run. With e = 1 - mean row cosine of the bf16 oracle to the
 //      fp32 run (its own rounding noise; on the 8 x 12 grid, a 56 x 90 screenshot and a 68 x 120 page: Qwen4-35B-A3B
 //      0.0022, 0.0027 and 0.0034, Qwen3.8-Flash-Next 0.00016, 0.0022 and 0.0042, Qwen3.8-27B 0.00004, 0.00025 and
-//      0.00057, where the 1e-4 terms below are most of the bar. tools/probe/vision_pocl.py `tower` ran this plan on
-//      the CPU with fp32 sums standing in for pf_gemm: on 8 x 12 ours was 0.0004, 0.00017 and 0.00003 from the fp32
-//      run, as close as the bf16 oracle or closer, since it rounds once per Linear and keeps its softmax weights in
-//      fp32):
+//      0.00057, where the 1e-4 terms below are most of the bar; the engine rounds once per Linear and keeps its
+//      softmax weights in fp32):
 //        1 - mean cos(ours, fp32)  <= 1.5 e + 1e-4   (no worse than the bf16 run, with margin)
 //        1 - mean cos(ours, bf16)  <= 3 e + 1e-4     (the oracle's noise e, ours, and margin)
 //        max |ours - fp32|         <= 3 max |bf16 - fp32| + 1e-3

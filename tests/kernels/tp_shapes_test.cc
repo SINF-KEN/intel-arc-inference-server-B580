@@ -128,7 +128,7 @@ void check_tp1_and_refusals() {
   CHECK(throws([] { tp::tp_shapes(model::qwen38(), 0, 0); }));
   // by name, as the probe's --model takes it
   CHECK_EQ(&tp::model_by_name("qwen38"), &model::qwen38());
-  CHECK(throws([] { tp::model_by_name("agnes"); }));   // dropped 2026-11-07
+  CHECK(throws([] { tp::model_by_name("agnes"); }));   // not a model the engine serves
 }
 
 }  // namespace

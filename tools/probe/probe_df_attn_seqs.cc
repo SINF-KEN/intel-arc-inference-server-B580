@@ -1,5 +1,5 @@
-// probe_df_attn_seqs - (early check): the drafter's attention in the row-table form (SEQS: the
-// 8 rows as blocks of several slots, each block over its own slot's ring at its own position) against today's 8 rows
+// probe_df_attn_seqs - the drafter's attention in the row-table form (SEQS: the
+// 8 rows as blocks of several slots, each block over its own slot's ring at its own position) against the plain 8 rows
 // over one ring.
 //
 //   probe_df_attn_seqs [--rounds 9] [--reps 40] [--plain-ms 29.77]
@@ -12,7 +12,7 @@
 //   SEQS b x r the row-table pair (_dpas_g256_SEQS + _H1_B4_SEQS): b blocks of r rows (K r - 1), b rings
 // Timing: one list per arm of --reps passes, executed + fenced; rounds after a warm-up, arms rotated per round; the
 // median ms a pass per arm and the median paired difference to ks4, also in plain steps (--plain-ms: the int8-head
-// plain step at depth 4096, 6.46 ms / 0.217 from BENCHMARKS "the final form").
+// plain step at depth 4096).
 // Checks: ks4 g256 bitwise ks4; each SEQS block bitwise the ks1 g256 pair on that block alone (rows moved to 0.., its
 // ring, its position, its K) - df_attn_dpas.cl's property R; and each SEQS block against the production pair alone
 // (KS 4: another summation order) - the worst cosine and largest bf16 difference printed.

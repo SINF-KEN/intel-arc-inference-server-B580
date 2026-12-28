@@ -1,4 +1,4 @@
-// probe_pf_attn_long - the full-chunk prefill attention deep in the cache: today's binary against
+// probe_pf_attn_long - the full-chunk prefill attention deep in the cache: the RPW 8 binary against
 // pf_flash_attn.cl's PAIR form, bitwise and timed on the production shapes.
 //
 //   probe_pf_attn_long <pos> <C> [--kv8] [--arms <name>[,...]] [--rounds N] [--sub R]

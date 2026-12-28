@@ -8,10 +8,17 @@
 // The request, as Claude Code and opencode send it:
 //   system           a string or text blocks, one system message (blocks joined with a blank line)
 //   messages         string or block content: text, image (a base64 source), tool_use (an assistant's call: its id,
-//                    name and input), tool_result (a user's answer to a call: a string or text and image blocks,
-//                    is_error), thinking / redacted_thinking (an assistant's earlier reasoning, sent back). A user
-//                    message's tool_result blocks become tool messages, in order, before its other blocks; adjacent
-//                    text blocks are joined with a blank line.
+//                    name and input), tool_result (a user's answer to a call: a string or text and image blocks;
+//                    is_error writes "Error: " before its text), thinking / redacted_thinking (an assistant's
+//                    earlier reasoning, sent back). A user message's tool_result blocks become tool messages, in
+//                    order, before its other blocks; adjacent text blocks are joined with a blank line, and an empty
+//                    text block is nothing. Any other block type is refused by name.
+//                    An assistant turn is one message - its thinking, then its text, then its calls - which is all
+//                    a template with one reasoning, one content and one call list a message can write: text between
+//                    two calls is then read before both. Where the template writes consecutive assistant messages
+//                    as one turn (parse_messages' turn_order: Muse Glimmer 1.5) the turn becomes one message for
+//                    each run of thinking, text and calls, so every block stays where the model wrote it; text the
+//                    turn goes on after carries recipient "commentary".
 //   tools            name, description, input_schema -> the OpenAI function tools; tool_choice auto, any (OpenAI's
 //                    required), tool (a named function) or none (Request::ToolChoice)
 //   max_tokens, stop_sequences, temperature, top_p, top_k, metadata (ignored)
@@ -20,9 +27,10 @@
 //                    thinking blocks without their text
 // Any other field (cache_control, betas, service_tier ...) is ignored, never refused.
 //
-// Thinking blocks the server writes are signed (server/thinking_sign.h). A block sent back is restored through the
-// caller's ThinkingRestore: from its exact ids, from its text, or dropped. Which earlier turns keep their reasoning in
-// the prompt is the model's chat template's choice, as for an OpenAI request with reasoning_content.
+// Thinking blocks the server writes are signed (server/thinking_sign.h), each over its own ids and text: a reply
+// with reasoning before and after its text holds two blocks with two signatures. A block sent back is restored
+// through the caller's ThinkingRestore: from its exact ids, from its text, or dropped. Which earlier turns keep their
+// reasoning in the prompt is the model's chat template's choice, as for an OpenAI request with reasoning_content.
 
 #include <cstdint>
 #include <functional>
@@ -52,7 +60,9 @@ struct ThinkingKept {
 using ThinkingRestore = std::function<ThinkingKept(const ThinkingIn&)>;
 
 // A Messages request as the chat Request (chat and messages_api set). Throws BadRequest naming the field.
-Request parse_messages(const std::string& body, const Sampling& defaults, const ThinkingRestore& restore);
+// `turn_order`: an assistant turn keeps the order of its blocks, as consecutive assistant messages (above).
+Request parse_messages(const std::string& body, const Sampling& defaults, const ThinkingRestore& restore,
+                       bool turn_order = false);
 
 // The Messages API's error body, {"type": "error", "error": {"type": ..., "message": ...}}, and its HTTP status, for
 // the server's own status: 400 invalid_request_error, 403 permission_error, 404 not_found_error, 413
@@ -76,25 +86,34 @@ nlohmann::ordered_json messages_usage(const Usage& u);
 // The tool_use block's id for a call id the parser wrote ("call_<hex>" -> "toolu_<hex>").
 std::string tool_use_id(const std::string& call_id);
 
-// The non-streamed reply: content blocks in order (thinking with its signature, text, tool_use with the parsed input).
-std::string message_body(const std::string& id, const std::string& model, const ParsedOutput& parsed,
-                         const std::string& signature, bool omit_thinking, const StopReason& stop, const Usage& u);
+// One content block of a reply: a thinking block (its text and its own signature), a text block or a tool call.
+struct ReplyBlock {
+  Delta::Kind kind = Delta::Content;
+  std::string text;        // Reasoning / Content
+  std::string signature;   // Reasoning
+  ToolCall call;           // Call
+};
+
+// The non-streamed reply: the content blocks in the order the model wrote them, as the stream sends them (thinking
+// with its signature, text, tool_use with the parsed input; a block without text is left out).
+std::string message_body(const std::string& id, const std::string& model, const std::vector<ReplyBlock>& blocks,
+                         bool omit_thinking, const StopReason& stop, const Usage& u);
 
 // One streamed reply's events (SSE "event: <type>\ndata: <json>\n\n"): message_start, each block's
 // content_block_start / content_block_delta / content_block_stop, then message_delta and message_stop.
 class MessagesStream {
  public:
-  // The thinking block's signature, over the ids generated up to its end (empty when none came) and its text.
+  // A thinking block's signature, over the ids of its reasoning (empty when none came) and its text.
   using Sign = std::function<std::string(const std::vector<uint32_t>& ids, const std::string& text)>;
   MessagesStream(std::string id, std::string model, bool omit_thinking, Sign sign);
 
   std::string start();
-  // A delta of the run: thinking, text or a whole tool call. The delta that ends the reasoning carries the ids up to
-  // it (Delta::reasoning_ids): the thinking block's signature covers them.
+  // A delta of the run: thinking, text or a whole tool call. The delta that ends a run of reasoning carries that
+  // run's ids (Delta::reasoning_ids): the signature of the thinking block it closes covers them, and no later block's.
   std::string delta(const Delta& d);
-  // The open block closed (a thinking block still open is signed over `out_ids`, the run's), message_delta and
+  // The open block closed (a thinking block still open is signed over `open_ids`, that block's), message_delta and
   // message_stop.
-  std::string end(const StopReason& stop, const Usage& u, const std::vector<uint32_t>& out_ids);
+  std::string end(const StopReason& stop, const Usage& u, const std::vector<uint32_t>& open_ids);
   static std::string ping();
   static std::string error(int status, const std::string& message);
 
@@ -109,7 +128,7 @@ class MessagesStream {
   Block block_ = Block::None;
   int index_ = -1;
   std::string thinking_;               // the open thinking block's text
-  std::vector<uint32_t> reasoning_ids_;
+  std::vector<uint32_t> reasoning_ids_;   // ... and its ids, once the delta that closes it brought them
 };
 
 }  // namespace server

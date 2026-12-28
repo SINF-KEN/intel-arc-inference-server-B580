@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <utility>
 
+#include "server/json_exact.h"
+
 namespace server {
 namespace {
 
@@ -42,10 +44,11 @@ size_t held_back(const std::string& s, std::initializer_list<const std::string*>
 
 // One call block's JSON -> the call, by parse_json_call's rules over {"name": ..., "arguments": ...}.
 bool parse_call(const std::string& block_name, const std::string& body, const json& tools, ToolCall& call) {
-  ojson obj = ojson::parse(body, nullptr, false);
+  if (json_nests_past(body)) return false;   // too deep to hold as a call: content
+  ojson obj = parse_exact(body);   // an integer of any length keeps its digits (server/json_exact.h)
   if (obj.is_discarded()) {
     std::string repaired;
-    if (escape_raw_controls(body, repaired)) obj = ojson::parse(repaired, nullptr, false);
+    if (escape_raw_controls(body, repaired)) obj = parse_exact(repaired);
   }
   if (obj.is_discarded() || !obj.is_object()) return false;
   const ojson* args = obj.contains("args") ? &obj.at("args") : obj.contains("arguments") ? &obj.at("arguments") : nullptr;
@@ -56,13 +59,14 @@ bool parse_call(const std::string& block_name, const std::string& body, const js
   ojson call_body = ojson::object();
   call_body["name"] = name;
   call_body["arguments"] = *args;
-  return parse_json_call(call_body.dump(), tools, call);
+  return parse_json_call(dump_exact(call_body), tools, call);
 }
 
 }  // namespace
 
 Inkling2OutputStream::Inkling2OutputStream(json tools, bool in_text)
-    : state_(in_text ? State::Text : State::Between), tools_(std::move(tools)), seed_(new_call_seed()) {}
+    : state_(in_text ? State::Text : State::Between), tools_(std::move(tools)), text_start_(in_text),
+      seed_(new_call_seed()) {}
 
 void Inkling2OutputStream::emit(std::vector<Delta>& out, Delta::Kind kind, std::string text) {
   if (text.empty()) return;
@@ -76,7 +80,41 @@ void Inkling2OutputStream::emit(std::vector<Delta>& out, Delta::Kind kind, std::
   out.push_back(std::move(d));
 }
 
-void Inkling2OutputStream::run(std::vector<Delta>& out, bool final) {
+OutputParser::Run Inkling2OutputStream::read_run(const std::string& s, size_t at) const {
+  Run run;
+  const auto dead = [&run] {
+    run.kind = Run::Dead;
+    return run;
+  };
+  for (size_t p = at;;) {
+    for (;;) {   // whitespace, and the turn's end between blocks
+      if (p < s.size() && is_ws(s[p])) ++p;
+      else if (s.compare(p, kEndTurn.size(), kEndTurn) == 0) p += kEndTurn.size();
+      else break;
+    }
+    if (p == s.size()) {
+      if (!run.calls.empty()) run.kind = Run::Calls;
+      return run;
+    }
+    if (prefix_of(s, p, kHeader) || prefix_of(s, p, kEndTurn)) return run;
+    if (s.compare(p, kHeader.size(), kHeader) != 0) return dead();
+    p += kHeader.size();
+    const size_t j = s.find('<', p);
+    const std::string name = s.substr(p, j == std::string::npos ? j : j - p);
+    if (!names_tool(tools_, name, j != std::string::npos)) return dead();
+    if (j == std::string::npos || prefix_of(s, j, kToolJson)) return run;
+    if (s.compare(j, kToolJson.size(), kToolJson) != 0) return dead();
+    p = j + kToolJson.size();
+    const size_t e = s.find(kEnd, p);
+    if (e == std::string::npos) return run;
+    ToolCall c;
+    if (!parse_call(name, s.substr(p, e - p), tools_, c) || !names_tool(tools_, c.name)) return dead();
+    run.calls.push_back(std::move(c));
+    p = e + kEnd.size();
+  }
+}
+
+void Inkling2OutputStream::run(std::vector<Delta>& out, bool final, bool eos) {
   for (;;) {
     switch (state_) {
       case State::Between: {
@@ -112,6 +150,7 @@ void Inkling2OutputStream::run(std::vector<Delta>& out, bool final) {
             buf_.erase(0, tag->size());
             kind_ = kind;
             state_ = State::Text;
+            text_start_ = tag == &kText;
             opened = true;
             break;
           }
@@ -129,14 +168,40 @@ void Inkling2OutputStream::run(std::vector<Delta>& out, bool final) {
         continue;
       }
       case State::Text: {
+        if (text_start_ && parse_calls_) {   // NAME and the call marker first: a call block
+          const size_t j = buf_.find('<');
+          if (names_tool(tools_, buf_.substr(0, j), j != std::string::npos)) {
+            if (j != std::string::npos && buf_.compare(j, kToolJson.size(), kToolJson) == 0) {
+              text_start_ = false;
+              state_ = State::Name;
+              continue;
+            }
+            if (!final && (j == std::string::npos || prefix_of(buf_, j, kToolJson))) return;
+          }
+        }
+        text_start_ = false;
         const size_t e = buf_.find(kEnd);
+        const bool open_calls = kind_ == Delta::Reasoning && reads_open_calls();
+        Run calls;
+        const size_t m = open_calls ? find_run(buf_, kHeader, std::min(e, buf_.size()), calls) : std::string::npos;
+        if (m != std::string::npos && (!final || (eos && calls.kind == Run::Calls))) {
+          emit(out, kind_, buf_.substr(0, m));
+          buf_.erase(0, m);
+          if (!final) return;
+          emit_run(out, calls, seed_, calls_, buf_.size());
+          buf_.clear();
+          state_ = State::Between;
+          return;
+        }
         if (e != std::string::npos) {
           emit(out, kind_, buf_.substr(0, e));
           buf_.erase(0, e + kEnd.size());
           state_ = State::Between;
           continue;
         }
-        const size_t keep = final ? 0 : tag_prefix_suffix(buf_, kEnd);
+        const size_t keep = final        ? 0
+                            : open_calls ? held_back(buf_, {&kEnd, &kHeader})
+                                         : tag_prefix_suffix(buf_, kEnd);
         emit(out, kind_, buf_.substr(0, buf_.size() - keep));
         buf_.erase(0, buf_.size() - keep);
         return;
@@ -201,13 +266,13 @@ void Inkling2OutputStream::run(std::vector<Delta>& out, bool final) {
 std::vector<Delta> Inkling2OutputStream::push(const std::string& piece) {
   std::vector<Delta> out;
   buf_ += piece;
-  run(out, false);
+  run(out, false, false);
   return out;
 }
 
-std::vector<Delta> Inkling2OutputStream::finish() {
+std::vector<Delta> Inkling2OutputStream::finish(bool eos) {
   std::vector<Delta> out;
-  run(out, true);
+  run(out, true, eos);
   return out;
 }
 

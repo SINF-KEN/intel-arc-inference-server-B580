@@ -1,4 +1,4 @@
-// probe_tp - the tensor-parallel P0 on two B70s, Qwen3.8 first.
+// probe_tp - the tensor-parallel exchange on two B70s, at Qwen3.8's shapes.
 //
 //   probe_tp facts                                   both cards: name, PCI address and max link, memory, peer access
 //                                                    and P2P properties both ways, whether a device allocation can be
@@ -33,7 +33,7 @@
 // Routes (tp_protocol.h has the protocol):
 //   p2p-push   each card's tp_send writes its row into the PEER's landing buffer (a device allocation on the peer)
 //   p2p-pull   each card writes its own exposed buffer; the peer's tp_wait reads it over PCIe
-//   host-mbox  each card writes a pinned host mailbox; the peer reads it (no CPU in the loop) - recorded, not gating
+//   host-mbox  each card writes a pinned host mailbox; the peer reads it (no CPU in the loop)
 //   host-bar   (H) cards write pinned host mailboxes; a CPU thread on one pinned core sums in the fixed order and
 //              writes the sum into each card's OWN VRAM through the BAR (an exported device allocation, mmapped)
 //   host-read  (H') as host-bar, but the CPU writes the sum into one pinned host buffer both cards read
@@ -447,9 +447,9 @@ int run_bar(const Opts& o) {
 
 // --- ar: the all-reduce ---------------------------------------------------------------------------------------------
 // An allocation with explicit caching flags (l0::Mem takes none): --host-mem cached|uncached|wc for the pinned host
-// buffers (mailboxes, the H' sum), --dev-mem cached|uncached for the P2P landing / exposed buffers. On 2026-11-01 the
-// cached forms failed on host-* and p2p-pull: a reader polling host or PEER memory kept seeing the flag's old value
-// while the trailer, read once, was current - the poll is served from a cache.
+// buffers (mailboxes, the H' sum), --dev-mem cached|uncached for the P2P landing / exposed buffers. The
+// cached forms fail on host-* and p2p-pull: a reader polling host or PEER memory keeps seeing the flag's old value
+// while the trailer, read once, is current - the poll is served from a cache.
 struct RawMem {
   ze_context_handle_t ctx = nullptr;
   void* p = nullptr;

@@ -1,5 +1,5 @@
 # --- the int8 KV cache (`--kv-cache int8`, src/kernels/kv8.cl) ----------------
-# Written blind on the Mac. `kv8` labels all of them: `ctest -L kv8`.
+# `kv8` labels all of them: `ctest -L kv8`.
 if(B70_KV8)
   set(B70_KV8_KERNELS
     kernel_attn_prep_M1_KV8 kernel_attn_prep_M2_KV8 kernel_attn_prep_M3_KV8 kernel_attn_prep_M4_KV8
@@ -41,7 +41,7 @@ if(B70_KV8)
   b70_target_kernel_dir(kv8_flash_bitwise_test)
   add_dependencies(kv8_flash_bitwise_test kernel_kv8_flash_control
     kernel_pf_flash_attn_kv8 kernel_pf_flash_attn_kv8_raw kernel_pf_flash_attn_kv8_raw_pair kernel_pf_attn_gate_kv8)
-  # The split-K short-chunk attention (both KV forms) against today's kernels and fp64.
+  # The split-K short-chunk attention (both KV forms) against the single-pass kernels and fp64.
   add_executable(flash_split_test prefill/flash_split_test.cc)
   target_include_directories(flash_split_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
     ${CMAKE_SOURCE_DIR}/tests/prefill)
@@ -272,4 +272,24 @@ if(B70_KV8)
       ${CMAKE_SOURCE_DIR}/tests/golden/prompts l0-int8 1 0 3)
     b70_kv8_twin(prefix_gpu_mtp)
   endif()
+endif()
+
+# The MoE prompt pass's host reference (tests/kernels/pf_moe_ref.h): the sort's invariants and tile bound, row
+# independence, the combine == decode's, the whole chunk against decode's chain. Host only.
+b70_unit_test(pf_moe_ref_test kernels/pf_moe_ref_test.cc)
+
+# pf_gdn_front (the GDN front's conv1d + SiLU and l2norm in one launch) against the two launches it replaces.
+add_executable(gdn_front_test prefill/gdn_front_test.cc)
+target_include_directories(gdn_front_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+                           ${CMAKE_SOURCE_DIR}/tests/kernels)
+target_link_libraries(gdn_front_test PRIVATE b70_l0)
+b70_target_kernel_dir(gdn_front_test)
+add_dependencies(gdn_front_test kernel_pf_gdn_conv kernel_pf_gdn_front_PL)
+add_test(NAME gdn_front_test COMMAND gdn_front_test)
+set_tests_properties(gdn_front_test PROPERTIES LABELS "prefill")
+# the q4m heads' (16 / 2) prompt-pass attention prep with the MTP head's KV out.
+if(B70_MTP AND TARGET pf_attn_prep_kvo_test AND B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES)
+  add_dependencies(pf_attn_prep_kvo_test kernel_pf_attn_prep_q16_Q16KV2 kernel_pf_attn_prep_q16_Q16KV2_KVO)
+  add_test(NAME pf_attn_prep_kvo_q16kv2_test COMMAND pf_attn_prep_kvo_test 16 2)
+  set_tests_properties(pf_attn_prep_kvo_q16kv2_test PROPERTIES LABELS "prefill;mtp")
 endif()

@@ -137,6 +137,9 @@ struct ListSpec {
   // over every row; each run's PLE block, GDN step, attention (its pages, its indexer) and head's KV pass run at
   // kVerifyRows rows on its own buffers - the launches of its own verify list, so each run is bitwise its own verify.
   std::span<const RowRun> runs;
+  // ... whose rows all end at this position at most (0: the context): the indexer's scoring launches the work-groups that
+  // many positions' blocks fill. At a context of 1M the empty ones took 3.4 ms of a 64-row list's 36.
+  uint32_t reach = 0;
 };
 // The head's pieces the Verify / Draft lists bind (the last device).
 struct MtpBinding {

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Plain-torch Mamba-2 ops of the Nemotron-H family (Nemotron 3.5 Super; restored from Bolt's reference, 55e8923f).
+"""Plain-torch Mamba-2 ops of the Nemotron-H family (Nemotron 3.5 Super).
 
 Nemotron 3.5 Super's language model is transformers' native `NemotronHForCausalLM`: its Mamba-2 mixer calls the
 training kernels (mamba_ssm's / causal_conv1d's) when they are installed and a torch fallback otherwise, and it
 clamps dt at `time_step_min` (0.001) in the chunked path. NVIDIA trains with, and vLLM serves with, the kernels and
 `dt_limit` (0, inf). The reference (tools/oracle/nemotron_ref.py) is that kernel reading, run on the CPU through
-the functions below: fp32 inside, no dt clamp, every reduction in one fixed order an engine twin can copy (made for Bolt, whose Mamba blocks are the same shapes: 128 heads x 64, 8 groups, state 128, conv 4).
+the functions below: fp32 inside, no dt clamp, every reduction in one fixed order an engine twin can copy (128 heads x 64, 8 groups, state 128, conv 4).
 
 The orders (each a choice of this file - the GPU kernels' tiled orders are not defined to the bit):
   conv      acc = f32(b); acc = acc + f32(w_j) * f32(x_j) for the taps OLDEST FIRST (j = 0..K-1, x_{K-1} the new
@@ -16,9 +16,9 @@ The orders (each a choice of this file - the GPU kernels' tiled orders are not d
   dt        dt = softplus(f32(dt_raw) + f32(dt_bias)), softplus(v) = v <= 20 ? log1p(exp(v)) : v (mamba_ssm's
             threshold); NO clamp (`dt_clamp` is a test switch only: the native class's chunked path clamps at
             time_step_min).
-  A         A = -exp(f32(A_log)) - torch's fp32 exp; a_exp "engine" computes it with exp_engine instead - Bolt's
-            loader's function (src/common/exp_torch.h at 55e8923f, Sleef's expf u10) in torch fp32 ops - so a
-            Mamba twin held BITWISE against these ops takes the engine's A (torch.exp (MKL's vsExp) was measured
+  A         A = -exp(f32(A_log)) - torch's fp32 exp; a_exp "engine" computes it with exp_engine instead (Sleef's
+            expf u10 in torch fp32 ops), so a
+            Mamba twin held BITWISE against these ops takes the engine's A (torch.exp, MKL's vsExp, is
             1 ulp off it on 196 of 33,266 bf16 values).
   update    dA = exp(A * dt); dB[n] = f32(B[g][n]) * dt; S = S * dA + dB * f32(x)   (mamba_ssm selective_state_update's
             order: products rounded to fp32, then the add - no fma); y = rne(tree_n(S * f32(C[g][n])) + f32(x) * D)
@@ -80,7 +80,7 @@ def _fma32(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
     """fp32 fma(a, b, c) through float64: a x b is exact in float64 (24 + 24 bits); the add rounds once in float64 and
     once to fp32. In exp_engine's chain the float64 sum is exact (the Cody-Waite reduction; each polynomial step spans
     <= 51 bits for |s| <= ln2 / 2) except where s is tiny, where a double rounding needs a float64 result ON an fp32
-    midpoint - checked against the C++ function over every bf16 value in [-7, 9] (bolt_exp_compare.py at 55e8923f: 0 differ)."""
+    midpoint (none over the bf16 values in [-7, 9])."""
     return (a.double() * b.double() + c.double()).to(_F32)
 
 
@@ -111,7 +111,7 @@ def exp_engine(d: torch.Tensor) -> torch.Tensor:
 
 def A_from_log(A_log: torch.Tensor, a_exp: str = "torch") -> torch.Tensor:
     """A = -exp(A_log) in fp32 (the native class's `-torch.exp(self.A_log.float())`); a_exp "engine":
-    -exp_engine(A_log) - Bolt's loader's A (src/loader/bolt_repack.cc bolt_neg_exp at 55e8923f)."""
+    -exp_engine(A_log)."""
     if a_exp == "engine":
         return -exp_engine(A_log.float())
     if a_exp != "torch":

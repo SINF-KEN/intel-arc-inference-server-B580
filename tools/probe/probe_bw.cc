@@ -1,5 +1,5 @@
 // probe_bw: device-to-device read bandwidth with a plain L0 launch.
-// Method (doc 01): 5 warm-ups, 20 timed iterations, buffers 2 GB and 8 GB.
+// Method: 5 warm-ups, 20 timed iterations, buffers 2 GB and 8 GB.
 // Timing wraps execute+fence; at >3 ms per kernel the ~20 us submit cost is <1%.
 //
 // The buffer is seeded with pseudo-random bytes, NOT a constant fill. The B70

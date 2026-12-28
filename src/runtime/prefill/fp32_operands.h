@@ -9,19 +9,12 @@
 // (a GEMM's SwiGLU epilogue, the flash attention, the hyper-connection fin inside its GEMM, Inkling's controller)
 // writes the fp32 row and a standalone quantiser reads it.
 //
-// Each operand is on where its kernel bench won (A B / B A, medians of 15 pairs, a B70) and the f32 judge on two
-// cards (tp_prefill_int8_test) is no worse than main's:
+// Which operands take the fp32 form:
 //   - fp32_fused_operands(): Qwen3.8's input norm writes qkv||z's / q||k||v's int8 rows from fp32 (one launch less a
-//     layer; 4096 rows pf_res_norm + pf_quant_had 473.6 -> 207.6 us at S_PREV 0, 631.8 -> 451.7 us at 1, a tp card's
-//     pf_norm_finish + pf_quant_had 531.2 -> 210.7 us). On in every build; the host tests' seam turns it off for the
-//     bf16-row plans.
+//     layer). On in every build; the host tests' seam turns it off for the bf16-row plans.
 //   - fp32_operands(): the rest, behind the build's B70_FP32_OPERANDS (CMake option, OFF) - Qwen3.8's post-attention
-//     norm, GDN head and attention gate (level in their benches, 0.975-1.009x at 4096 rows; on with the input norm,
-//     two cards reject the long golden prompt's id 25, 54.5 ulp below the f32 top, where main and the input norm
-//     alone take the reference id), its down (gate||up writes fp32 SwiGLU rows, a standalone quantiser reads them:
-//     4096 rows 6343.1 -> 6483.7 us one card, 3233.8 -> 3267.1 us a tp card, the quantiser reading twice the bytes);
-//     the down also has its own switch, q38_down (fp32_down()), on by default: served f32 judge, rejected ids against
-//     the bf16 rows', one card 0 / 1 (37 of 39 requests identical), tp 1 / 0 (36 identical), no failing row.
+//     norm, GDN head and attention gate, its down (gate||up writes fp32 SwiGLU rows, a standalone quantiser reads
+//     them); the down also has its own switch, q38_down (fp32_down()), on by default.
 //   - fp32_op(op, by_default): the Qwen4 family's (Qwen4-35B-A3B, Qwen3.8-Flash-Next) and Inkling's operands, each its
 //     own switch (the Fp32Op bits below). By default each model and mode has its own set (the caller's `by_default`:
 //     on where the served f32 judge was no worse than the bf16 rows', a slower prompt pass accepted); all of them under

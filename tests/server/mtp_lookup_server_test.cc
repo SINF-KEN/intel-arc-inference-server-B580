@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -20,6 +21,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "server/engine_slots.h"
 #include "server/lookup_in_dflash.h"
 #include "server/mock.h"
 #include "server/normalise.h"
@@ -50,20 +52,22 @@ server::Options options(Mode m) {
 }
 
 struct Fixture {
-  explicit Fixture(Mode m) {
+  explicit Fixture(Mode m, const std::function<void(MockEngine&)>& arm = {}) {
     if (m != Mode::Off) {
       engine.mtp = kK;
       engine.chooses = true;
       engine.mtp_lookup_on = true;
       engine.bursts = {3, 1, 4, 2};   // the scripted MTP acceptance
     }
-    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options(m));
+    if (arm) arm(engine);
+    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options(m), &slots);
     CHECK(server->start());
   }
   ~Fixture() { server->stop(); }
   MockTok tok;
   MockTemplate tmpl;
   MockEngine engine;
+  EngineSlots slots{engine};
   std::unique_ptr<server::Server> server;
 };
 
@@ -314,7 +318,8 @@ void store_keeps_ids_on_cold_and_prefix_hit() {
   };
   json plain;
   {
-    server::Server without({tok, tmpl, engine}, o);
+    EngineSlots without_slots(engine);
+    server::Server without({tok, tmpl, engine}, o, &without_slots);
     CHECK(without.start());
     plain = run(without);
     CHECK_EQ(engine.confirmed, 0u);
@@ -329,7 +334,8 @@ void store_keeps_ids_on_cold_and_prefix_hit() {
   o.prefix_cache_bytes = 1 << 20;
   o.prefix_alloc = &alloc;
   {
-    server::Server with({tok, tmpl, engine}, o);
+    EngineSlots with_slots(engine, /*hooked=*/true);
+    server::Server with({tok, tmpl, engine}, o, &with_slots);
     CHECK(with.start());
     const auto cold = run(with);
     const auto count = engine.confirmed;
@@ -349,7 +355,8 @@ void refusals() {
   MockTemplate tmpl;
   const auto throws = [&](MockEngine& engine, const server::Options& o) {
     try {
-      server::Server s({tok, tmpl, engine}, o);
+      EngineSlots s_slots(engine);
+      server::Server s({tok, tmpl, engine}, o, &s_slots);
     } catch (const std::invalid_argument&) {
       return true;
     }
@@ -377,9 +384,38 @@ void refusals() {
   std::printf("refusals and plain --spec mtp: ok\n");
 }
 
+// The engine's prices and bar decide between its head's round and a lookup verify, the ids the same: a verify at the
+// head's price takes the copy, one far dearer never runs, one 2.5 times as dear runs once the head's drafts keep failing;
+// and a bar longer than the copy leaves every round to the head.
+void priced() {
+  const json body = completion(file_prompt(), 60, false);
+  const auto script = [](MockTok& t) { return reemit(t, 40, "x y z"); };
+  const std::string plain = serve(Mode::Off, "/v1/completions", body, script).body;
+  const auto lookups = [&](double verify, std::vector<uint32_t> bursts, uint32_t first_match = 0) {
+    Fixture f(Mode::MtpLookup, [&](MockEngine& e) {
+      e.head_price = 1;
+      e.verify_price = verify;
+      e.bursts = std::move(bursts);
+      e.first_match = first_match;
+    });
+    f.engine.script = script(f.tok);
+    CHECK(post(f, "/v1/completions", body) == plain);
+    return f.engine.lookup_iterations;
+  };
+  const size_t even = lookups(1, {4}), dear = lookups(100, {4}), failing = lookups(2.5, {1}), barred = lookups(1, {4}, 64);
+  CHECK(even > 0);
+  CHECK_EQ(dear, size_t(0));
+  CHECK(failing > 0);
+  CHECK_EQ(lookups(2.5, {4}), size_t(0));
+  CHECK_EQ(barred, size_t(0));
+  std::printf("prices: %zu lookup verifies at the head's price, none at 100 times it, %zu at 2.5 times beside a failing "
+              "head and none beside a good one; none under a bar of 64 ids\n", even, failing);
+}
+
 }  // namespace
 
 int main() {
+  priced();
   equality_cases();
   sampled_uses_adaptive_k();
   no_repeat_is_mtp();

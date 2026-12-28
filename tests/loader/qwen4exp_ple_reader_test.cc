@@ -11,6 +11,8 @@
 //      read_row; the drive's rotational flag and the reader's counters printed.
 #include <unistd.h>
 
+#include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -20,53 +22,17 @@
 #include <vector>
 
 #include "check.h"
-#include "common/bf16.h"
 #include "loader/qwen4exp_ple.h"
 #include "loader/qwen4exp_ple_hash.h"
 #include "loader/qwen4exp_ple_reader.h"
 #include "loader/snapshot.h"
 #include "model/qwen4exp.h"
-#include "safetensors_writer.h"
+#include "qwen4exp_ple_file.h"
 
 namespace {
 
 namespace fs = std::filesystem;
-using safetensors_writer::Tensor;
-using safetensors_writer::Tensors;
-
-template <class T>
-Tensor make(const std::string& dtype, std::vector<uint64_t> shape, const std::vector<T>& v) {
-  Tensor t{dtype, std::move(shape), std::vector<uint8_t>(v.size() * sizeof(T))};
-  std::memcpy(t.bytes.data(), v.data(), t.bytes.size());
-  return t;
-}
-
-uint8_t marker(uint32_t h, uint64_t r, uint32_t i) { return uint8_t((h * 131 + r * 7 + i * 13 + (r >> 8)) & 0xFF); }
-
-// 3 heads after base 30000 (primes of ~30k rows), dim 160, bf16 scales; row r of head h holds marker(h, r, i).
-void write_file(const fs::path& dir, const std::vector<uint64_t>& p) {
-  Tensors ts;
-  for (uint32_t h = 0; h < p.size(); ++h) {
-    std::vector<uint8_t> q(size_t(p[h]) * 160);
-    std::vector<uint16_t> s(p[h]);
-    for (uint64_t r = 0; r < p[h]; ++r) {
-      for (uint32_t i = 0; i < 160; ++i) q[size_t(r) * 160 + i] = marker(h, r, i);
-      s[r] = common::f32_to_bf16(0.25f + float(r % 97) / 128.0f);
-    }
-    ts["ple.h" + std::to_string(h) + ".q"] = make("I8", {p[h], 160}, q);
-    ts["ple.h" + std::to_string(h) + ".s"] = make("BF16", {p[h]}, s);
-  }
-  const auto i64 = [](const std::vector<uint64_t>& v) {
-    std::vector<int64_t> o(v.begin(), v.end());
-    return make("I64", {o.size()}, o);
-  };
-  const model::Qwen4ExpDesc& d = model::qwen4exp();
-  const auto m = loader::q4_ple_multipliers(d.vocab, d.ngram, 0, d.ple_seed);
-  ts["ple.layer_multipliers"] = i64({m.begin(), m.end()});
-  ts["ple.ngram_heads_vocab_sizes"] = i64(p);
-  ts["ple.ngram_heads_offsets"] = i64(loader::q4_ple_offsets(p));
-  safetensors_writer::write_checkpoint(dir, ts, "ple_int8-00001-of-00001.safetensors", {{"rule", "row-int8-spec9"}});
-}
+using qwen4exp_ple_file::write_file;
 
 // Every position of `ids` (heads per position) through one ticket, compared with read_row.
 void check_ticket(loader::Q4PleReader& rd, const loader::Q4PleHost& h, const std::vector<uint64_t>& ids) {
@@ -125,11 +91,54 @@ int main(int argc, char** argv) {
     const loader::Q4PleReader::Counters c = rd.counters();
     CHECK_EQ(c.hits, c.rows);
     CHECK_EQ(c.reads, uint64_t(0));
+    // rows warmed for a later ticket: read once, then all from the row cache
+    std::vector<uint64_t> next;
+    for (int k = 0; k < 40; ++k)
+      for (uint32_t hd = 0; hd < 3; ++hd) next.push_back(h.offsets[hd] + 5000 + k * 7 + hd);
+    rd.reset_counters();
+    rd.warm(next.data(), next.size() / 3);
+    // no ticket to wait on: until a warm finds them all
+    for (int i = 0; i < 1000 && rd.counters().hits < next.size(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      rd.reset_counters();
+      rd.warm(next.data(), next.size() / 3);
+    }
+    rd.reset_counters();
+    check_ticket(rd, h, next);
+    CHECK_EQ(rd.counters().hits, rd.counters().rows);
     // a delayed read still lands
     rd.set_read_delay_us(3000);
     std::vector<uint64_t> fresh;
     for (uint32_t hd = 0; hd < 3; ++hd) fresh.push_back(h.offsets[hd] + p[hd] / 2 + 17);
     check_ticket(rd, h, fresh);
+    // tickets issued together (one wake for all): each lands, one collected inside the scope too
+    {
+      std::array<std::vector<uint64_t>, 5> part;
+      std::array<std::vector<uint8_t>, 5> got;
+      std::array<uint64_t, 5> ticket{};
+      loader::Q4PleReader cold(h, 16, 4096);   // its row cache empty: every row is a read
+      const auto issue = [&](size_t t) {
+        for (uint64_t k = 0; k < 4; ++k)
+          for (uint32_t hd = 0; hd < 3; ++hd) part[t].push_back(h.offsets[hd] + p[hd] / 3 + 501 * t + 37 * k);
+        got[t].assign(part[t].size() * 160, 0xA5);
+        ticket[t] = cold.issue(part[t].data(), 4, got[t].data());
+      };
+      {
+        const loader::Q4PleReader::Together together(&cold);
+        issue(0);
+        issue(1);
+        cold.collect(ticket[0]);
+        for (size_t t = 2; t < 5; ++t) issue(t);
+      }
+      for (size_t t = 1; t < 5; ++t) cold.collect(ticket[t]);
+      CHECK_EQ(cold.counters().hits, uint64_t(0));   // read, not cached
+      std::vector<uint8_t> want(160), scale(4);
+      for (size_t t = 0; t < 5; ++t)
+        for (size_t j = 0; j < part[t].size(); ++j) {
+          h.read_row(uint32_t(j % 3), part[t][j] - h.offsets[j % 3], reinterpret_cast<int8_t*>(want.data()), scale.data());
+          CHECK(std::memcmp(got[t].data() + j * 160, want.data(), 160) == 0);
+        }
+    }
     std::printf("synthetic: %zu rows checked (%zu straddlers); %s\n", ids.size() + 2 * rep.size() + fresh.size(),
                 straddlers, rd.line().c_str());
     // a shard cut short after the host opened it: refused naming it
@@ -146,7 +155,7 @@ int main(int argc, char** argv) {
   fs::remove_all(dir);
 
   // --- 2. the real snapshot, sampled -------------------------------------------------------------------------------
-  const std::string arg = argc > 1 ? argv[1] : "urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ";
+  const std::string arg = argc > 1 ? argv[1] : "urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ";
   std::string ple;
   try {
     ple = loader::q4_ple_dir(loader::resolve_snapshot(arg));
@@ -169,6 +178,11 @@ int main(int argc, char** argv) {
     const auto row = loader::q4_ple_ids(rng() % d.vocab, rng() % d.vocab, rng() % d.vocab, mult, h.sizes, h.offsets);
     ids.insert(ids.end(), row.begin(), row.end());
   }
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<uint8_t> chunk(ids.size() * h.dim());
+  rd.collect(rd.issue(ids.data(), ids.size() / h.heads(), chunk.data()));
+  std::printf("the real table: a prompt chunk of %zu positions, nothing cached, in %.1f ms\n", ids.size() / h.heads(),
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   check_ticket(rd, h, ids);
   std::printf("the real table (%s, %s%s): %zu rows checked; %s\n", ple.c_str(), dev.c_str(),
               rot ? ", rotational" : "", ids.size(), rd.line().c_str());

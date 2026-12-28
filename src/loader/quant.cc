@@ -57,7 +57,7 @@ std::string show(const common::json::Value& v) {
                             const std::string& why) {
   throw std::runtime_error("quantization_config." + field + " = " + value + ": " + why +
                            " - this loader reads compressed-tensors pack-quantized int4 "
-                           "symmetric g64 / g128 only (docs/13)");
+                           "symmetric g64 / g128 only (docs/13-loader.md)");
 }
 
 // An object, `{}` or null: "nothing configured". Anything with content is.
@@ -360,7 +360,7 @@ QuantConfig QuantConfig::parse(const common::json::Value& config_json) {
                              "' is neither 'gptq' nor 'auto-round' nor 'compressed-tensors' - "
                              "this loader implements the GPTQ v1 packing the first two share "
                              "and an exact repack of the third's symmetric pack-quantized form "
-                             "(docs/02, docs/13)");
+                             "(docs/02-formats.md, docs/13-loader.md)");
   if (!q.packing_format.empty() && q.packing_format != "auto_round:auto_gptq")
     throw std::runtime_error("quantization_config.packing_format '" + q.packing_format +
                              "' is not 'auto_round:auto_gptq' - the qweight[K/8][N] nibble order "
@@ -431,8 +431,9 @@ QuantConfig QuantConfig::parse(const common::json::Value& config_json) {
   return q;
 }
 
-LinearSrc LinearSrc::classify(const SafetensorsSet& set, const std::string& prefix) {
+LinearSrc LinearSrc::classify(const SafetensorsSet& set, const std::string& prefix, uint32_t bits) {
   const auto& ts = set.tensors();
+  if (bits != 4 && bits != 8) throw std::invalid_argument("LinearSrc::classify: bits " + std::to_string(bits));
   auto qw = ts.find(prefix + ".qweight");
   if (qw != ts.end()) {
     auto sc = ts.find(prefix + ".scales");
@@ -446,7 +447,8 @@ LinearSrc LinearSrc::classify(const SafetensorsSet& set, const std::string& pref
     check_rank2(sc->second, prefix + ".scales");
     LinearSrc s;
     s.kind = WKind::Int4;
-    s.K = uint32_t(qw->second.shape[0]) * 8;
+    s.bits = bits;
+    s.K = uint32_t(qw->second.shape[0]) * (32 / bits);
     s.N = uint32_t(qw->second.shape[1]);
     // The scales' row count names the group: K/64 rows is g64, K/128 rows is
     // g128 (the two never coincide for K > 0). Anything else is refused.
@@ -482,8 +484,12 @@ LinearSrc LinearSrc::classify(const SafetensorsSet& set, const std::string& pref
     s.name = prefix;
     return s;
   }
-  if (auto wp = ts.find(prefix + ".weight_packed"); wp != ts.end())
+  if (auto wp = ts.find(prefix + ".weight_packed"); wp != ts.end()) {
+    if (bits != 4)
+      throw std::runtime_error(prefix + ": a compressed-tensors linear read as int" + std::to_string(bits) +
+                               " - the conversion is the int4 pack-quantized form's only");
     return classify_ct(set, prefix, wp->second);
+  }
   auto w = ts.find(prefix + ".weight");
   if (w != ts.end()) {
     if (w->second.dtype != "BF16") throw std::runtime_error(prefix + ".weight dtype " + w->second.dtype);
@@ -532,12 +538,15 @@ QuantScan assert_quant_invariants(const SafetensorsSet& set) {
       static constexpr uint32_t kZero3[3] = {0xDB6DB6DBu, 0xB6DB6DB6u, 0x6DB6DB6Du};
       const size_t row = t.shape.size() == 2 ? size_t(t.shape[1]) : 0;
       const bool int3 = n != 0 && p[0] == kZero3[0] && row % 3 == 0;
+      // int8 (the W8A16 export): four zeros 127 = the sym zero-point 128 stored minus one, a word.
+      const bool int8 = n != 0 && p[0] == 0x7F7F7F7Fu;
       for (size_t i = 0; i < n; ++i)
-        if (int3 ? p[i] != kZero3[(i % row) % 3] : p[i] != 0x77777777u)
+        if (int3 ? p[i] != kZero3[(i % row) % 3] : int8 ? p[i] != 0x7F7F7F7Fu : p[i] != 0x77777777u)
           throw std::runtime_error(name + "[" + std::to_string(i) + "] = " + std::to_string(p[i]) +
-                                   (int3 ? ", expected the int3 sym zero-point 4 stream (0xDB6DB6DB, 0xB6DB6DB6, "
-                                           "0x6DB6DB6D)"
-                                         : ", expected 0x77777777 (sym zero-point 8)"));
+                                   (int3   ? ", expected the int3 sym zero-point 4 stream (0xDB6DB6DB, 0xB6DB6DB6, "
+                                             "0x6DB6DB6D)"
+                                    : int8 ? ", expected 0x7F7F7F7F (int8 sym zero-point 128)"
+                                           : ", expected 0x77777777 (sym zero-point 8)"));
     } else if (name.size() > 6 && name.compare(name.size() - 6, 6, ".g_idx") == 0) {
       ++scan.g_idx_tensors;
       check_align(set.data(t), alignof(int32_t), name);

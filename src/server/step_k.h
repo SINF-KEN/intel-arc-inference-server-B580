@@ -25,8 +25,10 @@ namespace server {
 // head's calibration, a property of the model, not of a request.
 class DraftCalib {
  public:
-  // runtime::Engine::kMaxDraft is 3 (StepK's MTP heads); Inkling's DFlash 2 round calibrates its 7 drafts.
+  // runtime::Engine::kMaxDraft is 3 (StepK's MTP heads); 8-row DFlash 2 drafters seed 7 positions, and 16-row blocks
+  // (Muse Glimmer 1.5, DSpine) calibrate up to kMaxPositions = 15 draft positions.
   static constexpr uint32_t kPositions = 7;
+  static constexpr uint32_t kMaxPositions = MtpCost::kMaxRows - 1;
   static constexpr uint32_t kBins = 9;
   static constexpr double kDecay = 0.98;      // per tested draft of that bin
   static constexpr double kPriorN = 10;       // the stated probability is worth this many drafts
@@ -38,21 +40,24 @@ class DraftCalib {
     uint32_t n;
   };
   using SeedTable = std::array<SeedCell, kPositions * kBins>;
+  using WideSeedTable = std::array<SeedCell, kMaxPositions * kBins>;
   static constexpr uint32_t kSeedMinN = 20;   // below this many samples a cell falls back to the stated probability
 
   DraftCalib() = default;
   // The seed as the prior at `weight` (in place of the stated probability), `decay` per tested draft - the DFlash 2
-  // drafters of Inkling and Qwen3.8-Flash-Next; every other caller keeps the default (the stated probability at
-  // kPriorN, kDecay).
+  // drafters of Inkling, Qwen3.8, Qwen4 (7 positions) and Muse Glimmer 1.5 (15 positions); every other caller keeps
+  // the default (the stated probability at kPriorN, kDecay).
   explicit DraftCalib(const SeedTable& seed, double weight, double decay = kDecay);
+  explicit DraftCalib(const WideSeedTable& seed, double weight, double decay = kDecay);
 
   static uint32_t bin(float p);
   double rate(uint32_t i, float p) const;     // q: (accepted + prior) / (tested + prior's weight)
   void observe(uint32_t i, float p, bool accepted);
 
  private:
-  std::array<std::array<double, kBins>, kPositions> ok_{}, n_{};
-  const SeedTable* seed_ = nullptr;
+  std::array<std::array<double, kBins>, kMaxPositions> ok_{}, n_{};
+  const SeedCell* seed_ = nullptr;
+  uint32_t seed_positions_ = 0;
   double weight_ = 0, decay_ = kDecay;
 };
 

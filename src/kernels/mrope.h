@@ -5,8 +5,8 @@
 // A token has three rotary positions (t, h, w). The 32 frequencies of the 64-wide partial RoPE slice interleave the
 // three axes (mrope_section [11, 11, 10]): frequency i takes its angle from axis h when i % 3 == 1 and i < MROPE_H_END
 // (33), from axis w when i % 3 == 2 and i < MROPE_W_END (30), else from axis t. The cos / sin come from the same
-// fp32 table the single-position kernels read, one row per axis, so a token whose three positions are equal reads the
-// row it always did and every value is the single-position kernel's.
+// fp32 table the single-position kernels read, one row per axis, so a token whose three positions are equal reads that
+// position's row and every value is the single-position kernel's.
 //   -DMROPE=1       the decode, verify and wide forms: row p sits at p + ctrl[CTRL_SHIFT] (int32, runtime::Control::
 //                   rope_shift) on every axis - a generated token, or a prompt token after the last image.
 //                   With BATCH_ROWS (the rows of several requests) each row's own shift: word BROW_SHIFT of its

@@ -36,7 +36,7 @@
 //        for rounding swaps - on the last QSA layer (whose block scores both sides keep) the row's scores agree to
 //        cosine >= kScoreCos and every block prefill took instead lies within twice the row's largest score
 //        difference below decode's cut (both run one select rule over their own scores: rounding moves the cut's
-//        neighbours, nothing else can); other QSA layers by decode's 512th - 513th gap within kSelTol (PROPOSED);
+//        neighbours, nothing else can); other QSA layers by decode's 512th - 513th gap within kSelTol;
 //     6. tokens: prefill + 32 greedy against ingest + 32 greedy, rule - every row whose decode-side top-2
 //        gap is at least one bf16 ulp of the top logit agrees; teacher-forced on decode's;
 //     7. the injected run chunked == whole, bitwise: a fixed valid selection (the last 512 complete blocks + the tail)
@@ -45,7 +45,7 @@
 //     the model cut to N layers has near-flat logits and its sparse selections flip with rounding, so the same engine
 //     moves as far between chunks of 16 and 2048 (step 3, rounding only) as between prefill and decode. Step 4's state
 //     bars become that control's: each of the first QSA layer's worst, the median and p01 within 2x the control's
-//     cosine distance (the 2026-11-01 slack); step 6 gates the last logits the same way (prefill vs decode within 2x
+//     cosine distance; step 6 gates the last logits the same way (prefill vs decode within 2x
 //     the control's distance) and prints the tokens; step 5's routing and selections are printed, not gated.
 //     With judge:<file>, the relative count rule applies: f32-rejected routes on prefill
 //     <= 1.2x decode's total over all prompt/generated layer-position decisions; prefill's accepted tokens >=
@@ -116,11 +116,10 @@ namespace rq = runtime::qwen4exp;
 namespace kq = kernels::qwen4exp;
 using Ids = std::vector<uint32_t>;
 constexpr uint32_t kMaxLen = 8192, kN = 4500, kGen = 32;
-constexpr float kTieTol = 1e-3f;   // PROPOSED: decode's p10 - p11 below this: a routing near-tie
-// A row's block scores, prefill vs decode. 0.996 since the int4 Hadamard indexer became the only form (fa067c3c,
-// 2026-11-22): measured >= 0.9967 on the ours synthetic (0.999 was the bf16 indexer's bar).
+constexpr float kTieTol = 1e-3f;   // decode's p10 - p11 below this: a routing near-tie
+// A row's block scores, prefill vs decode, under the int4 Hadamard indexer.
 constexpr double kScoreCos = 0.996;
-constexpr float kSelTol = 1e-3f;   // PROPOSED: decode's 512th - 513th block score below this: a selection near-tie
+constexpr float kSelTol = 1e-3f;   // decode's 512th - 513th block score below this: a selection near-tie
 
 float bits(uint32_t w) {
   float f;
@@ -375,9 +374,8 @@ void print_diffs(const model::Qwen4ExpDesc& d, const Snap& a, const Snap& b, uin
                 b.first_token, a.pos, b.pos);
 }
 
-// The first QSA layer's worst row >= 0.994 since the int4 Hadamard indexer (fa067c3c, 2026-11-22): its unpacked keys'
-// code flips put the worst row at 0.995122 against decode's fill and 0.996388 across a split on the ours synthetic
-// (0.999 was the bf16 indexer's bar). Median and 1st percentile unchanged (measured 0.99993 / 0.99727).
+// The first QSA layer's worst row >= 0.994: the int4 Hadamard indexer's unpacked keys'
+// code flips put the worst row at 0.995122 against decode's fill and 0.996388 across a split on the ours synthetic.
 bool state_ok(const StateCmp& c) { return c.first_qsa_worst >= 0.994 && c.median >= 0.9998 && c.p01 >= 0.99; }
 void print_layers(const StateCmp& c) {
   std::printf("   per layer (worst / median):");

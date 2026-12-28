@@ -1049,8 +1049,7 @@ __kernel void ink_split_sums(__global const float* restrict states, __global con
 
 // Phase 2 of ink_depth_mix_norm / ink_post_mix_norm: the mixed row into `mixed` (fp32), a work-item a value over
 // the row (grid (H / WG, rows, streams); each sub-group its own copy of the scales); its squares are
-// ink_split_squares' launch. On the split lanes each lane's 18 values ran one after another (~5 us a launch at any
-// row count). The same values and sums, so bitwise.
+// ink_split_squares' launch. Bitwise the split lanes' values and sums.
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 GLUE_SG
 __kernel void ink_split_mix(__global const float* restrict states, __global const float* restrict last,
@@ -1131,9 +1130,8 @@ __kernel void ink_split_cat(__global const float* restrict mixed, __global const
   }
 }
 
-// ink_controller_norm in three phases: the blend written back over `mixed`, a work-item a value over the whole row
-// (on the split lanes each lane's 18 values' tanh pairs ran one after another: ~14 us a launch at any row count);
-// then each lane's squares in ROW_LOOP's order; then the weighted norm. The same values and sums, so bitwise.
+// ink_controller_norm in three phases: the blend written back over `mixed`, a work-item a value over the whole row;
+// then each lane's squares in ROW_LOOP's order; then the weighted norm. Bitwise the split lanes' values and sums.
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __kernel void ink_split_blend(__global float* restrict mixed, __global const float* restrict messages,
                               __global const float* restrict fg, uint rows, uint streams) {

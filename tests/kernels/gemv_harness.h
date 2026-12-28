@@ -2,7 +2,7 @@
 // Shared by gemv_test and probe_gemv: upload, launch, time, read back.
 // Timing: `timed_launches` launches are recorded in ONE regular list cycling
 // through NB identical copies of the weights at different addresses, so that
-// consecutive launches miss the 24 MB L2 (doc 01) and the number is DRAM
+// consecutive launches miss the 24 MB L2 (docs/01-hardware.md) and the number is DRAM
 // bandwidth, not cache bandwidth. us_per_launch = list time / launches.
 #include <algorithm>
 #include <cmath>
@@ -125,7 +125,7 @@ inline GemvResult run_gemv(l0::Context& ctx, l0::Queue& q, l0::Fence& fence,
 // its tiling has one, is merged inside the work-group, so `out` is final.
 // `t` is that tiling (COLS_PER_WG, KSPLIT) and it picks the compiled variant,
 // the work-group size and the grid together (kernels::gemv_bf16_variant). The
-// default is the build every caller used before the retiling.
+// default is the unsplit 64-column build.
 inline GemvResult run_gemv_bf16(l0::Context& ctx, l0::Queue& q, l0::Fence& fence,
                                 const common::Bf16Tiled& w, const std::vector<uint16_t>& x,
                                 uint32_t M, int timed_launches,

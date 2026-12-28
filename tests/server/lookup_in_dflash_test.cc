@@ -16,6 +16,7 @@
 
 namespace {
 
+using server::HeadRound;
 using server::LookupInDFlash;
 using server::LookupInDFlashOptions;
 using server::PromptLookup;
@@ -207,6 +208,90 @@ void stay_and_exit() {
   std::printf("STAY >= 3 kept (or every draft of fewer) and a match >= 3, EXIT otherwise; re-entry needs 8\n");
 }
 
+// first_match 12: a match of 8..11 does not enter before the request has copied.
+void first_match() {
+  LookupInDFlashOptions o = opts(16, 7);
+  o.first_match = 12;
+  LookupInDFlash p(o);
+  const PromptLookup eleven = context(200, 64, 11), twelve = context(200, 64, 12), eight = context(200, 64, 8);
+  CHECK(p.propose(eleven).empty());
+  CHECK_EQ(p.propose(twelve).size(), size_t(7));
+  p.observe(7, 1);                          // a false entry: its first verify kept fewer than 3
+  CHECK(p.propose(eleven).empty());
+  CHECK(!p.propose(twelve).empty());
+  p.observe(7, 7);                          // one verify kept whole is not a copy yet
+  p.observe(7, 1);
+  CHECK(!p.in_lookup());
+  CHECK(p.propose(eleven).empty());
+  CHECK(!p.propose(twelve).empty());
+  p.observe(7, 7);
+  p.observe(7, 7);                          // the second one is
+  p.observe(7, 1);                          // the copy's end: the next one enters at 8
+  CHECK(!p.in_lookup());
+  CHECK_EQ(p.propose(eight).size(), size_t(7));
+  p.observe(7, 0);                          // a false entry again
+  CHECK(p.propose(eleven).empty());
+  CHECK(!p.propose(twelve).empty());
+  p.observe(7, 7);
+  p.observe(7, 7);
+  p.reset();                                // the next request starts at 12
+  CHECK(p.propose(eleven).empty());
+  std::printf("first_match: 12 ids until the request has copied, then 8, 12 again after a false entry\n");
+}
+
+// A copy priced against the drafter at the same rows (the scheduler's several requests, 3 drafts a row): replayed over a
+// text of 600 ids copied as it is, and copied with a name of two ids changed every `every` ids, beside a drafter that
+// misses one id of `miss`. The copy as it is runs on lookup alone; the one with changed names takes at most
+// 3 % more rounds than the drafter does by itself (the few lookup verifies that show it breaks off).
+void priced_copies() {
+  constexpr uint32_t kRow = 3;
+  const auto rounds = [](uint32_t every, uint32_t miss, bool lookup, uint32_t* looked) {
+    PromptLookup m;
+    std::vector<uint32_t> source, answer;
+    for (uint32_t i = 0; i < 600; ++i) source.push_back(3000 + i);
+    for (uint32_t i = 0; i < 600; ++i)
+      answer.push_back(every != 0 && i % every >= every - 2 ? 9000 + i % every : source[i]);
+    std::vector<uint32_t> prompt = source;
+    for (uint32_t i = 0; i < 40; ++i) prompt.push_back(100 + i);
+    m.append(prompt);
+    LookupInDFlashOptions o = opts(16, 7);
+    o.first_match = LookupInDFlash::kFirstMatch;
+    LookupInDFlash p(o);
+    const HeadRound drafter{kRow, 1.0, [](uint32_t) { return 1.0; }};
+    uint32_t n = 0;
+    for (size_t at = 0; at < answer.size(); ++n) {   // `at`: the pending id
+      m.append(std::vector<uint32_t>{answer[at]});
+      const std::vector<uint32_t> d = lookup ? p.propose(m, kRow, &drafter) : std::vector<uint32_t>{};
+      uint32_t kept = 0;
+      if (!d.empty()) {
+        while (kept < d.size() && at + 1 + kept < answer.size() && d[kept] == answer[at + 1 + kept]) ++kept;
+        p.observe(uint32_t(d.size()), kept);
+        ++*looked;
+      } else {
+        while (kept < kRow && at + 1 + kept < answer.size() && (at + 1 + kept) % miss != 0) ++kept;
+        p.observe_head(kRow, kept);
+      }
+      m.append(std::vector<uint32_t>(answer.begin() + long(at) + 1, answer.begin() + long(at + 1 + kept)));
+      at += kept + 1;
+    }
+    return n;
+  };
+  for (const uint32_t miss : {5u, 11u, 23u}) {
+    uint32_t none = 0, copied = 0;
+    const uint32_t drafter = rounds(0, miss, false, &none), copy = rounds(0, miss, true, &copied);
+    CHECK(copy < drafter && copied > 9 * copy / 10);
+    std::printf("priced: a drafter that misses one id of %u, rounds alone %u; a verbatim copy %u (%u by lookup)", miss,
+                drafter, copy, copied);
+    for (const uint32_t every : {8u, 14u, 30u}) {
+      uint32_t looked = 0;
+      const uint32_t renamed = rounds(every, miss, true, &looked);
+      std::printf("; a name changed every %u: %u (%u)", every, renamed, looked);
+      CHECK(100 * renamed <= 103 * drafter);
+    }
+    std::printf("\n");
+  }
+}
+
 void k_caps() {
   // max_k 3, then the engine's cap 2, then a boundary 4 ids after the source.
   {
@@ -269,7 +354,7 @@ void wide_runs() {
     CHECK_EQ(p.propose(m).size(), size_t(3));   // 6 ids left: not wide
   }
   {
-    // Without wide_k the policy is the old one: max_k after every full keep.
+    // Without wide_k the policy is max_k after every full keep.
     LookupInDFlash p(opts(0, 3));
     const PromptLookup m = context(200, 64, 8);
     CHECK_EQ(p.propose(m).size(), size_t(3));
@@ -571,6 +656,8 @@ int main() {
   store_is_second_and_one_step_late();
   enter_needs_eight_beyond_the_window();
   stay_and_exit();
+  first_match();
+  priced_copies();
   k_caps();
   wide_runs();
   deep_runs();

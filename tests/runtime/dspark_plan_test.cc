@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
   const rd::DFlashSizes s = rd::sizes(d, TH, V, ML, loader::DraftFormat::Bf16);
   std::printf("  hid %zu, ring %zu, taps %zu, part %zu\n", s.hid, s.ring_k + s.ring_v, s.taps, s.part);
   CHECK_EQ(s.ring_k + s.ring_v, size_t(20971520));
-  CHECK_EQ(s.taps, size_t(8) * 5 * 2560 * 2);
+  CHECK_EQ(s.taps, size_t(rd::kTapRows) * 5 * 2560 * 2);   // the widest list's rows, whatever the block
   CHECK_EQ(s.hid, size_t(8) * 256 * 4);
   CHECK_EQ(s.co, size_t(0));
   CHECK_EQ(s.logits, size_t(7) * V * 4);

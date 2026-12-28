@@ -1,10 +1,10 @@
 add_library(b70_server STATIC
   # HTTP protocols, chat formats and tools
   server.cc api_key.cc anthropic.cc openai.cc images.cc
-  chat_format.cc chat_qwen4.cc reasoning_memory.cc thinking_sign.cc
+  chat_format.cc chat_muse.cc toolcall_muse.cc chat_qwen4.cc reasoning_memory.cc thinking_sign.cc
   toolcall.cc toolcall_inkling2.cc toolcall_kolibri.cc
   # Scheduling, sampling and speculative decoding
-  scheduler.cc adaptive_k.cc step_k.cc spec_accept.cc
+  scheduler.cc round_planner.cc round_ways.cc adaptive_k.cc step_k.cc spec_accept.cc
   grammar.cc structured_output.cc loop_guard.cc
   # Prefix reuse, lookup and session persistence
   prefix_cache.cc prefix_disk.cc lookup_in_dflash.cc prompt_lookup.cc

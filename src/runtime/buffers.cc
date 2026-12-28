@@ -230,8 +230,10 @@ SlotBuffers::SlotBuffers(l0::Context& ctx, const model::ModelDesc& desc, uint32_
     : states(SlotDims::sizes(desc, n_seqs, mtp).states
                  ? std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, SlotDims::sizes(desc, n_seqs, mtp).states)
                  : nullptr),
-      rings(ctx, l0::MemKind::Device, SlotDims::sizes(desc, n_seqs, mtp).rings),
-      controls(ctx, l0::MemKind::Shared, SlotDims::sizes(desc, n_seqs, mtp).controls),
+      rings(SlotDims::sizes(desc, n_seqs, mtp).rings
+                ? std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, SlotDims::sizes(desc, n_seqs, mtp).rings)
+                : nullptr),
+      controls(ctx, l0::MemKind::Shared, SlotDims::sizes(desc, n_seqs, mtp, kv_pages).controls),
       pages(ctx, l0::MemKind::Device, SlotDims::sizes(desc, n_seqs, mtp, kv_pages).pages),
       seqs(n_seqs) {
   l0::CmdList imm = l0::CmdList::immediate(ctx);

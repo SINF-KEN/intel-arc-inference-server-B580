@@ -1,7 +1,6 @@
-// the 2026-11-04 tool-call item: Kolibri-1's long tool sessions through the server, with the REAL chat
+// Kolibri-1's long tool sessions through the server, with the REAL chat
 // template (tests/tokenizer/kolibri's vendored tokenizer_config.json, chat::Template - template_kolibri_test holds it
-// equal to transformers' on 16 message lists) and a scripted engine. A community report (HF Aleph-Alpha/Kolibri-1)
-// says the model reasons but stops answering after 10-15 messages with tool memory; this checks OUR side:
+// equal to transformers' on 16 message lists) and a scripted engine:
 //   - a 20-turn agentic session (two user queries, 18 tool-calling turns - two with parallel calls, three writing
 //     multi-line file contents with RAW newlines / tabs, the repaired form - and two answers), every request the full
 //     history as an OpenAI client sends it (the server's own response echoed, the tool results appended), sampled with
@@ -28,6 +27,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/openai.h"
 #include "server/server.h"
@@ -61,7 +61,7 @@ struct Reply {
 };
 
 struct Fixture {
-  explicit Fixture(const std::string& dir) : tmpl(dir), server({tok, tmpl, engine}, options()) { CHECK(server.start()); }
+  explicit Fixture(const std::string& dir) : tmpl(dir), server({tok, tmpl, engine}, options(), &slots) { CHECK(server.start()); }
   ~Fixture() { server.stop(); }
   static server::Options options() {
     server::Options o;
@@ -152,6 +152,7 @@ struct Fixture {
   MockTok tok;
   RealTemplate tmpl;
   LongEngine engine;
+  EngineSlots slots{engine};
   server::Server server;
 };
 

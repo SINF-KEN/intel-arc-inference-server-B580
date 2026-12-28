@@ -8,6 +8,7 @@
 
 #include "check.h"
 #include "server/chat_format.h"
+#include "server/chat_qwen4.h"
 #include "server/openai.h"
 #include "server/toolcall.h"
 
@@ -241,6 +242,25 @@ int main() {
   CHECK_EQ(nlohmann::json(hr.messages.at(1).at("tool_calls").at(0).at("function").at("arguments")),
            nlohmann::json({{"filePath", "/a"}}));
   CHECK(hr.messages.at(3).at("content").is_array());
+  // An assistant message without content reads as one with null, with tool calls and without: every chat format gets the
+  // same messages, and Qwen4's encoder writes the same pieces.
+  for (const bool calls : {true, false}) {
+    nlohmann::json with_null = history;
+    if (!calls) with_null["messages"][1].erase("tool_calls");
+    nlohmann::json without = with_null;
+    without["messages"][1].erase("content");
+    const server::Request a = server::parse_request(with_null.dump(), true);
+    const server::Request b = server::parse_request(without.dump(), true);
+    CHECK(b.messages.at(1).at("content").is_null());
+    CHECK_EQ(nlohmann::json(a.messages), nlohmann::json(b.messages));
+    const auto text = [](const server::Request& r) {
+      std::string out;
+      for (const auto& p : server::qwen4_prompt(r.messages, r.tools, server::Qwen4Controls{})) out += p.text;
+      return out;
+    };
+    CHECK_EQ(text(a), text(b));
+    CHECK_EQ(text(b).find("<function=read>") != std::string::npos, calls);
+  }
   // Key order is the body's (the template prints tools with tojson and arguments with | items, as transformers does
   // over a client's dicts): tools, message fields and a string's arguments - nested objects too - are not sorted.
   {
@@ -295,7 +315,15 @@ int main() {
            {R"({"messages":[]})", true, "messages must not be empty"},
            {R"({"messages":[1]})", true, "messages entries must be objects"},
            {R"({"messages":[{"content":"x"}]})", true, "message role must be a string"},
-           {R"({"messages":[{"role":"user"}]})", true, "content must be a string"},
+           {R"({"messages":[{"role":"user"}]})", true,
+            "messages[0]: a message of role 'user' needs content (the key is missing)"},
+           {R"({"messages":[{"role":"user","content":"x"},{"role":"system"}]})", true,
+            "messages[1]: a message of role 'system' needs content (the key is missing)"},
+           {R"({"messages":[{"role":"developer"}]})", true,
+            "messages[0]: a message of role 'developer' needs content (the key is missing)"},
+           {R"({"messages":[{"role":"assistant"},{"role":"tool","tool_call_id":"c"}]})", true,
+            "messages[1]: a message of role 'tool' needs content (the key is missing)"},
+           {R"({"messages":[{"role":"assistant","content":5}]})", true, "content must be a string"},
            {R"({"messages":[{"role":"user","content":5}]})", true, "content must be a string"},
            {R"({"messages":[{"role":"user","content":[{"type":"text"}]}]})", true,
             "content parts must be text or image parts"},

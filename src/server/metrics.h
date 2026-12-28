@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -92,11 +93,12 @@ std::vector<double> inter_token_latency_buckets();
 std::vector<double> request_tokens_buckets(uint32_t max_model_len);   // 1, 2, 5, 10, ... up to max_model_len
 
 // The chat server's metrics (server::Server with Options::metrics), every series labelled model_name (the name
-// /v1/models lists) and engine="0".
+// /v1/models lists) and engine="0". `keyed` (--api-keys' named keys): the request, token, latency and speculative
+// series once a key, labelled key="<name>" - only the file's names, as the requests' keys bring them.
 class Metrics {
  public:
   // `parallel`: Options::parallel_desc.
-  Metrics(std::string model_name, uint32_t max_model_len, std::string parallel);
+  Metrics(std::string model_name, uint32_t max_model_len, std::string parallel, bool keyed = false);
 
   // What the scheduler state reads at a scrape.
   struct State {
@@ -113,16 +115,14 @@ class Metrics {
     double first_token = 0;               // 0: none came
     double finished = 0;
     bool prefix_cache = false;   // the prefix cache was on: its query and hit counters move only then, as vLLM's
+    std::string key;             // its API key's name (read only when keyed)
   };
   void finished(const Request& r);
   // A request that failed before it had an outcome (an engine error, a cancel before its prefill): its reason alone.
-  void failed(const char* reason);
+  void failed(const char* reason, const std::string& key = "");
   // A speculative iteration: the drafts verified and the ones kept.
-  void spec_step(uint32_t drafted, uint32_t kept);
-  void inter_token(double seconds);
-  // The serial server's KV in use: the request's positions over its context (0 between requests).
-  void set_kv_usage(double share) { kv_usage_.store(share, std::memory_order_relaxed); }
-  double kv_usage() const { return kv_usage_.load(std::memory_order_relaxed); }
+  void spec_step(uint32_t drafted, uint32_t kept, const std::string& key = "");
+  void inter_token(double seconds, const std::string& key = "");
 
   // `trace_spans_dropped`: --otlp-traces-endpoint's spans the full export queue dropped (b70:trace_spans_dropped_total).
   std::string text(const State& s, std::optional<uint64_t> trace_spans_dropped = std::nullopt) const;
@@ -167,10 +167,15 @@ class Metrics {
     PositionCounters accepted_at;
   };
 
+  // The series `key`'s requests record into: the one set unless keyed, else the name's (made on its first use).
+  Series& of(const std::string& key);
+
   std::string labels_;   // model_name="...",engine="0"
   std::string parallel_;
-  std::atomic<double> kv_usage_{0};
-  Series s_;
+  uint32_t max_model_len_;
+  bool keyed_;
+  mutable std::mutex mu_;   // the keyed series' list (a set, once made, is never moved or dropped)
+  std::vector<std::pair<std::string, std::unique_ptr<Series>>> series_;
 };
 
 }  // namespace server

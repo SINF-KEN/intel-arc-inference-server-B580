@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "l0/context.h"
+#include "l0/error.h"
 
 namespace l0 {
 class Kernel;
@@ -76,6 +77,7 @@ class CmdList {
   }
   void barrier();
   ze_command_list_handle_t l_ = nullptr;
+  Overdue overdue_;
   bool immediate_;
   bool grouped_ = false;
   bool in_group_ = false;

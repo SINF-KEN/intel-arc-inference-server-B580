@@ -1,0 +1,38 @@
+License for the proprietary components of the official builds
+Version 1.0
+
+Copyright (C) 2026 Jürgen Kozyrev
+
+1. What this covers
+
+An "official build" is a Docker image or Linux tarball of this project that the copyright holder publishes. It
+contains the engine and some additional compiled components whose source is not published (the "proprietary
+components"). This license covers those components only. The engine and the third-party parts have their own
+licenses, see LICENSING.md and THIRD-PARTY-NOTICES.
+
+2. What you may do, free of charge
+
+- Use the proprietary components as part of an official build, for any purpose, at home and in a company.
+- Copy official builds as you need them: on as many machines as you like, in your registry, in backups, and as the
+  base of your own container images.
+- Pass on an official build unchanged, with its license files.
+
+3. What needs a written agreement
+
+- Using the proprietary components with other software or with a changed version of the engine.
+- Passing them on separately or as part of another product.
+- Changing them, or taking them apart to learn how they are made. Rights the law gives you regardless of this
+  license stay yours, in particular those in sections 69d and 69e of the German Copyright Act.
+
+A commercial license can cover all of this. LICENSING.md says how to ask.
+
+4. Warranty and liability
+
+The proprietary components are free of charge and come without support. The copyright holder is liable for intent
+and gross negligence, and for a defect only if it was concealed in bad faith. Liability for injury to life, body or
+health and liability the law does not allow to limit stay as they are.
+
+5. General
+
+The copyright holder keeps all other rights. These terms end for you if you break section 3. A signed agreement
+with the copyright holder comes before this license. German law applies.

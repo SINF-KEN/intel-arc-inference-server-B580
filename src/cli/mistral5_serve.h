@@ -98,7 +98,7 @@ struct Mistral5EngineAdapter : server::EngineIface {
   }
 
   void prefill(const std::vector<uint32_t>& ids) override {
-    if (!ids.empty()) eng.ingest(ids, hook_);
+    if (!ids.empty()) eng.ingest(ids);
     first_settled_ = false;
     seeded_ = false;
   }
@@ -126,7 +126,6 @@ struct Mistral5EngineAdapter : server::EngineIface {
   size_t state_bytes() override { return eng.state_bytes(); }
   size_t kv_bytes(uint32_t n) override { return eng.kv_bytes(n); }
   size_t head_bytes() override { return eng.head_bytes(); }
-  void set_block_hook(BlockHook hook) override { hook_ = std::move(hook); }
   void save_state(void* p) override { eng.save_state(p); }
   void load_state(const void* p, uint32_t pos) override {
     eng.load_state(p, pos);
@@ -202,7 +201,6 @@ struct Mistral5EngineAdapter : server::EngineIface {
   }
 
   runtime::mistral5::Mistral5Engine& eng;
-  BlockHook hook_;
   uint32_t drafted_ = 0;
   uint32_t vocab_used_ = 0;
   bool fixed_k_;

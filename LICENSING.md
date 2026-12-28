@@ -42,7 +42,8 @@ You need it if you want to do any of the following without publishing your sourc
 
 - ship the engine, or something built from it, inside a closed-source product;
 - run a hosted service on a modified version and keep the changes private;
-- embed it in proprietary hardware or software, such as an appliance or a workstation image.
+- embed it in proprietary hardware or software, such as an appliance or a workstation image;
+- use the proprietary components of the official builds with a changed engine or inside your own product.
 
 ## What the commercial license gives
 
@@ -69,6 +70,8 @@ Code from other projects keeps its own license. Neither the AGPL nor the commerc
 | `third_party/json/` | nlohmann/json | MIT |
 | `third_party/minja/` | minja (with local patches, listed in `third_party/VERSIONS`) | MIT |
 | `third_party/stb/` | stb_image (with local patches, listed in `third_party/VERSIONS`) | MIT or public domain |
+| `third_party/dr_libs/` | dr_mp3, dr_flac | MIT No Attribution or public domain |
+| the function `exp_torch` (`src/common/exp_torch.h`, the kernels and tests that hold it) | follows the single precision exp of [SLEEF](https://github.com/shibatch/sleef) | BSL-1.0 ([text](LICENSES/BSL-1.0.txt)) |
 | `tools/oracle/third_party/kolibri1/` | a transformers port of Aleph Alpha's vLLM plugin | Apache-2.0 |
 | `tools/oracle/third_party/kolibri1_1/` | a transformers port of Aleph Alpha's vLLM plugin | Apache-2.0 |
 
@@ -77,8 +80,16 @@ A file that names another license in its own `SPDX-License-Identifier` header st
 
 ### In the Docker image and tarball
 
-The released Docker image and Linux tarball also carry GCC's runtime libraries, and the image carries glibc, Intel's
-Level Zero loader and GPU driver, and Ubuntu base packages. They keep their own licenses. [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES)
-lists them with their licenses and where to get their source; both the image (in `/opt/b70/`) and the tarball ship it.
+The official Docker image and Linux tarball are free to use, for companies too. They hold three kinds of parts:
+
+| Part | License |
+|---|---|
+| The engine, built from this repository | AGPL-3.0-only or a commercial license, as above |
+| Additional proprietary components, compiled | [their own license](LICENSES/LicenseRef-Proprietary-Components.txt): free to use as part of an official build; their source is not published |
+| Third-party software: GCC's runtime libraries, and in the image glibc, Intel's Level Zero loader and GPU driver, and Ubuntu base packages | their own licenses, listed with their sources in [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES) |
+
+You can run an official build on as many machines as you like and pass it on unchanged. A build you make from this
+repository holds no proprietary components. The license files are in `/opt/b70/` in the image and at the top of the
+tarball.
 
 Model weights are not part of this repository and carry the licenses of their publishers.

@@ -1,6 +1,6 @@
-// Frozen int8 decode arithmetic from 800783f2, for bitwise comparisons.
-// Only the test/probe load override is conditional; the zero-kind reference uses
-// the original source statements, without including the production reader.
+// A frozen copy of the int8 decode arithmetic, for bitwise comparisons.
+// Only the test/probe load override is conditional; the zero-kind reference does not include
+// the production reader.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
@@ -123,7 +123,7 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 #define PER_LANE 16
 #define PART 258
 #define NPR (M * GQA)
-#define SSCALE 0.0625f       /* attn_v2's shipped EXP2 = 0 form: exp and 1/16 */
+#define SSCALE 0.0625f       /* attn_v2's EXP2 = 0 form: exp and 1/16 */
 #define EXPF(x) exp(x)
 
 inline uint v2_ppw(uint len) {

@@ -2,36 +2,31 @@
 // bf16 weights x bf16 activations, `out` fp32 `[M][N]`. Grid
 // (N / COLS_PER_WG, ceil(M / MT)), work-group COLS_PER_WG * KSPLIT lanes.
 //
-// `src/kernels/gemv_bf16.cl` transcribed with exactly these edits:
+// `src/kernels/gemv_bf16.cl` with exactly these differences:
 //
-//   1. `#ifndef M / #define M 1` is gone. `MT` (8) is the **register tile** --
+//   1. No `M` in the build. `MT` (8) is the **register tile** --
 //      `float acc[MT]`, the same register array gemv_bf16's `acc[M]` was
 //      designed for -- and the grid's second dimension is `ceil(M / MT)` with
-//      the tail tile masking itself on the device (interfaces.md). `m_count`
+//      the tail tile masking itself on the device. `m_count`
 //      is the last kernel argument.
 //   2. Every `m` loop becomes `for (int i = 0; i < MT; ++i)` over
 //      `m = m0 + i`, and the activation load reads row `m0` when the slot is
 //      dead (`mr = live ? m : m0`) so it is never out of bounds and the dead
 //      lanes' arithmetic is simply discarded.
 //   3. **The writeback is the only place the mask bites**:
-//      `if (m < m_count) out[(size_t)m * N + n] = ...`. That is
-//      gemv_bf16.cl's `out[(size_t)m * N + n]` unchanged -- this kernel writes
+//      `if (m < m_count) out[(size_t)m * N + n] = ...`: this kernel writes
 //      one fp32 rectangle, not decode's `[S][M][N]`, which is legal because the
 //      prefill path is S = 1.
 //
-// **The tree order is untouched**: `stride = KSPLIT/2 ... 1`, `q < stride`,
+// **The tree order is decode's**: `stride = KSPLIT/2 ... 1`, `q < stride`,
 // barrier after every step, and the per-slot trees are independent, so slot 0
 // at `m_count = 1` reduces exactly the terms decode's `M = 1` build reduces in
 // exactly that order. That is what buys `tests/prefill/pf_gemv_test.cc`'s
 // `memcmp` against `gemv_bf16_M1_K5120_N128_C16_S16`, the binary
-// `src/runtime/capture.cc:436-452` actually binds.
+// `src/runtime/capture.cc` binds.
 //
 // The a||b tiling `{COLS_PER_WG 16, KSPLIT 16}` is `kernels::gemv_bf16_tiling`'s
-// choice for N = 128 and is measured, not chosen (docs/12 `gemv_bf16`: ksplit
-// 1 / 4 / 16 read 48.774 / 13.115 / 5.340 us per launch at M = 1). Whether it
-// is still the right tiling at M = C is a question for the measurement, not for
-// this file: at M = 2048 the grid is 8 x 256 work-groups rather than 8, so the
-// thread scarcity KSPLIT was bought to fix is gone.
+// choice for N = 128, so M = 1 is decode's binary bit for bit.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #ifndef COLS_PER_WG

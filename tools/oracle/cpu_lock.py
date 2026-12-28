@@ -1,8 +1,8 @@
-"""One CPU reference job at a time: a reference tool takes the box's CPU model lock itself.
+"""One CPU reference job at a time: a reference tool takes the machine's CPU model lock itself.
 
 A tool started under a holder (the CPU queue runner sets B70_CPU_MODEL_LOCK_HELD=1; a wrapper script that flocked
 the lock is an ancestor with it open) runs on. A second job started beside one refuses at once instead of sharing
-the cores. Off Linux (the Mac) there is no lock.
+the cores. Off Linux there is no lock.
 """
 import fcntl
 import os

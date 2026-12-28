@@ -6,7 +6,7 @@
 
 #include <nlohmann/json.hpp>
 
-// Text the way d1's host code reads it - Unicode scalars (wchar_t is 32 bits on the box and the Mac), Python's
+// Text the way d1's host code reads it - Unicode scalars (wchar_t is 32 bits on Linux and macOS), Python's
 // whitespace and strip - and d1's strict readings of a value read from a state (its parsing.py): a number with its
 // currency, percent sign, grouping and scale word, never converted; a date in ISO 8601, never with an invented
 // century, day order or time. Their rules are d1's; the code is ours, over std::wregex, whose \d, \w, \b and case

@@ -18,8 +18,9 @@
 //             T4  a draft list with card 1's dropped throws within its bounds; reset() recovers (the prose case's ids
 //                 again).
 //
-// argv: [1] the checkpoint, [2] the drafter, [3] the mode: "gate" (the above) or "cost <depth>" -
-// table at a depth: verify(k) + commit at M = k + 1 for k = 0..7 (0..15 for a block of 16, DSpine: k 8..15 on the
+// argv: [1] the checkpoint, [2] the drafter, [3] the mode: "gate" (the above) or "cost <depth> [by-rows]" - the cost
+// table at a depth (by-rows: without TpOptions::deterministic, each list in its fastest form, to price the one form
+// b70-serve runs): verify(k) + commit at M = k + 1 for k = 0..7 (0..15 for a block of 16, DSpine: k 8..15 on the
 // 16-row tap list) in units of the K = 0 iteration, the round's parts (draft_tap, verify, commit) at K = 7 (and at
 // K = 15 for a block of 16), and the crossings' share of a verify at M = 1 and 8 (per-launch events:
 // tp_send + tp_res_fold over the list's sum, each card) - interleaved rounds after a warm-up, medians. Exits 77 (SKIP)
@@ -82,7 +83,7 @@ struct Tp {
   std::unique_ptr<runtime::dflash::TpDFlashDrafter> drafter;
   std::unique_ptr<runtime::TpEngine> e;
   // `max_k`: the drafts a round verifies at most (the drafter's block less one for the cost table)
-  Tp(l0::Context& d0, l0::Context& d1, uint32_t max_len, uint32_t max_k = 7) {
+  Tp(l0::Context& d0, l0::Context& d1, uint32_t max_len, uint32_t max_k = 7, runtime::TpOptions opt = {}) {
     std::array<loader::LoadedModel, 2> cards = load_cards(d0, d1, max_len);
     // The drafter's own form: an AutoRound int4 export's packed linears (int4 g64 layout 1), else int8 at load.
     const loader::DraftFormat f =
@@ -91,8 +92,8 @@ struct Tp {
                                                 loader::load_drafter(d1, g_drafter, cards[1], f, 0, true, 2, 80, 1)};
     drafter = std::make_unique<runtime::dflash::TpDFlashDrafter>(std::array<l0::Context*, 2>{&d0, &d1},
                                                                   std::move(halves), max_len, max_k);
-    e = std::make_unique<runtime::TpEngine>(d0, d1, std::move(cards), max_len, runtime::TpOptions{},
-                                            runtime::KvCache::Bf16, drafter.get());
+    e = std::make_unique<runtime::TpEngine>(d0, d1, std::move(cards), max_len, opt, runtime::KvCache::Bf16,
+                                            drafter.get());
     drafter->attach(*e);
   }
 };
@@ -242,11 +243,16 @@ int gate(l0::Context& d0, l0::Context& d1, const std::string& only) {
     e.reset();
     e.load_state(state.data(), pos);
     e.load_kv(0, pos, kv.data());
+    std::vector<uint8_t> state2(state.size()), kv2(kv.size());   // both cards' ring, state and KV, saved again
+    e.save_state(state2.data());
+    e.save_kv(0, pos, kv2.data());
+    const bool bytes = state2 == state && kv2 == kv;
     e.set_token(pending);
     const Run warm = speculative(e, 7);
     const bool same = cold.ids == warm.ids && cold.drafts == warm.drafts;
-    std::printf("S1 a restore after the prefill: %s\n", same ? "the same ids and drafts, bitwise" : "DIFFERENT");
-    ok = ok && same;
+    std::printf("S1 a restore after the prefill: %s, its bytes saved again %s\n",
+                same ? "the same ids and drafts, bitwise" : "DIFFERENT", bytes ? "the same" : "DIFFERENT");
+    ok = ok && same && bytes;
   } catch (const std::exception& ex) {
     std::printf("S1 FAIL: threw at pos %u: %s\n", e.pos(), ex.what());
     ok = false;
@@ -388,9 +394,11 @@ void draft_launches(Tp& tp, uint32_t k) {
   tp.drafter->recapture_draft(e, {nullptr, nullptr});
 }
 
-int cost(l0::Context& d0, l0::Context& d1, uint32_t depth) {
+int cost(l0::Context& d0, l0::Context& d1, uint32_t depth, bool deterministic) {
   const uint32_t len = std::max(32768u, (depth + 2048 + 255) / 256 * 256);
-  Tp tp(d0, d1, len, loader::DFlashCheckpoint(g_drafter).desc().max_k());
+  runtime::TpOptions opt;
+  opt.deterministic = deterministic;
+  Tp tp(d0, d1, len, loader::DFlashCheckpoint(g_drafter).desc().max_k(), opt);
   runtime::TpEngine& e = *tp.e;
   const uint32_t kmax = e.max_draft();   // 7, or 15 where the 16-row tap list is built (a block of 16)
   const std::vector<uint32_t> prose = golden::read_ids("tests/golden/prompts/prose.ids");
@@ -480,10 +488,10 @@ int main(int argc, char** argv) {
   }
   if (mode == "cost") {
     if (argc < 5) {
-      std::fprintf(stderr, "usage: tp_dflash_test <ckpt> <drafter> cost <depth>\n");
+      std::fprintf(stderr, "usage: tp_dflash_test <ckpt> <drafter> cost <depth> [by-rows]\n");
       return 2;
     }
-    return cost(d0, d1, uint32_t(std::atoi(argv[4])));
+    return cost(d0, d1, uint32_t(std::atoi(argv[4])), argc <= 5 || std::string(argv[5]) != "by-rows");
   }
   return gate(d0, d1, mode == "gate" ? std::string() : mode);   // any other mode: G1 on that case only
 }

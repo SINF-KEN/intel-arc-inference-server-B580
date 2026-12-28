@@ -16,12 +16,15 @@
 //   1. greedy is lossless through the adapter: step_many at K = 7, 3 and AdaptiveK over MtpCost::dflash give the
 //      plain step() ids, with truncate_to inside a burst; speculation happens (fewer iterations than ids);
 //   2. seeded sampling: a sampled K = 7 run twice from fresh adapters is identical, every id a word;
-//   3. request path (server::PrefixSession over the adapter): a turn restored from the previous turn's
+//   3. request path (server::Scheduler over PrefixSlots, request_path.h): a turn restored from the previous turn's
 //      request-end snapshot after a side request drafts exactly as the uninterrupted session (the per-iteration
 //      acceptance equal), its ids the plain run's; the store's root is store_root(kv form, the drafter's key);
 //      the same prompt again after a side request is restored whole (the prompt-end snapshot's head image,
 //      nothing prefilled) and drafts exactly as its first run;
 //   4. the adapter's refusals: --spec dflash without a drafter, --spec-max past the drafter's block, with lookup.
+//   5. prompt lookup inside the drafter (an engine with drafter_window), one request on an answer that repeats itself:
+//      the plain ids, the draft pass skipped where the lookup answers, the ring true afterwards; refused on an engine
+//      without the window.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -38,11 +41,15 @@
 
 #include "check.h"
 #include "cli/pipeline_serve_adapter.h"
+#include "engine_slots.h"
 #include "model/qwen35.h"
+#include "request_path.h"
 #include "runtime/buffer_sizes.h"
 #include "runtime/dflash/dflash_control.h"
 #include "server/adaptive_k.h"
+#include "server/lookup_in_dflash.h"
 #include "server/prefix_cache.h"
+#include "server/prompt_lookup.h"
 
 namespace {
 
@@ -60,7 +67,6 @@ struct FakeTapPipe {
   static constexpr uint32_t kBlock = 16;
   static constexpr uint32_t kTopLogits = 64;   // the adapter names it; the fake reads no top rows
   static constexpr uint32_t kMaxDraft = 3;   // the MTP head's (none here)
-  using BlockHook = std::function<void(uint32_t, bool)>;
 
   FakeTapPipe(uint32_t max_len, bool with_drafter, uint32_t drafter_k = 7) : maxlen(max_len), dk(drafter_k) {
     drafter = with_drafter;
@@ -69,11 +75,11 @@ struct FakeTapPipe {
     reset();
   }
   uint32_t maxlen, dk;
+  uint32_t echo = 0;   // > 0: the next id repeats the one `echo` positions back
   bool drafter = true;
   Ids words, kv;
   uint32_t p = 0, cur = 0;
   std::vector<uint64_t> ring = std::vector<uint64_t>(kW, 0);
-  BlockHook hook;
   // verify state
   static constexpr uint32_t kNone = 0xFFFFFFFFu;
   uint32_t verify_pos = 0, verify_k = kNone, cur_rows[8] = {}, out_rows[8] = {};
@@ -88,6 +94,7 @@ struct FakeTapPipe {
   }
   float score(uint64_t h, uint32_t w) const { return float(mix(h, w) % 1000) / 250.0f; }
   uint32_t argmax_after(uint32_t n) const {   // the next id after positions [0, n)
+    if (echo != 0 && n >= echo) return kv[n - echo];
     const uint64_t h = prefix_hash(n);
     uint32_t best = words[0];
     float bv = -1;
@@ -122,11 +129,9 @@ struct FakeTapPipe {
     for (size_t i = 0; i < ids.size(); ++i) {
       kv[p++] = ids[i];
       if (drafter && p - 1 >= from) project(p - 1);
-      if (hook && i + 1 < ids.size() && p % kBlock == 0) hook(p, true);
     }
     cur = argmax_after(p);
     verify_k = kNone;
-    if (hook) hook(p, p % kBlock == 0);
   }
   void step1() {   // verify(0) + commit(0) with a drafter, a plain step without
     kv[p++] = cur;
@@ -155,7 +160,6 @@ struct FakeTapPipe {
     CHECK(id < kV);
     cur = id;
   }
-  void set_block_hook(BlockHook h) { hook = std::move(h); }
 
   // --- the proposers -----------------------------------------------------------------------------------------------
   bool mtp() const { return false; }
@@ -182,7 +186,6 @@ struct FakeTapPipe {
     for (uint64_t r : ring) rh = mix(rh, r);
     // The true continuation from a copy of the session.
     FakeTapPipe copy = *this;
-    copy.hook = {};
     Ids truth;
     for (uint32_t i = 0; i < k; ++i) {
       copy.step1();
@@ -278,6 +281,9 @@ struct FakeTapPipe {
   }
   void save_kv(uint32_t b, uint32_t e, void* host) const { std::memcpy(host, kv.data() + b, size_t(e - b) * 4); }
   void load_kv(uint32_t b, uint32_t e, const void* host) { std::memcpy(kv.data() + b, host, size_t(e - b) * 4); }
+  void snap_beside(bool) {}
+  void snap_beside_wait() const {}
+  bool snap_beside_done() const { return true; }
   uint64_t loaded_marker = 0;
 };
 
@@ -366,27 +372,7 @@ void test_sampled() {
   std::printf("2. a seeded sampled K = 7 run twice: identical, every id a word OK\n");
 }
 
-// One request over PrefixSession: n ids by greedy K = 7 iterations, kept to n as the server keeps them.
-Ids run_turn(server::PrefixSession& s, Adapter& a, const Ids& prompt, uint32_t n,
-             server::PrefixSession::Report* rep = nullptr) {
-  const server::PrefixSession::Report r = s.begin(prompt);
-  if (rep) *rep = r;
-  server::Sampling greedy;
-  Ids out;
-  while (out.size() < n) {
-    const Ids burst = a.step_many(greedy, 7);
-    const size_t keep = std::min<size_t>(burst.size(), n - out.size());
-    for (size_t i = 0; i < keep; ++i) {
-      out.push_back(burst[i]);
-      s.fed(burst[i]);
-    }
-    if (keep < burst.size()) a.truncate_to(a.pos() - uint32_t(burst.size() - keep));
-  }
-  s.end();
-  return out;
-}
-
-// A session of turns over PrefixSession; returns turn 2's per-iteration (pos, drafts right) and its ids.
+// Two turns at K = 7; returns turn 2's per-iteration (pos, drafts right) and its ids.
 struct Turn2 {
   std::vector<std::pair<uint32_t, uint32_t>> log;
   Ids ids;
@@ -396,23 +382,20 @@ Turn2 session(bool side_request) {
   FakeTapPipe e(1024, true);
   Adapter a(e, kV, kV, 7, false, true);
   MallocAlloc alloc;
-  server::PrefixSession s(a, 1 << 22, &alloc);
-  CHECK_EQ(s.cache()->kv_form(), server::store_root(0, e.drafter_key()));
-  const auto turn = [&](const Ids& prompt, uint32_t n, server::PrefixCache::Plan::Kind* kind) {
-    server::PrefixSession::Report r;
-    const Ids out = run_turn(s, a, prompt, n, &r);
-    if (kind) *kind = r.kind;
-    return out;
-  };
+  EngineSlots slots(a);
+  RequestPath s(slots, 1 << 22, &alloc, 7);
+  CHECK_EQ(s.cache().cache().kv_form(), server::store_root(0, e.drafter_key()));
   const Ids A = prompt_of(9, 40);
-  const Ids g1 = turn(A, 24, nullptr);
-  if (side_request) (void)turn(prompt_of(11, 33), 12, nullptr);
+  const Ids g1 = s.turn(A, 24).ids;
+  if (side_request) (void)s.turn(prompt_of(11, 33), 12);
   Ids t2 = A;
   t2.insert(t2.end(), g1.begin(), g1.end());
   for (uint32_t x : {1007u, 1014u, 1021u}) t2.push_back(x);
   Turn2 r;
   const size_t before = e.log.size();
-  r.ids = turn(t2, 40, &r.kind);
+  const RequestPath::Turn t = s.turn(t2, 40);
+  r.ids = t.ids;
+  r.kind = t.report.kind;
   r.log.assign(e.log.begin() + long(before), e.log.end());
   return r;
 }
@@ -434,15 +417,17 @@ void test_exact_repeat() {
   FakeTapPipe e(1024, true);
   Adapter a(e, kV, kV, 7, false, true);
   MallocAlloc alloc;
-  server::PrefixSession s(a, 1 << 22, &alloc);
+  EngineSlots slots(a);
+  RequestPath s(slots, 1 << 22, &alloc, 7);
   const Ids A = prompt_of(9, 40);
   size_t at = e.log.size();
-  const Ids g1 = run_turn(s, a, A, 40);
+  const Ids g1 = s.turn(A, 40).ids;
   const std::vector<std::pair<uint32_t, uint32_t>> log1(e.log.begin() + long(at), e.log.end());
-  (void)run_turn(s, a, prompt_of(11, 33), 12);
-  server::PrefixSession::Report r;
+  (void)s.turn(prompt_of(11, 33), 12);
   at = e.log.size();
-  const Ids g2 = run_turn(s, a, A, 40, &r);
+  const RequestPath::Turn again = s.turn(A, 40);
+  const Ids& g2 = again.ids;
+  const server::PrefixReport& r = again.report;
   const std::vector<std::pair<uint32_t, uint32_t>> log2(e.log.begin() + long(at), e.log.end());
   CHECK(r.kind == server::PrefixCache::Plan::Restore);
   CHECK_EQ(r.restart, uint32_t(A.size()));
@@ -469,6 +454,65 @@ void test_refusals() {
   std::printf("4. refused: no drafter, --spec-max past the block, with lookup OK\n");
 }
 
+// An engine that names its drafter's window (runtime::TpEngine's and both Qwen4 engines' form).
+struct WindowPipe : FakeTapPipe {
+  using FakeTapPipe::FakeTapPipe;
+  uint32_t drafter_window() const { return drafter ? kW : 0; }
+};
+
+void test_lookup_inside() {
+  using WindowAdapter = cli::pp::PipelineEngineAdapterT<WindowPipe>;
+  const Ids pr = prompt_of(4, 60);
+  const server::Sampling greedy;
+  WindowPipe p(1024, true), e(1024, true);
+  p.echo = e.echo = 40;
+  WindowAdapter plain(p, kV, kV, 7, false, true), a(e, kV, kV, 7, false, true, /*dflash_lookup=*/true);
+  CHECK_EQ(plain.dflash_window(), 0u);
+  CHECK_EQ(a.dflash_window(), kW);
+  plain.prefill(pr);
+  Ids want;
+  while (want.size() < 240) want.push_back(plain.step(greedy));
+
+  a.prefill(pr);
+  server::LookupInDFlashOptions o;
+  o.window = a.dflash_window();
+  o.max_k = a.mtp_k();
+  server::LookupInDFlash policy(o);
+  server::PromptLookup m;
+  m.append(pr);
+  Ids ids;
+  size_t looked = 0, drafted = 0;
+  while (ids.size() < 200) {   // the scheduler's lookup-inside iteration
+    uint32_t proposed = 0;
+    const size_t passes = e.log.size();
+    const Ids burst = a.step_drafts_or_many(greedy, 7, [&](uint32_t x) {
+      m.append(x);
+      const Ids d = policy.propose(m);
+      proposed = uint32_t(d.size());
+      return d;
+    });
+    if (proposed > 0) policy.observe(proposed, uint32_t(burst.size() - 1));
+    CHECK_EQ(e.log.size() - passes, size_t(proposed > 0 ? 0 : 1));   // the lookup's round runs no draft pass
+    ++(proposed > 0 ? looked : drafted);
+    for (size_t i = 1; i < burst.size(); ++i) m.append(burst[i]);
+    ids.insert(ids.end(), burst.begin(), burst.end());
+  }
+  CHECK(ids.size() <= want.size() && std::equal(ids.begin(), ids.end(), want.begin()));
+  CHECK(looked > 10);
+  (void)a.step(greedy);   // the last run's deferred commit made
+  CHECK(e.ring_true(e.p));
+  bool refused = false;
+  FakeTapPipe none(64, true);
+  try {
+    Adapter b(none, kV, kV, 7, false, true, true);
+  } catch (const std::runtime_error&) {
+    refused = true;
+  }
+  CHECK(refused);
+  std::printf("5. lookup inside the drafter: %zu lookup rounds and %zu drafter rounds give the plain ids, the ring true "
+              "OK\n", looked, drafted);
+}
+
 }  // namespace
 
 int main() {
@@ -477,6 +521,7 @@ int main() {
   test_prefix();
   test_exact_repeat();
   test_refusals();
+  test_lookup_inside();
   std::printf("engine_adapter_dflash_test OK\n");
   return 0;
 }

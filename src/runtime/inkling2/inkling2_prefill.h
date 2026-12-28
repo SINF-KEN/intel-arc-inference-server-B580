@@ -14,9 +14,7 @@ struct PrefillChunk {
 // The caller records all visits of each chunk in order before the next chunk.
 // The descriptor must outlive the returned walk. `room`: the rows the scratch holds (0: cap). Where it is wider than
 // cap (tp below 8,192 ids cuts 2,048-row chunks on the 4,096-row scratch), up to kPrefillTailRows
-// rows past the last whole chunk run inside the last one instead of as a chunk of their own. Measured: one card, a
-// tail past 2,048 ids 64 rows 520.8 -> 479.4 ms, 128 548.9 -> 508.9, 256 551.5 -> 507.8, 1 row level (471.3 ->
-// 472.6); tp 4,352 ids 733.3 -> 683.0 ms, 4,097 level (664.0 -> 662.8). A hooked
+// rows past the last whole chunk run inside the last one instead of as a chunk of their own, which is faster. A hooked
 // prompt pass (the prefix cache) cuts at its snapshot points instead (runtime::prefill_chunk_rows).
 inline constexpr uint32_t kPrefillTailRows = 256;
 std::vector<PrefillChunk> prefill_chunks(const model::Inkling2Desc& desc, uint32_t position,

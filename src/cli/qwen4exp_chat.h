@@ -9,8 +9,7 @@
 //     template reads enable_thinking only (Qwen3.8's, byte for byte - sha256 c3cf9e34...),
 //     the output opens with reasoning when the prompt ends in "<think>\n", tool calls are Qwen XML
 //     (server::OutputStream). The template also reads `reasoning_effort`, which the Qwen kind does not forward
-//     (ChatFormat::template_kwargs() is false) - exactly as for Qwen3.8 today; forwarding chat_template_kwargs for
-//     the Qwen kind is a server-wide follow-up for both models;
+//     (ChatFormat::template_kwargs() is false) - exactly as for Qwen3.8;
 //   - EOS: generation_config.json's [248046 <|im_end|>, 248044 <|endoftext|>] (b70-serve reads it for every model);
 //   - the sampling defaults are generation_config.json's (T 1.0 / top-p 0.95 / top-k 20), which b70-serve reads for
 //     every model and sets beside these (Options::sampling_defaults).

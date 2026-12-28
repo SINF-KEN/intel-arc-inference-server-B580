@@ -35,6 +35,7 @@ std::vector<std::string> lines(const std::string& path) {
 int main(int argc, char** argv) {
   const std::string dir = argc > 1 ? argv[1] : "tests/tokenizer";
   tok::Tokenizer tokenizer(tok::default_tokenizer_json());
+  CHECK(tokenizer.byte_level());   // each push decodes its own id only
   const auto reference = lines(dir + "/corpus.ids");
   size_t cases = 0;
   size_t bad_concat = 0;

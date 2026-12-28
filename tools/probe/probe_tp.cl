@@ -71,9 +71,9 @@ inline uint tp_trailer(uint words, uint G, uint slot, uint j) { return SLOTS * w
 inline uint tp_flag(uint flag_base, uint G, uint slot, uint j) { return flag_base + (slot * G + j) * FLAG_STRIDE; }
 
 // Publishing a flag (after the data's release fence). flag_mode 0: a system-scope atomic release store - seen by the
-// peer when it lands in the PEER's memory (p2p-push), but on 2026-11-01 never seen in the card's own memory read by
-// the peer (p2p-pull) nor in pinned host memory (host-*: neither the CPU nor the other card saw it, while the plain
-// trailer store before it arrived). flag_mode 1 (the default): a plain volatile store - the path the data takes -
+// peer when it lands in the PEER's memory (p2p-push), but not in the card's own memory read by
+// the peer (p2p-pull) nor in pinned host memory (host-*: neither the CPU nor the other card sees it, while the plain
+// trailer store before it arrives). flag_mode 1 (the default): a plain volatile store - the path the data takes -
 // followed by a second system-scope release fence to push it out.
 inline void tp_publish(__global uint* p, uint v, uint flag_mode) {
   if (flag_mode == 0u) {

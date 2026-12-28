@@ -5,16 +5,16 @@
 //
 //   Greedy: 256 ids, against the plain step() loop of the same engine on the three golden prompts, the 36 A4
 //        tool-call prompts and the edit / copy set's 8k / 32k prompts (tests/golden/edit-copy: far copies, where lookup
-//        enters). The bar is dflash_gpu_test's: since (the M >= 2 lists on gemm_sm) identity, or - from the
+//        enters). The bar is dflash_gpu_test's: identity, or - from the
 //        first divergence - the f32 judge rejects no more of its ids than of the plain run's (tests/server/spec_judge.h), the golden tie rule without a judge; the tie
 //        census printed. Per prompt: lookup iterations / ids in lookup, DFlash iterations, ids an
 //        iteration; per edit / copy prompt also plain --spec dflash's ids an iteration and the host-timed ms an id of
-//        plain / dflash / dflash-lookup (busy-machine timing, informational: r70.speed is the measurement).
+//        plain / dflash / dflash-lookup (informational).
 //   RF4  the drafter stays warm: after a dflash-lookup run that used lookup (reemit-8k, 256 ids) the drafter's ring
 //        (save_ring) is BITWISE the ring plain --spec dflash leaves at the same position when the two emitted the
-//        same ids - every committed row projected, from the lookup verifies too. Now both come from M >= 2
+//        same ids - every committed row projected, from the lookup verifies too. Both come from M >= 2
 //        verify rows (gemm_sm; a row does not depend on M), while the plain step() loop's rows are M = 1
-//        and are no longer bitwise them: that comparison is printed (cosine), not gated. A truncate_to inside a
+//        and are not bitwise them: that comparison is printed (cosine), not gated. A truncate_to inside a
 //        lookup burst, then continued: the same ring; the ids against the plain run under N6.
 //   S    a seeded sampled dflash-lookup run (T 0.7, top-k 20, top-p 0.95) twice from fresh adapters: ids bitwise (the
 //        lookup drafts' point-mass acceptance and the DFlash walk draw from the request's RNG); its lookup share

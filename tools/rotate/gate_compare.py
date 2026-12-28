@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gates A2 and A3 from two prefill_gate_test logs.
+"""Gates A2 and A3 from two prefill_gate_test logs.
 
     gate_compare.py <l0 log> <l0-int8 log>
 
@@ -18,7 +18,7 @@ same prompts at the same chunk width. Per prompt it reads
 
 and fails loudly (exit 2) on anything it cannot find, rather than guessing.
 
-The bars (amending section 3):
+The bars:
 
   A3  per prompt: the int8 verdict is PASS whenever the l0 verdict is PASS, with
       the same determined-exact count. PASS means every determined row exact and

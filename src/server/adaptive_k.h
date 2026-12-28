@@ -21,17 +21,16 @@ struct MtpCost {
   // a verify step's rows at most: the tap verify's 16-row list (a drafter's block of 16, K up to 15); every other
   // table covers the 8-row lists (runtime::DecodeScratchDims::kM)
   static constexpr uint32_t kMaxRows = 16, kListRows = 8;
-  // the verify rows on gemm_sm (the small-M GEMM) - measured 2026-11-01 by probe_mtp_steps at depth 4096,
-  // bf16 head (busy-machine timing on one card, to be re-checked on a quiet machine; before the small-M GEMM: 1.17 / 1.52 / 1.74).
+  // the verify rows on gemm_sm (the small-M GEMM) at depth 4096, bf16 head, one card (probe_mtp_steps)
   std::inplace_vector<double, kMaxRows> verify{1.00, 1.04, 1.09, 1.13};
   std::inplace_vector<double, kMaxRows - 1> draft{0.19, 0.37, 0.55};
 
-  static MtpCost bf16_head();   // measured (verify; drafts)
-  static MtpCost int8_head();   // verify measured (interleaved pairs); drafts derived
+  static MtpCost bf16_head();
+  static MtpCost int8_head();
   // `--parallel tp`'s table (the int8 head's halves, the head's layer whole on each card), in units of the
   // TP plain step - its verify rows cross at M rows and its drafts read half the head, so the ratios move.
   static MtpCost tp_int8_head();
-  // Qwen3.8-Flash-Next with the expert tier (measured served with its layers over two cards): every verify row reads its own 10
+  // Qwen3.8-Flash-Next with the expert tier (served with its layers over two cards): every verify row reads its own 10
   // experts a layer, some from host memory, so a row costs far more than on the dense models. In units of the plain
   // step with the head loaded.
   static MtpCost flash_next();
@@ -52,7 +51,7 @@ struct MtpCost {
   static MtpCost qwen4_35b_dflash_one_card();
   static MtpCost qwen4_35b_dflash_tp();
   // DFlash under tensor parallel (the packed W4A16 drafter split over both cards, the 2-bit candidate
-  // head, fp32 crossings) - tp_dflash_test cost at depth 4096.
+  // head, fp32 crossings) - probe_tp_rows_step --time at depth 4096.
   static MtpCost tp_dflash();
 
   // the same verify rows with a free draft - prompt lookup proposes on the host in
@@ -63,41 +62,35 @@ struct MtpCost {
   // host RAM. Returns `*this` unchanged when `host_fraction <= 0`.
   MtpCost with_host_experts(double host_fraction, uint32_t experts, uint32_t top_k) const;
 
-  // one block drafts all K rows. The int8 H1/B4 full/candidate totals and per-mode verify rows are
-  // measured paired medians at depth4096 (2026-11-12, busy machine); the benchmark record. The full-head decomposition
-  // uses that profile's head GEMM, and BF16 doubles its head/body GEMM shares, retaining non-linear/host cost.
-  // drafter_format: 0 bf16, 1 int8, 2 int4 g64; candidate_head is C3's top64/exact-rerank path.
+  // one block drafts all K rows. The int8 H1/B4 full / candidate totals and the per-mode verify rows are paired medians
+  // at depth 4096. The full-head decomposition uses the profile's head GEMM, and bf16 doubles its head / body GEMM
+  // shares, retaining the non-linear and host cost.
+  // drafter_format: 0 bf16, 1 int8, 2 int4 g64; candidate_head: the candidate selection with the exact re-rank.
   static MtpCost dflash(bool i8_head, unsigned drafter_format, bool candidate_head = false);
   static constexpr double kDFlashHeadInt8 = 2.166354 / 29.222498, kDFlashHeadBf16 = 2 * kDFlashHeadInt8;
   static constexpr double kDFlashDrafterInt8 = 0.298136 - kDFlashHeadInt8;
   static constexpr double kDFlashDrafterBf16 = kDFlashDrafterInt8 + 3.185105 / 29.222498;
-  // 2026-11-14, card 0, busy machine: the DPAS attention at KS 4, the radix candidate selection and the
-  // 2-bit head with 80 candidates - the draft pass 0.217462 of a plain step at depth 4096 (was 0.287036).
+  // The int8 drafter's draft pass in plain steps at depth 4096: the DPAS attention at KS 4, the radix candidate
+  // selection and the 2-bit head with 80 candidates.
   static constexpr double kDFlashDraftCandidateInt8 = 0.217462;
-  // The packed AutoRound drafter (urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound, the default; 2026-11-14, card 0,
-  // busy machine): the draft pass 0.151481 of a plain step at depth 4096 (4.41 ms; int8 0.210086 in the same run).
-  static constexpr double kDFlashDraftCandidateInt4 = 0.151481;
+  // The packed AutoRound drafter (urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound, the default): its draft pass in
+  // plain steps at depth 4096.
+  static constexpr double kDFlashDraftCandidateInt4 = 3.469 / 29.091;
   // Qwen3.8-27B's DSpine drafter (its packed int4 export, a block of 16) on one card, the int8 head and bf16 KV: K <= 7
   // verifies on the 8-row lists, K 8..15 on the one 16-row tap list (kDSpineVerify16 whatever K); the draft pass drafts
   // all 15 rows (kDSpineDraft at K 8..15, kDSpineDraft8 at K <= 7, where the attention's second row block stops).
-  // Measured 2026-12-12, card 0, depth 4096 (probe_dflash_iter --verify-pairs, uninstrumented interleaved pairs against
-  // a 28.45 ms plain step): 2..8 rows 1.0139 .. 1.0883, the 16-row list 35.38 ms; the draft pass 4.71 ms at K 7, 4.87
-  // at K 15. Its own 8-row lists: the DFlash 2 table's (1.22 at 8 rows) priced K 7 within 3 % of K 15, so AdaptiveK's
-  // hysteresis kept every sampled request at K 15.
+  // In plain steps at depth 4096 (probe_dflash_iter --verify-pairs). It has its own 8-row costs: with the DFlash 2
+  // table's (1.22 at 8 rows) K 7 prices within 3 % of K 15, and AdaptiveK's hysteresis keeps every sampled request at
+  // 15.
   static MtpCost dspine();
   static constexpr double kDSpineVerify16 = 1.2432, kDSpineDraft = 0.1711, kDSpineDraft8 = 0.1653;
   // DSpine under --parallel tp (each card's half of the drafter, bf16 KV), in units of tp's K = 0 iteration (verify at
   // M = 1 + commit): K <= 7 on the 8-row tap lists, K 8..15 on the 16-row tap list - tp_dflash_test cost at depth 4096.
-  // Measured 2026-12-12, both cards, depth 4096 (medians of 5 interleaved rounds of 16, a 17.64 ms K = 0 iteration):
-  // 2..8 rows 1.0657 .. 1.2779, the 16-row list 24.72 ms (1.3978 .. 1.4038 at K 8..15, their median here); the draft
-  // pass 3.50 ms at K 7, 3.63 at K 15. DFlash 2's tp table (tp_dflash) covers K <= 7 only, which capped AdaptiveK there.
+  // kTpDSpineVerify16 is the median of K 8..15 there. DFlash 2's tp table (tp_dflash) covers K <= 7 only.
   static MtpCost tp_dspine();
   static constexpr double kTpDSpineVerify16 = 1.4016, kTpDSpineDraft = 0.2055, kTpDSpineDraft8 = 0.1984;
-  // A draft tree's 16-row round over the chain's, in plain steps at depth 4096: 512 greedy ids of code.ids on card 1,
-  // DSpine's chain of 15 54 rounds in 2.315 s (42.87 ms a round), its trees of 15 52 rounds in 2.270 s (43.66 ms):
-  // 0.79 ms a round more (the tree's build on the host, the GDN saves and restores, the attention's path gathers),
-  // over a 28.06 ms plain step. The kernel benches agree: the GDN tree build of 15 nodes with 2 restores 35.5 against
-  // 25.2 us a layer, the attention of a random tree of 15 151.8 against 135.5 us.
+  // What a draft tree's 16-row round costs over the chain's, in plain steps at depth 4096 (0.79 ms over a 28.06 ms
+  // plain step): the tree's build on the host, the GDN saves and restores, the attention's path gathers.
   static constexpr double kDSpineTree = 0.79 / 28.06;
 
   // Kolibri DSpark: Kolibri-1's rows with the bf16 DSpark drafter, DERIVED from the bytes a step reads (loader/kolibri1_layout.h
@@ -109,19 +102,15 @@ struct MtpCost {
   static constexpr double kKolPlainGB = 1.7696, kKolRowGB = 0.6267, kKolDrafterGB = 0.6946;
   static constexpr double kKolHeadInt8GB = 0.3282, kKolHeadBf16GB = 0.6554;
 
-  // Inkling 2 Mini's DSpark drafter on one card - b70-decode --profile at depth 4096 (card 1, 2026-11-26), the numbers
-  // of runtime::inkling2::kOneCardCost (b70-decode's draft window): a verify of 2..8 rows costs 1.143 .. 1.991 plain
-  // steps (15.09 ms), the drafter's pass 4.21 ms = 0.279, flat in K (one pass drafts all 7 rows).
+  // Inkling 2 Mini's DSpark drafter on one card at depth 4096: the numbers of runtime::inkling2::kOneCardCost
+  // (b70-decode's draft window), the drafter's pass flat in K (one pass drafts all 7 rows).
   static MtpCost inkling_dspark();
-  // with the DFlash 2 drafter (runtime::inkling2::kOneCardDflashCost, depth 4096): a verify of 2..8
-  // rows 1.170 .. 1.960 plain steps (11.7 ms), the drafter's pass 1.70 ms = 0.145 (the packed int4 drafter, the 2-bit
-  // candidate head), flat in K.
+  // with the DFlash 2 drafter (runtime::inkling2::kOneCardDflashCost, depth 4096; the packed int4 drafter, the 2-bit
+  // candidate head), its pass flat in K.
   static MtpCost inkling_dflash2();
-  // ... under `--parallel tp`, the drafter's head rows split over the cards (runtime::inkling2::kTpDflashCost): 1.097 ..
-  // 1.778, the drafter's pass 0.213 (2.13 ms against tp's 10.0 ms plain step).
+  // ... under `--parallel tp`, the drafter's head rows split over the cards (runtime::inkling2::kTpDflashCost).
   static MtpCost inkling_dflash2_tp();
-  // the same under `--parallel tp` (both cards, depth 4096, 2026-11-26, the drafter's layers split): 1.102 ..
-  // 1.835 plain steps for 2..8 rows, the drafter's pass 0.310 (served tp's table by depth: kTpCosts).
+  // the same under `--parallel tp` at depth 4096, the drafter's layers split (served tp's table by depth: kTpCosts).
   static MtpCost inkling_dspark_tp();
 
   uint32_t max_k() const;              // the deepest K both lists cover
@@ -134,22 +123,27 @@ struct MtpCost {
 
 // one step of several sequences' rows (runtime::Engine::verify_rows and its drafts) in plain steps,
 // for the scheduler's deal (BatchEngineIface::row_cost). The verify by its rows: the 2..8-row lists, the 16- and 32-row
-// ones (padded) - measured 2026-11-22 at depth 4096, four sequences, int8 KV and head (probe_pool_speed --wide, A B A B:
-// 1.44 / 1.74 / 2.13 at 8 / 16 / 32 rows; at 2..7 rows the line to the plain step's 1.00). The drafts: the MTP head one
-// step a draft index over the rows drafting that far (`mtp_draft`, the int8 head's draft[0]); the DFlash drafter one
-// batched pass of its 8 rows or its four blocks (`dflash8`, `dflash32`: the packed int4 drafter, 4.55 / 7.20 ms against
-// the lone K 7 draft's 4.49 ms = 0.217 plain - dflash_pool_test T, card 0, the other card busy, 2026-11-22).
-// `v8` / `v16` / `v32` the verify at 8 / 16 / 32 rows (Qwen3.8's above).
+// ones (padded), at depth 4096 with the int8 KV and head (probe_pool_speed --wide); at 2..7 rows the line to the plain
+// step's 1.00. The drafts: the MTP head one step a draft index over the rows drafting that far (`mtp_draft`, the int8
+// head's draft[0]); the DFlash drafter one batched pass of its 8 rows or its four blocks (`dflash8`, `dflash32`: the
+// packed int4 drafter, dflash_pool_test T). `v8` / `v16` / `v32` the verify at 8 / 16 / 32 rows (Qwen3.8's above).
 struct RowCost {
   bool dflash = false;
   double mtp_draft = 0.13, dflash8 = 0.22, dflash32 = 0.35;
   double v8 = 1.44, v16 = 1.74, v32 = 2.13;
+  double v2 = 0;        // the verify at 2 rows, the line to v8 from there; 0: the line from the plain step
+  double request = 0;   // each request past the second: its own K, V and state beside the rows
   double verify(uint32_t rows) const;
-  double step(const std::vector<uint32_t>& ks) const;   // one entry a row: its drafts
+  double step(const std::vector<uint32_t>& ks) const { return step(ks, ks); }   // one entry a row: its drafts
+  // the step that verifies ks of the `drafted` drafts its draft pass made: the pass is paid whatever is verified
+  double step(const std::vector<uint32_t>& ks, const std::vector<uint32_t>& drafted) const;
   // Qwen4-35B-A3B on one card, several requests' rows in one verify (b70-serve's fixed table: its ids depend on the rows
   // a step takes, so they are not timed)
   static RowCost qwen4_35b_one_card();
   RowCost with_host_experts(double host_fraction, uint32_t experts, uint32_t top_k) const;
+  // Qwen3.8-27B with its packed int4 DFlash 2 drafter, one card or --parallel tp (probe_qwen_rows_step and
+  // probe_tp_rows_step --time at depth 4096, bf16 KV)
+  static RowCost qwen38_dflash(bool tp);
 };
 
 // the scheduler's deal over a cost table: the drafts go one at a time to the row whose next draft is
@@ -161,9 +155,46 @@ std::vector<uint32_t> deal_by_cost(const std::vector<double>& alpha, const std::
                                    std::function_ref<double(const std::vector<uint32_t>&)> cost);
 // The same deal over each row's own odds: kept[n][j] the odds that row n's first j + 1 drafts are all kept (alpha^(j+1)
 // above; after the draft pass, the running product of the drafts' calibrated selector probabilities), kept[n] at least
-// want[n] long.
+// want[n] long. `least`: the drafts each row has before the deal, whatever their odds (empty: none).
 std::vector<uint32_t> deal_by_cost(const std::vector<std::vector<double>>& kept, const std::vector<uint32_t>& want,
-                                   uint32_t budget, std::function_ref<double(const std::vector<uint32_t>&)> cost);
+                                   uint32_t budget, std::function_ref<double(const std::vector<uint32_t>&)> cost,
+                                   const std::vector<uint32_t>& least = {});
+
+// A request none of whose drafts is verified, dealt none or all of them cut after the draft pass, learns nothing of its
+// text, so its odds stay what stopped them: after kFirst such rounds it is due a retry, a draft verified whatever its
+// odds. A rejected one doubles the wait up to kMost, a kept one makes it due in the next round, until its drafts are
+// verified without.
+struct DraftRetry {
+  static constexpr uint32_t kFirst = 8, kMost = 64;
+  uint32_t idle = 0, gap = kFirst;   // rounds since a draft of it was verified, and before the next retry
+  bool wants = false, trying = false;   // this round it asked for drafts; it has one as a retry
+  bool due() const { return idle >= gap; }
+  // a round's deal: `want` drafts asked for, `dealt` by the prices, `k` with the retries
+  void deal(uint32_t want, uint32_t dealt, uint32_t k) {
+    wants = want > 0;
+    trying = k > 0 && (dealt == 0 || due());
+  }
+  // the round's outcome
+  void checked(uint32_t verified, bool kept) {
+    if (verified == 0) {
+      idle += wants;
+    } else if (trying) {
+      gap = kept ? kFirst : std::min(2 * gap, kMost);
+      idle = kept ? gap : 0;
+    } else {
+      idle = 0;
+      gap = kFirst;
+    }
+    trying = false;
+  }
+};
+// The retries beside a deal: k[n] its drafts, want[n] the most row n asked for. Beside rows that draft each due one gets a
+// draft. Where nobody drafts and one is due, as many of the rows without drafts as make a retry cheapest (`cost`, the
+// longest without first): on a list chosen by its deepest row all of them. Where the step's `budget` rows are full the
+// row with the most drafts gives one of its. A draft no list takes is left out.
+std::vector<uint32_t> deal_retries(std::vector<uint32_t> k, const std::vector<uint32_t>& want,
+                                   const std::vector<const DraftRetry*>& retry, uint32_t budget,
+                                   std::function_ref<double(const std::vector<uint32_t>&)> cost);
 
 // A (depth, table) list ascending (AdaptiveKOptions::by_depth): the table at pos, interpolated between the depths, the
 // ends held. Every table has the first's rows.
@@ -185,8 +216,10 @@ struct AdaptiveKOptions {
   // b70-serve --spec-fixed-k (development): K = max_k every iteration, so a served A/B's two sides draft and verify the
   // same rows and write the same text (the adaptive K follows the drafts' acceptance, which one side's other ids move).
   bool fixed = false;
+  // The engine plans each round's rows itself (server/round_planner.h): K = max_k every iteration, the most it may draft.
+  bool planned = false;
   MtpCost cost;
-  // Costs that move with the context (Inkling under pp: its drafter's full layer and the full visits read every
+  // Costs that move with the context (Inkling: its drafter's full layer and the full visits read every
   // position): (depth, table) ascending; next(pos) uses the table interpolated at pos (the ends held) in place of cost.
   // Each table has cost's rows.
   std::vector<std::pair<uint32_t, MtpCost>> by_depth;

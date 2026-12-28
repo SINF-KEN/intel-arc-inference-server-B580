@@ -34,9 +34,8 @@
 // ink_quant_rot_g64). The sort's items are up to 256 rows: an item runs on four work-groups of 64 (grid
 // (N / WG_N, 4 items)). The epilogue: each sum times the outer scale rounded once to bf16, then kol_pf_moe.cl's
 // ink_prefill_swiglu (the softcapped SwiGLU) with the hardware's exp and divide (native_exp, native_divide) into bf16
-// h [rows][N / 2]; no int8 h (the down reads bf16). With the correctly rounded exp and divide the epilogue held this
-// form at 0.915x of the gathered one at 2,048 rows and 1.057x at 4,096; native, 0.847x and 0.977x (inkling2_pf_moe_test
-// --bench-i8), the h error against the s4 copy's product the same to four places.
+// h [rows][N / 2]; no int8 h (the down reads bf16). The h error against the
+// s4 copy's product is that of the correctly rounded exp and divide to four places.
 //
 // EXP_BITS 3 (the `_X3` binaries: Flash-Next's int3 routed experts, their inputs rotated): a routed item's tiles are
 // int3 (q4_exp3.h: the same nibble words, so the s4 operand is code - 4), the shared expert's int4. pf_moe_i8_gu takes
@@ -54,6 +53,9 @@
 // rows are not rotated, so its items take the int8 epilogue. No pf_moe_i8_hquant in these binaries.
 // RQ_DUMP 1 (with H_F32; test builds only): one more argument, last, `dump` fp32 [rows][N / 2]: the fp32 h of every
 // row the epilogue quantises.
+// EXP_BITS 8 (the `_X8` binaries: the W8A16 export): every block, the shared expert's too, is int8 tiles (264 u32:
+// word j of the lane's column holds k 4j .. 4j + 3, code + 128 in byte k % 4, the f16 scales at word 256); the code
+// xor 0x80 is the signed int8 operand, so each 64-k group is two i8 x i8 k32 DPAS, rescaled as the int4 form's.
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
@@ -122,7 +124,18 @@
 #ifndef EXP_BITS
 #define EXP_BITS 4
 #endif
-#if EXP_BITS == 3
+#if EXP_BITS == 8
+#if INK_S4
+#error "pf_moe_i8 EXP_BITS 8: the int8 GPTQ tiles only (not the s4 copy)"
+#endif
+#define TILE8_U32 264
+#define BLK_U32 ((size_t)(N / 16) * G * TILE8_U32)
+#define T_W TILE8_U32
+#define T_SC 256
+#define BW_T int8
+// a lane's 64-byte line of a 1,056-byte tile (the scales' last 32 bytes left to the read)
+#define PF_LANE(l) (l)
+#elif EXP_BITS == 3
 #if INK_S4
 #error "pf_moe_i8 EXP_BITS 3: the int4 layout-1 blocks only (not the s4 copy)"
 #endif
@@ -146,35 +159,59 @@
 #define T_SC 128
 #define T_READ(v, tl) const uint8 v = intel_sub_group_block_read8(tl);
 #endif
+#ifndef BW_T
+#define BW_T W4K32
+#define PF_LANE(l) min(l, (uint)(T_W - 1) / 16u)   /* lanes past an int3 tile's end take its last line */
+#endif
 #if N % WG_N != 0 || K % GROUP != 0
 #error "pf_moe_i8: N whole work-group blocks, K whole 64-k groups"
 #endif
 
 #include "bf16.h"
+#include "i8_i4.h"
 
 enum LSC_LDCC { LSC_LDCC_DEFAULT, LSC_LDCC_L1UC_L3UC, LSC_LDCC_L1UC_L3C, LSC_LDCC_L1C_L3UC, LSC_LDCC_L1C_L3C };
 void __builtin_IB_lsc_prefetch_global_uint(const __global uint* base, int off, enum LSC_LDCC c);
 
-// group gg's 16 NB columns: 8 words a lane (its column's 64 nibbles) and the column's f16 scale
+// a lane's 64-byte line of a tile (pf_off: lanes 0-8 cover an int4 tile's 544 bytes, 0-6 an int3 tile's 416), into L1
+#define PREFETCH_GROUP(gg)                                                                                         \
+  _Pragma("unroll") for (int b = 0; b < NB; ++b) __builtin_IB_lsc_prefetch_global_uint(                            \
+      Wb + ((size_t)((nb + 16u * (uint)b) / 16u) * G + (gg)) * T_W + pf_off, 0, LSC_LDCC_L1C_L3C);
+#if EXP_BITS == 8
+// group gg's 16 NB columns: 16 words a lane (its column's 64 codes, xor 0x80: signed) and the column's f16 scale
+#define LOAD_GROUP(gg)                                                                             \
+  _Pragma("unroll") for (int b = 0; b < NB; ++b) {                                                 \
+    __global const uint* tl = Wb + ((size_t)((nb + 16u * (uint)b) / 16u) * G + (gg)) * T_W;       \
+    const uint8 v0 = intel_sub_group_block_read8(tl), v1 = intel_sub_group_block_read8(tl + 128);  \
+    bw[b][0] = as_int8(v0 ^ (uint8)(0x80808080u));                                                 \
+    bw[b][1] = as_int8(v1 ^ (uint8)(0x80808080u));                                                 \
+    sc[b] = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tl + T_SC)));    \
+  }
+#define GROUP_DPAS(a0, a1, xr, a)                                                                              \
+  _Pragma("unroll") for (int b = 0; b < NB; ++b) {                                                             \
+    int8 t = intel_sub_group_i8_i8_matrix_mad_k32(a0, bw[b][0], (int8)(0));                                   \
+    t = intel_sub_group_i8_i8_matrix_mad_k32(a1, bw[b][1], t);                                                 \
+    acc[a][b] = fma(convert_float8(t), (xr) * sc[b], acc[a][b]);                                               \
+  }
+#else
+// group gg's 16 NB columns: 8 words a lane (its column's 64 nibbles) and the column's f16 scale. The two k32 operands are
+// i8_i4.h's: the s4 nibbles, or their bytes, widened once a group
 #define LOAD_GROUP(gg)                                                                             \
   _Pragma("unroll") for (int b = 0; b < NB; ++b) {                                                 \
     __global const uint* tl = Wb + ((size_t)((nb + 16u * (uint)b) / 16u) * G + (gg)) * T_W;       \
     T_READ(v, tl)                                                                                  \
-    bw[b][0] = as_int4(v.lo ^ (uint4)(0x88888888u));                                               \
-    bw[b][1] = as_int4(v.hi ^ (uint4)(0x88888888u));                                               \
+    bw[b][0] = w4k32(as_int4(v.lo ^ (uint4)(0x88888888u)));                                        \
+    bw[b][1] = w4k32(as_int4(v.hi ^ (uint4)(0x88888888u)));                                        \
     sc[b] = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tl + T_SC)));    \
   }
-// a lane's 64-byte line of a tile (an int4 tile's 544 bytes: lanes 0-8; an int3 tile's 416: lanes 0-6), into L1
-#define PREFETCH_GROUP(gg)                                                                                         \
-  _Pragma("unroll") for (int b = 0; b < NB; ++b) __builtin_IB_lsc_prefetch_global_uint(                            \
-      Wb + ((size_t)((nb + 16u * (uint)b) / 16u) * G + (gg)) * T_W + pf_off, 0, LSC_LDCC_L1C_L3C);
 // one group's DPAS: rows' 8-row block a (its two k32 halves a0, a1, its rows' scales xr) against every column block
 #define GROUP_DPAS(a0, a1, xr, a)                                                                              \
   _Pragma("unroll") for (int b = 0; b < NB; ++b) {                                                             \
-    int8 t = intel_sub_group_i8_i4_matrix_mad_k32(a0, bw[b][0], (int8)(0));                                   \
-    t = intel_sub_group_i8_i4_matrix_mad_k32(a1, bw[b][1], t);                                                 \
+    int8 t = i8_i4_mad(a0, bw[b][0], (int8)(0));                                                              \
+    t = i8_i4_mad(a1, bw[b][1], t);                                                                            \
     acc[a][b] = fma(convert_float8(t), (xr) * sc[b], acc[a][b]);                                               \
   }
+#endif
 
 // Ablations, for the kernel bench only (qwen4exp_pf_glue_test --moe-i8-against --b-dir; the bytes are wrong), one define
 // each, to time what a part of the kernel costs:
@@ -195,8 +232,8 @@ void __builtin_IB_lsc_prefetch_global_uint(const __global uint* base, int off, e
 #undef GROUP_DPAS
 #define GROUP_DPAS(a0, a1, xr, a)                                                                              \
   _Pragma("unroll") for (int b = 0; b < NB; ++b) {                                                             \
-    int8 t = intel_sub_group_i8_i4_matrix_mad_k32(a0, bw[b][0], (int8)(0));                                   \
-    t = intel_sub_group_i8_i4_matrix_mad_k32(a1, bw[b][1], t);                                                 \
+    int8 t = i8_i4_mad(a0, bw[b][0], (int8)(0));                                                              \
+    t = i8_i4_mad(a1, bw[b][1], t);                                                                            \
     acc[a][b] += as_float8(t);                                                                                 \
   }
 #endif
@@ -205,8 +242,8 @@ void __builtin_IB_lsc_prefetch_global_uint(const __global uint* base, int off, e
 #undef PREFETCH_GROUP
 #define LOAD_GROUP(gg)                                                                                         \
   _Pragma("unroll") for (int b = 0; b < NB; ++b) {                                                             \
-    bw[b][0] = (int4)((int)(gg) + b);                                                                          \
-    bw[b][1] = (int4)((int)(gg) ^ b);                                                                          \
+    bw[b][0] = (BW_T)((int)(gg) + b);                                                                          \
+    bw[b][1] = (BW_T)((int)(gg) ^ b);                                                                          \
     sc[b] = 1.0f + (float)(gg);                                                                                \
   }
 #define PREFETCH_GROUP(gg) {}
@@ -283,13 +320,13 @@ __kernel void pf_moe_i8_gu(__global const uint* restrict items, __global const u
   __global const uint* restrict Wb = e == EXPERTS ? W_sh : W + (size_t)e * BLK_U32;
 #endif
   const bool full = rows >= 64u;
-  const uint pf_off = 16u * min(lane, (uint)(T_W - 1) / 16u);   // lanes past an int3 tile's end take its last line
+  const uint pf_off = 16u * PF_LANE(lane);
   float8 acc[NAH][NB];
 #pragma unroll
   for (int a = 0; a < NAH; ++a)
 #pragma unroll
     for (int b = 0; b < NB; ++b) acc[a][b] = (float8)(0.0f);
-  int4 bw[NB][2];
+  BW_T bw[NB][2];
   float sc[NB];
   // A image of a group: row 8 blk + r, byte j of the 64 at ((blk 2 + j / 32) 8 + r) 32 + j % 32 - lane l of a k32
   // DPAS operand holds row r's bytes 2 l, 2 l + 1
@@ -604,14 +641,25 @@ ushort16 __builtin_IB_subgroup_block_read_flat_u16_m8k16v2(long base, int width_
 #endif
 // group g's tiles from the column block's tile pointer wt (column block b's tiles G tiles on): a pointer bump a group
 // and immediate offsets, no 64-bit tile address rebuilt a group
+#if EXP_BITS == 8
+#define DN_LOAD(wt)                                                                                \
+  _Pragma("unroll") for (int b = 0; b < NB; ++b) {                                                 \
+    __global const uint* tl = (wt) + (size_t)b * G * T_W;                                          \
+    const uint8 v0 = intel_sub_group_block_read8(tl), v1 = intel_sub_group_block_read8(tl + 128);  \
+    bw[b][0] = as_int8(v0 ^ (uint8)(0x80808080u));                                                 \
+    bw[b][1] = as_int8(v1 ^ (uint8)(0x80808080u));                                                 \
+    sc[b] = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tl + T_SC)));    \
+  }
+#else
 #define DN_LOAD(wt)                                                                                \
   _Pragma("unroll") for (int b = 0; b < NB; ++b) {                                                 \
     __global const uint* tl = (wt) + (size_t)b * G * T_W;                                          \
     T_READ(v, tl)                                                                                  \
-    bw[b][0] = as_int4(v.lo ^ (uint4)(0x88888888u));                                               \
-    bw[b][1] = as_int4(v.hi ^ (uint4)(0x88888888u));                                               \
+    bw[b][0] = w4k32(as_int4(v.lo ^ (uint4)(0x88888888u)));                                        \
+    bw[b][1] = w4k32(as_int4(v.hi ^ (uint4)(0x88888888u)));                                        \
     sc[b] = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tl + T_SC)));    \
   }
+#endif
 #define DN_PREFETCH(wt)                                                                                            \
   _Pragma("unroll") for (int b = 0; b < NB; ++b) __builtin_IB_lsc_prefetch_global_uint(                            \
       (wt) + (size_t)b * G * T_W + pf_off, 0, LSC_LDCC_L1C_L3C);
@@ -647,13 +695,13 @@ __kernel void pf_moe_i8_dn(__global const uint* restrict items, __global const u
   __global const uchar* restrict Ab = A + (size_t)(mb + 8u * NAH * rh) * K;   // this row part's first row
   __global const float* hp = hs + (size_t)(mb / 8u + NAH * rh) * G * 8u;      // its first 8-row block's scales
   const bool full = rows >= 64u;
-  const uint pf_off = 16u * min(lane, (uint)(T_W - 1) / 16u);   // lanes past an int3 tile's end take its last line
+  const uint pf_off = 16u * PF_LANE(lane);
   float8 acc[NAH][NB];
 #pragma unroll
   for (int a = 0; a < NAH; ++a)
 #pragma unroll
     for (int b = 0; b < NB; ++b) acc[a][b] = (float8)(0.0f);
-  int4 bw[NB][2];
+  BW_T bw[NB][2];
   float sc[NB];
   for (uint d = 0; d < PF_W && d < G; ++d) { if (act) DN_PREFETCH(wt + d * T_W) }
   for (uint g = 0; g < G; ++g, wt += T_W, hp += 8) {

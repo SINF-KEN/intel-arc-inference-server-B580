@@ -1,6 +1,6 @@
 """Score tool calls: the first tool call of each output against a reference run.
 
-    score.py [--format qwen|hermes|inkling] [--min N] <out dir> <reference run> <candidate run>...
+    score.py [--format qwen|hermes|inkling|muse] [--min N] <out dir> <reference run> <candidate run>...
 
 Reads <out dir>/<scenario>.<run>.txt (the generated text, special tokens kept) and compares
 each candidate's first call - its name and raw argument strings - with the reference's.
@@ -8,7 +8,7 @@ each candidate's first call - its name and raw argument strings - with the refer
 Validity: every first call is also checked against the scenario's
 files - tests/golden/toolcall/tree.json, the repository the 36 conversations were made from (its file
 list and the full text of the six files they read; revision in the file, the one whose lines every
-prompt's read results show; Agnes's and Flash-Next's sets re-render the same
+prompt's read results show; Flash-Next's set re-renders the same
 conversations, and so does Inkling 2 Mini's). Not for `--format hermes`: Kolibri-1's German set was made from a later tree. A call is
 'invalid' when it does not parse ('incomplete') or when its
 arguments would not work there:
@@ -36,9 +36,15 @@ Call syntaxes:
       a call is NAME<|content_invoke_tool_json|>{"name":NAME,"args":{...}}, the first such block wins.
       The JSON's name must be the block's NAME and "args" an object; values are compared as JSON values.
       A <|content_thinking|> block is skipped, and an output that ends inside one is 'reasoning'.
+  Muse Glimmer 1.5 (`--format muse`): messages `to=RECIPIENT<|message|>BODY` closed by <|eom|> or <|eot|>; a call
+      is <atem:function_calls><atem:invoke name="NAME"><atem:parameter name="K">V</atem:parameter>...</atem:invoke>
+      </atem:function_calls> in a message to a tool. Every call of the turn is compared with the reference's, in
+      order, and a count other than one is printed. A value is typed as the server types it: a parameter the set's
+      tools.json types as a string is the text as written, any other is JSON where it parses. A to=self message is
+      skipped, and an output that ends inside one is 'reasoning'.
 
 Kinds: 'call', 'no call', 'incomplete' (a call opened and not closed, or one that does not
-parse), 'reasoning' (hermes, inkling: generation ended inside the reasoning).
+parse), 'reasoning' (hermes, inkling, muse: generation ended inside the reasoning).
 """
 import json
 import os
@@ -138,13 +144,87 @@ def parse_first_call_inkling(text: str):
     return ("call", got[0], got[1], len(calls))
 
 
+MUSE_HEADER = re.compile(r"(?:<\|start\|>[^\S\n]*assistant)?[^\S\n]*(?:to=(?P<to>[^\s<]+))?[^\S\n]*<\|message\|>")
+MUSE_END = re.compile(r"<\|eom\|>|<\|eot\|>|<\|end_of_text\|>|<\|start\|>")
+MUSE_INVOKE = re.compile(r'<atem:invoke\s+name="([^"]+)">(.*?)</atem:invoke>', re.S)
+MUSE_PARAM = re.compile(r'<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>\s*(?=<atem:parameter\s|\Z)', re.S)
+
+
+TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools.json")
+_STRINGS = None
+
+
+def _string_param(name: str, key: str) -> bool:
+    """Whether the set's tools (tools.json) type parameter `key` of tool `name` as a string."""
+    global _STRINGS
+    if _STRINGS is None:
+        with open(TOOLS, encoding="utf-8") as f:
+            _STRINGS = {(t["function"]["name"], k) for t in json.load(f)
+                        for k, v in t["function"]["parameters"].get("properties", {}).items()
+                        if v.get("type") == "string"}
+    return (name, key) in _STRINGS
+
+
+def _muse_val(raw: str, name: str = "", key: str = ""):
+    """A value as the server types it: a string parameter as written, anything else JSON where it parses."""
+    if _string_param(name, key):
+        return raw
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+def parse_calls_muse(text: str):
+    """-> (kind, [(name, arguments), ...]) for Muse Glimmer 1.5's output: messages `to=RECIPIENT<|message|>BODY`,
+    each closed by <|eom|> or <|eot|>. A call is an <atem:invoke> in a message to a tool (any recipient but self,
+    user and commentary; none at all where the body opens a call block); the same markup in the reasoning or in an
+    answer is quoted text. Every call of the turn is returned, in order; kind 'incomplete' when a message to a tool
+    holds a call block and no whole invoke, or a name that is none."""
+    calls, last_open_self, opened, broken = [], False, False, False
+    for m in MUSE_HEADER.finditer(text):
+        end = MUSE_END.search(text, m.end())
+        body = text[m.end():end.start() if end else len(text)]
+        to = m.group("to")
+        last_open_self = to == "self" and end is None
+        if to in ("self", "user", "commentary"):
+            continue
+        if not body.lstrip().startswith("<atem:function_calls>"):
+            continue
+        opened = True
+        invokes = MUSE_INVOKE.findall(body)
+        broken = broken or not invokes
+        for name, inner in invokes:
+            name = name.strip()
+            if not name or any(c.isspace() for c in name):
+                broken = True
+                continue
+            calls.append((name, {k.strip(): _muse_val(v, name, k.strip()) for k, v in MUSE_PARAM.findall(inner.strip())}))
+    if not opened:
+        return ("reasoning" if last_open_self else "no call", [])
+    if broken and not calls:
+        return ("incomplete", [])
+    return ("call", calls)
+
+
+def parse_first_call_muse(text: str):
+    """-> (kind, name, arguments, n_calls): the turn's first call and how many it holds (parse_calls_muse)."""
+    kind, calls = parse_calls_muse(text)
+    if kind != "call":
+        return (kind, None, {}, 0)
+    return ("call", calls[0][0], calls[0][1], len(calls))
+
+
 def parse_first_call(text: str, fmt: str = "auto"):
-    """-> (kind, name, params, n_calls); kind is 'call', 'no call', 'incomplete' or (hermes)
-    'reasoning'. fmt 'hermes' reads Kolibri-1's calls, 'inkling' Inkling 2 Mini's; 'auto' (and 'qwen') Qwen XML."""
+    """-> (kind, name, params, n_calls); kind is 'call', 'no call', 'incomplete' or (hermes/inkling/muse)
+    'reasoning'. fmt 'hermes' reads Kolibri-1's calls, 'inkling' Inkling 2 Mini's, 'muse' Muse Glimmer 1.5's;
+    'auto' (and 'qwen') Qwen XML."""
     if fmt == "hermes":
         return parse_first_call_hermes(text)
     if fmt == "inkling":
         return parse_first_call_inkling(text)
+    if fmt == "muse":
+        return parse_first_call_muse(text)
     calls = CALL.findall(text)
     if not calls:
         return ("incomplete" if "<tool_call>" in text else "no call", None, {}, 0)
@@ -231,8 +311,8 @@ def main() -> None:
     args = sys.argv[1:]
     fmt = "auto"
     if args[:1] == ["--format"]:
-        if len(args) < 2 or args[1] not in ("qwen", "hermes", "inkling"):
-            sys.exit("--format expects qwen, hermes or inkling")
+        if len(args) < 2 or args[1] not in ("qwen", "hermes", "inkling", "muse"):
+            sys.exit("--format expects qwen, hermes, inkling or muse")
         fmt, args = args[1], args[2:]
     need = None
     if args[:1] == ["--min"]:
@@ -246,8 +326,20 @@ def main() -> None:
     tree = load_tree() if fmt != "hermes" else None
     print(f"| scenario | {ref} | " + " | ".join(cands) + " |")
     print("|---|---|" + "---|" * len(cands))
+    # Muse: a turn may hold several calls, each a message of its own - all of them are compared, and a count other
+    # than one is printed
+    def count(got) -> str:
+        return f" ({got[3]} calls)" if fmt == "muse" and got[0] == "call" and got[3] != 1 else ""
+
     for n in names:
-        r = parse_first_call(open(os.path.join(out, f"{n}.{ref}.txt"), encoding="utf-8").read(), fmt)
+        ref_text = open(os.path.join(out, f"{n}.{ref}.txt"), encoding="utf-8").read()
+        r = parse_first_call(ref_text, fmt)
+
+        def same_turn(path: str) -> bool:
+            if fmt != "muse":
+                return True
+            return parse_calls_muse(open(path, encoding="utf-8").read()) == parse_calls_muse(ref_text)
+
         cells = []
         for c in cands:
             p = os.path.join(out, f"{n}.{c}.txt")
@@ -261,19 +353,19 @@ def main() -> None:
                 invalid[c].append(f"{n} ({why})")
             elif got[0] != "call":
                 cells.append(got[0])
-            elif r[0] == "call" and got[1:3] == r[1:3]:
-                cells.append("match")
+            elif r[0] == "call" and got[1:3] == r[1:3] and same_turn(p):
+                cells.append("match" + count(got))
                 matches[c] += 1
             else:
-                cells.append("mismatch")
-        ref_cell = f"{r[1]}" if r[0] == "call" else r[0]
+                cells.append("mismatch" + count(got))
+        ref_cell = f"{r[1]}{count(r)}" if r[0] == "call" else r[0]
         print(f"| {n} | {ref_cell} | " + " | ".join(cells) + " |")
     print()
     for c in cands:
         print(f"{c}: {matches[c]} / {len(names)} match {ref}")
     for c in cands:
         print(f"{c}: {len(invalid[c])} invalid call(s)" + (": " + "; ".join(invalid[c]) if invalid[c] else ""))
-    if fmt in ("hermes", "inkling"):   # KL4's bar: every reference call parses
+    if fmt in ("hermes", "inkling", "muse"):   # every reference call parses
         bad = [n for n in names if parse_first_call(
             open(os.path.join(out, f"{n}.{ref}.txt"), encoding="utf-8").read(), fmt)[0] == "incomplete"]
         print(f"{ref}: {len(bad)} parse failure(s)" + (f": {', '.join(bad)}" if bad else ""))

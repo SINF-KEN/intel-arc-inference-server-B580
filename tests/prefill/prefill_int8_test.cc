@@ -5,23 +5,17 @@
 //   1. prefill on l0: the first generated id and the last-row logits;
 //   2. reset, prefill on l0-int8: finite logits and the same first id on both, and on
 //      `prose` a last-row cosine >= 0.99 against l0. A SMOKE bar: the acceptance bars
-//      (A2, A3) are the golden gates, `prefill_gate_int8*_test` and
-//      tools/rotate/gate_compare.py. The plan also put the 0.99 bar on long[:2048], and
-//      that is not a property of ONE row: `--sweep` below measured the l0 / l0-int8
-//      last-row cosine over 30 prefixes of `long` at 0.998 to 0.9999 on most and
-//      0.88 to 0.95 on a scattered few (257, 258, 800, 1100, 1200, 1536, 2048), with
-//      the first id equal on all 30 and neighbours of a bad length good (258 at 0.943,
-//      260 at 0.9994). `--history` measured the row independent of the scratch's padded
-//      rows and of splitting the chunk at 256, and moved to 0.89 by splitting at 16,
-//      where l0 moves to 0.9987: the int8 rounding redraws its noise on any perturbation,
-//      and some positions are sensitive to it. So on `long` the cosine is printed, not
-//      gated (2026-09-24);
-//   3. (the replay check went with the experimental prefill replay, zero-config cleanup)
-//   4. the launch delta of the 2048-id int8 prefill is step_chunk_launches(model::qwen38(), L0Int8, 2048, kv)
+//      are the golden gates, `prefill_gate_int8*_test` and
+//      tools/rotate/gate_compare.py. On `long` the cosine is printed, not gated: the l0 / l0-int8
+//      last-row cosine over 30 prefixes of `long` (`--sweep`) is 0.998 to 0.9999 on most and
+//      0.88 to 0.95 on a scattered few, with
+//      the first id equal on all 30 - the int8 rounding redraws its noise on any perturbation,
+//      and some positions are sensitive to it;
+//   3. the launch delta of the 2048-id int8 prefill is step_chunk_launches(model::qwen38(), L0Int8, 2048, kv)
 //      + the head's 5, which is the proof the walk really ran the h8 linears (each an h8 walk: its quantiser,
 //      then linear_i8_launches' slab pairs - the MLP's gate||up 1 + 2 x 12 and down 1 + 2 x 5 against l0's 68 + 10,
-//      and the mixer linears too). `kv` is the engine's KV form (
-//      B70_KV_CACHE=int8 adds the raw K/V widening, one launch per FA layer).
+//      and the mixer linears too). `kv` is the engine's KV form
+//      (B70_KV_CACHE=int8 adds the raw K/V widening, one launch per FA layer).
 //
 // `--first-cost <backend>`: a FRESH engine, three 4096-id prefills at chunk 2048, each
 // timed around Engine::prefill (host wall). The first call's excess over the later ones

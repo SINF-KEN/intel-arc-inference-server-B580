@@ -26,11 +26,10 @@
 //   P    (partial acceptance; the GDN state at the last accepted token) for k = 7 and k = 4, every j in 0..k:
 //        restore S0, drafts g[1..j], a wrong id at j + 1, junk after; verify(k); commit(j, argmax row j): the live
 //        GDN slot equals the reference state after step j (cosine >= 0.99999, bitwise recorded) - the slot index
-//        is the whole commit, no copy and no replay of the accepted rows (vLLM's per-token replay state, for
-//        contrast, re-applies the accepted rows' rank-1 updates); the ring as the design says; then 64 plain
+//        is the whole commit, no copy and no replay of the accepted rows; the ring; then 64 plain
 //        greedy ids == the run that never saw the rejected drafts - the same verify(k) with every draft true,
 //        commit(j), 64 plain ids - bitwise (rows 0..j do not depend on rows past j; the conv
-//        ring's stale positions past n + j are overwritten before any row reads them). Now the verify
+//        ring's stale positions past n + j are overwritten before any row reads them). The verify
 //        rows run gemm_sm, so against the plain run's g[j + 1 .. j + 64] they must be identical up to a first
 //        difference the golden tie rule classes as a near-tie (tests/server/greedy_tie.h). Run at n % 16 == 14 so
 //        pos % 16 wraps inside the verify rows.
@@ -326,8 +325,9 @@ bool near_m8(double cos, double cos8, bool f32_closer = false) {
   return f32_closer || golden::cos_dist_ratio(cos, cos8) <= golden::kCosSlack;
 }
 
-// T1 + wide verify: verify(k) with the true drafts, then commit(k). Since the
-// logits rows by the f32 judge where one exists (spec_judge.h; else cosine >= 0.99999), the taps and the committed
+// T1 + wide verify: verify(k) with the true drafts, then commit(k). The
+// logits rows are graded by the f32 judge where one exists (spec_judge.h; else cosine >= 0.99999), the taps and the
+// committed
 // ring rows BITWISE those of the M = 8 verify (N3); their cosines against the plain M = 1 steps are recorded.
 bool t1_d3(Ctx& c, const Snap& s0, const Ref& ref, const std::vector<uint32_t>& prompt, const std::string& tag) {
   bool ok = true;
@@ -685,10 +685,8 @@ int main(int argc, char** argv) {
       for (int k = 0; k < 6; ++k) std::printf(" %u (%.4f)", cs[k].second, cs[k].first);
       std::printf("\n");
     }
-    // The chunked bar is 0.9998: measured on the card (card 0) the chunks of 1000
-    // gave median cosine 0.9998879 against the earlier 0.9999, the worst rows at long32k positions 2091, 1564 / 1565,
-    // 987, 1051, 1212 - the amplifier positions above, and prefill_split_test's own split bar at l0 is median 0.9998.
-    // The split (bitwise), decode (0.999) and every-row-projected bars are unchanged.
+    // The chunked bar is 0.9998, prefill_split_test's own split bar at l0: chunks of 1000 give median cosine 0.99989,
+    // the worst rows at the amplifier positions above. The split is bitwise, decode 0.999.
     const bool pf = split_bits && m_chunk >= 0.9998 && m_dec >= 0.999 && nonzero;
     std::printf("PF: the window's %u ring rows after prefill(%u): split at 1024 %s; chunks of 1000 median cos %.7f "
                 "(worst %.6f); the decode path median cos %.6f (worst %.6f); every row projected %s: %s\n",

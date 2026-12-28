@@ -1,5 +1,5 @@
 // tp.cl - tensor-parallel decode kernels (`--parallel tp`): the all-reduce after each row-parallel linear
-// and the vocabulary half's argmax. A new source (every existing binary keeps its bytes); one family per define:
+// and the vocabulary half's argmax. One family per define:
 //
 //   TP_CROSS   tp_send       right after out_proj / o_proj / down: this card's part of the linear's output into the
 //                            PEER's landing buffer (a P2P push), with a trailer stamp and a flag a chunk;
@@ -29,7 +29,7 @@
 //                 slice; the folded form its folded row (`own` keeps the fp32 row, the fold rounds it).
 //
 // The protocol (runtime/tp_protocol.h is the host mirror, line for line; tests/runtime/tp_protocol_test.cc runs it on
-// threads). route (P), the only one that works on this machine: every
+// threads). Every
 // crossing lands in the READER's own VRAM, written by the peer with plain stores, published by a plain flag store
 // after a system-scope release fence; the reader polls its own memory with system-scope acquire loads (the waiting
 // lane's acquire fence after them) and reads the data with system-scope loads. Two slots a direction (call n uses
@@ -41,8 +41,7 @@
 //
 // Every 64-byte line of the landing has one writing work-group, and the stamp goes out as a whole line (16 lanes, n in
 // every word), as the data's lines do. Trailers packed 16 to a line, one 4-byte store each (TP_TRAILER_STRIDE 1, kept
-// for tp_kernels_test stress), reached the reader after their flag: under DFlash serving the reader saw flag n with
-// trailer n - 2 and read n on its next load (tp_late), once a 78-request opencode replay (2026-11-14).
+// for tp_kernels_test stress), can reach the reader after their flag.
 //
 // Chunk j = g x TP_MROWS + m: work-group (g, m) of either kernel - the K range [g CHUNK, + CHUNK) of row m, every slice.
 // TP_CHUNK_FLAG (the 32-row landing's folded crossings: the 16- and 32-row lists' bf16 wire, and the drafter's fp32
@@ -290,7 +289,7 @@ __kernel void tp_res_fold(__global const float* restrict mine, __global const ui
       if (status == 2u) tp_late(state, land + TRAILER(slot, j), want, spin_limit);
     }
     // the acquire fence is the waiting lane's alone: the others read the landing with system-scope loads after the
-    // barrier. A fence in every lane cost the 16-row fold 15 of its 29 us a crossing (320 work-groups).
+    // barrier. A fence in every lane would double the 16-row crossing (320 work-groups).
     atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
   }
   barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
@@ -301,7 +300,7 @@ __kernel void tp_res_fold(__global const float* restrict mine, __global const ui
   if (k1 > K) k1 = K;
 #if TP_WIRE_BF16 && FOLDED && CHUNK == WG && K % (2 * FOLD_G) == 0
   // the folded bf16 wire, one element a lane: a lane a packed pair instead, one system-scope load of the peer's word
-  // for both halves (the 32-row landing's folds spent 34 us a crossing at 16 rows against 14 at 8, twice the loads);
+  // for both halves (half the loads);
   // each element's square lands in its own lane's slot of the tree, so the sums and squares are the same bits.
   if (2 * lid < k1 - k0) {
     const uint k = k0 + 2 * lid;

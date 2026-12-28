@@ -1,7 +1,6 @@
 // Round-trips 1 MiB host -> device -> host through the immediate list.
 //
-// B70_COPY_STRESS=<seconds> (2026-11-11, the snapshot-copy hangs: 100 % CPU inside the xe VM_BIND ioctl under
-// l0::CmdList::copy, kernel 7.4.0-rc2 / runtime 26.40.40196.15): afterwards, for that long, the copy pattern of a
+// B70_COPY_STRESS=<seconds>: afterwards, for that long, the copy pattern of a
 // prefix snapshot - 1..64 MiB each way, from a freshly malloc'd buffer (a new host-pointer bind each time) and from
 // pinned host memory - with a watchdog: a copy that takes over 20 s prints COPY_HANG and exits 2 instead of hanging.
 // B70_COPY_STRESS_PINNED_GB=<n>: the pinned buffer is n GiB, like the server's prefix cache (16-32 GiB), and each pinned

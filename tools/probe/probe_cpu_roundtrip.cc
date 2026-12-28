@@ -5,9 +5,9 @@
 // The host thread polls the first event, runs K cpu::expert_forward on experts from a 64-expert pool (cold in RAM),
 // combines them with weight 1/K to bf16 and host-signals the second. Baseline ("none"): the same copies and spin, no
 // hand-off. Per layer = replay time / L; "exposed" = hand-off minus baseline.
-// A GPU kernel polling a host-USM flag (rt_set / rt_wait) was tried first and dropped: the kernel never saw the host's
-// store (a system-scope atomic load rewrote the line with a stale value, an uncached load saw nothing).
-// Usage (card 0, CPU job beside): tools/gpu_lock.sh card 0 -- flock /tmp/b70-cpu-model.lock build/tools/probe/probe_cpu_roundtrip
+// The host signals the card through an event, not a host-USM flag a kernel polls: such a kernel does not see the
+// host's store (a system-scope atomic load rewrites the line with a stale value, an uncached load sees nothing).
+// Usage: build/tools/probe/probe_cpu_roundtrip
 #include <immintrin.h>
 
 #include <algorithm>

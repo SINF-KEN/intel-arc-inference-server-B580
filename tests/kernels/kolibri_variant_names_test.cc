@@ -2,7 +2,7 @@
 // runtime/kolibri/kolibri_capture.cc forms) for every attention arm, head form and attention form,
 // against the ones src/kernels/CMakeLists.txt's Kolibri block builds (the kolibri kernel table's rows,
 // kernels::kolibri::kDecodeVariants). Host only: a name the capture
-// would ask for that no CMake line builds fails here on the Mac, not at capture on the GPU machine; and
+// would ask for that no CMake line builds fails here on the host, not at capture on the GPU machine; and
 // nothing built is dead.
 #include <cstdio>
 #include <set>

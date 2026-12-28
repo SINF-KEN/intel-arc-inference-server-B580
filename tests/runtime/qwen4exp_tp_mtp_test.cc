@@ -36,6 +36,12 @@
 //          the 4-row list's (each row's argmax the 4-row list's, or within 8 bf16 ulp of its top: the 4-row list's
 //          linears are gemv's, the 8-row list's gemm_sm's); and W5: each list at M = 5..7 rows bitwise the 8-row list's
 //          first M rows.
+//   refused  tp with the head, <ids file> unused, the PLE rows read from the drive: one card's submit of a plain step, a
+//          draft step and a verify refused by the driver while the other card's list is on its device. Each call throws
+//          that error, a snapshot restored without a reset (b70-serve's next request) goes on bitwise the clean run
+//          (64 ids and the state), and the engine's destructor returns after another. Before them, a crossing of the
+//          prompt pass that timed out on one card: the prompt's own call throws
+//   crossing-int8  that failed crossing under the int8 prompt pass
 // Exit 77 (SKIP) with one GPU or without the checkpoint.
 #include <algorithm>
 #include <chrono>
@@ -50,6 +56,8 @@
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 #include "runtime/qwen4exp/qwen4exp_tp_engine.h"
 #include "runtime/qwen4exp_rig.h"
+#include "runtime/lost_word.h"
+#include "runtime/refuse_submit.h"
 
 namespace {
 namespace rq = runtime::qwen4exp;
@@ -252,9 +260,99 @@ int run_wide(rq::Qwen4ExpTpEngine& e, const std::vector<Ids>& prompts, uint32_t 
 }
 }  // namespace
 
+static int run_refused(rq::Qwen4ExpTpEngine& e, const Ids& p) {
+  constexpr uint32_t n = 64;
+  uint64_t drafted = 0, accepted = 0;
+  std::vector<uint8_t> st(e.state_bytes()), kv(e.kv_bytes(uint32_t(p.size()))), end(e.state_bytes()), got(e.state_bytes());
+  e.reset();
+  e.prefill(p);
+  const uint32_t at = e.pos(), pend = e.pending();
+  e.save_state(st.data());
+  e.save_kv(0, at, kv.data());
+  const auto restore = [&] {
+    e.load_state(st.data(), at);
+    e.load_kv(0, at, kv.data());
+    e.set_token(pend);
+  };
+  const Ids clean = speculative(e, rq::kMaxDraft, n, drafted, accepted);
+  const uint32_t clean_pos = e.pos();
+  e.save_state(end.data());
+  int bad = 0;
+  const auto check = [&](const char* what, int main, int side, const std::function<void()>& call) {
+    bad += !submit_refused(what, main, side, call);
+    restore();
+    const Ids g = speculative(e, rq::kMaxDraft, n, drafted, accepted);
+    e.save_state(got.data());
+    const bool same = g == clean && e.pos() == clean_pos && got == end;
+    std::printf("refused: a restore after it: %s\n", same ? "ids and state bitwise the clean run" : "DIFFERS");
+    bad += !same;
+  };
+  for (int card = 0; card < 2; ++card) {
+    const int m = card == 0, s = card == 1;
+    const std::string on = " on card " + std::to_string(card);
+    restore();
+    check(("a plain step" + on).c_str(), m, s, [&] { e.generate(1); });
+    restore();
+    check(("a draft step" + on).c_str(), m, s, [&] { e.draft(rq::kMaxDraft); });
+    restore();
+    e.draft(rq::kMaxDraft);
+    check(("a verify" + on).c_str(), m, s, [&] { e.verify(rq::kMaxDraft); });
+  }
+  restore();
+  bad += !submit_refused("a plain step on card 0", 1, 0, [&] { e.generate(1); });
+  return bad;
+}
+
+// A crossing of the prompt pass that never arrives: the pass throws within its bound with every list let go, and after a
+// reset the same prompt gives its clean first id.
+static int run_lost_crossing(rq::Qwen4ExpTpEngine& e, const Ids& p) {
+  const auto pass = [&] {
+    e.reset();
+    e.prefill(p);
+  };
+  pass();
+  const uint32_t clean = e.pending();
+  int bad = 0;
+  for (int n : {13, 14, 15, 16}) {
+    bad += !word_lost(n, pass);
+    pass();
+    bad += e.pending() != clean;
+  }
+  std::printf("lost crossings: %s\n", bad ? "WRONG" : "each an error in its bound, then the clean first id");
+  return bad;
+}
+
+// A crossing of the prompt pass that timed out on one card: the prompt's own call throws - a request of one token never
+// gets an id - and after a reset the same prompt gives its clean first id.
+static int run_failed_crossing(rq::Qwen4ExpTpEngine& e, const Ids& p) {
+  e.reset();
+  e.prefill(p);
+  const uint32_t clean = e.pending();
+  int bad = 0;
+  for (uint32_t card = 0; card < 2; ++card) {
+    e.reset();
+    e.fail_crossing(card);
+    std::string msg;
+    try {
+      e.prefill(p);
+    } catch (const std::exception& ex) {
+      msg = ex.what();
+    }
+    const bool named = msg.find("card " + std::to_string(card) + "'s all-reduce timed out in the prompt pass") != std::string::npos;
+    e.reset();
+    e.prefill(p);
+    const bool same = e.pending() == clean;
+    std::printf("a failed crossing in card %u's prompt pass: %s; after a reset the first id %s\n", card,
+                msg.empty() ? "NO ERROR" : msg.c_str(), same ? "is the clean run's" : "DIFFERS");
+    bad += !named + !same;
+  }
+  return bad;
+}
+
 int main(int argc, char** argv) {
   if (argc < 5) {
-    std::fprintf(stderr, "usage: qwen4exp_tp_mtp_test <checkpoint> <ids> plain|mtp|cost|cost-rows|wide|eight <ids file> "
+    std::fprintf(stderr, "usage: qwen4exp_tp_mtp_test <checkpoint> <ids> plain|mtp|cost|cost-rows|wide|eight|refused|"
+                 "crossing-int8 <ids file> "
                  "[layers] [n]\n");
     return 2;
   }
@@ -270,7 +368,8 @@ int main(int argc, char** argv) {
   const std::string path = argv[4];
   const bool kv8 = mode.size() > 4 && mode.compare(mode.size() - 4, 4, "-kv8") == 0;   // the int8 KV cache
   if (kv8) mode.resize(mode.size() - 4);
-  CHECK(mode == "plain" || mode == "mtp" || mode == "cost" || mode == "cost-rows" || mode == "wide" || mode == "eight");
+  CHECK(mode == "plain" || mode == "mtp" || mode == "cost" || mode == "cost-rows" || mode == "wide" || mode == "eight" ||
+        mode == "refused" || mode == "crossing-int8");
   qwen4exp_rig::Rig rig;
   qwen4exp_rig::open(rig, 1);
   if (l0::Context::gpu_count() < 2) {
@@ -286,11 +385,14 @@ int main(int argc, char** argv) {
   rq::Q4TpOptions tp_opt;
   tp_opt.per_row_moe = mode == "cost-rows";
   tp_opt.eight_rows = mode == "eight";
-  rq::Qwen4ExpTpEngine e(*rig.c0, *rig.c1,
+  if (mode == "refused") tp_opt.timeout_ms = 4000;   // under the 5 s after which the driver takes a waiting list for a hung one
+  auto eng = std::make_unique<rq::Qwen4ExpTpEngine>(*rig.c0, *rig.c1,
                          loader::load_qwen4exp(rig.ctx, snap, max_len, model::Q4Placement::tp2(d, model::Q4TpEnds::Split),
                                                loader::LmHeadForm::Int8, layers, head, nullptr, nullptr,
-                                               runtime::qwen4exp::kPfC, kv8),
+                                               runtime::qwen4exp::kPfC, kv8, mode == "refused",
+                                               /*pf_int8=*/mode == "crossing-int8"),
                          max_len, tp_opt);
+  rq::Qwen4ExpTpEngine& e = *eng;
   CHECK_EQ(e.mtp(), head);
   const std::vector<size_t> lens = {120, 2100};
   const auto prompt = [&](size_t len) {
@@ -317,6 +419,21 @@ int main(int argc, char** argv) {
     std::fclose(f);
     std::printf("qwen4exp_tp_mtp_test OK\n");
     return 0;
+  }
+  if (mode == "crossing-int8") {
+    const int bad = run_failed_crossing(e, prompt(2100));
+    std::printf("qwen4exp_tp_mtp_test %s\n", bad == 0 ? "OK" : "FAILED");
+    return bad == 0 ? 0 : 1;
+  }
+  if (mode == "refused") {
+    int bad = run_failed_crossing(e, prompt(2100)) + run_refused(e, prompt(2100)) + run_lost_crossing(e, prompt(2100));
+    const auto t0 = std::chrono::steady_clock::now();
+    eng.reset();
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("refused: the engine destroyed in %.2f s\n", s);
+    bad += s > 20.0;
+    std::printf("qwen4exp_tp_mtp_test %s\n", bad == 0 ? "OK" : "FAILED");
+    return bad == 0 ? 0 : 1;
   }
   if (mode == "wide" || mode == "eight") {
     const int bad = run_wide(e, {prompt(120), prompt(2100)}, mode == "wide" ? rq::kWideRows : rq::kDfRows);

@@ -1,6 +1,6 @@
 // on Qwen3.8 tp: the folded crossing with tp_send as the row-parallel linear's tail (gemm_sm _tf at M 1 and the
 // verify rows M 2..8, the rows the capture binds, kernels::pool_plain_tuning at M 1: TP_FOLD_SEND,
-// src/kernels/tp_fold_send.h) is BITWISE today's path (the plain linear,
+// src/kernels/tp_fold_send.h) is BITWISE the unfolded path (the plain linear,
 // tp_send, tp_res_fold) on one card: two "cards" A (rank 0) and B (rank 1) on the same device, each its own random int4
 // weights and rows at a TP card's out_proj / o_proj (3072 x 5120) and down (8704 x 5120), S 4, each sending into the
 // other's landing buffer (the fake peer), both folding into the same starting residual. After each of three replays

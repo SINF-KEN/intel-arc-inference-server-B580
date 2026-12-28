@@ -31,7 +31,7 @@
 // DPAS steps, then acc = fma(tile, scale[group][column], acc) - the scale is per lane (lane = column). The tile and
 // A for the whole group are live together, so the register budget allows NA 4 (32 rows) only.
 //
-// OPT bit 8 (FORM 1, EPI 1; `o8` in the plan): A is read through the sorted row table instead of the gathered xg -
+// OPT bit 8 (FORM 1, EPI 1): A is read through the sorted row table instead of the gathered xg -
 // `A` is the chunk's x [C][K] and the `xs` argument carries row_tok. One block read of a row's 32 k a message (the DPAS
 // A operand needs lane = k, row = register, which a 2D block read gives only for consecutive rows); a NONE row reads
 // zeros, rows past the item's last are clamped to it (their results are dropped by the store surface).
@@ -256,7 +256,7 @@ __kernel void pmp_gemm(__global const uint* restrict items, __global const ushor
     WQ[b][4] = v.s4; WQ[b][5] = v.s5; WQ[b][6] = v.s6; WQ[b][7] = v.s7;               \
     SC[b] = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tl + 128))); \
   }
-#if OPT & 16   // E1 arm d (research 2026-11-18): the group's weights loaded at its top, no register double buffer
+#if OPT & 16   // the group's weights loaded at its top, no register double buffer
   for (uint g = 0; g < G; ++g) {
     LOAD_GROUP(g, wq, sc)
 #else

@@ -65,7 +65,6 @@ struct TpDecodeArgs {
 template <class Redirect>
 int run_tp_decode(const TpDecodeArgs& a) {
   require_two_devices_for_tp(l0::Context::gpu_count());
-  require_not_four_for_tp(l0::Context::gpu_count());
   l0::Context d0(cli::active_pair[0]);
   l0::Context d1(d0, cli::active_pair[1]);
   if (!d0.can_access_peer(d1) || !d1.can_access_peer(d0))
@@ -138,10 +137,10 @@ int run_tp_decode(const TpDecodeArgs& a) {
     std::print(stderr, "prefill: resident {} slabs {:.3f} / {:.3f} GB (card 0 / 1, the memory the plan leaves free)\n",
                eng.prefill_backend() == runtime::PrefillBackend::L0Int8 ? "int8 linear" : "bf16 mixer",
                eng.prefill_resident_bytes(0) / 1e9, eng.prefill_resident_bytes(1) / 1e9);
-    notice_int8_prefill(eng.prefill_backend(), card);
+    notice_int8_prefill(eng.prefill_backend(), "Qwen3.8-27B");
   }
   for (uint32_t r = 0; r < 2; ++r) std::print(stderr, "{}\n", eng.memory_line(r).c_str());
-  if (!a.ids_first.empty()) ids_before_bench(eng, a.ids_first, a.n, a.ids_first_prefill, a.chunk);
+  if (!a.ids_first.empty()) ids_before_bench(eng, a.ids_first, a.n, a.ids_first_prefill, a.bench_prefill, a.chunk);
 
   // the run's own prompt: prefilled under --prefill (--ids) or --prefill-length (--bench)
   const bool prefill = a.bench ? a.bench_prefill : a.prefill;

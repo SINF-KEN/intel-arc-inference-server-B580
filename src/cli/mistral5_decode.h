@@ -91,7 +91,7 @@ inline int run_decode(const std::string& path, const std::string& ids_path, MaxL
   const std::string snap = loader::resolve_snapshot(path, "params.json");
   const uint32_t max_len = max_len_arg.is_auto ? 32768u : max_len_arg.value;
 
-  (void)cli::hardware_gate();
+  (void)cli::hardware_gate(cli::Parallel::One);
   l0::Context ctx(0);
   loader::Mistral5LoadedModel model = [&] {
     StdoutToStderr redirect;

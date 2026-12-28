@@ -1,0 +1,28 @@
+Bars for a card's Muse Glimmer 1.5 image tower against the fp32 files of this set, per picture and stage:
+1 - mean row cosine / 1 - worst row cosine. Each bar is 3 times the largest distance of the bf16 run (transformers'
+own tower in bf16, the <stage>.bf16 files) over the 19 pictures; the numbers below this text are their source.
+
+  stage     bar (mean / worst row)   bf16 run at most      smallest wrong tower that changes the stage
+  embed     3e-5 / 1e-4              6.8e-6 / 2.1e-5       position rows and columns exchanged: 1.7e-4 / 3.0e-4
+  block0    3e-5 / 1.2e-4            9.6e-6 / 4.0e-5       position rows and columns exchanged: 1.3e-4 / 3.5e-4
+  block12   1e-4 / 3.5e-4            3.4e-5 / 1.2e-4       (a block's rotary axes exchanged adds 2.5e-4 to 4.8e-4 at that block)
+  block24   3e-4 / 1e-2              9.9e-5 / 3.3e-3
+  block36   gross                    2.7e-2 / 0.38         rotary axes exchanged in block 25: 3.7e-4 / 9.7e-4
+  block48   gross                    7.4e-2 / 0.75         rotary axes exchanged in block 25: 2.1e-3 / 1.3e-2
+  last      gross                    9.7e-3 / 1.11         the last block left out: 0.47 / 0.52
+  tower     gross                    0.42 / 1.00           the last block left out: 0.60 / 0.72
+  out       gross                    0.18 / 0.70           the last block left out: 0.25 / 0.31
+
+Tight stages (embed, block0, block12, block24): the bar is a constant. A wrong position table read stands out at embed
+and block0 by 17 times or more; one wrong block among the first 24 stands out at the next of block12 / block24 when it
+adds what an exchanged rotary axis adds.
+
+Gross stages (block36, block48, last, tower, out): the tower's residual stream carries one very large channel (fp32
+max |x| after block 0 / 24 / 49: 88 / 400 / 25,694 on the one-token picture, 168,000 on 130 x 70). A bf16 ulp there
+is 128 to 1,024, and every layer norm subtracts the row mean, so that channel's rounding moves all the others: from
+about block 30 on the bf16 run's own distance to fp32 is larger than what one wrong block adds, on some pictures by
+100 times. No bar there separates a correct bf16 tower from one wrong block. The gross bar is 3 times the picture's
+own bf16 distance at that stage (the picture's <stage>.bf16 against its <stage>.f32), and never less than the
+"bf16 run at most" column: it catches a block left out or attending inside its windows only (4 to 50 times a
+picture's bf16 mean distance) and nothing smaller. The 1920 x 1080 and 1792 x 1792 pictures hold embed, block0,
+last, tower and out only.

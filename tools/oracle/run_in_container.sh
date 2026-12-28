@@ -7,20 +7,19 @@
 #   * ORACLE_SNAP - an absolute host path to a snapshot directory, mounted
 #     read-only at /snap (a snapshot inside $HF_CACHE/hub: the whole hub is mounted at its own path and $SNAP is
 #     that path, so the snapshot's links into blobs/ resolve). This is how a self-quantised checkpoint that never
-#     went through `hf download` is used (tools/quantize_qwen38_rtn.sh writes
+#     went through `hf download` is used (the quantizer repo's tools/quantize_qwen38_rtn.sh writes
 #     one), and it takes precedence when set.
 # Runs as the calling uid/gid so outputs are not root-owned (a root-owned file
 # cannot be copied back or moved by the user), with HOME redirected to a writable scratch
 # because a non-root container has no home.
 #
-# Memory (2026-11-07, after the 2026-11-06 OOM): every run is capped and the
+# Memory: every run is capped and the
 # container gets NO swap (--memory X --memory-swap X), so a CPU job can never
 # push the machine into swap - at its cap the kernel kills the job inside its own
 # container (exit 137) and nothing else on the machine notices. On Linux
-# X is ORACLE_MEMORY, default 64g (64 GiB beside GPU work; the test machine has 121 GiB): one GPU job's host side
-# was measured at ~52 GiB (2026-11-06 19:40-20:30, sar: pinned prefix cache up
-# to 32 GiB + weight staging in the driver), plus ~3 GiB for the OS and ~10 GiB
-# of page cache for the GPU job's weight reads. A run that truly needs more says
+# X is ORACLE_MEMORY, default 64g: on a 128 GB machine that leaves room for one GPU job's host side (up to
+# ~52 GiB: the pinned prefix cache and the weight staging), the OS and ~10 GiB
+# of page cache for its weight reads. A run that truly needs more says
 # so (ORACLE_MEMORY=110g, at most MemTotal - 9 GiB: 4 for the OS + 5 buffer) and gets it only with the
 # cards idle: when B70_GPU_LOCK names the machine's GPU lock file (the one its GPU jobs hold), it takes that
 # lock exclusive and non-blocking for its whole run, so no GPU job starts beside it, and it is
@@ -30,7 +29,7 @@
 # a tmpfs) and its page cache; the page cache is reclaimed at the cap, so a
 # layer-streamed reference only re-reads from disk. The memory planners
 # (oracle_generate.py) read the cap from the container's memory.max.
-# The Mac: ORACLE_MEMORY as given (Docker Desktop's VM is shared), no default.
+# macOS: ORACLE_MEMORY as given (Docker Desktop's VM is shared), no default.
 #
 # ORACLE_THREADS caps the CPU pool. It exists because the machine may be shared: a
 # dump that grabs all 44 threads fights whatever else is running, and torch's
@@ -45,12 +44,10 @@
 # Env: ORACLE_IMAGE, HF_CACHE, REPO_DIR, ORACLE_MODEL, ORACLE_SNAP, ORACLE_PLE, ORACLE_REF, ORACLE_THREADS, ORACLE_MEMORY,
 #      B70_DATA, B70_GPU_LOCK (the GPU lock file the machine's GPU jobs hold; unset: none).
 set -euo pipefail
-# b70-oracle (tools/oracle/Dockerfile) since 2026-11-29; the vLLM XPU images before it (t214 until 2026-09-09,
-# t215, t216) are no longer kept, and the golden sets dumped under them still say so. A golden set records which image made it (doc 14) - so when this default
-# moves again, the sets made under the old one are not retroactively relabelled.
+# A golden set records which image made it (docs/14-golden-gate.md).
 IMAGE="${ORACLE_IMAGE:-b70-oracle:latest}"
 HF_CACHE="${HF_CACHE:-$HOME/.cache/huggingface}"
-# The tree this script lives in (per-plan trees: tools/box_dir.sh).
+# The tree this script lives in.
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." && pwd)}"
 ORACLE_MODEL="${ORACLE_MODEL:-models--urakozz--Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ}"
 ORACLE_SNAP="${ORACLE_SNAP:-}"

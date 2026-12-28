@@ -185,10 +185,10 @@ Sizes pool_sizes(const D& d, const L& layout, const PoolShape& pool, bool draft,
     out.tp.tp_landing_wide = wide.total_bytes();
     out.tp.tp_sum_ctr_wide = wide.counter_bytes();
   }
-  // the row table's host image, the 16-row step's ids (Control::wide_cur / wide_out's images); the drafter's two
-  // tables' (the batched draft's, the rows commit's)
+  // the row table's host image, the 16-row step's ids (Control::wide_cur / wide_out's images); the drafter's tables'
+  // (the batched draft's and the rows commit's, one of each a group)
   sc.step_io = (n + 1) * sizeof(StepIo) + sizeof(BatchRowTable) + 2 * kStepRows * sizeof(uint32_t) +
-               (draft ? 2 * kSeqsTableBytes : 0);
+               (draft ? seqs_tables(n) * kSeqsTableBytes : 0);
   if (draft) {
     namespace kd = kernels::dflash;
     auto& x = out.draft;
@@ -203,7 +203,7 @@ Sizes pool_sizes(const D& d, const L& layout, const PoolShape& pool, bool draft,
     x.draft_parts *= kDraftSeqs;
     x.markov = hid * kDraftSeqs + 2 * R * kd::kTopK * 4 + R * chunks * kd::kTopK * 2 * 4;
     x.draft_logits = R * D::head_rows * 4;
-    x.seqs = 2 * kSeqsTableBytes;
+    x.seqs = seqs_tables(n) * kSeqsTableBytes;
     // the candidate head's chunk parts and candidates at the batched draft's rows (the verify's working set after)
     sc.head_candidates = std::max(sc.head_candidates, (kCandidateParts + kCandidateIds) / kRows * kDraftSeqsRows);
   }

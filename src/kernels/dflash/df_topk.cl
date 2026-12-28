@@ -126,7 +126,11 @@ __kernel void df_topk_stage2(__global const float* restrict part,
     for (uint k = 0; k < TOPK; ++k) {
       float v = ov[k] * out_mult;
       if (softcap > 0.0f) v = tanh(v / softcap) * softcap;
+#ifdef ID_BASE
+      cand[(size_t)j * TOPK + k] = oi[k] == NO_IDX ? NO_IDX : oi[k] + (uint)ID_BASE;
+#else
       cand[(size_t)j * TOPK + k] = oi[k];
+#endif
       unary[(size_t)j * TOPK + k] = oi[k] == NO_IDX ? -INFINITY : v;
     }
 }

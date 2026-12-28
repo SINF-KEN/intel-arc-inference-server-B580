@@ -1,13 +1,11 @@
 // prefill_consistency_test - **prefill against decode-ingest, on
 // the same engine, over the same prompt.**
 //
-// This is the bar the spec calls the one most at risk, and the risk is stated
-// rather than hidden: the chunked gated delta rule is algebraically equal to
-// decode's recurrent one and **differently rounded** (L1-core measured the
-// state band at max rel 3.506e-02, mean 1.197e-03), the composed attention is a
+// The chunked gated delta rule is algebraically equal to
+// decode's recurrent one and **differently rounded** (gdn_chunk_test's bands),
+// the composed attention is a
 // different chain from `attn_decode`/`attn_reduce` entirely, and it
-// carries `q` in bf16 where decode carries it in fp32. Sixty-four identical
-// greedy tokens across all of that is a real bar and not a formality.
+// carries `q` in bf16 where decode carries it in fp32.
 //
 // Per prompt, on ONE loaded model:
 //   1. `reset(); ingest(ids);` - snapshot the five persistent buffers,
@@ -21,36 +19,29 @@
 //      INTERLEAVED one `generate(1)` at a time, so that row is available on
 //      both sides.
 //
-// **The 2026-09-05 bar, and why it is not a loosened bar.** As written
-// this gate asserted 64 element-exact ids from two differently-rounded
-// implementations. It was red in 5 of 18 cases, and at every one of the four
-// distinct divergence rows **decode's own top-2 fp32-logit gap is 0.02-0.32
-// bf16 ulp** - the two candidates are the same bf16 word, two of the four rows
-// are ones the CPU oracle itself declares undetermined, and a greedy walk
-// resolves such a row by whichever path's last bit lands higher
-// (docs/prefill-consistency-finding-2026-09-05.md). That is precisely the
-// objection the controller settled for the GOLDEN gate on 2026-08-26, so this gate
-// imports that gate's two mechanisms from `tests/golden/golden_common.h`:
+// The bar. Two differently rounded implementations part on a row where
+// **decode's own top-2 fp32-logit gap is under one
+// bf16 ulp** - the two candidates are the same bf16 word, and a greedy walk
+// resolves such a row by whichever path's last bit lands higher. So this gate
+// uses the golden gate's two mechanisms from `tests/golden/golden_common.h`:
 //
 //   (a) a row whose **decode-side** top-2 gap is under one bf16 ulp of the top
 //       value is UNDETERMINED - prefill's id must be a member of the set, and
 //       nothing more is asserted, because the reference does not contain an
-//       answer. On a row where the top is clear the gate is exactly as strict
-//       as it always was: one id, element-exact.
+//       answer. On a row where the top is clear the gate is strict: one id, element-exact.
 //   (b) after the first divergence of EITHER kind the prefill walk is
 //       **teacher-forced on decode's token** (`eng.ingest({decode_id})`), so
 //       every later row is graded on a shared context instead of on a context
 //       the coin toss already split. `forced` is set BEFORE the advance, for
-//       the reason golden_gate_test measured and pinned: the replay at the
+//       golden_gate_test's reason: the replay at the
 //       divergence row is the one that writes the diverging token into the KV
 //       cache, the conv ring and the GDN state.
 //
-// One bf16 ulp is `|top| / 256` - the same unit this test already printed its
+// One bf16 ulp is `|top| / 256` - the unit this test prints its
 // gaps in, and the conservative reading (an ulp is `|v|/128 .. |v|/256`).
 // `golden_common.h`'s `golden_decision` uses fp32 bit-equality because the
 // oracle's logits ARE bf16 widened to fp32; decode's are genuine fp32, so the
-// same idea has to be spelled as a one-ulp band. `golden_gate_test` and
-// `prefill_gate_test` are NOT touched.
+// same idea has to be spelled as a one-ulp band.
 //   4. **DIAGNOSTICS, printed always, gating nothing** ("tokens
 //      gate, tensors diagnose"): `gdn_state` (per GDN layer and overall),
 //      `conv_ring`, the chunk's `kv_k`/`kv_v` rows [0, T), and the last hidden.
@@ -64,10 +55,8 @@
 //       [3] prefill backend, l0 or l0-int8 (default: l0) -
 //       this gate is run on each backend.
 //
-// If it fails after the arithmetic has been checked against `gdn_chunk_test`'s
-// bands: STOP and write the priced record - first divergence position, the
-// logit cosine there, the state band, and which launch the band localises to -
-// and take it to the operator. **Do not widen the bar.**
+// If it fails while `gdn_chunk_test`'s bands hold: the first divergence position, the
+// logit cosine there, the state band and the launch it localises to name the cause. **Do not widen the bar.**
 #include <algorithm>
 #include "chunk_cap_arg.h"
 #include <cmath>
@@ -257,9 +246,7 @@ int main(int argc, char** argv) {
   runtime::Engine eng(ctx, std::move(model), kMaxLen);
   eng.set_prefill_backend(backend);
   std::printf("prefill backend: %s\n", runtime::prefill_backend_name(backend));
-  // The scan selector's DISPATCH PROOF. A gate run
-  // under a scan selector (gone since the zero-config cleanup) was not evidence unless it said which kernel it
-  // launched: the 2026-09-21 "green" split record was executing `pf_gdn_scan`.
+  // The scan entry's DISPATCH PROOF: the gate says which kernel it launched.
   std::printf("gdn scan entry: %s\n", runtime::prefill::gdn_scan_entry_name());
   l0::CmdList imm = l0::CmdList::immediate(ctx);
 
@@ -457,8 +444,7 @@ int main(int argc, char** argv) {
           r.gap_prefill = gap(lp, "prefill");
           r.gap_decode = gap(logits_decode[p], "decode");
         }
-        // `forced` BEFORE the advance -- golden_gate_test measured and pinned
-        // this ordering: the replay at the divergence row is the one that
+        // `forced` BEFORE the advance: the replay at the divergence row is the one that
         // writes the diverging token into the KV cache, the conv ring and the
         // GDN state, so it must consume decode's id, not the engine's own.
         if (!ok) forced = true;

@@ -85,6 +85,11 @@ cases = [
     # b70 patch: the float filter.
     ("float_filter", "{{ 1 | float }} {{ 0.45 | float }} {{ ' 2.5 ' | float }} {{ 'x' | float }} {{ 'x' | float(1.5) }} "
                      "{{ true | float }} {{ (0 | float) == 0.0 }}"),
+    # b70 patch: the unique and sort filters (Muse Glimmer 1.5's template lists a request's recipients with
+    # `names | unique(case_sensitive=true) | sort(case_sensitive=true)`).
+    ("unique_sort", "{{ ['zeta.*', 'Alpha.*', 'f', 'alpha.*', 'zeta.*'] | unique(case_sensitive=true) | "
+                    "sort(case_sensitive=true) | join(',') }}|{{ ['b', 'A', 'a', 'b', 'B'] | unique | join(',') }}|"
+                    "{{ ['b', 'A', 'a', 'B'] | sort | join(',') }}|{{ [3, 1, 2] | sort(reverse=true) | join(',') }}"),
     # an empty mapping is falsy.
     ("empty_mapping", "{% if e %}T{% else %}F{% endif %}{% if d %}T{% else %}F{% endif %}"
                       "{{ 'yes' if e else 'no' }}{{ (e or 'fallback') }}"),

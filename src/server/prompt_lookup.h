@@ -20,8 +20,6 @@
 // - append(id): one prefix hash and six bucket insertions; the tables double (and rebuild)
 //   when the ids outgrow half the buckets, so the cost is O(1) amortised. Memory 36 B per id
 //   plus the tables (2 to 4 buckets per id, 4 B each, per key length): ~34 MB at 262144 ids.
-//   Measured on the Mac (prompt_lookup_test): ~0.23 us per appended id, a proposal with its
-//   append ~8 us, at 262144 ids.
 // - match(n): from the longest key length down, walk the bucket chain of the context's last k
 //   ids, most recent first; a candidate is a position whose last k ids EQUAL the context's
 //   (hash, then the ids compared - no false positive survives), and its m is extended past k

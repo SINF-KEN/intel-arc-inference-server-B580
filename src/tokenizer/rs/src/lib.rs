@@ -40,7 +40,7 @@ pub struct b70_tok(InnerTok);
 // '\r' or '\n'; a run of letters, digits or other signs ends at a space; a newline run ends at a letter) no pre-token
 // reaches across such a cut and none looks past it; NFC composes nothing across it; BPE works inside one pre-token.
 // So the pieces' ids, end to end, are the whole text's - where no added token reaches across a cut either
-// (pieces_hold). A Qwen3.8 32k prompt took 44-46 ms on one thread in b70-serve.
+// (pieces_hold).
 const PIECE: usize = 4 << 10;
 
 fn cut_at(text: &str, i: usize) -> bool {
@@ -125,6 +125,9 @@ pub extern "C" fn b70_tok_new(path: *const c_char, out: *mut *mut b70_tok) -> i3
     }
     match Tokenizer::from_file(&path) {
         Ok(mut tokenizer) => {
+            // The engine tokenises whole prompts: a file's `truncation` / `padding` blocks
+            // never apply: a quantised repo can ship truncation at 2048 ids (a calibration
+            // setting), which would cut every longer prompt's tail (no_truncation_test).
             if let Err(error) = tokenizer.with_truncation(None) {
                 return set_err(format!("{path}: {error}"));
             }
@@ -392,6 +395,16 @@ pub extern "C" fn b70_tok_encode_offsets(
 pub extern "C" fn b70_tok_serial(tokenizer: *mut b70_tok) {
     if let InnerTok::Hf { pieces, .. } = &mut unsafe { &mut *tokenizer }.0 {
         *pieces = false;
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn b70_tok_byte_level(tokenizer: *const b70_tok) -> i32 {
+    match &unsafe { &*tokenizer }.0 {
+        InnerTok::Hf { tok, .. } => {
+            matches!(tok.get_decoder(), Some(tokenizers::DecoderWrapper::ByteLevel(_))) as i32
+        }
+        InnerTok::Tekken(_) => 1,
     }
 }
 

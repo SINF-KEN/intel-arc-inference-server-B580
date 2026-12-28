@@ -4,7 +4,7 @@
 // GEMVs (tools/probe/draft_cost_shapes.h) - formed as runtime/capture.cc and the probe form
 // them, against the binaries CMake builds (passed as arguments, `kernel_<name>`). Host
 // only, no device: a name a list would ask for that no CMake line builds fails here on the
-// Mac instead of at capture on the GPU machine.
+// host instead of at capture on the GPU machine.
 //
 // usage: verify_m8_names_test <the B70_VERIFY_M8 block's kernel_*...> -- <reused kernel_*>
 // The first list must be exactly bound (nothing in the block is dead); the union must cover

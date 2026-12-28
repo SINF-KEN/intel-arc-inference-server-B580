@@ -62,7 +62,7 @@ inline int run_decode(const std::string& path, const std::string& ids_path, MaxL
   const model::WeightKind active_lm =
       (lm_form == loader::LmHeadForm::Int8) ? model::WeightKind::Int8 : pre.lm_head_kind;
 
-  (void)cli::hardware_gate();
+  (void)cli::hardware_gate(cli::Parallel::One);
   l0::Context ctx(0);
   const uint32_t max_len = settle_max_len(pre, active_lm, ctx.memory_bytes(), max_len_arg, true);
   std::print(stderr, "qwen3-8b: device ({:.2f} GB), max_len {:d}\n", ctx.memory_bytes() / 1e9, max_len);

@@ -5,9 +5,11 @@
 // Pinned: the per-slot rows (KV a position with the head's layer, the state a slot) exactly, and every layout
 // total quoted to their printed precision (0.01 GB; "~" ones to 0.1 GB); the largest batch that
 // fits Qwen3.8 with MTP.
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 #include "check.h"
@@ -15,6 +17,7 @@
 #include "kernels/batch_kernels.h"
 #include "model/model_desc.h"
 #include "runtime/batch_rows.h"
+#include "runtime/draft_tree.h"
 #include "runtime/memory_plan.h"
 
 namespace {
@@ -27,7 +30,7 @@ using runtime::SlotSpec;
 constexpr size_t kLmBf16 = 2542796800ull, kLmInt8 = 1271398400ull + 993280ull;
 constexpr size_t kQwenInt8Weights = 18086971392ull - 4194304ull - kLmBf16 + kLmInt8;   // 16,812,371,968
 constexpr size_t kMtpWeights = 424673280ull * 2 + 5ull * 5120 * 4 + 2048;               // 849,451,008
-// 32.53 GB, the 1 GB reserve.
+// 32.53 GB less the default reserve.
 constexpr size_t kBudget = 32530000000ull - size_t(runtime::kDefaultReserveGb * 1e9);
 constexpr double kGB = 1e9;
 
@@ -139,13 +142,12 @@ void check_memory() {
   const auto mk = runtime::main_and_short;
   const runtime::BatchMemory qd = runtime::batch_memory(q, mk(4, 131072, 32768, true), KvCache::Int8, kQwenInt8Weights, kMtpWeights);
   print("Qwen3.8 1 x 131072 + 3 x 32768, MTP (decided)", qd);
-  // 2026-10-27: the prefill default is l0 (the rows were priced for l0-int8): the shared scratch loses
-  // Int8State and keeps the slab, 0.087 GB less on Qwen3.8 than those rows.
-  // The first int8 prefill sizing adds one layer's unscaled bf16 K/V temporary at the longest slot's capacity.
+  // The prefill default is l0: the shared scratch holds the slab and no Int8State.
+  // The int8 prefill sizing holds one layer's unscaled bf16 K/V temporary at the longest slot's capacity.
   // MTP buffers on one sequence (MtpDims::sizes: gdn_pend_'s two parities, 2 x 51.5 MB, and hh at 65
   // rows, +0.5 MB) and the a||b dense GEMM's B slabs (route_slab_bytes: 48 x 5120 x 256 bf16, 125.8 MB) with its
   // pitch-256 output rows (+1 MB) add 0.230 GB to 0.808.
-  // Every MTP slot then held 4 GDN states; it holds one (its lists keep the rows pending: 12 states less at 4 slots),
+  // An MTP slot holds one GDN state (its lists keep the rows pending: 12 states less than 4 a slot at 4 slots),
   // and the shared scratch one snapshot staging (EngineSizes::snap_stage, 0.182 GB).
   const double raw128 = gb(size_t{131072} * 4 * 256 * 2 * 2);
   const double states12 = gb(size_t{12} * 150994944);
@@ -156,13 +158,14 @@ void check_memory() {
   CHECK_NEAR(gb(qd.weights), 17.70, 0.015);
   CHECK_NEAR(gb(qd.scratch), 1.038 + stage + raw128 + split(131072), 0.015);   // the decode scratch at 16 rows
   CHECK_NEAR(gb(qd.total()), 29.323 - states12 + stage + raw128 + split(131072), 0.015);
-  // The spare rows are priced against the 1 GB reserve (runtime::kDefaultReserveGb, 1.5 GB before): 0.5 GB more
-  // spare than at the 1.5 GB reserve's 1.707 and 0.574; the layouts themselves are unchanged.
-  CHECK_NEAR((double(kBudget) - double(qd.total())) / kGB, 2.207 + states12 - stage - raw128 - split(131072), 0.015);
+  // The spare rows: what the layouts leave of the card, less the reserve.
+  CHECK_NEAR((double(kBudget) - double(qd.total())) / kGB,
+             3.207 - runtime::kDefaultReserveGb + states12 - stage - raw128 - split(131072), 0.015);
   const runtime::BatchMemory q4 = runtime::batch_memory(q, mk(4, 65536, 65536, true), KvCache::Int8, kQwenInt8Weights, kMtpWeights);
   print("Qwen3.8 4 x 65536, MTP", q4);
   CHECK_NEAR((double(kBudget) - double(q4.total())) / kGB,
-             1.074 + states12 - stage - gb(size_t{65536} * 4 * 256 * 2 * 2) - split(65536), 0.015);
+             2.074 - runtime::kDefaultReserveGb + states12 - stage - gb(size_t{65536} * 4 * 256 * 2 * 2) -
+                 split(65536), 0.015);
   print("Qwen3.8 1 x 131072 + 3 x 32768, MTP, bf16 KV",
         runtime::batch_memory(q, mk(4, 131072, 32768, true), KvCache::Bf16, kQwenInt8Weights, kMtpWeights));
   print("Qwen3.8 1 x 131072 (today's engine), MTP",
@@ -172,10 +175,60 @@ void check_memory() {
   CHECK_EQ(runtime::largest_batch(q, 4, 131072, 32768, true, KvCache::Int8, kQwenInt8Weights, kMtpWeights, kBudget), 4u);
   std::printf("largest batch (1 x 131072 + short 32768, int8 KV, one card): Qwen3.8 MTP 4\n");
 }
+// A list of draft trees, for every model: a row's position is its depth's and its place in the caches its index's; rows
+// past the list's last one are valid anchors (depth and index 0: a kernel may read all of them); and the commit list finds
+// the kept path's last row in its request's first one.
+void check_trees() {
+  BatchLayout lay;
+  lay.slots = {{8192}, {8192}, {8192}};
+  const std::vector<std::vector<uint8_t>> parents = {
+      {0, 0, 1, 2, 1, 0, 5, 6, 7, 5, 8, 10}, {0}, {0, 0, 1}};   // a tree beside a request without drafts and a chain
+  const uint32_t pos[] = {2040, 7, 300};
+  std::array<runtime::TreeRow, 32> trees;
+  std::memset(trees.data(), 0xAA, sizeof(trees));
+  runtime::RowRuns runs;
+  uint32_t M = 0;
+  for (uint32_t s = 0; s < parents.size(); ++s) {
+    runtime::tree_rows(parents[s], &trees[M]);
+    RowRun r;
+    r.slot = r.src = s;
+    r.pos = pos[s];
+    r.rows = uint32_t(parents[s].size());
+    r.dst.assign(r.rows, s);
+    r.tree = {&trees[M], r.rows};
+    runs.push_back(r);
+    M += r.rows;
+  }
+  runtime::tree_pad(trees.data(), M, uint32_t(trees.size()));
+  for (uint32_t r = M; r < trees.size(); ++r) CHECK(trees[r].depth == 0 && trees[r].index == 0 && trees[r].path[0] == 0);
+  const runtime::RowTable t = runtime::make_rows(lay, runs, /*deferred=*/true);
+  CHECK_EQ(t.size(), size_t(M));
+  runtime::BatchRowTable table{};
+  uint32_t row = 0;
+  for (uint32_t s = 0; s < parents.size(); ++s) {
+    const uint32_t row0 = row;
+    std::vector<uint32_t> depth(parents[s].size(), 0);
+    for (uint32_t i = 0; i < depth.size(); ++i, ++row) {
+      if (i > 0) depth[i] = depth[parents[s][i]] + 1;
+      CHECK_EQ(t[row].pos, pos[s] + depth[i]);
+      CHECK_EQ(t[row].kv_base + t[row].pos, lay.kv_base(s) + pos[s] + i);
+      table.row[row] = t[row];
+    }
+    for (uint32_t kept = 0; kept < depth.size(); ++kept) {   // the path that ends at each row
+      std::vector<uint8_t> path{uint8_t(kept)};
+      while (path.front() != 0) path.insert(path.begin(), parents[s][path.front()]);
+      CHECK_EQ(uint32_t(path.size()), depth[kept] + 1);
+      runtime::mark_kept(table, row0, path);
+      CHECK_EQ(table.row[row0].src, kept);
+      for (uint32_t i = 1; i < depth.size(); ++i) CHECK_EQ(table.row[row0 + i].src, s);
+    }
+  }
+}
 }  // namespace
 
 int main() {
   check_device_layout();
+  check_trees();
   check_rules();
   check_pool_layout();
   check_memory();

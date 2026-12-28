@@ -1,9 +1,9 @@
-# d1_ref.py's venv (on the box ~/b70/venvs/d1): torch from the CPU index first, then the rest from PyPI.
+# d1_ref.py's venv: torch from the CPU index first, then the rest from PyPI.
 #   uv pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0 torchvision==0.29.2
 #   uv pip install -r tools/oracle/d1_requirements.txt
 # transformers 5.19.0 is what d1-Omni-2B's and d1-2B's config.json name; the LFM3 classes come vendored in the
 # checkpoint's repo at the pinned revision (d1_ref.MODELS), not from transformers. tokenizers, huggingface_hub and
-# safetensors are the versions transformers 5.19.0 resolved to on 2026-12-11. torchvision (and pillow) only because
+# safetensors are the versions transformers 5.19.0 resolves to. torchvision (and pillow) only because
 # the LFM3 classes' registration (native_lfm3_omni, native_lfm3_vl) imports their picture processor.
 torch==2.15.0
 transformers==5.19.0

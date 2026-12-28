@@ -22,11 +22,10 @@ struct Bf16Adapter : server::EngineIface {
     pending_.reset();
   }
   void prefill(const std::vector<uint32_t>& ids) override {
-    engine_.forward(ids, hook_);
+    engine_.forward(ids);
     key_set_ = false;
     pending_.reset();
   }
-  void set_block_hook(BlockHook hook) override { hook_ = std::move(hook); }
   uint32_t block() override { return runtime::PrefillScratch::kCDefault; }
   size_t state_bytes() override { return engine_.state_bytes(); }
   size_t kv_bytes(uint32_t n) override { return engine_.kv_bytes(n); }
@@ -192,7 +191,6 @@ struct Bf16Adapter : server::EngineIface {
   runtime::prefill::Bf16Engine& engine_;
   uint32_t used_;
   uint32_t spec_k_;
-  BlockHook hook_;
   std::optional<uint32_t> pending_;
   bool key_set_ = false;
   uint64_t key_ = 0;

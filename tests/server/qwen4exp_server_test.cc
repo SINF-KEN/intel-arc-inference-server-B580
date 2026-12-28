@@ -32,6 +32,7 @@
 #include "check.h"
 #include "cli/qwen4exp_chat.h"
 #include "server/chat_format.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/openai.h"
 #include "server/server.h"
@@ -72,7 +73,7 @@ struct RecordingEngine : MockEngine {
 };
 
 struct Fixture {
-  explicit Fixture(const std::string& snap) : tmpl(snap), server({tok, tmpl, engine}, options()) {
+  explicit Fixture(const std::string& snap) : tmpl(snap), server({tok, tmpl, engine}, options(), &slots) {
     CHECK(server.start());
   }
   ~Fixture() { server.stop(); }
@@ -91,6 +92,7 @@ struct Fixture {
   MockTok tok;
   Q4Template tmpl;
   RecordingEngine engine;
+  EngineSlots slots{engine};
   server::Server server;
 };
 

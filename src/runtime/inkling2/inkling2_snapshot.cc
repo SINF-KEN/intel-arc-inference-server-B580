@@ -167,12 +167,38 @@ size_t Engine::kv_bytes(uint32_t positions) const {
   return n;
 }
 
+l0::CmdList& Engine::snap_end() {
+  if (!snap_end_) snap_end_ = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(ctx_));
+  return *snap_end_;
+}
+
+l0::CmdList& Engine::snap_rows() {
+  if (!snap_rows_) snap_rows_ = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(ctx_));
+  return *snap_rows_;
+}
+
+void Engine::snap_beside_wait() {
+  if (snap_end_) snap_end_->host_synchronize();
+  if (snap_rows_) snap_rows_->host_synchronize();
+  if (kv_store_) kv_store_->host_synchronize();   // a prompt call's own (overlap_kv_), where it failed before their end
+}
+
+void Engine::snap_state_wait() {
+  for (const SnapTensor t : kTensors)
+    if (drafter_tensor(t) && kind_of(t) == Kind::Positioned && snapshot_buffer(t) != nullptr)
+      return snap_beside_wait();   // the MTP head's rows: the next call may rewrite the last
+  if (snap_end_) snap_end_->host_synchronize();
+}
+
+bool Engine::snap_beside_done() {
+  return (!snap_end_ || snap_end_->host_synchronize(0)) && (!snap_rows_ || snap_rows_->host_synchronize(0));
+}
+
 void Engine::save_state(void* host) {
   queue_.synchronize();
   if (pool_) flush_rows();
-  // The copy engine: the window rings' device-to-host runs at ~2/3 of the compute engine's time (request-end store
-  // 36 -> 23 ms at 32k).
-  auto list = l0::CmdList::immediate_copy(ctx_);
+  // The copy engine: faster than the compute engine for the window rings' device-to-host runs.
+  l0::CmdList& list = snap_end();
   auto* h = static_cast<std::byte*>(host);
   // inside a mid-prompt hook: the block end's image (record_state_shadow), in the host's layout
   const std::byte* image = shadow_ ? static_cast<const std::byte*>(buffers_.shadow.snapshot_shadow->ptr()) : nullptr;
@@ -183,7 +209,7 @@ void Engine::save_state(void* host) {
     h += r.bytes;
     if (image) image += r.bytes;
   }
-  list.host_synchronize();
+  if (!snap_beside_) list.host_synchronize();
 }
 
 void Engine::load_state(const void* host, uint32_t pos) {
@@ -195,7 +221,9 @@ void Engine::load_state(const void* host, uint32_t pos) {
   auto list = l0::CmdList::immediate_async(ctx_);
   const auto* h = static_cast<const std::byte*>(host);
   for (const SnapRun& r : state_runs(pos)) {
-    list.copy(static_cast<std::byte*>(r.mem->ptr()) + r.offset, h, r.bytes);
+    auto* to = static_cast<std::byte*>(r.mem->ptr()) + r.offset;
+    if (r.zero) list.fill(to, 0, r.bytes);   // positions before 0: zeros, written on the card
+    else list.copy(to, h, r.bytes);
     h += r.bytes;
   }
   list.host_synchronize();
@@ -210,14 +238,13 @@ void Engine::save_kv(uint32_t begin, uint32_t end, void* host) {
   queue_.synchronize();
   if (pool_) flush_rows();
   if (overlap_kv_ && !kv_store_) kv_store_ = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(ctx_));
-  auto own = overlap_kv_ ? std::optional<l0::CmdList>{} : std::optional<l0::CmdList>{l0::CmdList::immediate_async(ctx_)};
-  l0::CmdList& list = overlap_kv_ ? *kv_store_ : *own;
+  l0::CmdList& list = overlap_kv_ ? *kv_store_ : snap_rows();
   auto* h = static_cast<std::byte*>(host);
   for (const SnapRun& r : kv_runs(begin, end)) {
     list.copy(h, static_cast<const std::byte*>(r.mem->ptr()) + r.offset, r.bytes);
     h += r.bytes;
   }
-  if (!overlap_kv_) list.host_synchronize();
+  if (!overlap_kv_ && !snap_beside_) list.host_synchronize();
 }
 
 void Engine::load_kv(uint32_t begin, uint32_t end, const void* host) {

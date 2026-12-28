@@ -15,6 +15,8 @@
 #include "kernels/kernels.h"
 #include "kernels/tp_kernels.h"
 #include "kernels/tp_variants.h"
+#include "model/qwen35.h"
+#include "runtime/capture.h"
 #include "runtime/tp_names.h"
 
 int main() {
@@ -52,9 +54,25 @@ int main() {
     return decode[0]->contains(n) || decode[1]->contains(n) || prefill[0]->contains(n) || prefill[1]->contains(n);
   };
   int bad = 0;
+  // The row lists of draft trees bind the chain lists' names with "_TREE" after them: the chain's always, the trees' where
+  // the build has them all, else none.
+  const model::ModelDesc& card = model::tp_card_desc(model::qwen38(), model::TpCrossing::Folded);
+  std::set<std::string> trees;
+  for (const bool kv8 : {false, true})
+    for (const std::string& n : runtime::rows_tree_names(card, kv8)) {
+      CHECK(n.ends_with("_TREE") && decode[0]->contains(n.substr(0, n.size() - 5)));
+      for (const std::set<std::string>* names : decode)
+        if (names->contains(n) != (runtime::rows_trees_built(card, kv8) || trees.contains(n))) {
+          std::fprintf(stderr, "a tp list of draft trees binds %s: the build has it and the names do not, or the reverse\n",
+                       n.c_str());
+          ++bad;
+        }
+      if (runtime::rows_trees_built(card, kv8)) trees.insert(n);
+    }
+  std::printf("%zu names of the lists of draft trees\n", trees.size());
   for (const std::set<std::string>* names : {decode[0], decode[1], prefill[0], prefill[1]})
     for (const std::string& n : *names)
-      if (!kernel_declared(n)) {
+      if (!kernel_declared(n) && !trees.contains(n)) {
         std::fprintf(stderr, "the tp lists bind %s, which no CMake line declares\n", n.c_str());
         ++bad;
       }
@@ -125,8 +143,7 @@ int main() {
                         "pf_attn_prep_q16_Q12KV2", "pf_attn_prep_kv8_I8S_Q12KV2", "pf_flash_merge_Q12KV2_FOLD",
                         "pf_attn_prep_q16_Q12KV2_PG2048", "pf_flash_attn_split_Q12KV2_PG2048_FOLD"})
     CHECK(prefill[0]->contains(n));
-  for (const char* n : {"pf_flash_attn_Q12KV2", "pf_flash_attn_kv8_raw_split_own_Q12KV2", "pf_attn_prep_kv8_own_Q12KV2"})
-    CHECK(!prefill[0]->contains(n));   // the plain flash forms are flash_split_test's references; no own-rows reads
+  CHECK(!prefill[0]->contains("pf_flash_attn_Q12KV2"));   // the plain flash forms are flash_split_test's references
   for (const char* n : {"pf_attn_prep_q16_Q12KV2_MR", "pf_attn_prep_kv8_I8S_Q12KV2_MR",
                         "pf_attn_prep_q16_Q12KV2_MR_PG2048"})
     CHECK(prefill[1]->contains(n));

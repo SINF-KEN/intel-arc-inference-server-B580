@@ -75,6 +75,8 @@ struct Buffers {
   // Every zero_on_reset buffer; the position-indexed caches (the full visits' K / V and scales, the drafter's full
   // layer) only in positions [0, written) - nothing past what a session wrote is ever non-zero.
   void zero(l0::Context& ctx, uint32_t written, uint32_t max_len, uint32_t full_slots);
+  // The all-reduces' landings, counters and state words alone (TpBuffers).
+  void zero_crossings(l0::CmdList& list);
 };
 
 }  // namespace runtime::inkling2

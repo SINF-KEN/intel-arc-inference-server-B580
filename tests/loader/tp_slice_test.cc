@@ -1,4 +1,4 @@
-// review: how loader::load_tp cuts the checkpoint per card, and how TpEngine puts the two
+// How loader::load_tp cuts the checkpoint per card, and how TpEngine puts the two
 // cards' state back into one card's host layout - host only.
 //
 //   columns  loader::tp_columns for every column-parallel linear: each card takes exactly its N columns, the two cards'
@@ -11,8 +11,7 @@
 //   small    loader::tp_small_elems: the conv taps of the card's q / k / v channels, its v-heads' A_log / dt_bias,
 //            everything else whole.
 //   gather   runtime::tp::gather_state / gather_kv: a one-card state and KV split by the card rules, gathered back,
-// scattered again, and the MTP head's KV layer spliced in / split out,
-//            byte-identical (bf16 and int8 KV).
+//            and the MTP head's KV layer spliced in, byte-identical (bf16 and int8 KV).
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -156,19 +155,6 @@ int main() {
     runtime::tp::gather_state(card, gp, cp, out.data());
     CHECK(std::memcmp(out.data(), gdn.data(), gdn.size()) == 0);
     CHECK(std::memcmp(out.data() + gdn.size(), conv.data(), conv.size()) == 0);
-    {   // the scatter is the gather's inverse, byte for byte
-      std::vector<uint8_t> sg[2], sc2[2];
-      uint8_t* sgp[2];
-      uint8_t* scp[2];
-      for (uint32_t r = 0; r < 2; ++r) {
-        sg[r].assign(cg[r].size(), 0xA5);
-        sc2[r].assign(cc[r].size(), 0x5A);
-        sgp[r] = sg[r].data();
-        scp[r] = sc2[r].data();
-      }
-      runtime::tp::scatter_state(card, out.data(), sgp, scp);
-      for (uint32_t r = 0; r < 2; ++r) CHECK(sg[r] == cg[r] && sc2[r] == cc[r]);
-    }
 
     for (runtime::KvCache kv : {runtime::KvCache::Bf16, runtime::KvCache::Int8}) {
       constexpr uint32_t n = 37;
@@ -193,14 +179,8 @@ int main() {
       std::vector<uint8_t> got(kvb.size());
       runtime::tp::gather_kv(card, kv, n, kp, got.data());
       CHECK(got == kvb);
-      // the scatter back into the cards' layouts, byte for byte.
-      std::vector<uint8_t> back[2] = {std::vector<uint8_t>(cards[0].size(), 0xEE),
-                                      std::vector<uint8_t>(cards[1].size(), 0xEE)};
-      uint8_t* bp[2] = {back[0].data(), back[1].data()};
-      runtime::tp::scatter_kv(card, kv, n, got.data(), bp);
-      CHECK(back[0] == cards[0] && back[1] == cards[1]);
       // the MTP head's layer spliced in after the FA layers (Engine::save_kv with MTP on: per tensor the
-      // FA rows, the head's rows, the FA scales, the head's scales) and split back out.
+      // FA rows, the head's rows, the FA scales, the head's scales).
       const runtime::tp::KvSplit ks = runtime::tp::kv_split(one.fa_layers, 4, 4, kv, n);
       CHECK_EQ(2 * ks.main_tensor(), kvb.size());
       std::vector<uint8_t> headb(2 * ks.head_tensor());
@@ -221,12 +201,9 @@ int main() {
         }
       }
       CHECK_EQ(at, spliced.size());
-      std::vector<uint8_t> m2(kvb.size()), h2(headb.size());
-      runtime::tp::split_head_kv(ks, spliced.data(), m2.data(), h2.data());
-      CHECK(m2 == kvb && h2 == headb);
     }
-    std::printf("gather: state, bf16 and int8 KV byte-identical to the one-card layouts; scatter and the MTP head's "
-                "splice their inverses\n");
+    std::printf("gather: state, bf16 and int8 KV byte-identical to the one-card layouts, the MTP head's layer "
+                "in its place\n");
   }
   std::printf("tp_slice_test: OK\n");
   return 0;

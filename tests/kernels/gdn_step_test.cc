@@ -23,8 +23,7 @@
 // arbitrarily close to zero by cancellation and a raw per-element ratio there
 // would measure the cancellation, not the kernel. Above the RMS the floor does
 // nothing and the bar is the ordinary relative error; the plain relative error
-// over the elements at or above the RMS is printed alongside, so both numbers
-// are on the record.
+// over the elements at or above the RMS is printed alongside.
 //
 // Three things are checked, and the third does not go through the reference at
 // all - a shared misreading of *which* ring slots the conv window covers would
@@ -133,10 +132,9 @@ Err compare_f32(const std::vector<float>& got, const std::vector<float>& ref) {
     // false, and the worst-error scan simply declines to see it - a kernel that
     // returned all-NaN would pass with a reported error of 0. `gdn_o` is built
     // from an exp'd decay times a running state, which is exactly the shape of
-    // arithmetic that produces one. (attn_test's compare_f32 has carried this
-    // check since the attention wave; this closes the same hole here. The
-    // reference itself is checked too: a non-finite `ref` would mean the
-    // fixture, not the kernel, and the tolerance below would be meaningless.)
+    // arithmetic that produces one. (The reference itself is checked too: a
+    // non-finite `ref` would mean the fixture, not the kernel, and the
+    // tolerance below would be meaningless.)
     CHECK(std::isfinite(ref[i]));
     CHECK(std::isfinite(got[i]));
     const double d = std::fabs(double(got[i]) - double(ref[i])), a = std::fabs(double(ref[i]));

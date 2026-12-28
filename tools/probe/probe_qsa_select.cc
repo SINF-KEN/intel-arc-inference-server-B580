@@ -33,8 +33,6 @@ using runtime::prefill::arg_val;
 using runtime::prefill::PtrArg;
 constexpr uint32_t kListRow = 2064;
 // tools/probe/CMakeLists.txt PSEL_ARMS, in its order
-// (2026-12-02, 8192 rows 24-32k deep: 1024 lanes 2.7x prod's 256, 512 1.5x; a sub-group-aggregated histogram did not
-// pay at 256)
 const char* const kArms[] = {"w1024", "w512"};
 
 double median(std::vector<double> v) {

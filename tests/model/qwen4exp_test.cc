@@ -24,7 +24,7 @@ using model::Q4LinearId;
 using model::Q4Placement;
 using model::Qwen4ExpDesc;
 
-// The original's config.json (its keys and values, read 2026-10-08; vision_config elided - the engine
+// The original's config.json (its keys and values; vision_config elided - the engine
 // skips the tower and holds none of it), at `layers` layers of the real pattern.
 std::string real_config(uint32_t layers = 48, uint32_t base = 20000000, const std::string& quant = "") {
   std::string lt;
@@ -93,12 +93,12 @@ void refused(const std::string& cfg, const std::string& from, const std::string&
              [](const common::json::Value& c) { model::check_qwen4exp_config(model::qwen4exp(), c); });
 }
 
-// tools/quantize/qwen4exp/shapes/<name>.config.json: the shape configs transformers' Qwen4Config / Qwen4MoeConfig wrote.
+// tools/testdata/<name>.config.json: the shape configs transformers' Qwen4Config / Qwen4MoeConfig wrote.
 constexpr char kQ4dConfig[] = {
-#embed "../../tools/quantize/qwen4exp/shapes/q4d.config.json" suffix(, 0)
+#embed "../../tools/testdata/q4d.config.json" suffix(, 0)
 };
 constexpr char kQ4mConfig[] = {
-#embed "../../tools/quantize/qwen4exp/shapes/q4m.config.json" suffix(, 0)
+#embed "../../tools/testdata/q4m.config.json" suffix(, 0)
 };
 
 template <class F>

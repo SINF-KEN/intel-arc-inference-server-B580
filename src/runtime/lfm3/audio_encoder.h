@@ -51,8 +51,11 @@ class AudioEncoder {
   AudioEncoder& operator=(const AudioEncoder&) = delete;
 
   struct Encoded {
-    std::vector<uint16_t> rows;   // bf16 [n][kOutHidden], n = ceil(frames / 8)
-    double ms = 0;                // the encode's wall time, the features' upload and the rows' read back included
+    // bf16 [n][kOutHidden], n = ceil(frames / 8), on the card, where the pass reads them: no read back to the host
+    // (31 MB for a 600 s clip)
+    std::shared_ptr<const l0::Mem> rows;
+    uint32_t n = 0;
+    double ms = 0;   // the encode's wall time, the features' upload included
     // B70_PREFILL_PROFILE=2: (stage, entry) -> launches, device ms (ds_conv, ds_lin, fold, conv_in, conv, qkv,
     // attn_prep, flash, conv_out, o_proj, w13, w2, proj)
     std::map<std::pair<std::string, std::string>, std::pair<size_t, double>> profile;

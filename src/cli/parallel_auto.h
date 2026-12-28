@@ -1,20 +1,19 @@
 #pragma once
-// --parallel auto's decisions before the load, from the checkpoint's config.json: whether a Qwen3.8 model and
-// the asked context fit one card, whether b70-serve takes tensor parallel, and whether l0-int8 runs on the
-// int8 context.
+// Decided before the load: the mode --parallel auto takes, for b70-serve and b70-decode alike, and from the checkpoint's
+// config.json whether l0-int8 runs on the int8 context.
+#include <array>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
+#include <print>
 #include <sstream>
 #include <string>
 
+#include "cli/pipeline_args.h"
+#include "common/enum_reflect.h"
 #include "common/json.h"
-
-#include "cli/max_len.h"
 #include "loader/loader.h"
-#include "loader/mtp_layout.h"
 #include "model/model_desc.h"
-#include "runtime/memory_plan.h"
-#include "runtime/pipeline_plan.h"
 
 namespace cli {
 
@@ -44,50 +43,46 @@ inline bool int8_context_model(const std::string& path) {
   }
 }
 
-// The zero-config cleanup's `--parallel auto` for the Qwen family (Qwen3.8): one card
-// when the model and the asked context fit it, else tensor parallel. Decided before the load, from the
-// checkpoint's descriptor (config.json architectures[0]) and the planner's weight model
-// (runtime::pp_weights at the int8 head, plus the MTP head when it loads); `--max-len auto` asks for
-// runtime::kMinAutoMaxLen, the smallest context auto plans (it then gives the card's largest). The
-// load-time plan (cli::settle) holds an explicit length to the real bytes and refuses with its
-// breakdown, so an estimate a little off costs a clear message, never a wrong run. `vision_bytes`: b70-serve's
-// --vision tower, which one card holds beside the model (cli::VisionSide::planned_bytes; 0 without it).
-inline bool fits_one_card(const std::string& snapshot_dir, const MaxLenArg& max_len, bool mtp, runtime::KvCache kv,
-                          const runtime::PrefillPath& pf, size_t card_bytes, size_t reserve, size_t vision_bytes) {
-  std::ifstream f(snapshot_dir + "config.json");
-  if (!f) return true;   // the load reports the checkpoint's problem by name
-  std::stringstream ss;
-  ss << f.rdbuf();
-  const common::json::Value config = common::json::parse(ss.str());
-  const common::json::Value* archs = config.find("architectures");
-  if (!archs || !archs->is_array() || archs->arr().empty() || !archs->arr()[0].is_string()) return true;
-  const model::ModelDesc& d = model::desc_for_architecture(archs->arr()[0].str());
-  const size_t weights =
-      runtime::pp_weights(d, model::WeightKind::Int8).total() + (mtp ? loader::mtp_head_bytes(d) : 0);
-  const uint32_t len = max_len.is_auto ? runtime::kMinAutoMaxLen : max_len.value;
-  const runtime::MemoryPlan p = runtime::plan(d, len, mtp, weights, pf, kv);
-  return p.total() + reserve + vision_bytes <= card_bytes;
-}
+// --parallel auto, one rule for every model: two cards where two usable ones are there and the model runs on two, with one
+// request as with several. The prompt pass, the KV cache, the asked context and the images have no part in it: tensor
+// parallel runs them all, and its context is the longer one.
+struct ParallelModel {
+  const char* name;
+  bool tp;               // runs split over two cards
+  bool one_card;         // runs on one card
+  uint32_t pairs_from;   // four cards: two pairs from this many requests on, each running half of them (0: no replica-tp)
+};
+inline constexpr ParallelModel kParallelQwen38{"Qwen3.8-27B", true, true, 2};
+inline constexpr ParallelModel kParallelQwen4{"Qwen4-35B-A3B", true, true, 2};
+inline constexpr ParallelModel kParallelFlashNext{"Qwen3.8-Flash-Next", true, false, 2};
+inline constexpr ParallelModel kParallelInkling{"Inkling 2 Mini", true, true, 3};   // a pair's page pool takes two requests or more
+inline constexpr ParallelModel kParallelMuse{"Muse Glimmer 1.5", true, true, 0};
+inline constexpr ParallelModel kParallelD1{"d1", false, true, 0};
+inline constexpr std::array kParallelModels{kParallelQwen38,  kParallelQwen4, kParallelFlashNext,
+                                            kParallelInkling, kParallelMuse,  kParallelD1};
 
-// applied after the tensor-parallel bars: --parallel auto's tensor-parallel choice for b70-serve -
-// Qwen3.8 (config.json's architectures[0]) on two or four visible B70s (the hardware gate holds each pair to peer access both
-// ways), when the context is auto and nothing asked is something TP does not run (`blocked`: the l0-int8 prefill;
-// --spec dflash serves tp beside its drafter). An asked --max-len keeps auto's one-card / tp rule; --max-num-seqs
-// above 1 never comes here (replica or one card's slots: cli::resolve_max_num_seqs).
-// ON since 2026-11-10: the speed bar holds (1.46x / 1.47x) and the f32-judged
-// twin count finds TP no worse than one card's own paths per divergence
-// (0.30 against 0.55 rejected) and on every path; the remaining divergences are roundings one card shows too.
-inline constexpr bool kTpAuto = true;
-inline bool tp_auto(const std::string& snapshot_dir, const MaxLenArg& max_len, uint32_t cards, bool blocked) {
-  if (!kTpAuto || (cards != 2 && cards != 4) || !max_len.is_auto || blocked) return false;
-  std::ifstream f(snapshot_dir + "config.json");
-  if (!f) return false;
-  std::stringstream ss;
-  ss << f.rdbuf();
-  const common::json::Value config = common::json::parse(ss.str());
-  const common::json::Value* archs = config.find("architectures");
-  return archs && archs->is_array() && !archs->arr().empty() && archs->arr()[0].is_string() &&
-         archs->arr()[0].str() == "Qwen3_5ForConditionalGeneration";
+struct ParallelChoice {
+  Parallel mode;
+  std::string why;
+};
+// `cards` usable ones (Hardware::cards), `no_peer` why more visible ones are not (Hardware::no_peer); `one_card_only`: an
+// asked option that runs on one card alone, with its reason ("" none).
+inline ParallelChoice choose_parallel(const ParallelModel& m, uint32_t cards, uint32_t requests,
+                                      const std::string& no_peer = "", const std::string& one_card_only = "") {
+  if (m.one_card && !one_card_only.empty()) return {Parallel::One, one_card_only};
+  if (!m.tp) return {Parallel::One, std::string(m.name) + " runs on one card"};
+  if (cards < 2) return {Parallel::One, no_peer.empty() ? "one card visible" : no_peer};
+  if (cards == 4 && m.pairs_from != 0 && requests >= m.pairs_from)
+    return {Parallel::ReplicaTp, "four cards: two pairs, every layer split over each pair's two"};
+  return {Parallel::Tp, cards == 4 ? "every layer split over one pair of the four cards" : "every layer split over both cards"};
+}
+// The mode to run: the asked one, or auto's, said in one line.
+inline Parallel resolve_parallel(Parallel asked, const ParallelModel& m, uint32_t cards, uint32_t requests,
+                                 const std::string& no_peer = "", const std::string& one_card_only = "") {
+  if (asked != Parallel::Auto) return asked;
+  const ParallelChoice c = choose_parallel(m, cards, requests, no_peer, one_card_only);
+  std::print(stderr, "parallel: auto -> {} ({})\n", common::enum_name(c.mode), c.why);
+  return c.mode;
 }
 
 }  // namespace cli

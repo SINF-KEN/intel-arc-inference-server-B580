@@ -18,12 +18,10 @@
 //
 // Timing: each arm is the GPU span between two global timestamps on the in-order list around
 // the arm's launches (gaps between launches included, as the engine pays them); a warm-up
-// burst, then `rounds` rounds, the four arms in a rotating order per round (interleaved;
-// docs/probe-w4a8-2026-09-23.md). Medians over rounds, and the median of each round's
-// paired ratio 2 x 2048 / 4096. The stop rule: the summed h8 linear time a
-// 4096-token prompt pays (each shape x its layer count) must be >= 5 % lower at M = 4096.
-//
-// PROBE-ONLY: no production file is edited.
+// burst, then `rounds` rounds, the four arms in a rotating order per round (interleaved).
+// Medians over rounds, and the median of each round's
+// paired ratio 2 x 2048 / 4096. PASS: the summed h8 linear time a
+// 4096-token prompt pays (each shape x its layer count) is >= 5 % lower at M = 4096.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>

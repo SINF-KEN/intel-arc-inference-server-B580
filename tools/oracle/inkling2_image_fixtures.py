@@ -3,7 +3,7 @@
 
     inkling2_image_fixtures.py <Inkling 2 Mini snapshot dir> [tests/vision/inkling_fixtures] [tests/vision/fixtures]
 
-Run once with a venv that has transformers 5.26.x, torch, torchvision and pillow (the b70-vis venv); the output is
+Run once with a venv that has transformers 5.26.x, torch, torchvision and pillow; the output is
 committed. <snapshot dir> holds the checkpoint's processor_config.json (Inkling2ImageProcessor: size 40 x 40, mean and
 std 0.5, rescale 1/255), which is copied beside the fixtures.
 

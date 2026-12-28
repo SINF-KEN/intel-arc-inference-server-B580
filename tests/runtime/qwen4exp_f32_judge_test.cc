@@ -8,8 +8,8 @@ int main() {
   const auto accepts = [](uint64_t pf_bad, uint64_t dec_bad, uint32_t pf_tokens, uint32_t dec_tokens) {
     return q4judge::RelativeCounts{pf_bad, dec_bad, pf_tokens, dec_tokens}.passes();
   };
-  CHECK(accepts(1279, 1089, 32, 32));   // measured L18
-  CHECK(accepts(8885, 8413, 29, 28));   // measured L37
+  CHECK(accepts(1279, 1089, 32, 32));   // 18 layers
+  CHECK(accepts(8885, 8413, 29, 28));   // 37 layers
   CHECK(accepts(6, 5, 0, 0));          // exactly 1.2x
   CHECK(!accepts(7, 5, 0, 0));
   CHECK(!accepts(5, 4, 0, 0));         // no rounding up an integer budget

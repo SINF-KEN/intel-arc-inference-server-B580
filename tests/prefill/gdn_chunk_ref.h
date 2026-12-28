@@ -37,11 +37,9 @@
 //               ^^^ NOTE THE SIGN. FLA stores A positive
 //               (chunk_scaled_dot_kkt.py) and NEGATES it on the way into the
 //               solve (`solve_tril.py:82`: b_A = -tl.where(m_A, b_A, 0)).
-//               algebra section writes (I - A)^-1, which is a
-//               transcription error in the plan: at L = 2 the recurrence needs
+//               (I + A)^-1 and not (I - A)^-1: at L = 2 the recurrence needs
 //               the coefficient on Delta_0 inside vn_1 to be
-//               -beta_1 exp(g_1) (k_1 . k_0) = -A[1][0], and (I - A)^-1 gives
-//               +A[1][0]. Derived by hand, then confirmed against the FLA line.
+//               -beta_1 exp(g_1) (k_1 . k_0) = -A[1][0].
 //   vb[j][x]  = rne( v[j][x] * beta[j] )                         Q1  bf16 (wy_fast:88)
 //   kb[j][k]  = rne( k[j][k] * beta[j] * exp(gc[j]) )            Q2  bf16 (wy_fast:110)
 //   u[i][x]   = rne( SUM_{j<=i} T[i][j] * f32(vb[j][x]) )        Q3  bf16 (wy_fast:89)
@@ -65,11 +63,6 @@
 //   * **Q_SCALE is folded into q at read**, not applied as FLA's trailing
 //     `* scale` (chunk_o.py:137). Algebraically the same for both terms of `o`,
 //     and it is what makes our `q` decode's `qf_s` (gdn_step.cl:312).
-//     (`pf_gdn_scan_dpas`, the reverted DPAS kernel, removed 2026-11-15,
-//     folded it onto the ACCUMULATED dot instead - one fp32 multiply where there
-//     are 128 - because the DPAS A operand must be the bf16 word itself. The
-//     line above is what `pf_gdn_scan`
-//     does. docs/prefill-gdn-scan-dpas-2026-09-05.md.)
 //
 // Two deliberate deviations from FLA: its `solve_tril`
 // rounds T to bf16 (chunk.py:47-49) and its `chunk_delta_h` rounds `v_new`
@@ -77,9 +70,8 @@
 //
 // **Q1-Q4 are the four bf16 roundings the chunked form ADDS and for which
 // decode has no twin**; every other rounding is one of gdn_step.cl's P1-P8.
-// They are kept because they are the reference vLLM runs, and they are the
-// dominant term of the numerics band
-// (docs/prefill-l1-preregistration-2026-09-05.md).
+// They are the reference's own (vLLM runs them), and they are the
+// dominant term of the numerics band.
 //
 // ---------------------------------------------------------------------------
 // Reduction orders, stated once and mirrored by the kernels
@@ -87,62 +79,37 @@
 //   * `pf_gdn_A`'s k·k and `pf_gdn_A2`'s q·k use gdn_step.cl:52-65's band tree:
 //     band `b` accumulates 8 terms in ASCENDING kk with explicit `fma`, then
 //     the 16 band partials collapse with stride = 8, 4, 2, 1.
-//     **The quadrant retiling (2026-09-05) re-tiled BOTH kernels onto a quadrant grid with
-//     a 2 x 2 output tile and fp32 operands staged in SLM, and the order above
-//     DID NOT CHANGE** - that is the point worth recording here. The kernels'
+//     Both kernels run on a quadrant grid with
+//     a 2 x 2 output tile and fp32 operands staged in SLM; their
 //     `tile_dot` writes the same collapse as its own expression,
 //         ((P0+P8)+(P4+P12)) + ((P2+P10)+(P6+P14))
 //       + ((P1+P9)+(P5+P13)) + ((P3+P11)+(P7+P15)),
 //     which is what the strided loop above expands to, so that the live set is
-//     four `float4` instead of sixteen. Q_SCALE moved from the point of use to
-//     the point of staging, which is the same fp32 multiply of the same two
+//     four `float4` instead of sixteen. Q_SCALE is folded in at
+//     the point of staging, the same fp32 multiply of the same two
 //     values. `gdn_wy_test` cases 7 and 7a hold both kernels **bit-identical**
-//     to `pf_gdn_A_legacy` / `pf_gdn_A2_legacy`, the pre-A28 text kept in the
-//     same `.cl`; docs/prefill-gdn-a2a-simd32-2026-09-05.md.
-//     **2026-09-05: `pf_gdn_A2`'s staging loop was replaced by `pf_gdn_A`'s
-//     (clamped row + `vload4`/`vstore4`) and, again, the order DID NOT CHANGE**
-//     - the staged value is still `bf16f(word) * Q_SCALE`, the same single fp32
-//     multiply of the same two values, so case 7 still holds bit equality.
-//     docs/prefill-gdn-scan-dpas-2026-09-05.md.
+//     to `pf_gdn_A_legacy` / `pf_gdn_A2_legacy`, the untiled forms in the same `.cl`.
 //   * **the scan's two 128-term contractions (`w · S` and `q · S`) are ONE
 //     ascending-k `fma` chain per output** - `asc_dot` below, not `band_dot`.
-//     `pf_gdn_scan` was rewritten to give each work-item an output tile of
-//     8 with a private ascending-k accumulation (the band tree cost 640
-//     barriers per 64-position sub-chunk and 0.64 TFLOP/s), and this file
-//     mirrors the kernel it is a reference for. **Consequence worth stating
-//     plainly: on these two sums the CPU reference's order is now closer to the
-//     chunked kernel's than to decode's `gdn_step`** - which is the right way
-//     round, because case 1 grades `gdn_chunk` against a same-order fp32
-//     reference while case 2 grades it against decode on the device, and
-//     keeping those two comparisons distinct is the whole point of having both.
-//     The pre-registration for the re-measured band is
-//     docs/prefill-gdn-scan-2026-09-05.md.
-//     **2026-09-05: a DPAS rewrite of all three matmuls was built and MEASURED
-//     (0.8491 ms/layer/chunk, 3.997x) and REVERTED on the token gate** - DPAS
-//     takes bf16 operands, so it rounds `S`, `vn`, `D` and `A2` at the multiply
-//     (five new roundings, "R1-R4"), and `prefill_gate_rtn_test` fell to 92/93
-//     determined rows while Vishva's `code` prompt's `gdn_state` cosine fell to
-//     0.998499499 from 0.999780657. The kernel, `pf_gdn_scan_dpas`, was
-//     launched by nothing and removed 2026-11-15 (git keeps it); **this file
-//     mirrors `pf_gdn_scan`**, which has none of those roundings. docs/prefill-gdn-scan-dpas-2026-09-05.md.
+//     `pf_gdn_scan` gives each work-item an output tile of
+//     8 with a private ascending-k accumulation, and this file
+//     mirrors the kernel it is a reference for: on these two sums its order is the
+//     chunked kernel's, not decode's `gdn_step`'s.
+//     Case 1 grades `gdn_chunk` against this same-order fp32
+//     reference, case 2 against decode on the device.
 //   * every triangular sum (`u`, `w`, and o's A2 term) runs `j` ASCENDING with
-//     explicit `fma` and one accumulator. **`pf_gdn_wu` was re-tiled
+//     explicit `fma` and one accumulator. `pf_gdn_wu` tiles the outputs
 //     (an 8 x 2 output tile on a mirror-paired position block, `vb`/`kb` staged
 //     in SLM as fp32, `T` staged transposed, the 128 output columns split
-//     across grid.z) and this line did NOT have to change** - that is the fact
-//     worth recording here rather than a new order. The re-tiling changes which
-//     work-item owns which output and how many times each operand is loaded;
-//     it does not change that each output is one ascending-`j` `fma` chain over
+//     across grid.z): the tiling decides which work-item owns which output, and
+//     each output stays one ascending-`j` `fma` chain over
 //     the same values, so `wu` below is bit-for-bit what the kernel computes and
-//     `gdn_wy_test` case 6 asserts kernel-vs-kernel bit equality on top. Note
-//     that this file already stages `vb`/`kb` as widened fp32 (`f32(rne(...))`
-//     below), which is exactly what the kernel's SLM now holds: the rounding
-//     point Q1/Q2 is unmoved, only the container changed.
+//     `gdn_wy_test` case 6 asserts kernel-vs-kernel bit equality on top.
 //     The tiled kernel's shared `j` range over-runs a block's triangle by 12 of
 //     260 `(i,j)` pairs; those terms are `fma(0.0f, vb, acc)` because
 //     `pf_gdn_solve` writes exactly `0.0f` above the diagonal, and adding `+0.0`
-//     to an accumulator that started at `+0.0` is the identity in fp32. This
-//     reference does not model them, and does not need to.
+//     to an accumulator that started at `+0.0` is the identity in fp32, so this
+//     reference leaves them out.
 //   * the cumulative gate is an ascending fp32 running sum inside a 64-chunk,
 //     restarting at every chunk boundary (`tl.cumsum`'s order).
 //   * `1.0f / sqrt(x)`, never `rsqrt`; explicit `fma`; plain `exp`, never

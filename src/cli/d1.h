@@ -40,6 +40,8 @@ inline bool is_d1(const std::string& path) {
 // most 32), every question's last row through the head at kAsked ids (a choice of 26 options in two forms, d1's
 // readout: A and " A"); ids drawn below the vocabulary.
 inline constexpr uint32_t kAsked = 52;
+// the decoded audio (16 kHz fp32) the requests being answered hold at most, together
+inline constexpr size_t kLiveAudioBytes = size_t(2) << 30;
 inline runtime::lfm3::Sequence synthetic(uint32_t len, uint32_t questions, uint32_t vocab) {
   runtime::lfm3::Sequence s;
   const uint32_t q = std::max(1u, std::min(32u, len / (2 * questions)));
@@ -153,15 +155,15 @@ inline int bench_audio(const std::string& path, const std::vector<uint32_t>& sec
       enc.push_back(e.ms);
     }
     std::sort(enc.begin(), enc.end());
-    const uint32_t n = uint32_t(e.rows.size() / runtime::lfm3::AudioEncoder::kOutHidden);
-    const auto rows = std::make_shared<const std::vector<uint16_t>>(std::move(e.rows));
+    const uint32_t n = e.n;
+    const std::shared_ptr<const void> rows(e.rows, e.rows->ptr());
     // the clip's run from row 1 (its markers' rows around it), the questions after the state
     auto sequence = [&](uint32_t questions) {
       runtime::lfm3::Sequence s = synthetic(n + 2 + 32 * questions, questions, pass.desc().vocab);
       for (uint32_t& id : s.ids)
         if (id == audio_id) --id;
       std::fill(s.ids.begin() + 1, s.ids.begin() + 1 + n, audio_id);
-      s.media.emplace_back(1u, rows);
+      s.media.push_back({1, n, rows});
       return s;
     };
     for (uint32_t questions : {1u, 16u}) {

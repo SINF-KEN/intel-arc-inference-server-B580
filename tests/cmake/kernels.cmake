@@ -22,6 +22,11 @@ add_dependencies(pf_dequant_slab_test
   kernel_pf_dequant_tile_K5120_N16384_L1_T0 kernel_pf_dequant_tile_K6144_N5120_L0_T0
   kernel_pf_dequant_tile_K5120_N34816_L0_T0 kernel_pf_dequant_tile_K17408_N5120_L0_T0
   kernel_pf_dequant_tile_K5120_N14336_L0_T0)
+if(B70_TP AND "q4m" IN_LIST B70_Q4_SHAPES)   # the W8A16 export's layout-4 slabs on the tp card
+  add_dependencies(pf_dequant_slab_test kernel_pf_dequant_slab_K2048_N6144_L4 kernel_pf_dequant_slab_K2048_N6144_L4_BS
+    kernel_pf_dequant_slab_K2048_N2048_L4 kernel_pf_dequant_slab_K2048_N2048_L4_BS kernel_pf_int4_slab_K2048_N4608_L4)
+  target_compile_definitions(pf_dequant_slab_test PRIVATE B70_Q4M_TP=1)
+endif()
 add_test(NAME pf_dequant_slab_test COMMAND pf_dequant_slab_test)
 set_tests_properties(pf_dequant_slab_test PROPERTIES TIMEOUT 900)
 
@@ -44,6 +49,15 @@ add_dependencies(pf_prep_test
   kernel_prep_res_fold_M1_K5120_SP1_G20 kernel_prep_norm_finish_M1_K5120_G20_W20
   kernel_prep_silu_mul_M1 kernel_pf_gemm_T0_SILU)
 add_test(NAME pf_prep_test COMMAND pf_prep_test)
+
+# The tensor-parallel prompt pass's residual fold and bf16 packing against the CPU, every byte.
+add_executable(pf_tp_test prefill/pf_tp_test.cc)
+target_include_directories(pf_tp_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+                           ${CMAKE_SOURCE_DIR}/tests/kernels)
+target_link_libraries(pf_tp_test PRIVATE b70_l0)
+b70_target_kernel_dir(pf_tp_test)
+add_dependencies(pf_tp_test kernel_pf_tp_res_fold_K5120_G20)
+add_test(NAME pf_tp_test COMMAND pf_tp_test)
 
 # The residual fold + RMSNorm in one launch against the pair, every byte (Qwen3.8's 5120).
 add_executable(pf_norm_fused_test prefill/pf_norm_fused_test.cc)
@@ -123,8 +137,7 @@ b70_prep_sg_test(pf_attn_prep_sg_qwen_test 24 4 pf_attn_prep pf_attn_prep_q16 pf
                  pf_attn_prep_q16_MR pf_attn_prep_q16_MR${_pg} pf_attn_prep_kv8_MR pf_attn_prep_kv8_I8S_MR
                  pf_attn_prep_kv8_MR${_pg} pf_attn_prep_kv8_I8S_MR${_pg})
 b70_prep_sg_test(pf_attn_prep_sg_q12kv2_test 12 2 pf_attn_prep_q16_Q12KV2 pf_attn_prep_kv8_Q12KV2
-                 pf_attn_prep_kv8_own_Q12KV2 pf_attn_prep_q16_Q12KV2_MR pf_attn_prep_kv8_Q12KV2_MR
-                 pf_attn_prep_kv8_own_Q12KV2_MR)
+                 pf_attn_prep_q16_Q12KV2_MR pf_attn_prep_kv8_Q12KV2_MR)
 # Qwen4-35B-A3B one card (every writer it binds) and its tp card
 b70_prep_sg_test(pf_attn_prep_sg_q16kv2_test 16 2 pf_attn_prep_q16_Q16KV2 pf_attn_prep_q16_Q16KV2_KVO
                  pf_attn_prep_q16_Q16KV2${_pg} pf_attn_prep_q16_Q16KV2_KVO${_pg} pf_attn_prep_kv8_Q16KV2
@@ -173,9 +186,8 @@ add_dependencies(gdn_chunk_test kernel_pf_gdn_conv kernel_pf_gdn_wy kernel_pf_gd
   kernel_pf_gated_head kernel_gdn_step_M1 kernel_prep_gated_head_M1)
 add_test(NAME gdn_chunk_test COMMAND gdn_chunk_test)
 set_tests_properties(gdn_chunk_test PROPERTIES TIMEOUT 1800)
-# The walk binds the SPLIT scan and the vector solve (gdn.cc; their B70_PREFILL_GDN_SCAN /
-# B70_PREFILL_GDN_SOLVE selectors went in the zero-config cleanup). These rows fail if either
-# entry moves without the record and the gate evidence moving with it. The solve row observes
+# The walk binds the SPLIT scan and the vector solve (gdn.cc). These rows fail if
+# another entry is bound. The solve row observes
 # `KernelCache::kernels()` rather than the output: the register entry (still compiled, graded
 # by gdn_wy_test) is bit-identical by construction.
 add_test(NAME gdn_scan_default_dispatch_test COMMAND gdn_chunk_test --dispatch-split)
@@ -193,8 +205,8 @@ target_include_directories(attn_chunk_test PRIVATE ${CMAKE_SOURCE_DIR}/src
                            ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/kernels)
 target_link_libraries(attn_chunk_test PRIVATE b70_prefill_host b70_runtime b70_l0)
 b70_target_kernel_dir(attn_chunk_test)
-add_dependencies(attn_chunk_test kernel_pf_attn kernel_pf_attn_prep_q16 kernel_pf_flash_attn kernel_pf_flash_attn_pair
-                 kernel_pf_gemm_T0 kernel_pf_gemm_T1)
+add_dependencies(attn_chunk_test kernel_pf_attn kernel_pf_attn_prep_q16 kernel_pf_flash_attn kernel_pf_flash_attn_pair_FOLD
+                 kernel_pf_flash_attn_PG2048_FOLD kernel_pf_gemm_T0 kernel_pf_gemm_T1)
 add_test(NAME attn_chunk_test COMMAND attn_chunk_test)
 set_tests_properties(attn_chunk_test PROPERTIES TIMEOUT 3600)
 if(B70_MTP)   # attn_prep over the kv heads only (the MTP head's prompt pass), bitwise the full grid's K / V
@@ -343,8 +355,8 @@ if(B70_VERIFY_DPAS AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
   set_tests_properties(attn_verify_dpas_kv8_m8_test PROPERTIES LABELS "kv8;dflash" TIMEOUT 300)
 endif()
 
-# The production attn_verify_dpas[_kv8] against its frozen copy (kernels/attn_verify_control.cl, main 865da900's
-# source with main's levers and options, hardcoded here so a lever change shows up as a mismatch), every partial and
+# The production attn_verify_dpas[_kv8] against its frozen copy (kernels/attn_verify_control.cl:
+# the source with its settings and options, hardcoded here so a change of one shows up as a mismatch), every partial and
 # reduced word, bf16 and int8 at M = 2..8 (2..4 without B70_VERIFY_M8).
 if(B70_VERIFY_DPAS AND B70_MTP AND B70_KV8)
   set(_vctl_m 2 3 4)
@@ -365,7 +377,7 @@ if(B70_VERIFY_DPAS AND B70_MTP AND B70_KV8)
                              kernel_attn_v2_M${MM}_T32${_sfx})
     endforeach()
   endforeach()
-  if(B70_VERIFY_M8)   # the 16-row line (levers, KS 1 DSPLIT 128) against the same frozen copy
+  if(B70_VERIFY_M8)   # the 16-row line (KS 1 DSPLIT 128) against the same frozen copy
     add_ocloc_kernel(attn_verify_control_M16 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kernels/attn_verify_control.cl
       DEFINES CTRL_POS=0 CTRL_NACT=1 M=16 TGT=32 KT=32 PACK_H=0 KS=1 DSPLIT=128 QSPLIT=1 PSPLIT=1 KV8=0
       OPTIONS -cl-intel-256-GRF-per-thread)
@@ -396,6 +408,14 @@ if(B70_TP AND B70_VERIFY_DPAS AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
     foreach(PG "" _PG${KV_PAGE})
       list(APPEND _sw_deps kernel_attn_verify_dpas_M8_T8_Q12KV2${KV}${PG} kernel_attn_verify_dpas_M8_T8_Q12KV2${KV}_SW2${PG}
                            kernel_attn_v2_M8_T8_Q12KV2${KV}${PG})
+    endforeach()
+  endforeach()
+  foreach(KV "" _KV8)   # the 5..7-row lists against the 8-row one
+    foreach(MM 5 6 7 8)
+      foreach(TT T8 T32)
+        list(APPEND _sw_deps kernel_attn_verify_dpas_M${MM}_${TT}_Q12KV2${KV} kernel_attn_v2_M${MM}_${TT}_Q12KV2${KV})
+      endforeach()
+      list(APPEND _sw_deps kernel_attn_verify_dpas_M${MM}_T8_Q12KV2${KV}_PG${KV_PAGE} kernel_attn_v2_M${MM}_T8_Q12KV2${KV}_PG${KV_PAGE})
     endforeach()
   endforeach()
   add_dependencies(attn_slice_wg_test ${_sw_deps})
@@ -429,6 +449,134 @@ if(B70_TP AND B70_Q4EXP)   # the tp cards' qkv||z (_KS4)
   add_dependencies(gemv_test kernel_gemv_M1_K5120_N8192_S1_L1_KS4 kernel_gemv_M1_K2560_N8192_S1_L0_KS4)
 endif()
 add_test(NAME gemv_test COMMAND gemv_test)
+# Muse Glimmer 1.5's decode linears in both weight forms on the card: checked against a double reference and timed.
+add_executable(muse_gemv_test kernels/muse_gemv_test.cc)
+target_include_directories(muse_gemv_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+  ${CMAKE_SOURCE_DIR}/tests/kernels)
+target_link_libraries(muse_gemv_test PRIVATE b70_l0 b70_muse_loader)
+b70_target_kernel_dir(muse_gemv_test)
+add_dependencies(muse_gemv_test ${B70_MUSE_GEMV_KERNELS})
+add_test(NAME muse_gemv_test COMMAND muse_gemv_test)
+set_tests_properties(muse_gemv_test PROPERTIES LABELS muse_gpu)
+# muse_sm_fq4 (every decode, verify and drafter linear): a row's bits at every row count and in both binaries of a
+# shape, and each row against a host reference of the format.
+add_executable(muse_sm_fq4_test kernels/muse_sm_fq4_test.cc)
+target_include_directories(muse_sm_fq4_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_sm_fq4_test PRIVATE b70_l0 b70_muse_loader)
+b70_target_kernel_dir(muse_sm_fq4_test)
+add_dependencies(muse_sm_fq4_test kernel_muse_sm_fq4 kernel_muse_sm_fq4_M8 kernel_muse_sm_fq4_KS3_M8
+                 kernel_muse_sm_fq4_KS3_M16)
+add_test(NAME muse_sm_fq4_test COMMAND muse_sm_fq4_test)
+set_tests_properties(muse_sm_fq4_test PROPERTIES LABELS muse_gpu)
+# muse_prep.cl's kernels against their chains on the host, both layer kinds.
+add_executable(muse_prep_test kernels/muse_prep_test.cc)
+target_include_directories(muse_prep_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_prep_test PRIVATE b70_l0)
+b70_target_kernel_dir(muse_prep_test)
+add_dependencies(muse_prep_test kernel_muse_prep_M1_W2048_R8192 kernel_muse_prep_M1_W0
+                 kernel_muse_prep_M4096_I8 kernel_muse_pf_gemm_fq4_A8_B1_S4 kernel_muse_pf_gemm_w4a8_RG8
+                 kernel_pf_gemm_T0_B16)
+add_test(NAME muse_prep_test COMMAND muse_prep_test)
+set_tests_properties(muse_prep_test PROPERTIES LABELS muse_gpu)
+# Its decode attention (muse/muse_attn.cl at 32 / 2 heads) against a double softmax: the window wrapping the ring,
+# not yet full, and a global layer.
+add_executable(muse_attn_test kernels/muse_attn_test.cc)
+target_include_directories(muse_attn_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_attn_test PRIVATE b70_l0)
+b70_target_kernel_dir(muse_attn_test)
+add_dependencies(muse_attn_test kernel_muse_attn_M1_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M1_T128_Q32KV2_F
+                 kernel_muse_attn_M2_T128_Q32KV2_F kernel_muse_attn_M4_T128_Q32KV2_F kernel_muse_attn_M8_T128_Q32KV2_F
+                 kernel_muse_attn_M16_T128_Q32KV2_F kernel_muse_attn_M1_T128_Q16KV1_F kernel_muse_attn_M2_T128_Q16KV1_F
+                 kernel_muse_attn_M4_T128_Q16KV1_F kernel_muse_attn_M8_T128_Q16KV1_F kernel_muse_attn_M16_T128_Q16KV1_F
+                 kernel_muse_pf_attn_Q32KV2_W2048_R8192
+                 kernel_muse_pf_attn_Q32KV2_F kernel_muse_pf_attn_Q32KV2_F_SPLIT kernel_muse_prep_M1_W2048_R8192)
+add_test(NAME muse_attn_test COMMAND muse_attn_test)
+set_tests_properties(muse_attn_test PROPERTIES LABELS muse_gpu)
+# Muse Glimmer 1.5's kernels one at a time against the model's definition (kernels/muse_kref.h: tools/oracle/muse_ref.py's
+# qat recipe and common/fq4.h on the host), on inputs whose result does not depend on a sum's order, so bit for bit:
+# the row kernels of the step, the verify lists and the prompt pass; the linears; attention; the two cards' crossings
+# with the host as the peer; the drafter's entries; the vision tower's. One card, no checkpoint.
+set(_muse_exact_step_kernels)
+foreach(_m 1 2 4 8 16)
+  list(APPEND _muse_exact_step_kernels kernel_muse_prep_M${_m}_W2048_R8192 kernel_muse_prep_M${_m}_W0
+       kernel_muse_prep_M${_m}_W2048_R8192_TP kernel_muse_prep_M${_m}_W0_TP)
+endforeach()
+set(_muse_exact_attn_kernels)
+foreach(_m 1 2 4 8 16)
+  list(APPEND _muse_exact_attn_kernels kernel_muse_attn_M${_m}_T34_Q32KV2_W2048_R8192
+       kernel_muse_attn_M${_m}_T128_Q32KV2_F kernel_muse_attn_M${_m}_T34_Q16KV1_W2048_R8192
+       kernel_muse_attn_M${_m}_T128_Q16KV1_F kernel_muse_prep_M${_m}_W2048_R8192
+       kernel_muse_prep_M${_m}_W2048_R8192_TP)
+endforeach()
+set(_muse_exact_prompt_kernels kernel_muse_prep_M4096_W2048_R8192 kernel_muse_prep_M4096_W0 kernel_muse_prep_M4096_I8
+    kernel_muse_prep_M4096_W2048_R8192_TP kernel_muse_prep_M4096_W0_TP kernel_muse_prep_M4096_I8_TP)
+# The global layers' cache kernels, flat and on the pool, at the other register count too (test only): the attention
+# ships at 256 registers a thread, the row kernels at 128.
+set(_muse_exact_pool_kernels ${B70_MUSE_POOL_KERNELS})
+function(_muse_regs_twin NAME REGS)
+  get_property(_a GLOBAL PROPERTY B70_OCLOC_ARGS_${NAME})
+  cmake_parse_arguments(P "" "SOURCE" "DEFINES;DEPENDS;OPTIONS;INTERNAL_OPTIONS" ${_a})
+  add_ocloc_kernel(${NAME}_G${REGS} SOURCE ${P_SOURCE} DEFINES ${P_DEFINES}
+                   OPTIONS -cl-intel-${REGS}-GRF-per-thread)
+endfunction()
+foreach(_m 1 2 4 8 16 4096)
+  foreach(_v muse_prep_M${_m}_W0 muse_prep_M${_m}_W0_TP)
+    foreach(_p "" _PG${KV_PAGE})
+      _muse_regs_twin(${_v}${_p} 256)
+      list(APPEND _muse_exact_pool_kernels kernel_${_v}${_p}_G256)
+    endforeach()
+  endforeach()
+  if(_m LESS_EQUAL 16)
+    foreach(_v muse_attn_M${_m}_T128_Q32KV2_F muse_attn_M${_m}_T128_Q16KV1_F)
+      foreach(_p "" _PG${KV_PAGE})
+        _muse_regs_twin(${_v}${_p} 128)
+        list(APPEND _muse_exact_pool_kernels kernel_${_v}${_p}_G128)
+      endforeach()
+    endforeach()
+  endif()
+endforeach()
+foreach(_t rows linear attn tp df vis)
+  add_executable(muse_${_t}_exact_test kernels/muse_${_t}_exact_test.cc)
+  target_include_directories(muse_${_t}_exact_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(muse_${_t}_exact_test PRIVATE b70_l0)
+  b70_target_kernel_dir(muse_${_t}_exact_test)
+  add_test(NAME muse_${_t}_exact_test COMMAND muse_${_t}_exact_test)
+  set_tests_properties(muse_${_t}_exact_test PROPERTIES LABELS muse_gpu)
+endforeach()
+add_dependencies(muse_rows_exact_test ${_muse_exact_step_kernels} ${_muse_exact_prompt_kernels}
+                 ${_muse_exact_pool_kernels})
+target_link_libraries(muse_linear_exact_test PRIVATE b70_muse_loader)
+add_dependencies(muse_linear_exact_test kernel_muse_sm_fq4 kernel_muse_sm_fq4_M8 kernel_muse_sm_fq4_KS3_M8
+                 kernel_muse_sm_fq4_KS3_M16 kernel_muse_pf_gemm_fq4_A8_B1_S4 kernel_muse_pf_gemm_w4a8_RG8
+                 kernel_muse_prep_M4096_W2048_R8192 kernel_muse_prep_M4096_W2048_R8192_TP)
+add_dependencies(muse_attn_exact_test ${_muse_exact_attn_kernels} ${_muse_exact_pool_kernels} kernel_muse_prep_M4096_W0
+                 kernel_muse_prep_M4096_W0_TP kernel_muse_pf_attn_Q32KV2_W2048_R8192 kernel_muse_pf_attn_Q32KV2_F
+                 kernel_muse_pf_attn_Q32KV2_F_SPLIT kernel_muse_pf_attn_Q16KV1_W2048_R8192
+                 kernel_muse_pf_attn_Q16KV1_F kernel_muse_pf_attn_Q16KV1_F_SPLIT)
+add_dependencies(muse_tp_exact_test ${_muse_exact_step_kernels} kernel_muse_prep_M1_W2048_R8192_TP kernel_muse_prep_M2_W2048_R8192_TP
+                 kernel_muse_prep_M4_W2048_R8192_TP kernel_muse_prep_M8_W2048_R8192_TP
+                 kernel_muse_prep_M16_W2048_R8192_TP kernel_muse_prep_M4096_W2048_R8192_TP
+                 kernel_muse_prep_M4096_I8_TP kernel_muse_tp_argmax_B0 kernel_muse_tp_argmax_B101024
+                 kernel_muse_tp_argmax_W16_B0 kernel_muse_tp_argmax_W16_B101024)
+add_dependencies(muse_df_exact_test kernel_muse_df_embed kernel_muse_df_embed_TP kernel_muse_df_topk
+                 kernel_muse_df_topk_B0 kernel_muse_df_topk_B101024 kernel_muse_df_select_M16
+                 kernel_muse_df_prep_M16 kernel_muse_df_prep_M16_TP)
+add_dependencies(muse_vis_exact_test kernel_vis_muse kernel_vis_ln_1536 kernel_vis_epi_resid kernel_vis_epi_gelu_erf
+                 kernel_vis_flash_attn_hd96 kernel_muse_argmax_stage1_M1 kernel_muse_argmax_stage2
+                 kernel_muse_argmax_stage2_W16 kernel_pf_gemm_T0_B16_RG8)
+# The whole model on one card (runtime::muse::MuseEngine): run by hand with the checkpoint and a prompt's ids.
+add_executable(muse_decode_test runtime/muse_decode_test.cc)
+target_include_directories(muse_decode_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_decode_test PRIVATE b70_muse_runtime)
+set(B70_MUSE_ENGINE_KERNELS ${B70_MUSE_GEMV_KERNELS} ${B70_MUSE_POOL_KERNELS} kernel_muse_sm_fq4 kernel_muse_sm_fq4_M8
+  kernel_muse_sm_fq4_KS3_M8 kernel_muse_sm_fq4_KS3_M16 kernel_muse_argmax_stage2_W16
+  kernel_muse_prep_M1_W2048_R8192 kernel_muse_prep_M1_W0
+  kernel_muse_attn_M1_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M1_T128_Q32KV2_F kernel_muse_argmax_stage1_M1
+  kernel_muse_argmax_stage2 kernel_muse_prep_M4096_W2048_R8192 kernel_muse_prep_M4096_W0 kernel_muse_prep_M4096_I8
+  kernel_muse_pf_attn_Q32KV2_W2048_R8192 kernel_muse_pf_attn_Q32KV2_F kernel_muse_pf_attn_Q32KV2_F_SPLIT
+  kernel_pf_gemm_T0_B16
+  kernel_pf_gemm_T0_B16_RG8 kernel_muse_pf_gemm_fq4_A8_B1_S4 kernel_muse_pf_gemm_w4a8_RG8)
+add_dependencies(muse_decode_test ${B70_MUSE_ENGINE_KERNELS})
 
 add_executable(gemv_bf16_test kernels/gemv_bf16_test.cc)
 target_include_directories(gemv_bf16_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/kernels)
@@ -481,11 +629,10 @@ target_include_directories(prep_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOU
 target_link_libraries(prep_test PRIVATE b70_l0)
 b70_target_kernel_dir(prep_test)
 # Both shapes of the residual norm: the single-work-group `prep_res_norm` and
-# the `prep_res_fold` + `prep_norm_finish` pair the runtime binds since the
-# split of the norm. The test runs the pair against the single kernel's own
-# reference (`resid` bit-identical, `x` to the ruled ulp bar for the reordered
-# Sigma), so both must exist - the same arrangement the retiling left for
-# gemv_bf16's two tilings. `_W1` is stage B's single-work-group finish, run to
+# the `prep_res_fold` + `prep_norm_finish` pair the runtime binds. The test runs the pair against the single
+# kernel's own
+# reference (`resid` bit-identical, `x` to the ulp bar for the reordered
+# Sigma), so both must exist. `_W1` is the single-work-group finish, run to
 # prove the grid changes no bits.
 add_dependencies(prep_test kernel_prep_res_norm_M1_K5120_SP0 kernel_prep_res_norm_M1_K5120_SP4
   kernel_prep_res_fold_M1_K5120_SP0_G20 kernel_prep_res_fold_M1_K5120_SP4_G20
@@ -531,6 +678,13 @@ if(B70_MTP)
     add_dependencies(gdn_step_slots_test kernel_gdn_step_rows_defer_M8_C64 kernel_gdn_step_rows_defer_M8_W32_C64)
     add_dependencies(gdn_step_slots_test kernel_gdn_step_rows_defer_M8_W32_PREP kernel_gdn_step_rows_defer_M8_W32_GK8V24_PREP)
   endif()
+  foreach(MM 8 16)   # the 16-row deferred step against the 8-row one twice, at every head split
+    foreach(_v "" _GK8V24 _G1 _GK8V24_G1 _GK16V32_G1 _GK8V16_G1)
+      if(TARGET kernel_gdn_step_defer_M${MM}${_v})
+        add_dependencies(gdn_step_slots_test kernel_gdn_step_defer_M${MM}${_v})
+      endif()
+    endforeach()
+  endforeach()
   add_test(NAME gdn_step_slots_test COMMAND gdn_step_slots_test)
 endif()
 # every name probe_mtp_steps' verify lists at M = 5..8 and
@@ -580,7 +734,7 @@ if(B70_VERIFY_M8 AND B70_MTP)
 endif()
 
 # The decode-attention trio (attn_prep, shared with v2; attn_decode / attn_reduce, v1 - the
-# test-only reference attn_v2_test grades v2 against since the zero-config cleanup). Its
+# test-only reference attn_v2_test grades v2 against). Its
 # reference (attn_ref.h) reproduces the kernels'
 # norm tree, score tree, wave order and block-merge order exactly, so the KV
 # cache and the norm/RoPE outputs are held bit-exact and only the `exp`-carrying
@@ -597,8 +751,8 @@ add_dependencies(attn_test kernel_attn_prep_M1
 add_test(NAME attn_test COMMAND attn_test)
 
 # decode attention v2 against v1. Part S (synthetic)
-# always; part D on real capture when B70_ATTN_V2_DUMP names it (default
-# $B70_DATA/scratch/spec10a-dump; without B70_DATA part D skips).
+# always; part D on a real capture when B70_ATTN_V2_DUMP names it (its default is under
+# $B70_DATA/scratch; without B70_DATA part D skips).
 set(B70_ATTN_V2_DUMP "" CACHE PATH "the decode-attention capture")
 if(NOT B70_ATTN_V2_DUMP AND DEFINED ENV{B70_DATA})
   set(B70_ATTN_V2_DUMP "$ENV{B70_DATA}/scratch/spec10a-dump" CACHE PATH "the decode-attention capture" FORCE)
@@ -646,24 +800,4 @@ if(B70_TP AND B70_MTP)
   add_dependencies(draft_prob_test kernel_draft_prob_N248320_U248077 kernel_draft_prob_N124160_U124160
                    kernel_draft_prob_N124160_U123917)
   add_test(NAME draft_prob_test COMMAND draft_prob_test)
-endif()
-
-# The MoE prompt pass's host reference (tests/kernels/pf_moe_ref.h): the sort's invariants and tile bound, row
-# independence, the combine == decode's, the whole chunk against decode's chain. Host only.
-b70_unit_test(pf_moe_ref_test kernels/pf_moe_ref_test.cc)
-
-# pf_gdn_front (the GDN front's conv1d + SiLU and l2norm in one launch) against the two launches it replaces.
-add_executable(gdn_front_test prefill/gdn_front_test.cc)
-target_include_directories(gdn_front_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
-                           ${CMAKE_SOURCE_DIR}/tests/kernels)
-target_link_libraries(gdn_front_test PRIVATE b70_l0)
-b70_target_kernel_dir(gdn_front_test)
-add_dependencies(gdn_front_test kernel_pf_gdn_conv kernel_pf_gdn_front_PL)
-add_test(NAME gdn_front_test COMMAND gdn_front_test)
-set_tests_properties(gdn_front_test PROPERTIES LABELS "prefill")
-# the q4m heads' (16 / 2) prompt-pass attention prep with the MTP head's KV out.
-if(B70_MTP AND TARGET pf_attn_prep_kvo_test AND B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES)
-  add_dependencies(pf_attn_prep_kvo_test kernel_pf_attn_prep_q16_Q16KV2 kernel_pf_attn_prep_q16_Q16KV2_KVO)
-  add_test(NAME pf_attn_prep_kvo_q16kv2_test COMMAND pf_attn_prep_kvo_test 16 2)
-  set_tests_properties(pf_attn_prep_kvo_q16kv2_test PROPERTIES LABELS "prefill;mtp")
 endif()

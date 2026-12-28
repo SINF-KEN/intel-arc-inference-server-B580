@@ -1,18 +1,18 @@
 // Qwen3.8-Flash-Next's GDN walk on Qwen3.8's one-card bitwise forms (runtime/prefill/gdn.cc
-// dense_bundle) against the plain forms it replaced, on the card with synthetic data (no checkpoint):
+// dense_bundle) against the plain forms, on the card with synthetic data (no checkpoint):
 //   new  gdn_chunk_q4 - pf_gdn_front _PL (a lane's partials read first), pf_gdn_scan _OB (o as the bf16 word the head
 //        rounds it to, q.S beside w.S, two barriers a step), pf_gated_head _SIG_OB (one sub-group a (position, head)
 //        on that bf16 o)
-//   old  main's walk before them, launch for launch: pf_gdn_front, pf_gdn_scan, pf_gated_head _SIG (fp32 o)
+//   old  the plain walk, launch for launch: pf_gdn_front, pf_gdn_scan, pf_gated_head _SIG (fp32 o)
 // at one card's 16 / 48 heads and a tensor-parallel card's 8 / 24 (_GK8V24). Each walk runs 2048 positions in one
 // call, then a 300-row continuation (a non-zero state, the ring's seed, a partial sub-chunk): the state, the conv ring
-// and every row of y must be BITWISE old == new, and the new walk in 64-row calls BITWISE the new walk in one.
+// and every row of y must be BITWISE equal between the two walks, and the bundled walk in 64-row calls BITWISE the new
+// walk in one.
 // the new walk on the qkv||z partials as bf16 words (qkvz_bf16: the front / head _PB, here the host's rne of
 // the fp32 partials - pf_gemm_T0_B16's words, qwen4exp_prefill_test gdn-pb holds the GEMM to them) BITWISE the old walk
 // on the fp32 partials too. The builds' spill sizes are printed (spill 0 required of the new front and head; the _OB
-// scan spills 512 B at both head counts - at 16 / 48 it is Qwen3.8's one-card binary, which spills so on main - and is
-// faster). `--time` adds each replaced kernel's time old against new at C 2048 (interleaved pairs after a warm-up, the
-// median of 15) and the whole walk's (fp32 and _PB).
+// scan spills 512 B at both head counts). `--time` adds each kernel's time old against new at C 2048 (interleaved
+// pairs after a warm-up, the median of 15) and the whole walk's (fp32 and _PB).
 // Needs a B70; exit 77 (SKIP) without a GPU.
 #include <algorithm>
 #include <cstdint>
@@ -45,7 +45,7 @@ using runtime::prefill::arg_val;
 using runtime::prefill::PtrArg;
 constexpr uint32_t kHd = 128, kP = 2048, kTail = 300, kRows = kP + kTail, kConvWg = 256;
 
-// main's gdn_chunk_q4 before the bundled form, statement for statement (the a||b rows at pitch 128).
+// gdn_chunk_q4 on the plain forms (the a||b rows at pitch 128).
 void old_walk(runtime::prefill::Context& cx, runtime::prefill::KernelCache& kc, const rq::GdnChunkBuffers& b,
               uint32_t pos, uint32_t C) {
   const uint32_t K = b.k_heads, V = b.v_heads, conv_groups = (2 * K + V) * kHd / kConvWg;

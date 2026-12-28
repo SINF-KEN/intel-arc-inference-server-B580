@@ -39,16 +39,16 @@ void mark_rows(uint32_t* t, uint32_t M, uint32_t slots, std::span<const B> block
 
 RowsPack pack_rows(std::span<const uint32_t> need, std::span<const SeqsList> lists) {
   RowsPack p;
-  std::vector<uint32_t> room;   // each 8-row block's free rows
+  std::vector<DraftAsk> asks;
+  std::vector<uint32_t> of;
   for (const uint32_t n : need) {
     require(n >= 1 && n <= kd::kM, "a block of " + std::to_string(n) + " rows (1.." + std::to_string(kd::kM) + ")");
-    size_t b = 0;
-    while (b < room.size() && room[b] < n) ++b;
-    if (b == room.size()) room.push_back(kd::kM);
-    p.row0.push_back(uint32_t(b) * kd::kM + (kd::kM - room[b]));
-    room[b] -= n;
+    of.push_back(uint32_t(asks.size()));
+    asks.push_back({uint32_t(asks.size()), n});
   }
-  p.used = room.size() == 1 ? kd::kM - room[0] : uint32_t(room.size()) * kd::kM;
+  std::vector<DraftBlock> blocks;
+  p.used = draft_pass_detail::pack(DraftTable{.edge = kd::kM, .deepest = kd::kM}, asks, of, &blocks);
+  for (const DraftBlock& b : blocks) p.row0.push_back(b.row0);
   for (const SeqsList& l : lists)
     if (p.used <= l.rows && need.size() <= l.slots) {
       p.rows = l.rows;

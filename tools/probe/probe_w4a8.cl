@@ -10,45 +10,32 @@
 //                   int32 accumulation inside a group of 64 (exactly two k32
 //                   instructions), and an fp32 rescale at EVERY group boundary.
 //
-// These are PROBE kernels. No runtime path binds either entry point, no
-// production file is touched, and the weights are not repacked, re-quantised or
+// These are PROBE kernels. No runtime path binds either entry point, and
+// the weights are not repacked, re-quantised or
 // otherwise changed -- the bytes the loader put on the device are the bytes the
 // dpas reads.
 //
 // ---------------------------------------------------------------------------
-// THE ONE DEVIATION FROM THE PSEUDOCODE, STATED HERE AND IN THE RECORD.
-//
-// The pseudocode spells the instruction `intel_sub_group_i4_i8_matrix_mad_k32
-// (w_s4, x_s8, acc)`, i.e. weights in the *A* operand slot. This kernel issues
-// `intel_sub_group_i8_i4_matrix_mad_k32(x_s8, w_s4, acc)` -- the same mixed
-// 4-bit x 8-bit k32 DPAS with the weights in the *B* slot. The prose
-// requirement ("the weights ... fed as the 4-bit operand") is met either way,
-// and the rate probe measured the two at 366.89 and 366.90 TIOP/s -- the same
-// number to 0.01% -- and named this one explicitly:
-//
-//   "in a GEMM the weights are the B operand, so the builtin a W4A8 kernel
-//    would actually issue is `i8_i4_k32`, and it measures the same."
-//
-// It is not a free choice. The DPAS B (Src1) operand is column-per-lane with K
+// The weights are the DPAS's B operand: `intel_sub_group_i8_i4_matrix_mad_k32(x_s8, w_s4, acc)`,
+// which runs at the same rate as the i4_i8 form with the weights in A (2x bf16's).
+// The DPAS B (Src1) operand is column-per-lane with K
 // packed into dwords, so for 4-bit B one lane's 32-k fragment is FOUR
 // CONSECUTIVE qweight words of its own column -- the checkpoint's layout-0
 // bytes verbatim, one `xor` away from signed nibbles. The A (Src2) operand is
 // distributed the other way (lane = k), so weights in the A slot would need a
-// nibble transpose across lanes, and this probe would then measure that
-// transpose instead of the rescale it exists to price. The break-even is
-// unaffected: both spellings run at the same measured 2.000x of bf16.
+// nibble transpose across lanes.
 // ---------------------------------------------------------------------------
 //
 // OPERAND LAYOUTS, derived from the DPAS ISA note (Src0/Src2/Dst row-major,
 // Src1 in the packed "columns into GRF columns" form -- intel-graphics-compiler
 // documentation/visa/instructions/DPAS.md) and cross-checked against the two
-// mappings this tree already proves on device:
+// mappings the engine's kernels use:
 //
 //   A (Src2), int8 k32: `short8`, component r = output row m0+r (the dpas
 //     repeat index); within a component the LOW byte is k = k0 + 2*lane and the
 //     HIGH byte is k = k0 + 2*lane + 1. At bf16 k16 the same rule degenerates to
 //     "component = row, lane = k", which is exactly the mapping
-//     src/kernels/prefill/pf_gemm.cl feeds its bitwise-equal-to-sycl-tla dpas.
+//     src/kernels/prefill/pf_gemm.cl feeds its dpas.
 //     Consequence: viewing the int8 [M][K] activations as ushort [M][K/2], the
 //     A fragment is ONE `..._16b_32r16x2c` read -- the same message pf_gemm
 //     already uses, at the same coordinates, covering 64 k instead of 32.
@@ -130,15 +117,14 @@ __kernel void pw4a8_quant(__global const ushort* restrict x,
 
 // --- the W4A8 GEMM ----------------------------------------------------------
 //   C[m][n] fp32 = xs[m] * SUM_g  ws[g][n] * SUM_{k in g} xq[m][k] * w4(k, n)
-// written exactly as the pseudocode writes it: the inner sum is an int32 dpas
+// written exactly so: the inner sum is an int32 dpas
 // accumulation over the group's two k32 halves, and the group's contribution is
 // folded into fp32 at the boundary with the product (ws[g][n] * xs[m]) as the
 // multiplier -- NOT with xs[m] factored out to the epilogue, which would be a
-// different (cheaper) expression than the one that was pre-registered.
+// different (cheaper) expression.
 //
 // `xq16` is the int8 [M][K] activation matrix VIEWED as ushort [M][K/2]; `ldxq`
-// is its pitch in ushorts. `sig` takes the dispatch signature (see the record's
-// dispatch proof): one work-item of one work-group writes it, outside the
+// is its pitch in ushorts. `sig` takes the dispatch signature: one work-item of one work-group writes it, outside the
 // mainloop.
 __attribute__((reqd_work_group_size(512, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))

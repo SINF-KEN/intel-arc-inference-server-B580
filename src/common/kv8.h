@@ -7,10 +7,10 @@
 //   rotate(x)   = x R    : y[j] = s[j] · FWHT(x)[j] / 16
 //   unrotate(y) = y R^T  : x[i] = FWHT(s ⊙ y)[i] / 16
 //
-// R is the rotation tools/oracle/kv_int8_probe.py measured (`hadamard(256, 0)`: torch's
-// Generator seeded 0, randint(0, 2, (256,)) * 2 - 1), so the engine and the rotation probe (tools/oracle/kv_int8_probe.py)
+// R is `hadamard(256, 0)` of tools/oracle/kv_int8_probe.py (torch's
+// Generator seeded 0, randint(0, 2, (256,)) * 2 - 1), so the engine and that reference
 // rotate identically; kSignWords is that vector, bit j of word j / 32 set when s[j] = -1
-// (tests/common/kv8_test.cc pins the bit string the probe printed).
+// (tests/common/kv8_test.cc pins its bit string).
 //
 // Per (position, kv head), K and V alike, after rotation:
 //   amax = max_i |y[i]|                 (fp32; max is exact in any order)

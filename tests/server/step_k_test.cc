@@ -241,7 +241,7 @@ void test_beats_per_request() {
 
 // Qwen4-35B-A3B tp's verify by rows at 4,096 positions (ms; the 4-row list, every row the plain step's arithmetic,
 // dearer than the 5-row one): three sure drafts and an unsure fourth verify four on the 5-row list. Pricing each width
-// at least as the narrower ones (the earlier price) verified three, on the 4-row list.
+// at least as the narrower ones would verify three, on the 4-row list.
 void test_dflash_stop() {
   MtpCost c;
   c.verify = {6.27, 7.64, 9.21, 10.13, 9.51, 10.15, 11.13, 11.74};
@@ -250,6 +250,41 @@ void test_dflash_stop() {
   const float p[7] = {0.99f, 0.99f, 0.99f, 0.3f, 0.05f, 0.05f, 0.05f};
   CHECK_EQ(server::dflash_stop(calib, c, p, 7), 4u);
   CHECK_EQ(server::dflash_stop(calib, c, p, 3), 3u);   // with only three drafted, the 4-row list is the one
+
+  // 16-row stepped verify table (M in {2, 4, 8, 16}, e.g. Muse Glimmer 1.5 TP=2): selects only exact list boundaries
+  // {1, 3, 7, 15} and skips M = 2 when M = 4 is cheaper at deep context.
+  MtpCost m;
+  m.verify = {1.00, 1.04, 1.09, 1.09, 1.18, 1.18, 1.18, 1.18,
+              1.43, 1.43, 1.43, 1.43, 1.43, 1.43, 1.43, 1.43};
+  m.draft.assign(15, 0.23);
+  const float p_sure[15] = {0.98f, 0.98f, 0.98f, 0.98f, 0.98f, 0.98f, 0.98f, 0.98f,
+                            0.98f, 0.98f, 0.98f, 0.98f, 0.98f, 0.98f, 0.98f};
+  const float p_mid[15] = {0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.10f,
+                           0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
+  const float p_short[15] = {0.95f, 0.95f, 0.95f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f,
+                             0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
+  const float p_low[15] = {0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f,
+                           0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
+  CHECK_EQ(server::dflash_stop(calib, m, p_sure, 15), 15u);
+  CHECK_EQ(server::dflash_stop(calib, m, p_mid, 15), 7u);
+  CHECK_EQ(server::dflash_stop(calib, m, p_short, 15), 3u);
+  CHECK_EQ(server::dflash_stop(calib, m, p_low, 15), 1u);
+  // Deep context where shared-KV M = 4 is cheaper than M = 2: low confidence picks K = 3, never K = 1.
+  MtpCost deep = m;
+  deep.verify[1] = 1.17;
+  deep.verify[2] = deep.verify[3] = 1.12;
+  CHECK_EQ(server::dflash_stop(calib, deep, p_low, 15), 3u);
+  // Calibration tracks positions 7..14 independently and WideSeedTable seeds positions 0..14 when n >= kSeedMinN.
+  DraftCalib c15;
+  for (int n = 0; n < 200; ++n) c15.observe(14, 0.8f, false);
+  CHECK(c15.rate(14, 0.8f) < 0.25);
+  CHECK_NEAR(c15.rate(13, 0.8f), 0.8, 1e-6);
+  DraftCalib::WideSeedTable wseed{};
+  wseed[14 * DraftCalib::kBins + DraftCalib::bin(0.6f)] = {0.45f, 50u};
+  wseed[14 * DraftCalib::kBins + DraftCalib::bin(0.2f)] = {0.9f, DraftCalib::kSeedMinN - 1};
+  DraftCalib wc(wseed, 30.0);
+  CHECK_NEAR(wc.rate(14, 0.6f), 0.45, 1e-6);
+  CHECK_NEAR(wc.rate(14, 0.2f), 0.2, 1e-6);
 }
 
 int main() {

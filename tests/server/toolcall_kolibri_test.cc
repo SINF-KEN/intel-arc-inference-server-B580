@@ -145,6 +145,41 @@ const json kTools = json::parse(R"([
   {"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"integer"}}}}}
 ])");
 
+// --- calls the open reasoning ends in ---------------------------------------------
+void case_open_thinking() {
+  const std::string call = "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"a\": 1}}\n</tool_call>";
+  const std::string read = "<tool_call>{\"name\": \"read\", \"arguments\": {\"filePath\": \"/x\"}}</tool_call>";
+  const json f = json::array({"f", {{"a", 1}}}), r = json::array({"read", {{"filePath", "/x"}}});
+  const json none = json::array();
+  expect("<think>\nplan\n\n" + call, kTools, "plan", "", json::array({f}));
+  expect("<think>\nplan\n" + call + "\n" + read + "\n", kTools, "plan", "", json::array({f, r}));
+  expect("<think>" + call, kTools, "", "", json::array({f}));
+  // a mention before the ending stays reasoning
+  expect("<think>\nI use <tool_call> here.\n" + call, kTools, "I use <tool_call> here.", "", json::array({f}));
+  expect("<think>\n" + read + " or\n" + call, kTools, read + " or", "", json::array({f}));
+  // text after it, a tool the request does not have, a body that is no call, no tools: reasoning, verbatim
+  expect("<think>\nplan\n" + call + "\nNo.", kTools, "plan\n" + call + "\nNo.", "", none);
+  const std::string unknown = "<tool_call>\n{\"name\": \"g\", \"arguments\": {}}\n</tool_call>";
+  const std::string broken = "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"a\": }\n</tool_call>";
+  for (const std::string& t : {unknown, call + unknown, broken})
+    expect("<think>\nplan\n" + t, kTools, "plan\n" + t, "", none);
+  expect("<think>\nplan\n" + call, nullptr, "plan\n" + call, "", none);
+  for (size_t n = 1; n < call.size(); ++n) {   // cut anywhere
+    std::string want = "plan\n" + call.substr(0, n);
+    while (want.back() == '\n' || want.back() == ' ') want.pop_back();
+    expect("<think>\nplan\n" + call.substr(0, n), kTools, want, "", none);
+  }
+  // not ended by the model
+  KolibriOutputStream s(kTools);
+  std::vector<Delta> all = s.push("<think>\nplan\n" + call);
+  CHECK_EQ(collect(all).reasoning, std::string("plan"));   // the call is held
+  const std::vector<Delta> d = s.finish(false);
+  all.insert(all.end(), d.begin(), d.end());
+  CHECK_EQ(collect(all).reasoning, "plan\n" + call);
+  CHECK(collect(all).tool_calls.empty());
+  std::printf("open thinking: calls the reasoning ends in are calls; mentioned, cut, unknown or followed by text: reasoning\n");
+}
+
 // --- the round trip through the HF renders --------------------------------------------------------
 std::string strip_nl(const std::string& s) {
   size_t b = 0, e = s.size();
@@ -291,11 +326,11 @@ void case_calls() {
   expect("<tool_call>{\"name\": \"read\", \"arguments\": {\"filePath\": \"</tool_call>\"}}</tool_call>", kTools, "",
          "<tool_call>{\"name\": \"read\", \"arguments\": {\"filePath\": \"</tool_call>\"}}</tool_call>", none);
   // Schema typing: a schema string written as a number is its JSON text; integers stay integers;
-  // a string | null schema written as null becomes "null".
+  // a string | null schema written as null stays null (the call is JSON: nothing is guessed).
   expect("<tool_call>{\"name\": \"read\", \"arguments\": {\"filePath\": 123, \"limit\": 5}}</tool_call>", kTools, "",
          "", json::array({json::array({"read", {{"filePath", "123"}, {"limit", 5}}})}));
   expect("<tool_call>{\"name\": \"grep\", \"arguments\": {\"pattern\": \"x\", \"include\": null}}</tool_call>", kTools,
-         "", "", json::array({json::array({"grep", {{"pattern", "x"}, {"include", "null"}}})}));
+         "", "", json::array({json::array({"grep", {{"pattern", "x"}, {"include", nullptr}}})}));
   // Whitespace-only content is dropped; content whitespace at the very end is kept.
   expect("\n\n", nullptr, "", "", none);
   expect("<think>\nx\n</think>\n\n", nullptr, "x", "", none);
@@ -535,6 +570,7 @@ int main(int argc, char** argv) {
   const std::string dir = argc > 1 ? argv[1] : "tests/tokenizer";
   case_round_trip(dir);
   case_reasoning();
+  case_open_thinking();
   case_calls();
   case_raw_controls();
   case_german();

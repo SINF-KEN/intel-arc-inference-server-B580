@@ -1,8 +1,8 @@
 #pragma once
 // The CPU reference of the int8 prompt pass's rotation and quantisation from fp32 (kernels/prefill/pf_rotq.h), bit
 // for bit: every kernel that rotates and quantises a producer's fp32 row is checked against these functions on the
-// fp32 row it rotated (its RQ_DUMP form writes that row), not against main's bytes - the bf16 rounding before the
-// rotation is gone, so the words and scales differ from the bf16-row forms by design.
+// fp32 row it rotated (its RQ_DUMP form writes that row), not against the bf16-row forms: this path has no bf16
+// rounding before the rotation, so the words and scales differ from theirs by design.
 //
 // The arithmetic, in order (each step one fp32 rounding, no contraction):
 //   1. v[k] = f[k] x sgn[k]                     the signs D_K (exact: +-1); none for the int3 experts' rotation

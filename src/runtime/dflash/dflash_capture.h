@@ -50,7 +50,7 @@ DFlashTarget dflash_target(const loader::LoadedModel& m);
 
 // the int8 linears (the block's M = 8, the int8 head's 7 rows) bind gemm_sm_i8w (gemm_sm.cl, kSmallMTuning's
 // kSmDraft8 / kSmDraft7 rows and Qwen3.8's head row) - the lists are M >= 2, runtime::gemv_kind's rule; the bf16 forms
-// stay gemv_bf16. `opt.force_linear` Gemv (tests and probes only) binds gemv_i8w as before the gemm_sm binding.
+// stay gemv_bf16. `opt.force_linear` Gemv (tests and probes only) binds gemv_i8w.
 // `opt.profile`: per-launch timestamps, reset by the caller before each replay. One ProfileEvents per live list;
 // signals add overhead, so profile families separately from the uninstrumented lists' wall timings.
 CapturedStep build_dflash_draft(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
@@ -74,10 +74,17 @@ CapturedStep build_dflash_draft_seqs(l0::Context& ctx, const loader::DFlashWeigh
 // the rows projection: build_dflash_project's walk over DFlashBuffers::rows_taps (the row lists' taps), its
 // ring store in the SEQS form - each row of DFlashBuffers::proj_seqs' slots committed into that slot's session ring.
 // `rows`: kM, or kSeqsRows (the int4 drafter's) - the row steps' rows it projects. Over every one of the `slots`
-// sessions (block z is session z; past kSeqs the store binds eight rings, runtime::dflash::proj_blocks).
+// sessions (block z is session z; past kSeqs the store binds eight rings, runtime::dflash::proj_blocks); past
+// kSeqsWide sessions `half` h's `slots` from session 8 h, its row taps from row kSeqsRows h.
 CapturedStep build_dflash_project_rows(l0::Context& ctx, const loader::DFlashWeights& w, DFlashBuffers& b,
                                        uint32_t slots, const CaptureOptions& opt = {},
-                                       uint32_t rows = kernels::dflash::kM);
+                                       uint32_t rows = kernels::dflash::kM, uint32_t half = 0);
+// ... past kSeqsWide sessions also over any `sessions` of them (up to kSeqsWide; block z is session sessions[z]), whose
+// rows are anywhere in the row taps' first `rows`: a step whose requests are in no one half. Its table is `image`'s of
+// the two, so two such lists may follow one another.
+CapturedStep build_dflash_project_rows_of(l0::Context& ctx, const loader::DFlashWeights& w, DFlashBuffers& b,
+                                          std::span<const uint32_t> sessions, uint32_t image,
+                                          const CaptureOptions& opt = {}, uint32_t rows = kernels::dflash::kSeqsRows);
 CapturedStep build_dflash_project(l0::Context& ctx, const loader::DFlashWeights& w, DFlashBuffers& b,
                                   const CaptureOptions& opt = {}, uint32_t session = 0);
 bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, PrefillScratch& s, const loader::DFlashWeights& w,
@@ -96,7 +103,8 @@ bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, const TapDraft
 //   build_dflash_draft_head    on the head's card: df_rerank over the head side, (v2) the selector's projection and
 //                              df_select - drafts into `control` (the head card's), the control block and readback
 //                              read and written in `b`'s session on the layers' card. head_launches.
-// Run the layers' list, then the head's after it; the projection list stays on the layers' card. `session`: the
+// Run the layers' list, then the head's after it (the batched pair is submitted together: DFlashHeadSide::rows_ready);
+// the projection list stays on the layers' card. `session`: the
 // drafter session both lists bind (DFlashBuffers::session; 0 the buffers' own), `control` its request's Control on
 // that list's card; the head side's rows are scratch every session shares.
 // With `heads` (`--parallel tp`: each card's int8 vocabulary half of the target head, rows [124160 r, + 124160)) the
@@ -116,9 +124,13 @@ struct DFlashHeadSide {
   l0::Mem *logits = nullptr, *tpart = nullptr, *cand0 = nullptr, *unary0 = nullptr, *cand1 = nullptr,
           *unary1 = nullptr;
   ze_event_handle_t x_ready = nullptr, c_ready = nullptr;
-  // the batched draft's row table on the head's card: DFlashBuffers::seqs is a Shared allocation of the layers' card,
-  // which the head's card does not map (its df_select read zeros and drafted 0 ids, or faulted)
-  l0::Mem* seqs = nullptr;
+  // the batched draft's row table on the head's card (DFlashBuffers::seqs is the layers' card's) and the host's image of
+  // it, which the head's list copies in
+  l0::Mem *seqs = nullptr, *seqs_host = nullptr;
+  // the batched draft: its row table on the layers' card with its host image (null: DFlashBuffers::seqs), and the event the layers' list
+  // signals once x and the candidates are on the head's card, which the head's list waits for on the device
+  l0::Mem *layers_seqs = nullptr, *layers_seqs_host = nullptr;
+  ze_event_handle_t rows_ready = nullptr;
   bool halves() const { return heads[0] != nullptr; }
 };
 CapturedStep build_dflash_draft_layers(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
@@ -128,9 +140,12 @@ CapturedStep build_dflash_draft_head(l0::Context& ctx, const loader::DFlashWeigh
                                      DFlashBuffers& b, const l0::Mem& control, const DFlashHeadSide& hs,
                                      uint32_t session = 0, const CaptureOptions& opt = {});
 // the split draft's batched form (several requests: their blocks in the row table, DFlashBuffers::seqs): the layers'
-// list over the slots' Controls on the layers' card, the head's over theirs on the head's card. `z0`: the first session
-// (past kSeqs sessions a list a group of kSeqs: block z is session z0 + z); `rows` build_dflash_draft_seqs' (both
-// lists at the same rows)
+// list over the slots' Controls on the layers' card, the head's over theirs on the head's card - up to eight at
+// kSeqsRows rows, sixteen at kSeqsRowsWide. `z0`: the first session (a list a group: block z is session z0 + z);
+// `rows` build_dflash_draft_seqs' (both lists at the same rows). Submit both at once: the head's list waits for
+// `hs.rows_ready` (the host resets it before the pair) and alone hands the sessions' readbacks to the host. Two pairs
+// may be on the cards at once when each has its own x, candidates, row tables and event: the rest is scratch of one
+// card's lists, which run one after the other.
 CapturedStep build_dflash_draft_layers_seqs(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
                                             DFlashBuffers& b, const std::vector<const void*>& controls,
                                             const DFlashHeadSide& hs, const CaptureOptions& opt = {}, uint32_t z0 = 0,
@@ -170,13 +185,17 @@ CapturedStep build_dflash_tail(l0::Context& ctx, const loader::DFlashWeights& w,
 // rows (kSeqsRowsHalf or kSeqsRows, the int4 drafter with the 2-bit candidate head) at a card's half, up to its
 // candidates as build_dflash_draft_tp's - the all-reduces at those rows through `link` (the target's 32-row landing) -
 // and its tail: the selector over the host's merge of both halves' candidates of every block's rows, each block's
-// drafts into its slot's Control (`controls`, this card's) and its session's readback. tp_draft_launches /
-// tail_launches launches.
+// drafts into its slot's Control (`controls`, this card's) and its session's readback - block z session sessions[z].
+// Past four sessions a round may run two of them, `image` 0 and then 1, each with a row table and candidates of its own
+// on the host: both draft lists may run before either tail, image 0's tail then first. tp_draft_launches / tail_launches
+// launches; image 0's selector projection is its draft list's.
+// At kSeqsRows also up to eight blocks, its DPAS part kernels::dflash::tp_attn_seqs8_variant.
 CapturedStep build_dflash_draft_tp_seqs(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
                                         DFlashBuffers& b, const std::vector<const void*>& controls, const TpLink& link,
-                                        const CaptureOptions& opt = {}, uint32_t rows = kernels::dflash::kSeqsRows);
+                                        const CaptureOptions& opt, uint32_t rows, std::span<const uint32_t> sessions,
+                                        uint32_t image);
 CapturedStep build_dflash_tail_seqs(l0::Context& ctx, const loader::DFlashWeights& w, DFlashBuffers& b,
-                                    const std::vector<const void*>& controls, const CaptureOptions& opt = {},
-                                    uint32_t rows = kernels::dflash::kSeqsRows);
+                                    const std::vector<const void*>& controls, const CaptureOptions& opt,
+                                    uint32_t rows, std::span<const uint32_t> sessions, uint32_t image);
 
 }  // namespace runtime::dflash

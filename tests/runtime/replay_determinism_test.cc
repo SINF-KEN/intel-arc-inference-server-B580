@@ -1,7 +1,7 @@
 // replay_determinism_test - the acceptance for every kernel in
 // the captured decode list, replayed, is a pure function of the state
 // it reads. A kernel that breaks this is rejected whatever else it does
-// (doc 04's capture-safety rule).
+// (docs/04-runtime.md).
 //
 // Three comparisons, in order of strength:
 //
@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "check.h"
+#include "kernels/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
@@ -58,10 +59,8 @@ using model::Qwen35;
 
 // The first 16 ids of tests/golden/prompts/prose.txt under the checkpoint's own
 // tokenizer - "The harbour at dawn was quiet enough to hear the ropes creak
-// against the bollards" (tools/oracle/tokenize.py, oracle-out/prose.ids,
-// 2026-08-25). Literal here on purpose: the .ids files are committed later,
-// and this test must not wait on them. If the committed prose.ids ever disagrees
-// with this prefix, this list is the one to change.
+// against the bollards" (tools/oracle/tokenize.py). Literal here on purpose:
+// this test does not read the .ids files.
 constexpr uint32_t kPrompt[] = {760, 72103, 506, 37119, 557, 11012, 3213, 310,
                                 6512, 279, 61789, 272, 1072, 2272, 279, 197616};
 constexpr size_t kPromptLen = sizeof(kPrompt) / sizeof(kPrompt[0]);
@@ -136,40 +135,18 @@ int main(int argc, char** argv) {
               b.persistent_bytes() / 1e9);
   // 48 GDN layers x 12 + 16 FA layers x 12 + 6 token-boundary kernels
   // (embed_gather, the final norm's two launches, lm_head, argmax x2) -
-  // 645 (x 10, x 10, 5) plus the 129 launches added
-  // by splitting every `prep_res_norm` site into `prep_res_fold` +
-  // `prep_norm_finish`. A layer holds two of those sites (the input/pre-mixer
-  // norm and the MLP's post norm) so it gains 2, and the boundary holds one
-  // (the final norm) so it gains 1: 129 sites = 2 x 64 + 1.
-  // 576 + 192 + 6 = 774 = 645 + 129.
+  // Per layer 12, plus 6 at the token boundary: 576 + 192 + 6 = 774.
   // The 16 full-attention layers' input norm finish folds into q||k||v (gemm_sm.cl NORM_X): 758 launched.
   CHECK_EQ(cap.kernel_count + cap.folded_launches, size_t(12) * kLayers + 6);   // 774 Qwen3.8
   CHECK_EQ(cap.folded_launches, size_t(16));
   // One Module per distinct variant: embed_gather, 2 prep_res_fold (SP0/SP16),
   // 1 prep_norm_finish (it does not read `partials`, so the two prep modes
-  // share it), silu_mul, gated_head, gdn_step, 3 attn, 5 int4 gemv, 2 bf16
-  // gemv, 2 argmax. That is 19 - the earlier 18 with the 2 `prep_res_norm`
-  // modules replaced by the pair's 3.
-  //
-  // **19 on BOTH checkpoints, and that is arithmetic rather than luck**
-  // An int4 `lm_head` swaps one module for another -
-  // `gemv_bf16_M1_K5120_N248320` out, `gemv_M1_K5120_N248320_S1_L1` in - so
-  // the bf16 gemv count falls 2 -> 1 and the int4 gemv count rises 5 -> 6.
-  // Nothing else in the walk depends on the checkpoint, so if this ever fires
-  // on one checkpoint and not the other, the swap is not one-for-one any more
-  // and the reason belongs in the message, not in a widened number.
-  // decode attention v2 is ONE module (attn_decode_v2 and
-  // attn_reduce_v2 share attn_v2_M1_T32), so the v2 walk has 18; the kernel count is
-  // unchanged (two launches per FA layer either way).
-  // the int8 head (`--lm-head int8`) is the same one-for-one swap, to
-  // `gemv_i8w_M1_K5120_N248320`, so the count stays 19 (v1) / 18 (v2) on every head form.
-  // the int8 KV cache (the _kv8 twin, B70_KV_CACHE=int8) is the same one-for-one
-  // swap again - attn_prep_M1 and attn_v2_M1_T32 for their `_KV8` binaries - and decodes
-  // through v2, so 18 holds and the v2 module carries the suffix. (v1, 19 modules, was removed
-  // in the zero-config cleanup.)
-  // One card's plain step binds the verify lists' one attention form (runtime/verify_attn.h, one_form_attn):
-  // attn_verify_dpas at the pool's 8 key blocks and the v2 binary's reduce at 8 blocks, two modules where
-  // attn_v2_M1_T32 was one, so 19.
+  // share it), silu_mul, gated_head, gdn_step, attn_prep and the attention's two, 5 int4 gemv, 2 bf16
+  // gemv, 2 argmax. An int4 or int8 `lm_head` and the int8 KV cache each swap modules one for one
+  // (the head's `gemv_bf16_M1_K5120_N248320` for `gemv_M1_K5120_N248320_S1_L1` or `gemm_sm_i8w_M1_K5120_N248320_wg`,
+  // `attn_prep_M1` and the attention pair for their `_KV8` binaries), so the count is the same on every checkpoint.
+  // The plain step binds the verify lists' one attention form (runtime/verify_attn.h, one_form_attn):
+  // attn_verify_dpas at the pool's 8 key blocks and the v2 binary's reduce at 8 blocks, two modules.
   const bool kv8 = b.kv_lay.form == runtime::KvCache::Int8;
   std::printf("decode attention: attn_verify_dpas + v2 reduce at 8 key blocks, kv cache %s\n", kv8 ? "int8" : "bf16");
   CHECK_EQ(cap.modules.size(), size_t(19));
@@ -179,11 +156,12 @@ int main(int argc, char** argv) {
   {
     const model::WeightKind kind =
         m.linears.at({loader::kTopLevel, model::LinearId::LmHead}).kind;
-    const char* const all[] = {"gemv_M1_K5120_N248320_S1_L1", "gemv_bf16_M1_K5120_N248320",
-                               "gemv_i8w_M1_K5120_N248320"};
+    // the int8 head at one row is the verify lists' form (gemm_sm_i8w), as every linear of the plain step is
+    const std::string all[] = {"gemv_M1_K5120_N248320_S1_L1", "gemv_bf16_M1_K5120_N248320",
+                               kernels::int8_linear_variant(kernels::LinearKind::SmallM, 1, 5120, 248320)};
     const size_t pick = kind == model::WeightKind::Int4 ? 0 : kind == model::WeightKind::Bf16 ? 1 : 2;
     std::printf("lm_head: %s -> module %s\n",
-                pick == 0 ? "int4 g64" : pick == 1 ? "bf16" : "int8", all[pick]);
+                pick == 0 ? "int4 g64" : pick == 1 ? "bf16" : "int8", all[pick].c_str());
     for (size_t i = 0; i < 3; ++i) CHECK_EQ(cap.modules.count(all[i]), size_t(i == pick ? 1 : 0));
   }
 

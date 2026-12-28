@@ -341,7 +341,7 @@ void flash(Dev& dv) {
   for (const Case& c : cases) {
     const uint32_t C = c.lay.C;
     l0::Mem dk = dv.up(kf), dvv = dv.up(vf), dspan = dv.up(c.lay.span);
-    std::vector<uint16_t> old;   // the layer's first form (the 8-row walk)
+    std::vector<uint16_t> old;   // the 8-row walk
     for (const Form& f : forms(c.sliding)) {
       auto run = [&](l0::Mem& o, l0::Mem& K, l0::Mem& V) {
         run_flash(dv, f, C, c.lay.S, dq, K, V, o, dspan, dg);

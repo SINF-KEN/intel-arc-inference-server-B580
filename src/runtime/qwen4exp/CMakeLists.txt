@@ -2,7 +2,7 @@
 #
 # b70_qwen4exp_plan: the weights' and the persistent state's sizes and the planner (--layers auto, --max-len auto)
 # as device-free arithmetic (qwen4exp_sizes.cc) - host only, so
-# tests/runtime/qwen4exp_plan_test.cc runs on the Mac. It reuses runtime::format_memory and the max_len grid
+# tests/runtime/qwen4exp_plan_test.cc runs without a card. It reuses runtime::format_memory and the max_len grid
 # from b70_plan, and the loader's byte formulas (header-only loader/qwen4exp_layout.h,
 # loader/qwen4exp_ple_hash.h). The engine (b70_qwen4exp_runtime) is added here.
 add_library(b70_qwen4exp_plan STATIC qwen4exp_sizes.cc)

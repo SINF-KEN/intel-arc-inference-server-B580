@@ -14,6 +14,9 @@
 //                LAYOUT 3 (the DFlash 2-bit candidate head): 288-byte tiles, a 16-column
 //                tile's g64 group as 16 lanes x 4 words of 16 two-bit codes (value (c - 1.5) x scale; word d holds
 //                k 16 d .. 16 d + 15) then its 16 f16 scales (loader/dflash_repack.h, dflash_candidate_head2)
+//                LAYOUT 4 (the W8A16 export's int8 g64 dense linears): GPTQ's 8-bit qweight [K/4][N] u32 - code k
+//                in byte k % 4 of word k / 4, stored q + 128 - + f16 scales [K/64][N]; layout 0's arguments, output,
+//                forms and order, the B operand's bf16 pairs the codes - 128 (exact) instead of the nibbles - 8
 //   gemm_sm_i8w  LAYOUT 2: the int8 weights [N/16][K/16][16 k][16 n] ([K/16][N/16] under GEMV_KMAJOR) + fp32
 //                column scales [N] (loader/lm_head_int8.h; the int8 lm_head, the DFlash drafter's int8 linears) -
 //                gemv_i8w.cl's (w, scales, x, out); writes out[m N + n], scaled.
@@ -150,7 +153,7 @@
 #ifndef XA2D
 #define XA2D 0
 #endif
-#if (NT != 1 || defined(COLS_SG)) && (LAYOUT > 1 || SPLITK == 2 || defined(QKV_NKV) || INK_ATTN_POST || TP_FOLD_SEND || \
+#if (NT != 1 || defined(COLS_SG)) && ((LAYOUT > 1 && LAYOUT != 4) || SPLITK == 2 || defined(QKV_NKV) || INK_ATTN_POST || TP_FOLD_SEND || \
                                        GEMV_TP_SEND)
 #error "gemm_sm: COLS_SG and NT are the int4 grid and in-work-group split-K forms'"
 #endif
@@ -183,14 +186,13 @@
 // ORD_ROUNDS (SPLITK 2, on where a sub-group has at least 4 groups of the slice): the ordered sum a round at a time -
 // round i's KSL groups (sub-group ks's i-th, groups i KSL + ks) to SLM, a barrier, and the column's first sub-group adding
 // them in group order while the others run round i + 1 (two buffers by round parity: a buffer is written again only after
-// the barrier the adder reaches when done with it). The same terms added in the same order, bitwise; the SLM two rounds'
-// terms instead of every group's, which held q4m's tp qkv||z at 16 rows to fewer work-groups an Xe core (64 KB):
-// probe_gemv --sm, 16.0 -> 15.4 us at 8 rows, 31.8 -> 18.8 at 16. At 2 groups a sub-group (q||gate||k||v, S 2) it lost at
-// 16 rows, 15.0 -> 16.0 (8 rows 11.5 -> 11.2).
+// the barrier the adder reaches when done with it). The same terms added in the same order, bitwise; the SLM holds two
+// rounds' terms instead of every group's, so more work-groups fit an Xe core (64 KB). At 2 groups a sub-group the plain
+// form is faster.
 #ifndef ORD_ROUNDS
 #define ORD_ROUNDS (G_PER_SG >= 4)
 #endif
-#if SPLITK == 2 && (LAYOUT > 1 || defined(QKV_NKV) || INK_ATTN_POST)
+#if SPLITK == 2 && ((LAYOUT > 1 && LAYOUT != 4) || defined(QKV_NKV) || INK_ATTN_POST)
 #error "gemm_sm: the ordered in-work-group split-K (SPLITK 2) is int4 only"
 #endif
 #if SPLITK == 1 && S != 1
@@ -223,8 +225,8 @@
 #define GEMV_TP_SEND 0
 #endif
 #if GEMV_TP_SEND
-#if LAYOUT > 1 || SPLITK == 2 || TP_FOLD_SEND || defined(QKV_NKV) || defined(GATE) || INK_ATTN_POST
-#error "gemm_sm GEMV_TP_SEND: the int4 forms"
+#if (LAYOUT > 1 && LAYOUT != 4) || SPLITK == 2 || TP_FOLD_SEND || defined(QKV_NKV) || defined(GATE) || INK_ATTN_POST
+#error "gemm_sm GEMV_TP_SEND: the int4 forms and the int8 GPTQ one (LAYOUT 4)"
 #endif
 #ifndef TP_MROWS
 #define TP_MROWS 8
@@ -237,9 +239,7 @@
 #include "tp_wire.h"
 // After the work-group's stores to the landing: chunk c's stamp line, then (lane 0) its flag - one of each for all
 // the chunk's rows, at row 0's j (every row's call number is the same: tp_next keeps a chunk's rows level), which
-// tp.cl's TP_WIRE_COLS 32 tp_sum waits on for every row. Against a stamp line and a flag a row, two cards'
-// out_proj + tp_sum (qwen4exp_tp_wire_test --wide, bitwise): q4m 16 rows 51.4 -> 37.8 us, 8 rows 29.3 -> 23.2;
-// Flash-Next 66.5 -> 49.5, 38.1 -> 30.4.
+// tp.cl's TP_WIRE_COLS 32 tp_sum waits on for every row.
 inline void tp_send_stamps(__global uint* land, __local const uint* s_n, uint c) {
   const uint lid = get_local_id(0);
   const uint t = s_n[0];
@@ -298,7 +298,7 @@ inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
 #if SPLITK && LAYOUT == 3
 #error "gemm_sm: the 2-bit form has no in-work-group split-K"
 #endif
-#if DEQ && LAYOUT == 2
+#if DEQ && (LAYOUT == 2 || LAYOUT == 4)
 #error "gemm_sm: DEQ is an int4 knob"
 #endif
 #if GEMV_KMAJOR && LAYOUT != 2
@@ -335,6 +335,17 @@ inline uint nib_hi(uint word, uint i) { return as_uint(nib_f(word, i)) & 0xFFFF0
 inline int pair_bf16(uint word, uint p) {
   return (int)(nib_hi(word, 2u * p + 1u) | nib_lo(word, 2u * p));
 }
+#if LAYOUT == 4
+// int8 codes 2p (low k) and 2p + 1 of a word as one bf16 pair of q - 128 (|v| <= 128: exact in bf16).
+inline int pair_i8(uint word, uint p) {
+  const uint u = word ^ 0x80808080u;
+  const int lo = ((int)(u << (24u - 16u * p))) >> 24, hi = ((int)(u << (16u - 16u * p))) >> 24;
+  return (int)((as_uint((float)hi) & 0xFFFF0000u) | (as_uint((float)lo) >> 16));
+}
+#define WPG 16   /* a k-group's words of a column */
+#else
+#define WPG 8
+#endif
 #endif
 
 #if LAYOUT == 3
@@ -617,9 +628,12 @@ __kernel void gemm_sm(__global const uint* restrict w,
     // ---- int4: per tile of the sub-group (n_tile + t, column n + 16 t), the group's eight u32 rows of this lane's
     // column and its scale
     for (int t = 0; t < NT; ++t) {
-      uint wv[8];
+      uint wv[WPG];
       float scale;
-#if LAYOUT == 0
+#if LAYOUT == 4
+      for (int j = 0; j < 16; ++j) wv[j] = w[(size_t)(g * 16 + j) * N + n + t * SG];
+      scale = (float)scales[(size_t)g * N + n + t * SG];
+#elif LAYOUT == 0
 #if L0_WPF
       for (int j = 0; j < 8; ++j) wv[j] = wn0[j];
       scale = wns0;
@@ -660,10 +674,17 @@ __kernel void gemm_sm(__global const uint* restrict w,
       float8 gacc[RB];
       for (int rb = 0; rb < RB; ++rb) gacc[rb] = (float8)0.0f;
       for (int d = 0; d < 4; ++d) {
+#if LAYOUT == 4   // k16 step d: words 4 d .. 4 d + 3 (k 16 d .. 16 d + 15), two bf16 pairs a word
+        int8 b;
+        b.s0 = pair_i8(wv[4 * d], 0); b.s1 = pair_i8(wv[4 * d], 1); b.s2 = pair_i8(wv[4 * d + 1], 0);
+        b.s3 = pair_i8(wv[4 * d + 1], 1); b.s4 = pair_i8(wv[4 * d + 2], 0); b.s5 = pair_i8(wv[4 * d + 2], 1);
+        b.s6 = pair_i8(wv[4 * d + 3], 0); b.s7 = pair_i8(wv[4 * d + 3], 1);
+#else
         const uint w0 = wv[2 * d], w1 = wv[2 * d + 1];
         int8 b;
         b.s0 = pair_bf16(w0, 0); b.s1 = pair_bf16(w0, 1); b.s2 = pair_bf16(w0, 2); b.s3 = pair_bf16(w0, 3);
         b.s4 = pair_bf16(w1, 0); b.s5 = pair_bf16(w1, 1); b.s6 = pair_bf16(w1, 2); b.s7 = pair_bf16(w1, 3);
+#endif
         for (int rb = 0; rb < RB; ++rb) {
           short8 a;
           A_OP(a, rb, d)

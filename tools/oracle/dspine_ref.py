@@ -34,7 +34,7 @@ row j - 1's pick. `table` is RefinementTail.sampled_table: the exact refined log
 row raw + rms (gate * value) @ W^T normalised and times norm_w, against the candidates' head rows) - the conditional
 distribution a sampled chain or a draft tree reads.
 
-On the CPU every bf16 product is computed in fp32 and rounded (the box's CPU has no bf16 matmul); on a GPU the bf16
+On the CPU every bf16 product is computed in fp32 and rounded (an AVX2 CPU has no bf16 matmul); on a GPU the bf16
 matmul itself.
 
     dspine_ref.py rows --drafter D --target T --taps F.taps.safetensors --anchor P [--rows 16] --out rows.safetensors

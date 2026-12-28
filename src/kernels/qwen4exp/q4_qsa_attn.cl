@@ -48,7 +48,7 @@
 //
 // **RUNS** (with KV_PAGED; undefined on every other command line): the list over several requests' runs in one launch
 // of the build at the list's rows (M). The segment table is two words after the other arguments: byte z of `run_r0`
-// is request z's first row in the list and byte z of `run_n` its rows (the runs back to back, RUNS 4 or 8 of them:
+// is request z's first row in the list and byte z of `run_n` its rows (the runs back to back, RUNS 4, 8 or 16 of them:
 // src/kernels/runs_table.h); row m is the last run's whose first row is at or below it. Its Control (n_active) and page
 // table are that request's - request 0's the plain arguments, 1.. the RUNS - 1 after them (q4_qsa_attn: ctrl1.. then
 // pages1..; q4_qsa_reduce: ctrl1..) - and
@@ -70,8 +70,8 @@
 #if !defined(TGT) || !defined(LIST_ROW) || !defined(COUNT_W)
 #error "q4_qsa_attn: TGT, LIST_ROW and COUNT_W must be defined (kernels::qwen4exp)"
 #endif
-#if M < 1 || M > 32
-#error "q4_qsa_attn: M is 1..32"
+#if M < 1 || M > 64
+#error "q4_qsa_attn: M is 1..64"
 #endif
 // a tensor-parallel card's heads (12 q / 1 kv) come in as -DQ4_Q_HEADS / -DQ4_KV_HEADS; unset, one card's.
 #ifdef Q4_Q_HEADS
@@ -128,20 +128,15 @@
 #endif
 // QSA_SYNC: the per-wave form (two barriers a wave, the int8 reads one wave ahead) - the int8 cache's several-row
 // lists' at two kv heads and at 16 rows, and the test's reference; else every wave's reads at once, then the dots, the
-// softmax and the values (two barriers a slice): bf16 1 / 2 / 4 / 8 / 16 rows 58.6 -> 29.7, 44.9 -> 37.9, 70.0 ->
-// 59.5, 112.5 -> 96.1, 183.7 -> 173.7; int8 1 row 26.6 -> 21.5 (qwen4exp_kernels_test --bench-qsa-sync, q4m, 2052
-// positions a row, us a launch pair). Bitwise either way: the same dots, softmax and sums in the same order.
+// softmax and the values (two barriers a slice). Bitwise either way: the same dots, softmax and sums in the same order.
 // QSA_KV8_REG (the int8 cache's 2..8-row lists at one kv head, a tp card's; unset at 1 and 16 rows, at two kv heads
 // and over bf16 KV): the three phases with each wave's cache rows and scales kept in registers as the per-wave form
 // keeps them - a sub-group's K scale, lane l's entry's V scale, the V reads' rows broadcast from the lanes - in place
 // of the slice's rows and scales gathered into SLM behind a barrier and read back one broadcast load a position in the
 // issue and value loops (34 SLM loads a wave a sub-group beside the q reads' 2 x GQA). The held reads take ~10
 // registers a wave (5 waves at 2052 positions): ~50 held, within the 128-register mode Flash-Next's builds run in (no
-// spill). Bitwise the per-wave form: the same scales, dots, softmax and sums in the same order. --bench-qsa-sync
-// flash-next, 2052 positions a row, us a launch pair, per-wave against this form: a tp card's 12 / 1 heads 2 rows
-// 29.25 -> 27.91, 4 rows 31.06 -> 30.75, 8 rows 52.79 -> 52.37; one card's 24 / 2 heads lose (2 rows 31.91 -> 32.66,
-// 4 rows 54.36 -> 55.54, 8 rows 95.05 -> 96.85), where twice the work-groups already hide the per-wave form's serial
-// waves, and keep the per-wave form.
+// spill). Bitwise the per-wave form: the same scales, dots, softmax and sums in the same order. One card's
+// 24 / 2 heads keep the per-wave form: twice the work-groups already hide its serial waves.
 // QSA_DPAS (the `_DP` binaries: Qwen4-35B-A3B's lists over int8 KV, kernels::qwen4exp::qsa_kv8_dpas; unset in every
 // other list's): the two dot products on the bf16 DPAS, the q heads of
 // the kv head as its rows at every M (a work-group is one row's slice, so M changes nothing in it). QK: a sub-group a
@@ -149,7 +144,7 @@
 // comes out fp32 (KV8: the codes exact in bf16, the key's scale after the dot as the scalar form's). The softmax is the
 // scalar form's, fp32. PV: a sub-group 16 dims (lane = dim), a wave's 16 positions the k16 step, the weights rounded to
 // bf16 (KV8: weight x the position's V scale, rounded once - the scale runs along the sum, so it cannot stay outside
-// it); acc = fma(acc, resc, dot) in fp32 as before. LOSSY against the fp32 form - q and the weights lose their low
+// it); acc = fma(acc, resc, dot) in fp32. LOSSY against the fp32 form - q and the weights lose their low
 // bits, the DPAS sums in its own order: qwen4exp_kernels_test --bench-qsa-dpas prints the output's distance in bf16 ulp.
 #ifndef QSA_DPAS
 #define QSA_DPAS 0

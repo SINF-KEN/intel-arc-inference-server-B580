@@ -4,10 +4,10 @@
 //   qwen4exp_tokenizer_test <tests/tokenizer> <tokenizer.json>
 // The tokenizer.json's directory is the checkpoint's (the original's small files: tokenizer_config.json,
 // chat_template.jinja, generation_config.json - synthetic checkpoints copy them unchanged; nothing of the
-// release is vendored, its licence text unread). The environment's B70_Q4EXP_TOKENIZER_JSON replaces the second
+// release is vendored). The environment's B70_Q4EXP_TOKENIZER_JSON replaces the second
 // argument. No tokenizer.json: SKIP (77).
 //
-// It was found that the original's tokenizer.json NOT Qwen3.8's (same vocabulary, merges and added tokens; the
+// The original's tokenizer.json is NOT Qwen3.8's (same vocabulary, merges and added tokens; the
 // pre-tokenizer's split regex adds \p{M}, so combining marks stay with their letters): the server serves the
 // original's file, and this holds the engine's encode / decode to it:
 //   - the file's sha256 (the original's 0997f410..., not Qwen3.8's 06b95093...), the id count 248077, every added
@@ -20,8 +20,8 @@
 //   - the template: chat_template.jinja's sha256 is c3cf9e34... (Qwen3.8's - chat::Template's fallback
 //     for that hash applies, src/tokenizer/chat_template.cc), two of agnes_template_cases.json's cases render byte
 //     for byte as agnes_template_<name>.txt through the snapshot's own file, and three renders' ids equal
-//     transformers' apply_chat_template(tokenize = True) (transformers 5.19.0 - 5.15.0 builds this checkpoint's
-//     tokenizer from Qwen2's default regex, not the file's: measured, dump_qwen4exp.py's note).
+//     transformers' apply_chat_template(tokenize = True) (transformers 5.19.0; 5.15.0 builds this checkpoint's
+//     tokenizer from Qwen2's default regex, not the file's).
 #include <array>
 #include <cstdint>
 #include <cstdio>

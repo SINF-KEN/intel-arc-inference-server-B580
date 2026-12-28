@@ -1,4 +1,4 @@
-// T6 -- direct M=2048 device-timestamp measurements of the small kernels
+// Direct M=2048 device-timestamp measurements of the small kernels
 // between the prefill path's linears.
 //
 // Two batteries in ONE run, so the comparison between them is free of any
@@ -7,20 +7,18 @@
 //   1. **decode-S**: the production `src/kernels/prep.cl` source compiled at
 //      M = 2048, folding decode's split-K (`prep_silu_mul` at SILU_S = 8,
 //      `prep_res_fold` at SP4). These are probe-only binaries; no runtime
-//      variant helper names them. This is the battery whose 360.888-473.221 ms
-//      per chunk T6 first composed -- and it was the wrong battery, because the
-//      prefill path runs S = 1 and those two rows therefore
-//      carry 8x and 4x the traffic prefill will generate.
+//      variant helper names them. The
+//      prefill path runs S = 1, so those two rows
+//      carry 8x and 4x the traffic prefill generates.
 //   2. **prefill S=1**: the PRODUCTION prefill binaries from
 //      src/kernels/prefill/, at runtime `M` -- the same objects
 //      tests/prefill/pf_*_test.cc grade bit-for-bit against decode at M = 1.
 //      No M appears in their names or on their command lines; `m_count` is a
 //      kernel argument.
 //
-// Every row prints the bytes it moves and the bandwidth that implies, because
-// the roofline comparison is the point: these kernels carry ~0% of prefill's
-// FLOPs, so a row far under the device's measured 590 GB/s (docs/01) is a row
-// with something left in it, and a row near it is finished.
+// Every row prints the bytes it moves and the bandwidth that implies: the
+// kernels carry ~0% of prefill's FLOPs, so a row is judged against the device's
+// 590 GB/s (docs/01-hardware.md).
 //
 // Timing is the Level Zero kernel timestamp median of eight replays after
 // dropping the first three; inputs are finite, incompressible random data
@@ -60,7 +58,7 @@ constexpr uint32_t kAbN = 128;         // a||b, zero-padded from 96
 constexpr uint32_t kFoldGroups = 20;
 constexpr uint32_t kVocab = 248320;
 constexpr uint32_t kCtrlWords = 32;
-constexpr double kDeviceBw = 590e9;    // docs/01, measured in situ
+constexpr double kDeviceBw = 590e9;    // docs/01-hardware.md
 
 uint32_t xorshift(uint32_t& value) {
   value ^= value << 13;

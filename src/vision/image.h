@@ -26,6 +26,19 @@ struct ProcessorConfig {
 // RGB conversion, bicubic resampling).
 ProcessorConfig processor_config(const std::string& snapshot_dir);
 
+// Identities used by the sidecar handshake. snapshot_identity is the server's content-based export digest:
+// it names the checkpoint configuration and weight index without reading weight payloads or depending on
+// the snapshot path. processor_identity hashes every effective ProcessorConfig field, including the pixel
+// bounds and the exact float bit patterns, so different preprocessing cannot look identical.
+std::string snapshot_identity(const std::string& snapshot_dir);
+std::string processor_identity(const ProcessorConfig& cfg);
+
+// The tower's patch geometry and the image processor's geometry must describe the same tensors. This is checked
+// before the tower is constructed, in both the in-process and daemon paths, so a snapshot with mismatched config and
+// preprocessor files is refused instead of producing a different grid.
+void check_tower_processor_compatibility(uint32_t tower_patch, uint32_t tower_temporal, uint32_t tower_merge,
+                                         const ProcessorConfig& cfg);
+
 // A data URL (data:image/<fmt>;base64,<b64>) or bare base64 -> the encoded bytes. Like transformers' load_image, the
 // payload is whatever follows the first comma of a "data:image/" URL; base64.decodebytes ignores characters outside the
 // alphabet, so whitespace and line breaks are accepted, and reads nothing after a pad that completes a group. An
@@ -62,8 +75,7 @@ struct Picture {
 // now (the server's state, not the image's fault: its peak is charged from the header, within max_decoded_pixels).
 inline constexpr uint64_t max_decoded_pixels = 100'000'000;
 // stb_image puts no limit on a progressive JPEG's scans and each scan walks every block: a 485 KB file of 10,000 x
-// 10,000 gray pixels with 2,000 refinement scans decoded for 112 s (56 ms a scan, 100 scans 6.5 s; Pillow with
-// libjpeg-turbo 121 s). An encoder's progressive JPEG has about 10.
+// 10,000 gray pixels with 2,000 refinement scans would decode for minutes. An encoder's progressive JPEG has about 10.
 inline constexpr uint32_t max_jpeg_scans = 100;
 Image decode_image(std::span<const uint8_t> bytes);
 // WebP decodes through libwebp 1.x (libwebp.so.7), opened at run time: without it a WebP image is refused (the

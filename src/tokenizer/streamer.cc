@@ -2,7 +2,7 @@
 
 namespace tok {
 
-Streamer::Streamer(const Tokenizer& tokenizer) : tokenizer_(tokenizer) {}
+Streamer::Streamer(const Tokenizer& tokenizer) : tokenizer_(tokenizer), byte_level_(tokenizer.byte_level()) {}
 
 std::string Streamer::push(uint32_t id) {
   pending_.push_back(id);
@@ -13,8 +13,9 @@ std::string Streamer::push(uint32_t id) {
   std::string output;
   if (text.size() > printed_) output = text.substr(printed_);
   printed_ = text.size();
-  // A newline means no earlier byte can change, so the held run is bounded.
-  if (text.find('\n') != std::string::npos) {
+  // No earlier byte can change: with a byte-level decoder at every whole character (each push then decodes its own id
+  // only), else at a newline, so the held run is bounded.
+  if (byte_level_ || text.find('\n') != std::string::npos) {
     pending_.clear();
     printed_ = 0;
   }

@@ -21,7 +21,8 @@
 //   - optional leading whitespace, then <think>, opens reasoning: verbatim up to </think>, the newline
 //     right after the open tag dropped and the whitespace right before the close tag dropped (the Qwen
 //     rule; the template writes reasoning back as "<think>\n" + reasoning.strip("\n") + "\n</think>\n\n");
-//     the whitespace after </think> is dropped. Reasoning cut by the end of generation is reasoning.
+//     the whitespace after </think> is dropped. Reasoning cut by the end of generation is reasoning, unless the model
+//     ended it itself in complete calls (server/toolcall.h, calls in open thinking).
 //     Any other first non-whitespace byte makes the whole output body;
 //   - body: text outside calls is content, verbatim, except: whitespace after a call is dropped, a
 //     segment's whitespace right before a call is dropped (the template writes "\n" between content
@@ -33,7 +34,8 @@
 //     dropped - neither a call nor content, the text before it kept - so a truncated call is never executed.
 // So a turn rendered by the template parses back to its message (content, reasoning, tool calls),
 // and a client that sends a parsed turn back re-renders exactly the generated text - the prefix
-// cache's best case. Holds back only what may still be a tag (and trailing whitespace).
+// cache's best case. Holds back only what may still be a tag (and trailing whitespace), a call until it closes, and
+// calls in open thinking.
 // Pure host code: no engine, no tokenizer.
 
 #include <cstdint>
@@ -52,11 +54,12 @@ class KolibriOutputStream : public OutputParser {
                                std::string think_close = "</think>", std::string call_open = "<tool_call>",
                                std::string call_close = "</tool_call>");
   std::vector<Delta> push(const std::string& piece) override;
-  std::vector<Delta> finish() override;
+  std::vector<Delta> finish(bool eos = true) override;
 
  private:
   enum class State { Start, ReasoningStart, Reasoning, Body, Call };
-  void run(std::vector<Delta>& out, bool final);
+  void run(std::vector<Delta>& out, bool final, bool eos);
+  Run read_run(const std::string& text, size_t at) const override;
   void content(std::vector<Delta>& out, const std::string& text);
   void emit(std::vector<Delta>& out, Delta::Kind kind, std::string text);
 

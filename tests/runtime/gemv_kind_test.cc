@@ -1,7 +1,7 @@
 // gemv_kind_test - capture rule (runtime/gemv_kind.h, kernels::kSmallMTuning). Host only.
 //
 //   - M = 1 -> Gemv for every list kind: plain decode, ingest / generate, the MTP draft, the prefill tail's head,
-//     the MTP head all bind today's gemv / gemv_i8w names, on every model's shapes;
+//     the MTP head all bind the gemv / gemv_i8w names, on every model's shapes;
 //   - M >= 2 -> SmallM: every tuned shape of Qwen3.8 (its int4 linears and the int8 head) binds
 //     gemm_sm at M = 2..8, and the shape's S is the one its consumer folds (the S table is one row per shape -
 //     the same at every M, property R's precondition); an untuned
@@ -41,7 +41,7 @@ int main() {
                              LinearId::Down};
     for (LinearId id : int4) {
       const model::GemvShape& s = d->shape(id);
-      // M = 1: today's binary, whatever the list
+      // M = 1: the gemv binary, whatever the list
       CHECK_EQ(kernels::int4_linear_variant(runtime::gemv_kind(1), 1, s.K, s.N, s.S, s.layout),
                kernels::gemv_variant(1, s.K, s.N, s.S, s.layout));
       const kernels::SmallMTuning* t = kernels::small_m_tuning(s.K, s.N, s.S, s.layout);
@@ -78,7 +78,8 @@ int main() {
     }
   // An untuned shape keeps gemv at every M (a made-up one).
   CHECK_EQ(kernels::int4_linear_variant(runtime::gemv_kind(4), 4, 3072, 1024, 2, 0), kernels::gemv_variant(4, 3072, 1024, 2, 0));
-  // the DFlash drafter's int8 linears (M 8) and the int8 head at its 7 draft rows on gemm_sm_i8w; under the override (Gemv) every one is gemv_i8w as before; the bf16 forms gemv_bf16.
+  // the DFlash drafter's int8 linears (M 8) and the int8 head at its 7 draft rows on gemm_sm_i8w; under the override
+  // (Gemv) every one is gemv_i8w; the bf16 forms gemv_bf16.
   size_t drafter = 0;
   for (bool v2 : {true, false}) {
     for (const std::string& v : kernels::dflash::draft_variants(v2, true, true)) {

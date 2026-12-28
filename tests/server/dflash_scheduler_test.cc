@@ -21,15 +21,38 @@
 //       gets at most 8 rows - every row its pending id, the drafts dealt one at a time round the rows (K 1 each at
 //       four rows, 2 / 2 / 1 at three, the oldest first) - and one that drafts nothing above 2 rows gets plain rows;
 //       the ids are the plain scheduler's either way.
+//   Prompt lookup inside the drafter (SchedulerOptions::dflash_lookup_window), a request that repeats its prompt among
+//   others that repeat nothing:
+//   S7  it verifies its lookup's drafts and takes fewer iterations; every request's ids are those without lookup.
+//   S8  8 and 16 requests in steps of two rows a request, no drafter's draft kept: every step within its rows, the
+//       request inside its copy dealt the 3 drafts its list takes (its drafter's K is 0 by then), the ids unchanged.
+//   S9  the request's K follows its drafter's iterations alone, whatever its lookup verifies kept.
+//   S10 max_tokens inside a lookup run keeps exactly the ids consumed.
+//   S11 an engine that verifies fewer drafts than were proposed (SpecRow::proposed): those are the request's record.
+//   S12 drafts come back: at every model's step prices, on one card and two, 2 to 16 requests, text whose drafts were
+//       all rejected turns into text whose drafts are kept, and from then on every request has a draft verified in most
+//       steps - with a deal that gives nobody a draft, with a cut that takes a row's only draft and with one that takes
+//       every draft it may; while the drafts stay rejected the retries grow rare. The ids are the plain scheduler's.
+//   S13 --parallel replica of cards of several requests (cli::ReplicaEngine): each card's drafts are dealt by that
+//       card's own cost table (BatchEngineIface::row_cost, the card's slot numbers), the ids unchanged.
+//   S14 the step's prices alone bound a request's drafts, not the K its own acceptance gives on one request's lists, where
+//       the engine says so (BatchEngineIface::prices_alone).
+//   S15 an engine that cuts a step's drafts after full ones (BatchEngineIface::drafts_in_full): each request is dealt its
+//       own K as far as the lists go, at prices that would deal none; the ids unchanged.
+//   S16 S12 on every card of --parallel replica.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "check.h"
+#include "cli/replica_engine.h"
+#include "runtime/qwen4exp/qwen4exp_sizes.h"
 #include "server/adaptive_k.h"
 #include "server/mock.h"
 #include "server/scheduler.h"
@@ -309,6 +332,456 @@ void test_row_budget() {
   }
 }
 
+// Lookup inside the drafter on the mock's rows: a row whose proposer answers verifies those drafts, the others draft.
+struct LookupMock : BudgetMock {
+  explicit LookupMock(uint32_t n) : BudgetMock(n) { lookup = 7; }
+  struct Checked {
+    uint32_t slot, asked, k, kept;   // the K the scheduler gave, the drafts verified and kept
+    bool looked;
+  };
+  std::vector<std::vector<Checked>> log;   // each step's rows
+  bool priced = false;    // a cost table: a row's list takes 3 drafts at most, every step costs the same
+  bool poor = false;      // no draft of the drafter's is kept
+  using Table = std::function<double(const std::vector<uint32_t>& slots, const std::vector<uint32_t>& ks)>;
+  Table table;                                                 // a step's price
+  // after the draft pass the engine cuts none of a row's drafts, a row's only one, or all - those a row must verify stay
+  enum class Cut { None, Only, All } cut = Cut::None;
+  size_t poor_steps = 0;                                       // no draft is kept in the first of these steps ...
+  uint32_t poor_slot = UINT32_MAX;                             // ... of this slot's (every slot's)
+  uint32_t verify_most = 7;   // the lookup drafts verified of those proposed
+  uint32_t dflash_window() override { return window; }
+  double row_cost(const std::vector<uint32_t>& slots, const std::vector<uint32_t>& ks) override {
+    if (table) return table(slots, ks);
+    if (!priced) return 0;
+    return std::ranges::any_of(ks, [](uint32_t k) { return k > 3; }) ? std::numeric_limits<double>::infinity() : 1.0;
+  }
+  std::vector<std::vector<uint32_t>> step_spec(const std::vector<SpecRow>& rows) override {
+    std::vector<std::vector<uint32_t>> out;
+    std::vector<Checked>& step = log.emplace_back();
+    for (SpecRow r : rows) {
+      std::vector<uint32_t> d;
+      if (r.propose != nullptr) {
+        CHECK(r.dflash_lookup);
+        // a row with no budget to share runs on its request's own lists
+        *r.lookup_cap = rows.size() == 1 || budget == 0 ? 7 : r.k;
+        d = (*r.propose)(slot.at(r.slot).cur);
+        if (d.size() > verify_most) {
+          d.resize(verify_most);
+          *r.proposed = verify_most;
+        }
+      }
+      const uint32_t asked = r.k;
+      const Proposer given = [&d](uint32_t) { return d; };
+      r.propose = d.empty() ? nullptr : &given;
+      if (!d.empty()) r.k = uint32_t(d.size());
+      if (d.empty() && rows.size() > 1 && (cut == Cut::All || (cut == Cut::Only && r.k == 1))) {
+        r.k = std::min(r.k, r.least);
+        if (r.drafted) *r.drafted = r.k;
+      }
+      const uint32_t k = r.k;
+      const bool rejected = log.size() <= poor_steps && (poor_slot == UINT32_MAX || poor_slot == r.slot);
+      if (d.empty() && (poor || rejected)) r.k = 0;
+      out.push_back(MockBatchEngine::step_spec({r})[0]);
+      step.push_back({r.slot, asked, k, uint32_t(out.back().size() - 1), !d.empty()});
+    }
+    return out;
+  }
+  std::vector<Checked> rows_of(uint32_t s) const {
+    std::vector<Checked> v;
+    for (const auto& step : log)
+      for (const Checked& r : step)
+        if (r.slot == s) v.push_back(r);
+    return v;
+  }
+};
+
+constexpr uint32_t kCopyKey = 6031;   // the copying request's second prompt id: the mock's script key
+
+// A request whose prompt holds a text of 60 ids and whose answer repeats its first `n`, then `after` ids of its own.
+Req copying(LookupMock& e, uint32_t n, uint32_t after, uint32_t max_tokens) {
+  std::vector<uint32_t> prompt{31, kCopyKey}, script;
+  for (uint32_t i = 0; i < 60; ++i) prompt.push_back(7000 + i);
+  for (uint32_t i = 0; i < 6; ++i) prompt.push_back(7900 + i);
+  for (uint32_t i = 0; i < n; ++i) script.push_back(7000 + i);
+  for (uint32_t i = 0; i < after; ++i) script.push_back(8000 + i);
+  e.scripts[kCopyKey] = script;
+  return R(prompt, max_tokens);
+}
+
+std::vector<Out> serve_on(LookupMock& e, const std::vector<Req>& reqs, bool lookup) {
+  e.spec = 7;
+  SchedulerOptions o = opts();
+  o.dflash_lookup_window = lookup ? MockBatchEngine::window : 0;
+  o.dflash_first_match = server::LookupInDFlash::kFirstMatch;
+  o.dflash_lookup_deal = true;
+  std::vector<Out> out(reqs.size());
+  Scheduler s(e, o);
+  for (size_t i = 0; i < reqs.size(); ++i) CHECK(s.submit(make(reqs[i], out[i])) != nullptr);
+  drain(s);
+  for (const Out& x : out) CHECK_EQ(x.done, 1);
+  return out;
+}
+
+void test_lookup_among_others() {
+  LookupMock on(4), off(4);
+  on.budget = off.budget = 32;
+  const std::vector<Req> reqs = {copying(on, 50, 0, 80), R(P(1, 9), 60), R(P(2, 13), 60), R(P(3, 7), 60)};
+  copying(off, 50, 0, 80);
+  const std::vector<Out> a = serve_on(on, reqs, true), b = serve_on(off, reqs, false);
+  for (size_t i = 0; i < reqs.size(); ++i) CHECK(a[i].ids == b[i].ids);
+  CHECK_EQ(a[0].ids.size(), size_t(50));
+  size_t looked = 0;
+  for (const auto& step : on.log)
+    for (const auto& r : step) {
+      looked += r.looked;
+      CHECK(!r.looked || r.slot == uint32_t(a[0].fin.slot));
+    }
+  CHECK(looked > 0 && a[0].fin.spec_iters < b[0].fin.spec_iters);
+  std::printf("S7: the request that repeats its prompt: %zu lookup verifies, %u iterations against %u; every request's "
+              "ids those without lookup OK\n", looked, a[0].fin.spec_iters, b[0].fin.spec_iters);
+}
+
+void test_lookup_budget() {
+  for (const uint32_t n : {8u, 16u}) {
+    LookupMock on(n), off(n);
+    std::vector<Req> reqs;
+    for (uint32_t i = 1; i < n; ++i) reqs.push_back(R(P(i + 40, 9), 60));
+    for (LookupMock* e : {&on, &off}) {
+      e->budget = 2 * n;
+      e->plain_above = n;
+      e->priced = e->poor = true;
+    }
+    reqs.push_back(copying(on, 40, 0, 80));
+    copying(off, 40, 0, 80);
+    const std::vector<Out> a = serve_on(on, reqs, true), b = serve_on(off, reqs, false);
+    for (size_t i = 0; i < reqs.size(); ++i) CHECK(a[i].ids == b[i].ids);
+    size_t looked = 0;
+    for (const auto& step : on.log) {
+      if (step.size() < 2) continue;
+      uint32_t rows = 0;
+      for (const auto& r : step) {
+        rows += r.k + 1;
+        CHECK(r.k <= 3);
+        if (r.looked && looked++ > 0) CHECK_EQ(r.k, 3u);   // the first: the K its drafter was dealt
+      }
+      CHECK(rows <= 2 * n);
+    }
+    CHECK(looked >= 5);
+    std::printf("S8: %u requests in steps of %u rows: %zu lookup verifies of 3 drafts, every step within its rows, the "
+                "ids those without lookup OK\n", n, 2 * n, looked);
+  }
+}
+
+// The rounds a slot's row drafted in, from step `from` on up to `upto`.
+uint32_t drafted_steps(const LookupMock& e, uint32_t slot, size_t from, size_t upto) {
+  uint32_t n = 0;
+  for (size_t i = from; i < std::min(upto, e.log.size()); ++i)
+    for (const auto& r : e.log[i]) n += r.slot == slot && r.k > 0;
+  return n;
+}
+
+struct StepPrices {
+  std::string name;
+  uint32_t requests, rows;   // a step's rows at most
+  LookupMock::Table table;
+};
+std::vector<StepPrices> every_model() {
+  namespace rq = runtime::qwen4exp;
+  std::vector<StepPrices> v;
+  const auto lists = [&](const char* name, const rq::RowsPrice& p, uint32_t most) {
+    for (uint32_t n : {2u, 4u, 5u, 8u, 10u, 16u}) {
+      if (n > most) break;
+      const rq::TpRowsRoute r = n <= 8 ? rq::TpRowsRoute{rq::rows_group1(8), rq::kTpRows, false, false, true, {true, true},
+                                                         {true, true}, true}
+                                       : rq::TpRowsRoute{rq::rows_group1(16), rq::kTpRows64, true, true, true,
+                                                         {true, true}, {true, true}, true};
+      v.push_back({name, n, n == 2 ? 16 : 4 * n,
+                   [&p, r](const auto& slots, const auto& ks) { return r.price(p, slots, ks, 32); }});
+    }
+  };
+  lists("Qwen4, one card", rq::kRowsPriceOneCard, 8);
+  lists("Qwen4, two cards", rq::kRowsPriceTp, 16);
+  lists("Flash-Next, two cards", rq::kRowsPriceFlashNextTp, 16);
+  const auto by_rows = [&](const char* name, server::RowCost c, uint32_t rows) {
+    for (uint32_t n : {2u, 4u, 5u, 8u})
+      v.push_back({name, n, rows, [c](const auto&, const auto& ks) { return c.step(ks); }});
+  };
+  by_rows("Qwen3.8", server::RowCost{true}, 32);
+  by_rows("16-row lists", server::RowCost{true}, 16);
+  // prices at which rejected drafts stop everybody, whatever the table
+  for (uint32_t n : {4u, 5u, 10u})
+    v.push_back({"steep", n, 4 * n, [](const auto&, const auto& ks) {
+                   const uint32_t k = std::ranges::max(ks);
+                   return k > 3 ? std::numeric_limits<double>::infinity() : k == 0 ? 16.0 : k == 1 ? 24.0 : 35.0;
+                 }});
+  return v;
+}
+
+constexpr size_t kPoorSteps = 60, kBack = kPoorSteps + 64;   // the steps whose drafts are rejected, and drafts are back
+
+// The least a request of the card has drafts verified in, of its steps past kBack.
+double back_share(const LookupMock& e, uint32_t requests) {
+  CHECK(e.log.size() > kBack + 16);
+  double least = 1;
+  for (uint32_t s = 0; s < requests; ++s) {
+    uint32_t in = 0;
+    for (size_t i = kBack; i < e.log.size(); ++i)
+      for (const auto& r : e.log[i]) in += r.slot == s;
+    least = std::min(least, double(drafted_steps(e, s, kBack, e.log.size())) / std::max(in, 1u));
+  }
+  return least;
+}
+
+void test_drafts_again() {
+  using Cut = LookupMock::Cut;
+  uint32_t cases = 0;
+  double least = 1;
+  uint32_t most_retries = 0;
+  for (const StepPrices& m : every_model()) {
+    std::vector<Req> reqs;
+    for (uint32_t i = 0; i < m.requests; ++i) reqs.push_back(R(P(i + 40, 9), 700));
+    const std::vector<Out> plain = serve(reqs, m.requests, 0);
+    for (const Cut cut : {Cut::None, Cut::Only, Cut::All})
+      for (const bool never : {false, true}) {
+        LookupMock e(m.requests);
+        e.budget = m.rows;
+        e.plain_above = m.requests;
+        e.table = m.table;
+        e.cut = cut;
+        e.poor = never;
+        e.poor_steps = kPoorSteps;
+        const std::vector<Out> out = serve_on(e, reqs, false);
+        for (size_t i = 0; i < reqs.size(); ++i) CHECK(out[i].ids == plain[i].ids);
+        if (never) {
+          for (uint32_t s = 0; s < m.requests; ++s)
+            most_retries = std::max(most_retries, drafted_steps(e, s, 200, 456));
+          continue;
+        }
+        const double share = back_share(e, m.requests);
+        if (share <= 0.5)
+          std::printf("S12: %s, %u requests, cut %d: a request has drafts verified in %.2f of its steps\n", m.name.c_str(),
+                      m.requests, int(cut), share);
+        CHECK(share > 0.5);
+        least = std::min(least, share);
+        ++cases;
+      }
+  }
+  // one request of four at a price a row: the others go on drafting
+  LookupMock one(4);
+  one.budget = 16;
+  one.plain_above = 4;
+  one.poor_steps = kPoorSteps;
+  one.poor_slot = 2;
+  one.table = [](const auto&, const auto& ks) {
+    double rows = 0;
+    for (uint32_t k : ks) rows += k + 1;
+    return 10.0 + 6.0 * rows;
+  };
+  std::vector<Req> four;
+  for (uint32_t i = 0; i < 4; ++i) four.push_back(R(P(i + 40, 9), 700));
+  serve_on(one, four, false);
+  CHECK(back_share(one, 4) > 0.5);
+  std::printf("S12: %u cases of prices, requests and cuts: once drafts are kept every request has some verified in %.2f of "
+              "its steps or more; never kept: in %u of 256 at most; ids the plain scheduler's OK\n", cases, least,
+              most_retries);
+}
+
+void test_drafts_in_full() {
+  struct Full : LookupMock {
+    using LookupMock::LookupMock;
+    bool full = false;
+    bool drafts_in_full(uint32_t, uint32_t requests) override { return full && requests <= 2; }
+    double row_cost(const std::vector<uint32_t>&, const std::vector<uint32_t>& ks) override {
+      uint32_t rows = 0;
+      for (uint32_t k : ks) rows += k;
+      return std::ranges::any_of(ks, [](uint32_t k) { return k > 5; }) ? std::numeric_limits<double>::infinity()
+                                                                       : 1.0 + 100.0 * rows;
+    }
+  };
+  const std::vector<Req> reqs = {R(P(1, 9), 60), R(P(2, 13), 60)};
+  const std::vector<Out> plain = serve(reqs, 2, 0);
+  for (const bool full : {false, true}) {
+    Full e(2);
+    e.budget = 16;
+    e.full = full;
+    const std::vector<Out> out = serve_on(e, reqs, false);
+    for (size_t i = 0; i < reqs.size(); ++i) CHECK(out[i].ids == plain[i].ids);
+    uint32_t steps = 0;
+    for (const auto& step : e.log) {
+      if (step.size() < 2) continue;
+      ++steps;
+      for (const auto& r : step) CHECK(full ? r.asked > 0 && r.asked <= 5 : r.asked <= 1);   // 1: a retry
+    }
+    CHECK(steps > 0);
+  }
+  std::printf("S15: drafts cut after the draft pass are dealt in full, as far as the lists go OK\n");
+}
+
+void test_deal_past_own_k() {
+  struct Own : LookupMock {
+    using LookupMock::LookupMock;
+    bool prices_alone(uint32_t, uint32_t) override { return true; }
+  } e(4);
+  e.budget = 16;
+  e.table = [](const auto&, const auto& ks) {   // a list of 4 rows a request, whatever they hold
+    return std::ranges::any_of(ks, [](uint32_t k) { return k > 3; }) ? std::numeric_limits<double>::infinity() : 1.0;
+  };
+  e.spec = 7;
+  SchedulerOptions o = opts();
+  std::ranges::fill(o.spec.cost.draft, 9.0);   // alone a request drafts nothing
+  const std::vector<Req> reqs = {R(P(1, 9), 60), R(P(2, 13), 60), R(P(3, 7), 60), R(P(4, 11), 60)};
+  const std::vector<Out> plain = serve(reqs, 4, 0);
+  std::vector<Out> out(reqs.size());
+  {
+    Scheduler s(e, o);
+    for (size_t i = 0; i < reqs.size(); ++i) CHECK(s.submit(make(reqs[i], out[i])) != nullptr);
+    drain(s);
+  }
+  for (size_t i = 0; i < reqs.size(); ++i) CHECK(out[i].ids == plain[i].ids);
+  uint32_t steps = 0;
+  for (const auto& step : e.log) {
+    if (step.size() < 4) continue;
+    ++steps;
+    for (const auto& r : step) CHECK_EQ(r.asked, 3u);
+  }
+  CHECK(steps > 0);
+  std::printf("S14: four requests that alone draft nothing fill the rows of their shared list OK\n");
+}
+
+void test_lookup_k_learning() {
+  LookupMock e(2);
+  e.budget = 0;   // the policy's own K, no deal
+  e.poor = true;
+  const std::vector<Req> reqs = {copying(e, 40, 40, 100), R(P(1, 9), 60)};
+  const std::vector<Out> out = serve_on(e, reqs, true);
+  CHECK_EQ(out[0].ids.size(), size_t(80));
+  server::AdaptiveKOptions o = opts().spec;
+  server::AdaptiveK own(o);
+  uint32_t looked = 0, after = 0;
+  for (const auto& r : e.rows_of(uint32_t(out[0].fin.slot))) {
+    CHECK_EQ(r.asked, own.next());
+    if (r.looked) {
+      ++looked;
+      continue;
+    }
+    after += looked > 0;
+    own.observe(r.k, r.kept);
+  }
+  CHECK(looked > 0 && after > 10);
+  std::printf("S9: %u lookup verifies leave the K of the %u drafter iterations after them as without them OK\n", looked,
+              after);
+}
+
+void test_lookup_end_inside() {
+  size_t inside = 0;
+  for (uint32_t max_tokens = 20; max_tokens <= 28; ++max_tokens) {
+    LookupMock on(2), off(2);
+    on.budget = off.budget = 16;
+    const std::vector<Req> reqs = {copying(on, 50, 0, max_tokens), R(P(1, 9), 60)};
+    copying(off, 50, 0, max_tokens);
+    const std::vector<Out> a = serve_on(on, reqs, true), b = serve_on(off, reqs, false);
+    for (size_t i = 0; i < reqs.size(); ++i) CHECK(a[i].ids == b[i].ids);
+    CHECK_EQ(a[0].ids.size(), size_t(max_tokens));
+    CHECK(a[0].fin.reason == Finish::Length);
+    const uint32_t s = uint32_t(a[0].fin.slot);
+    CHECK_EQ(on.pos(s), off.pos(uint32_t(b[0].fin.slot)));
+    inside += on.rows_of(s).back().looked && std::ranges::count(on.truncations, on.pos(s)) > 0;
+  }
+  CHECK(inside > 0);
+  std::printf("S10: max_tokens inside a lookup run (%zu of 9 lengths) keeps exactly the ids consumed OK\n", inside);
+}
+
+void test_lookup_verified_fewer() {
+  LookupMock e(2);
+  e.budget = 16;
+  e.verify_most = 2;
+  const std::vector<Req> reqs = {copying(e, 50, 0, 80), R(P(1, 9), 60)};
+  const std::vector<Out> out = serve_on(e, reqs, true);
+  CHECK_EQ(out[0].ids.size(), size_t(50));
+  uint32_t drafted = 0, looked = 0;
+  for (const auto& r : e.rows_of(uint32_t(out[0].fin.slot))) {
+    drafted += r.k;
+    looked += r.looked;
+    CHECK(!r.looked || r.k <= 2);
+  }
+  CHECK(looked > 0);
+  CHECK_EQ(out[0].fin.spec_drafted, drafted);
+  std::printf("S11: %u lookup verifies of at most 2 drafts, the request's record the drafts verified OK\n", looked);
+}
+
+// Four requests a card, a list of 32 rows a card, a table that prices a row past 3 drafts out: no step goes past it, and
+// the table is only asked about the card's own slots.
+void test_replica_row_cost() {
+  struct Card : LookupMock {
+    using LookupMock::LookupMock;
+    size_t asked = 0;
+    double row_cost(const std::vector<uint32_t>& slots, const std::vector<uint32_t>& ks) override {
+      for (uint32_t s : slots) CHECK(s < slot.size());
+      CHECK_EQ(slots.size(), ks.size());
+      ++asked;
+      return LookupMock::row_cost(slots, ks);
+    }
+  };
+  std::vector<Req> reqs;
+  for (uint32_t i = 0; i < 8; ++i) reqs.push_back(R(P(1 + i, 7 + i), 60));
+  const std::vector<Out> plain = serve(reqs, 8, 0);
+  Card a(4), b(4);
+  for (Card* c : {&a, &b}) {
+    configure(*c, 7);
+    c->budget = 32;
+    c->priced = true;
+  }
+  cli::ReplicaEngine two({{nullptr, 2048, &a}, {nullptr, 2048, &b}}, /*hooked=*/false, /*wide_stride=*/true);
+  std::vector<Out> out(reqs.size());
+  {
+    Scheduler s(two, opts(7));
+    for (size_t i = 0; i < reqs.size(); ++i) CHECK(s.submit(make(reqs[i], out[i])) != nullptr);
+    drain(s);
+  }
+  for (size_t i = 0; i < reqs.size(); ++i) CHECK(out[i].ids == plain[i].ids);
+  for (const Card* c : {&a, &b}) {
+    size_t drafted = 0;
+    for (const auto& step : c->log)
+      for (const auto& r : step) {
+        CHECK(step.size() == 1 || r.k <= 3);
+        drafted += step.size() > 1 && r.k == 3;
+      }
+    CHECK(c->asked > 0 && drafted > 0);
+  }
+  std::printf("S13: two cards of four requests, each card's drafts dealt by its own cost table OK\n");
+}
+
+void test_replica_drafts_again() {
+  uint32_t cases = 0;
+  for (const StepPrices& m : every_model()) {
+    std::vector<Req> reqs;
+    for (uint32_t i = 0; i < 2 * m.requests; ++i) reqs.push_back(R(P(i + 40, 9), 700));
+    const std::vector<Out> plain = serve(reqs, 2 * m.requests, 0);
+    for (const LookupMock::Cut cut : {LookupMock::Cut::None, LookupMock::Cut::Only, LookupMock::Cut::All}) {
+      LookupMock a(m.requests), b(m.requests);
+      for (LookupMock* c : {&a, &b}) {
+        configure(*c, 7);
+        c->budget = m.rows;
+        c->plain_above = m.requests;
+        c->table = m.table;
+        c->cut = cut;
+        c->poor_steps = kPoorSteps;
+      }
+      cli::ReplicaEngine two({{nullptr, 2048, &a}, {nullptr, 2048, &b}}, /*hooked=*/false, /*wide_stride=*/true);
+      std::vector<Out> out(reqs.size());
+      {
+        Scheduler s(two, opts());
+        for (size_t i = 0; i < reqs.size(); ++i) CHECK(s.submit(make(reqs[i], out[i])) != nullptr);
+        drain(s);
+      }
+      for (size_t i = 0; i < reqs.size(); ++i) CHECK(out[i].ids == plain[i].ids);
+      for (const LookupMock* c : {&a, &b}) CHECK(back_share(*c, m.requests) > 0.5);
+      ++cases;
+    }
+  }
+  std::printf("S16: %u cases on two cards each its own step: drafts come back on both OK\n", cases);
+}
+
 }  // namespace
 
 int main() {
@@ -318,6 +791,16 @@ int main() {
   test_restore_other_slot();
   test_fixed_k();
   test_row_budget();
+  test_lookup_among_others();
+  test_lookup_budget();
+  test_lookup_k_learning();
+  test_drafts_again();
+  test_deal_past_own_k();
+  test_drafts_in_full();
+  test_lookup_end_inside();
+  test_lookup_verified_fewer();
+  test_replica_row_cost();
+  test_replica_drafts_again();
   std::printf("dflash_scheduler_test OK\n");
   return 0;
 }

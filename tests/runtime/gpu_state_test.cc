@@ -1,5 +1,5 @@
 // runtime/gpu_state.h's rules and walks on a fixture (a fake allocation type, no device), and
-// Flash-Next's reflected sums against the hand-written sums they replaced. Host only.
+// Flash-Next's reflected sums against the hand-written sums. Host only.
 //
 // The build-failure half is gpu_state_fail.cc (tests/CMakeLists.txt: gpu_state_unannotated_test,
 // gpu_state_unplanned_test): a sizes member without an annotation, and a buffer without a sizes member (idx_q4),
@@ -11,9 +11,11 @@
 #include <vector>
 
 #include "check.h"
+#include "model/muse15.h"
 #include "model/qwen4exp.h"
 #include "runtime/control.h"
 #include "runtime/gpu_state.h"
+#include "runtime/muse/muse_sizes.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 
 namespace gs = runtime::gpu_state;
@@ -145,7 +147,7 @@ int main() {
   gs::zero<FakeMem, ChunkSizes>(c, [&](FakeMem&) { ++zeroed_chunks; });
   CHECK_EQ(zeroed_chunks, size_t(1));
 
-  // Flash-Next: the reflected sums equal the hand-written ones they replaced, at the real 48 layers on one card and a
+  // Flash-Next: the reflected sums equal the hand-written ones, at the real 48 layers on one card and a
   // tp card (q4_tp_card at one card's placement), with and without the head's verify rows.
   const model::Qwen4ExpDesc& d = model::qwen4exp();
   for (const model::Qwen4ExpDesc& c : {d, model::q4_tp_card(d, 0)}) {
@@ -178,6 +180,20 @@ int main() {
     CHECK_EQ(on[r].link - off[r].link, size_t(d.top_k + 1) * (rq::kVerifyRows - 1) * d.hidden * 4 +
                                            (r == 0 ? sizeof(runtime::Control) : 0) + w.land_ow + w.land_mw +
                                            w.ctr_sow + w.ctr_fow + w.ctr_smw + w.ctr_fmw);
+  // Muse Glimmer 1.5: reflected weight, persistent, decode and prefill sizes match the planner's totals.
+  {
+    namespace rm = runtime::muse;
+    const model::Muse15Desc& md = model::muse15();
+    for (bool pf_w4a8 : {false, true}) {
+      const rm::Plan mp = rm::plan(md, rm::whole_pool(65536, 1), pf_w4a8);
+      const rm::Sizes ms = rm::sizes(md, rm::whole_pool(65536, 1), pf_w4a8);
+      CHECK_EQ(ms.weights, mp.weight.linears + mp.weight.norms + mp.weight.rope);
+      CHECK_EQ(ms.kv, mp.persistent.ring_k + mp.persistent.ring_v + mp.persistent.global_k + mp.persistent.global_v +
+                          mp.persistent.global_kv_so);
+      CHECK_EQ(gs::per_sequence_bytes(mp.persistent), ms.kv + mp.persistent.ctrl + mp.persistent.page_table);
+      CHECK_EQ(ms.prefill, gs::bytes(mp.prefill));
+    }
+  }
   std::puts("gpu_state_test OK");
   return 0;
 }

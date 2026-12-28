@@ -12,7 +12,7 @@
 //      (bitwise bf16 within an ulp: the GEMVs' contraction is the device compiler's).
 //   2. A draft at p 2053 (rows reach the window's edge past the wrap), anchor 1234, K 7, T 0: the final-norm rows
 //      (cosine >= 0.99999) and the scores (cosine >= 0.99999) against the twin - the top-16 sets and the walk
-//      recorded, since the twin follows the DPAS attention part's order without being bitwise);
+//      recorded, since the twin follows the DPAS attention part's order without being bitwise;
 //      ctrl.cur_token[1..7] = the drafts; the readback's k / anchor / pos.
 //   3. Determinism: a second replay's readback is bitwise the first's.
 //   4. K 3 by the control block alone (no recapture): rows past K masked, the twin at K 3 agrees.
@@ -21,14 +21,14 @@
 //   7. The int8 linears and heads bind gemm_sm_i8w (DPAS, the in-work-group split-K), whose order the twin
 //      does not follow. For the int8 drafter 1, 2, 4, 5 and 6 are graded by the f32 JUDGE (judge_draft: the twin in
 //      Numerics::Reference over fp32 weights) - gemm_sm passes when it is no further from f32 than the same lists
-//      forced onto gemv_i8w (CaptureOptions::force_linear, the earlier binding), N4 / N6 form; the twin
-//      comparisons of gemm_sm stay printed. The forced lists keep the old gate against the twin (the projection's
+//      forced onto gemv_i8w (CaptureOptions::force_linear), N4 / N6 form; the twin
+//      comparisons of gemm_sm stay printed. The forced lists are held to the twin (the projection's
 //      bar 0, 2's bars); both lists timed as interleaved pairs. The bf16 drafter (only its int8 head moved) keeps the
 //      twin's bars.
 // A DSpine drafter (B70_DSPINE_PACKED_SNAPSHOT, an int4 export with its serial tables) runs its own 16-row case instead:
 //   the projection over 600 positions, a greedy draft at K 15, determinism, K 5 by the control block and a sampled walk,
 //   each against the twin and the f32 judge (dspine_case).
-// It prints the draft list's host-timed replay (one fence; informational - r54.speed is the timed row).
+// It prints the draft list's host-timed replay (one fence; informational).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -325,13 +325,13 @@ int g_sets_sm = 0, g_sets_gv = 0;   // judge_draft's top-16 candidates off the j
 int g_walks = 0, g_walks_off = 0;
 double g_walk_gap = 0;
 
-// restated gate (the int8 drafter; f32-judge form, tests/server/spec_judge.h): the
-// default lists (gemm_sm_i8w) and the same lists forced onto gemv_i8w (the earlier binding) run on the same ring and
+// The int8 drafter's gate (f32-judge form, tests/server/spec_judge.h): the
+// default lists (gemm_sm_i8w) and the same lists forced onto gemv_i8w run on the same ring and
 // control block, both graded against the f32 judge. gemm_sm passes when it is no further from f32 than gemv_i8w:
 // rows / scores - cosine >= 0.99999 against the judge or a cosine distance at most golden::kCosSlack (2) x gemv's;
 // top-16 sets - no more candidates off the judge's set (the boundary excused as above) than gemv's, SUMMED over every
-// judged case (the drafter only proposes, and a set counts one boundary candidate either way -
-// per case it was 3 against 2 once, 4 against 8 summed; checked at the end of main); the walk -
+// judged case (the drafter only proposes, and a set counts one boundary candidate either way;
+// checked at the end of main); the walk -
 // identical to the judge's, or diverging no earlier than gemv's, or at a near tie of the judge's scores (1e-4), gated
 // by the median case of the format's judged walks (the median-row rule, checked at the end of main; the widest key gap
 // printed). The readback / control checks as before. Leaves the default list's readback. Returns failures.
@@ -602,8 +602,8 @@ int main(int argc, char** argv) {
       // 1w. the same 2053 positions at prefill width (project_wide: pf_gemm, three passes - 1000 rows on the small
       // tile, 1048 on pf_gemm's, 5 across the wrap) against the 8-row replays' ring: every slot of every layer,
       // per position and layer the K and the V row within 2e-3 relative L2, about a bf16 half-ulp (2^-9) of the
-      // row's norm: the GEMMs' summation order flips some bf16 roundings (measured 2026-11-13: worst 1.33e-3 for
-      // int8 and bf16, 99 % of the values bitwise); the 8-row ring is put back for the cases below.
+      // row's norm: the GEMMs' summation order flips some bf16 roundings; the 8-row ring is put back for the cases
+      // below.
       const size_t rb = b.ring_k.size(), kvn = tw.d.kvn();
       const std::vector<uint16_t> k8 = e.read<uint16_t>(b.ring_k, rb / 2), v8 = e.read<uint16_t>(b.ring_v, rb / 2);
       e.imm.fill(b.ring_k.ptr(), 0u, rb);
@@ -828,7 +828,7 @@ int main(int argc, char** argv) {
                   "(%.3f ms saved); projection gemm_sm %.3f ms / gemv_i8w %.3f ms (%.3f ms saved)\n",
                   med(td), med(tg), med(tg) - med(td), med(tp), med(tq), med(tq) - med(tp));
     }
-    // Recorded, not gated (go 2026-11-13 night): the count swings by 3-6 under attention changes at the
+    // Recorded, not gated: the count swings by 3-6 under attention changes at the
     // 1e-7 cosine level; the rows' cosine against the f32 judge gates.
     if (g_sets_sm + g_sets_gv > 0)
       std::printf("top-16 candidates off the f32 judge's sets, summed for %s: gemm_sm %d / gemv %d (recorded)\n",

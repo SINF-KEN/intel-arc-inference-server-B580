@@ -11,7 +11,7 @@
 // 0 and 3, and M = 1..8 over 8 slots (DFlash's gdn_step_slots_M<M>_N8), live 0 and 5 (the
 // slot index wraps); pos 14 (the conv ring's position index wraps inside the rows at
 // M >= 3). The M >= 2 builds batch the rows' l2norms (gdn_step.cl,
-// NORMS_BATCHED) - this is their bitwise gate.
+// NORMS_BATCHED) - this is their bitwise gate. --rows-tree: only the row lists' builds for draft trees (rows_tree_case).
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -19,9 +19,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <optional>
 #include <random>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -37,6 +40,7 @@
 #include "l0/queue.h"
 #include "runtime/batch_rows.h"
 #include "runtime/control.h"
+#include "runtime/draft_tree.h"
 #include "runtime/tree_schedule.h"
 
 namespace {
@@ -449,6 +453,277 @@ void rows_case(Dev& d, const std::string& vc, const std::string& twin, uint32_t 
   std::printf("bench-rows %u / %u heads, %u sequences, %u rows%s: %s %.1f us, %s %.1f us a layer (%.2fx)\n", KH, VH,
               NSEQ, M, wide ? " (prep + step)" : "", vb.c_str(), tb[1], vc.c_str(), ta[1], tb[1] / ta[1]);
 }
+// The row lists' builds for draft trees (`vc` + _TREE; the wide list's prep twin too): two requests in one list, request 0
+// with 4 pending rows at a position where the ring's index wraps. First chains given as trees against the chain build:
+// gdn_o, the states, the rings and the pending rows bitwise. Then trees: every row's gdn_o, its pending rows and its conv
+// input in the ring against the last row of a chain-build list that holds its path as a chain.
+void rows_tree_case(Dev& d, const std::string& vc, uint32_t KH, uint32_t VH, size_t slot_stride, size_t ring_stride,
+                    size_t pend_seq, size_t pend_par, uint32_t nega_off) {
+  const bool wide = vc.find("_W32") != std::string::npos;
+  if (!std::filesystem::exists(kernels::path(vc + "_TREE"))) {
+    std::printf("%s_TREE: not in this build\n", vc.c_str());
+    return;
+  }
+  const uint32_t M = wide ? 16 : 8, conv = (2 * KH + VH) * kDim, qn = conv + VH * kDim;
+  const size_t state_n = size_t(VH) * kDim * kDim, ring_n = size_t(kRing) * conv, o_row = size_t(VH) * kDim,
+               pend_layer = kernels::gdn_pend_layer_bytes(KH, VH);
+  const std::vector<float> qkvz = normal(size_t(M) * qn, 801, 1.f), ab = normal(size_t(M) * kAbStride, 802, 1.f);
+  std::vector<float> small = normal(kSmallFloats, 803, 0.3f);
+  std::mt19937 rng(804);
+  std::uniform_real_distribution<float> alog(-4.0f, 0.5f), dtb(-1.0f, 1.0f), u01(0.3f, 0.95f), uk(-0.2f, 0.2f);
+  for (uint32_t h = 0; h < VH; ++h) {
+    small[nega_off + h] = -std::exp(alog(rng));
+    small[nega_off + VH + h] = dtb(rng);
+  }
+  std::vector<uint8_t> pend0(pend_layer);
+  const size_t kfv = size_t(64) * (KH + VH) * kDim;   // bf16 words, then {decay, beta} fp32
+  for (size_t i = 0; i < kfv; ++i) reinterpret_cast<uint16_t*>(pend0.data())[i] = common::f32_to_bf16(uk(rng));
+  for (size_t i = 0; i < size_t(64) * VH * 2; ++i) reinterpret_cast<float*>(pend0.data() + kfv * 2)[i] = u01(rng);
+  const uint32_t pos[2] = {14, 40}, pend_word[2] = {4, 0};
+  std::vector<float> state[2] = {normal(state_n, 810, 0.5f), normal(state_n, 811, 0.5f)};
+  std::vector<uint16_t> ring(ring_n);
+  for (size_t i = 0; i < ring_n; ++i) ring[i] = common::f32_to_bf16(float(int(i * 7919 % 4001) - 2000) / 1000.f);
+
+  struct Result {
+    std::vector<float> o;
+    std::vector<uint8_t> pend[2];
+    std::vector<uint16_t> ring[2];
+    std::vector<float> state[2];
+  };
+  // one list: request q's rows with these parents, list row r's inputs the case's row `input[r]`
+  const auto run_list = [&](bool tree, const std::array<std::vector<uint8_t>, 2>& parents, const std::vector<uint32_t>& input) {
+    const uint32_t n = uint32_t(input.size());
+    std::vector<float> q(size_t(M) * qn, 0.f), a(size_t(M) * kAbStride, 0.f);
+    for (uint32_t r = 0; r < n; ++r) {
+      std::copy_n(&qkvz[size_t(input[r]) * qn], qn, &q[size_t(r) * qn]);
+      std::copy_n(&ab[size_t(input[r]) * kAbStride], kAbStride, &a[size_t(r) * kAbStride]);
+    }
+    l0::Mem ctrl(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control)), rows(d.ctx, l0::MemKind::Shared, sizeof(runtime::BatchRowTable)),
+        table(d.ctx, l0::MemKind::Shared, 32 * sizeof(runtime::TreeRow)), qb(d.ctx, l0::MemKind::Device, q.size() * 4),
+        abb(d.ctx, l0::MemKind::Device, a.size() * 4), sb(d.ctx, l0::MemKind::Device, small.size() * 4),
+        st0(d.ctx, l0::MemKind::Device, state_n * 4), pool(d.ctx, l0::MemKind::Device, slot_stride * 4),
+        ring0(d.ctx, l0::MemKind::Device, ring_n * 2), rpool(d.ctx, l0::MemKind::Device, ring_stride * 2),
+        pend(d.ctx, l0::MemKind::Device, 2 * pend_seq), o(d.ctx, l0::MemKind::Device, size_t(M) * o_row * 4),
+        words(d.ctx, l0::MemKind::Device, (size_t(32) * (2 * KH * kDim + 2 * VH) + size_t(32) * VH * kDim / 2) * 4),
+        tree_x(d.ctx, l0::MemKind::Device, size_t(10) * state_n * 4);
+    d.imm.copy(qb.ptr(), q.data(), q.size() * 4);
+    d.imm.copy(abb.ptr(), a.data(), a.size() * 4);
+    d.imm.copy(sb.ptr(), small.data(), small.size() * 4);
+    d.imm.copy(st0.ptr(), state[0].data(), state_n * 4);
+    d.imm.copy(pool.ptr(), state[1].data(), state_n * 4);
+    d.imm.copy(ring0.ptr(), ring.data(), ring_n * 2);
+    d.imm.copy(rpool.ptr(), ring.data(), ring_n * 2);
+    for (uint32_t s = 0; s < 2; ++s)
+      for (uint32_t par = 0; par < 2; ++par)
+        d.imm.copy(pend.as<uint8_t>() + s * pend_seq + par * pend_par, pend0.data(), pend_layer);
+    d.imm.fill(o.ptr(), 0u, o.size());
+    *ctrl.as<runtime::Control>() = runtime::Control{};
+    ctrl.as<runtime::Control>()->n_active = n;
+    auto* bt = rows.as<runtime::BatchRowTable>();
+    auto* tt = table.as<runtime::TreeRow>();
+    std::memset(rows.ptr(), 0, rows.size());
+    uint32_t m = 0;
+    for (uint32_t s = 0; s < 2; ++s) {
+      if (parents[s].empty()) continue;
+      runtime::tree_rows(parents[s], tt + m);
+      for (uint32_t i = 0; i < parents[s].size(); ++i, ++m) {
+        runtime::BatchRow& r = bt->row[m];
+        r.pos = pos[s] + tt[m].depth;
+        r.kv_base = i - tt[m].depth;
+        r.src = r.dst = r.slot = s;
+        r.pend = pend_word[s];
+      }
+    }
+    runtime::tree_pad(tt, m, M);
+    const std::string form = tree ? "_TREE" : "";
+    std::optional<l0::Module> prep;
+    std::vector<l0::Kernel> ks;
+    ks.reserve(2);
+    l0::CmdList l = l0::CmdList::regular(d.ctx);
+    if (wide) {
+      prep.emplace(d.ctx, kernels::path(vc + "_PREP" + form));
+      l0::Kernel& k = ks.emplace_back(*prep, "gdn_rows_prep");
+      k.group_size(256);
+      const void* args[] = {ctrl.ptr(), qb.ptr(), abb.ptr(), sb.ptr(), ring0.ptr(), rpool.ptr(), rows.ptr(), words.ptr()};
+      for (uint32_t i = 0; i < 8; ++i) k.arg_ptr(i, args[i]);
+      if (tree) k.arg_ptr(8, table.ptr());
+      l.launch(k, KH, 32, 1);
+    }
+    l0::Module step(d.ctx, kernels::path(vc + form));
+    l0::Kernel& k = ks.emplace_back(step, "gdn_step");
+    k.group_size(256);
+    std::vector<const void*> args{ctrl.ptr(), qb.ptr(), abb.ptr(), sb.ptr(), ring0.ptr(), st0.ptr(), o.ptr(), pool.ptr(),
+                                  rpool.ptr(), rows.ptr(), pend.ptr()};
+    if (wide) args.push_back(words.ptr());
+    if (tree) args.insert(args.end(), {tree_x.ptr(), table.ptr()});
+    for (uint32_t i = 0; i < args.size(); ++i) k.arg_ptr(i, args[i]);
+    l.launch(k, VH, defer_chunks(VH), wide ? 2 : 1);
+    l.close();
+    d.q.execute(l, &d.fence);
+    d.fence.wait();
+    Result r;
+    r.o.resize(size_t(M) * o_row);
+    d.imm.copy(r.o.data(), o.ptr(), r.o.size() * 4);
+    for (uint32_t s = 0; s < 2; ++s) {
+      r.pend[s].resize(pend_layer);   // the parity the list wrote
+      d.imm.copy(r.pend[s].data(), pend.as<uint8_t>() + s * pend_seq + pend_par, pend_layer);
+      r.ring[s].resize(ring_n);
+      d.imm.copy(r.ring[s].data(), (s ? rpool : ring0).ptr(), ring_n * 2);
+      r.state[s].resize(state_n);
+      d.imm.copy(r.state[s].data(), (s ? pool : st0).ptr(), state_n * 4);
+    }
+    return r;
+  };
+  // a request's row i in the pending rows: kf, v, {decay, beta}
+  const auto pending = [&](const std::vector<uint8_t>& p, uint32_t i) {
+    std::vector<uint8_t> out;
+    const size_t kf = KH * kDim * 2, v = VH * kDim * 2, sc = VH * 8;
+    for (const auto& [off, b] : {std::pair<size_t, size_t>{0, kf}, {64 * kf, v}, {64 * (kf + v), sc}})
+      out.insert(out.end(), p.begin() + off + i * b, p.begin() + off + (i + 1) * b);
+    return out;
+  };
+  const auto seen = [&](const Result& r, uint32_t s, uint32_t list_row, uint32_t i) {
+    std::vector<uint8_t> b(o_row * 4);
+    std::memcpy(b.data(), &r.o[size_t(list_row) * o_row], b.size());
+    const std::vector<uint8_t> p = pending(r.pend[s], i);
+    b.insert(b.end(), p.begin(), p.end());
+    const auto* c = reinterpret_cast<const uint8_t*>(&r.ring[s][size_t((pos[s] + i) % kRing) * conv]);
+    b.insert(b.end(), c, c + conv * 2);
+    return b;
+  };
+  std::vector<uint32_t> all(M);
+  for (uint32_t r = 0; r < M; ++r) all[r] = r;
+  {
+    const std::array<std::vector<uint8_t>, 2> chains{runtime::chain_parents(M / 2), runtime::chain_parents(M / 2)};
+    const Result t = run_list(true, chains, all), c = run_list(false, chains, all);
+    CHECK(t.o == c.o);
+    for (uint32_t s = 0; s < 2; ++s) CHECK(t.pend[s] == c.pend[s] && t.ring[s] == c.ring[s] && t.state[s] == c.state[s]);
+  }
+  uint32_t checked = 0;
+  using P = std::array<std::vector<uint8_t>, 2>;
+  const std::vector<P> cases =
+      wide ? std::vector<P>{P{std::vector<uint8_t>{0, 0, 1, 2, 1, 0, 5, 6, 7, 5, 8, 10}, {0, 0, 0, 2}},
+                            P{std::vector<uint8_t>{0, 0, 0, 0}, {0, 0, 1, 2, 3, 4, 5, 0, 7, 8, 1, 10}},
+                            P{std::vector<uint8_t>{0, 0, 1, 2, 3, 4, 5, 0, 7, 8, 1, 10, 2, 12, 7, 14}, {}}}
+           : std::vector<P>{P{std::vector<uint8_t>{0, 0, 1, 0, 3}, {0, 0, 0}}, P{std::vector<uint8_t>{0, 0, 1, 0, 3, 4, 3, 2}, {}}};
+  for (const P& parents : cases) {
+    const Result t = run_list(true, parents, all);
+    uint32_t m0 = 0;
+    for (uint32_t s = 0; s < 2; ++s) {
+      const std::vector<uint8_t>& p = parents[s];
+      for (uint32_t r = 0; r < p.size(); ++r) {
+        std::vector<uint32_t> path;
+        for (uint32_t x = r;; x = p[x]) {
+          path.insert(path.begin(), m0 + x);
+          if (x == 0) break;
+        }
+        P chain;
+        chain[s] = runtime::chain_parents(uint32_t(path.size()));
+        const uint32_t last = uint32_t(path.size()) - 1;
+        const Result c = run_list(false, chain, path);
+        std::vector<uint8_t> a = seen(t, s, m0 + r, r), b = seen(c, s, last, last);
+        if (a != b) std::fprintf(stderr, "%s_TREE: request %u row %u of %zu differs\n", vc.c_str(), s, r, p.size());
+        CHECK(a == b);
+        CHECK(t.state[s] == c.state[s]);   // the committed rows replayed, no row of the list in it
+        ++checked;
+      }
+      m0 += uint32_t(p.size());
+    }
+  }
+  std::printf("%s_TREE: chains as trees, and %u rows of %zu lists of trees against their paths, bitwise\n", vc.c_str(), checked,
+              cases.size());
+}
+// The 16-row DEFERRED step at any heads (gdn_step_defer_M16[_GK..][_G1]) against the 8-row one twice: rows 0..7 to parity 1,
+// then rows 8..15, that launch replaying the first eight into the state. gdn_o over the 16 rows, the ring and the sixteen
+// pending rows bitwise. `layers`: 48, or 1 (_G1: a layer's own buffer, 64 columns a work-group).
+void defer_halves_case(Dev& d, uint32_t KH, uint32_t VH, uint32_t layers) {
+  const uint32_t conv = (2 * KH + VH) * kDim, qn = conv + VH * kDim, nega_off = 4 * conv;
+  const uint32_t chunks = layers == 1 ? kC64Chunks : defer_chunks(VH);
+  const std::string g = layers == 1 ? "_G1" : "";
+  const std::string v16 = kernels::gdn_step_defer_variant(16, 48, KH, VH) + g;
+  const std::string v8 = kernels::gdn_step_defer_variant(8, 48, KH, VH) + g;
+  const size_t state_n = size_t(VH) * kDim * kDim, ring_n = size_t(kRing) * conv, o_n = size_t(16) * VH * kDim,
+               par = kernels::gdn_pend_parity_bytes(layers, KH, VH), kf = size_t(KH) * kDim * 2, vb = size_t(VH) * kDim * 2,
+               sc = size_t(VH) * 2 * 4;
+  const std::vector<float> qkvz = normal(size_t(16) * qn, 821, 1.f), ab = normal(size_t(16) * kAbStride, 822, 1.f);
+  std::vector<float> small = normal(kSmallFloats, 823, 0.3f);
+  std::mt19937 rng(824);
+  std::uniform_real_distribution<float> alog(-4.0f, 0.5f), dtb(-1.0f, 1.0f);
+  for (uint32_t h = 0; h < VH; ++h) {
+    small[nega_off + h] = -std::exp(alog(rng));
+    small[nega_off + VH + h] = dtb(rng);
+  }
+  std::vector<uint16_t> ring0(ring_n);
+  for (size_t i = 0; i < ring0.size(); ++i) ring0[i] = common::f32_to_bf16(float(int(i * 7919 % 4001) - 2000) / 1000.f);
+  const std::vector<float> state0 = normal(state_n, 825, 0.5f);
+  l0::Mem qb(d.ctx, l0::MemKind::Device, qkvz.size() * 4), abb(d.ctx, l0::MemKind::Device, ab.size() * 4),
+      sb(d.ctx, l0::MemKind::Device, small.size() * 4), ctrl(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
+  d.imm.copy(qb.ptr(), qkvz.data(), qkvz.size() * 4);
+  d.imm.copy(abb.ptr(), ab.data(), ab.size() * 4);
+  d.imm.copy(sb.ptr(), small.data(), small.size() * 4);
+  std::vector<float> o[2];
+  std::vector<uint16_t> ring[2];
+  std::vector<uint8_t> pend[2];
+  for (const bool halves : {false, true}) {
+    const uint32_t M = halves ? 8 : 16;
+    l0::Mem st(d.ctx, l0::MemKind::Device, state_n * 4), rb(d.ctx, l0::MemKind::Device, ring_n * 2),
+        ob(d.ctx, l0::MemKind::Device, o_n * 4), pb(d.ctx, l0::MemKind::Device, 2 * par);
+    d.imm.copy(st.ptr(), state0.data(), state_n * 4);
+    d.imm.copy(rb.ptr(), ring0.data(), ring_n * 2);
+    d.imm.fill(ob.ptr(), 0u, ob.size());
+    d.imm.fill(pb.ptr(), 0u, pb.size());
+    l0::Module mod(d.ctx, kernels::path(halves ? v8 : v16));
+    for (uint32_t r0 = 0; r0 < 16; r0 += M) {
+      runtime::Control* c = ctrl.as<runtime::Control>();
+      *c = runtime::Control{};
+      c->pos = 200 + r0;
+      c->n_active = M;
+      c->gdn_pend = r0 ? r0 | (1u << 8) : 0;
+      l0::Kernel k(mod, "gdn_step");
+      k.group_size(256);
+      k.arg_ptr(0, ctrl.ptr());
+      k.arg_ptr(1, qb.as<float>() + size_t(r0) * qn);
+      k.arg_ptr(2, abb.as<float>() + size_t(r0) * kAbStride);
+      k.arg_ptr(3, sb.ptr());
+      k.arg_ptr(4, rb.ptr());
+      k.arg_ptr(5, st.ptr());
+      k.arg_ptr(6, ob.as<float>() + size_t(r0) * VH * kDim);
+      k.arg_ptr(7, pb.ptr());
+      run(d, k, VH, chunks);
+    }
+    o[halves].resize(o_n);
+    ring[halves].resize(ring_n);
+    d.imm.copy(o[halves].data(), ob.ptr(), o_n * 4);
+    d.imm.copy(ring[halves].data(), rb.ptr(), ring_n * 2);
+    // the sixteen rows of a pending layer: kf bf16 [64][k-heads][128], v bf16 [64][v-heads][128], {decay, beta} fp32
+    // [64][v-heads]
+    const auto rows = [&](uint32_t parity, uint32_t n) {
+      size_t at = size_t(parity) * par;
+      for (const size_t row : {kf, vb, sc}) {
+        std::vector<uint8_t> b(row * n);
+        d.imm.copy(b.data(), static_cast<const uint8_t*>(pb.ptr()) + at, b.size());
+        pend[halves].insert(pend[halves].end(), b.begin(), b.end());
+        at += row * 64;
+      }
+    };
+    rows(1, M);
+    if (halves) rows(0, 8);
+  }
+  std::vector<uint8_t> joined;   // each half's rows behind one another, as the 16-row build keeps them
+  const size_t half = 8 * (kf + vb + sc);
+  for (size_t at = 0; const size_t row : {kf, vb, sc}) {
+    for (const size_t h : {size_t(0), half})
+      joined.insert(joined.end(), pend[1].begin() + h + at, pend[1].begin() + h + at + 8 * row);
+    at += 8 * row;
+  }
+  bool finite = true;
+  for (const float x : o[0]) finite = finite && std::isfinite(x);
+  const bool ok = std::memcmp(o[0].data(), o[1].data(), o_n * 4) == 0 && ring[0] == ring[1] && pend[0] == joined;
+  std::printf("%s over 16 rows against %s twice: gdn_o, ring and pending rows %s\n", v16.c_str(), v8.c_str(),
+              ok ? "bitwise" : "DIFFER");
+  CHECK(ok && finite);
+}
+
 // The verify lists' DEFERRED build at one card's heads (gdn_step_defer_M<M>, grid (48, defer_chunks)) against its
 // 64-column twin (_C64, grid (48, 2)) at M rows: both from the same Control (pos 200), ring, state and pending rows, a
 // step that leaves M rows to parity 1 and then one that replays 4 of them: gdn_o, state, ring and both parities bitwise
@@ -926,6 +1201,16 @@ int main(int argc, char** argv) {
     if (arg == "--tree") std::puts("gdn_step_slots_test --tree OK");
     return 0;
   }
+  if (!cols && !bench) {
+    rows_tree_case(d, "gdn_step_rows_defer_M8", 16, 48, 37748736, 15728640, 103022592, 51511296, 40960);
+    rows_tree_case(d, "gdn_step_rows_defer_M8_GK8V24", 8, 24, 18874368, 7864320, 51511296, 25755648, 20480);
+    rows_tree_case(d, "gdn_step_rows_defer_M8_W32", 16, 48, 37748736, 15728640, 103022592, 51511296, 40960);
+    rows_tree_case(d, "gdn_step_rows_defer_M8_W32_GK8V24", 8, 24, 18874368, 7864320, 51511296, 25755648, 20480);
+    if (arg == "--rows-tree") {
+      std::puts("gdn_step_slots_test --rows-tree OK");
+      return 0;
+    }
+  }
   // the row lists' builds (one card's 16 / 48 heads, a tp card's 8 / 24): BR_GDN_QWEN / BR_GDN_TP's strides, PEND_SEQ
   // and PEND_PAR (src/kernels/CMakeLists.txt); one card's against their 64-column twins too (--bench-cols times those,
   // with the verify lists' build at 4, 8 and 16 rows)
@@ -941,6 +1226,10 @@ int main(int argc, char** argv) {
   rows_case(d, "gdn_step_rows_defer_M8_W32", "_C64", 16, 48, 37748736, 15728640, 103022592, 51511296, 40960, cols);
   for (uint32_t M : {4u, 8u, 16u}) defer_cols_case(d, M, cols);
   if (cols) return 0;
+  // Qwen3.8 on one card and a tp card, then a layer of Flash-Next's and Qwen4-35B-A3B's lists on both
+  for (const auto& [kh, vh, layers] : {std::tuple{16u, 48u, 48u}, {8u, 24u, 48u}, {16u, 48u, 1u}, {8u, 24u, 1u},
+                                       {16u, 32u, 1u}, {8u, 16u, 1u}})
+    defer_halves_case(d, kh, vh, layers);
   l0::Mem spec(d.ctx, l0::MemKind::Device, size_t(kMaxSlots - 1) * kSlotStride * 4);
   uint32_t seed = 100;
   for (uint32_t M = 1; M <= 4; ++M)

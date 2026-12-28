@@ -2,7 +2,10 @@
 // (replay), and checks the write happened. This is the smallest replay.
 // Then the grouped list (l0::CmdList::regular_grouped, no in-order flag): a fill, a launch over the filled word and a
 // copy back run in that order (the barriers it puts between them), and a group's two launches both write.
+// Then l0::Context::module: two holders of a binary share one module, their kernels write where each was told.
 #include <cstdint>
+#include <memory>
+#include <string>
 #include "check.h"
 #include "kernels/kernels.h"
 #include "l0/cmdlist.h"
@@ -60,6 +63,28 @@ int main() {
       CHECK_EQ(back.as<uint32_t>()[16], 42u);
       CHECK_EQ(back.as<uint32_t>()[1], 7u);   // the fill before the launch, which writes word 0 only
     }
+  }
+  {   // one binary, two holders: one module, each kernel its own arguments; freed with the last holder
+    const std::string path = kernels::path("noop");
+    std::shared_ptr<l0::Module> first = ctx.module(path), second = ctx.module(path);
+    CHECK(first == second);
+    l0::Mem a(ctx, l0::MemKind::Shared, 64), b(ctx, l0::MemKind::Shared, 64);
+    a.as<uint32_t>()[0] = b.as<uint32_t>()[0] = 0;
+    l0::Kernel ka = first->kernel("noop"), kb = second->kernel("noop");
+    ka.arg_ptr(0, a.ptr());
+    kb.arg_ptr(0, b.ptr());
+    ka.group_size(16);
+    kb.group_size(16);
+    first.reset();
+    l0::CmdList two = l0::CmdList::regular(ctx);
+    two.launch(ka, 1);
+    two.launch(kb, 1);
+    two.close();
+    q.execute(two, &fence);
+    fence.wait();
+    CHECK_EQ(a.as<uint32_t>()[0], 42u);
+    CHECK_EQ(b.as<uint32_t>()[0], 42u);
+    CHECK_EQ(second.use_count(), 1L);
   }
   std::puts("launch_test OK");
   return 0;

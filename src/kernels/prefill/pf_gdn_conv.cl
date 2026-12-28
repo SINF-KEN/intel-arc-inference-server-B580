@@ -12,24 +12,21 @@
 // ---------------------------------------------------------------------------
 // What replaces decode's `M + 3 <= RING` argument
 // ---------------------------------------------------------------------------
-// `gdn_step.cl:176-178` compiles a static assertion that the ring is at least
+// Why the conv ring may be shallower than a chunk
+// ---------------------------------------------------------------------------
+// `gdn_step.cl` asserts at compile time that the ring is at least
 // `M + 3` deep, because a work-group there reads slots `(pos-1..3) % 16` while
-// other work-groups write `(pos+m) % 16`; the depth is what makes the two sets
-// disjoint. At `c_count` = 2048 no ring depth could do that.
-//
-// The replacement is **an explicit prior launch**: `pf_gdn_seed` lifts the
+// other work-groups write `(pos+m) % 16`. No ring depth holds a chunk of `c_count` = 2048, so here the
+// reads are **an explicit prior launch**: `pf_gdn_seed` lifts the
 // three older slots into a flat `seed` buffer, and only then does
 // `pf_gdn_conv` run, reading `seed` and writing at most the chunk's last three
 // slots back. No work-group reads a slot any work-group is writing, whatever
 // `c_count` is, because the read happened in a previous launch and the list is
-// in-order (`src/sycl/context.cc` sets ZE_COMMAND_QUEUE_FLAG_IN_ORDER; the
+// in-order (ZE_COMMAND_QUEUE_FLAG_IN_ORDER; the
 // 1024-launch chain in tests/prefill/context_test.cc is the empirical check).
-// That is the whole proof, and it is why the ring is not made deeper.
 //
-// **`gdn_step.cl:73-93`'s ring-ownership predicate is also gone.** There, up to
-// 12 work-groups recompute the same channel and exactly one is elected to store
-// it. Here the grid is over CHANNELS, not over heads, so every channel is owned
-// by exactly one work-item and there is nothing to elect.
+// The grid is over CHANNELS, not over heads as `gdn_step.cl`'s, so every channel is owned
+// by exactly one work-item and there is no ring-ownership predicate.
 //
 // ---------------------------------------------------------------------------
 // Rounding discipline - P1..P8, read out of gdn_step.cl and reproduced here
@@ -79,9 +76,8 @@
 #error "pf_gdn_conv assumes qkv||z runs S=1; the partials index must loop s otherwise"
 #endif
 
-// model::Qwen35's dimensions. Unset GDN_K_HEADS / GDN_V_HEADS (every Qwen3.8 and
-// Agnes command line, unchanged) they are spelled token for token as they always
-// were. Another model's heads come in as -DGDN_K_HEADS / -DGDN_V_HEADS
+// model::Qwen35's dimensions. Unset GDN_K_HEADS / GDN_V_HEADS they are Qwen3.8's.
+// Another model's heads come in as -DGDN_K_HEADS / -DGDN_V_HEADS
 // (gdn_step.cl's pair) and the widths follow (16 / 32: conv rows
 // 8192, qkv||z 12288, b at column 32); the binary is `_GK<k>V<v>`
 // (kernels::gdn_suffix).
@@ -162,35 +158,20 @@ __kernel void pf_gdn_seed(__global const ushort* restrict conv_ring,
 // (2) The batched depthwise 4-tap causal conv1d + SiLU over the whole chunk,
 //     AND the ring writeback for the chunk's last min(c_count, 3) positions.
 //
-//     REWRITTEN under (2026-09-05): the position range is BLOCKED.
-//     ------------------------------------------------------------------------
-//     As delivered by L1-core the grid was (40, 1, 1) and one work-item owned
-//     one channel for EVERY position, walking them serially. That is
-//     10,240 work-items = **640 threads on a 2048-slot machine (31%)**, and
-//     because consecutive iterations of the `m` loop are 64 KB apart, the bytes
-//     in flight at any instant were one iteration's worth of the whole grid =
-//     10,240 lanes x 4 B = **40 KB**, against the ~295 KB Little's law asks for
-//     at 590 GB/s and this part's ~500 ns latency. It measured **1.3182 ms per
-//     GDN layer per chunk = 95.4 GB/s on 125.8 MB** (docs/prefill-gdn-scan-
-//     2026-09-05.md), i.e. 16% of the device's bandwidth while being
-//     neither bandwidth- nor compute-bound.
-//
-//     The FIR is three deep and **every predecessor is readable straight out of
-//     `qkvz_partials`** -- `raw(m)` below is exactly what the ring stores (P1)
-//     and exactly what the serial walk carried in `win0..win2`. So the position
+//     The position range is BLOCKED. The FIR is three deep and **every predecessor is readable straight out of
+//     `qkvz_partials`** -- `raw(m)` below is exactly what the ring stores (P1). So the position
 //     range blocks with a three-position halo that costs three loads per block,
 //     and no recurrence crosses a block boundary.
 //
-//     Grid is now **(40, NB, 1)**, work-group 256 unchanged. The block width is
+//     Grid **(40, NB, 1)**, work-group 256. The block width is
 //     derived from `get_num_groups(1)` rather than shared as a literal with the
 //     host, so the two cannot disagree about coverage; `gdn.cc` asks for
 //     `NB = ceil(C / kConvBlock)` with `kConvBlock = 128`, which at C = 2048 is
-//     640 work-groups = 10,240 threads = 5 waves.
+//     640 work-groups = 10,240 threads.
 //
-//     **No rounding point moves and no sum is re-associated.** The per-position
-//     body is the same four ascending `fma`s (P2) over the same widened bf16
-//     words and the same `rne_bf16(silu_f32(acc))` store (P3); the output is a
-//     function of `(m, ch)` alone, so the bar is bitwise identity against
+//     The per-position body is four ascending `fma`s (P2) over widened bf16
+//     words and one `rne_bf16(silu_f32(acc))` store (P3); the output is a
+//     function of `(m, ch)` alone, so it is bitwise
 //     `pf_gdn_conv_legacy` below, which `gdn_conv_test` case 7 asserts.
 // ---------------------------------------------------------------------------
 __attribute__((reqd_work_group_size(WG_CH, 1, 1)))
@@ -247,9 +228,9 @@ __kernel void pf_gdn_conv(__global const float* restrict qkvz_partials,
     // if decode resumes at pos+c_count. That is the whole prefill/decode
     // handoff for the conv state.
     //
-    // With the position range blocked, each of those three positions belongs to
+    // Each of those three positions belongs to
     // exactly one block, so the `m0 <= m < m1` guard is what keeps every live
-    // slot written exactly once and by the same expression as before.
+    // slot written exactly once.
     for (uint t = 0; t < 3; ++t) {
       const int m = (int)c_count - 3 + (int)t;
       if (m >= (int)m0 && m < (int)m1)
@@ -260,19 +241,16 @@ __kernel void pf_gdn_conv(__global const float* restrict qkvz_partials,
 }
 
 // ---------------------------------------------------------------------------
-// (2b) `pf_gdn_conv` EXACTLY as it stood before rewrite, kept as
-//      the bitwise reference for `tests/prefill/gdn_conv_test.cc` case 7 and
+// (2b) `pf_gdn_conv_legacy`: the conv with one work-item walking a channel's positions serially, the
+//      bitwise reference for `tests/prefill/gdn_conv_test.cc` case 7,
 //      launched by nothing else -- `src/runtime/prefill/gdn.cc` binds only the
 //      blocked kernel above.
 //
-//      It is here rather than in a golden dump because the artefact would be
-//      41.9 MB per width, and rather than as a host comparison because
+//      A device reference, because
 //      `silu`'s `exp` is 3 ulp on the device and correctly rounded on the host
 //      (which is why case 1's bar against `gdn_chunk_ref` is <= 2 bf16 ulp and
-//      not equality). Device-vs-device is the only comparison that can be
-//      bit-exact, so this is the only shape the pre-registered bar could take.
-//      It is also a permanent regression bar: any future re-partition of this
-//      loop has to reproduce this kernel word for word.
+//      not equality): device-vs-device is the only comparison that can be
+//      bit-exact.
 // ---------------------------------------------------------------------------
 __attribute__((reqd_work_group_size(WG_CH, 1, 1)))
 __kernel void pf_gdn_conv_legacy(__global const float* restrict qkvz_partials,

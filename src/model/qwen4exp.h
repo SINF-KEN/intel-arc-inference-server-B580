@@ -36,8 +36,8 @@
 //
 // A plain struct so a test can build a small one (8 experts, tests/loader/qwen4exp_repack_test.cc); every
 // width the loader, the planner and the kernels use is DERIVED here. A synthetic checkpoint
-// (tools/quantize/qwen4exp/make_synth.py) or `--layers N` holds the first N layers of the real pattern
-// (N >= 2: the PLE layer is layer 1).
+// (the quantizer repo's tools/quantize/qwen4exp/make_synth.py) or `--layers N` holds the first N layers of the
+// real pattern (N >= 2: the PLE layer is layer 1).
 namespace model {
 
 // A tensor group's form, read from the tensor names (`.qweight` / `.scales` / `.qzeros`: Int4, `.weight`:
@@ -51,11 +51,18 @@ const char* q4_form_name(Q4Form f);
 //   the MTP head's layer  {Bf16, Bf16, -}           - loader::q4_mtp_desc
 struct Q4Forms {
   Q4Form dense = Q4Form::Int4, shared = Q4Form::Int4, mtp_experts = Q4Form::Int4;
+  // The GPTQ linears' bit width (every Int4-form group above and the routed experts): 4 (W4A16), or 8 - the W8A16
+  // export (urakozz/Qwen4-35B-A3B-W8A16-g64-AutoRound-GPTQ), every linear the int4 export quantises int8 g64 symmetric
+  // (qweight [K/4][N], zero point 128): the dense projections on layout 4 (gemv.cl / gemm_sm.cl), the routed, shared
+  // and MTP head's experts in 264-u32 tiles (loader/qwen4exp_layout.h kQ4Tile8U32). Read from the qweight rows and
+  // held to the config's bits (loader::q4_forms, check_qwen4exp_checkpoint_config); one width for the whole export.
+  uint8_t bits = 4;
+  bool int8() const { return bits == 8; }
   // The main model's routed experts a layer, from each layer's qweight shape (loader::q4_forms): 4 - int4 g64 - or 3 -
   // int3 g64, GPTQ, each matrix's input rotated by a block-diagonal orthonormal Hadamard-128 (the export's
   // quantization_config.expert_rotation; the card rotates the inputs, loader/qwen4exp_layout.h's int3 tiles). Empty:
   // every layer int4. An int3 export still being quantised holds both (the layers done int3, the rest int4). The MTP
-  // head's experts are int4 always.
+  // head's experts are never int3 (int4, or int8 in the W8A16 export).
   std::vector<uint8_t> routed_bits;
   bool int3(uint32_t layer) const { return layer < routed_bits.size() && routed_bits[layer] == 3; }
   bool any_int3() const {
@@ -140,7 +147,8 @@ struct Qwen4ExpDesc {
   uint32_t ple_eos = 0, ple_pad = 0;                    // 248044, 128 (make_ngram_vocab_size_divisible_by)
   uint32_t mtp_layers = 0;                              // 1
   // A dense model (the dense Qwen4, model_type qwen4) - each layer's MLP is gate||up / SiLU / down at
-  // intermediate_size (experts, top_k, moe_inter, shared_inter are 0); 0 on a MoE model. Its split-K cells, PROVISIONAL as the other cells: Qwen3.8-27B's measured S8 / S4 at its
+  // intermediate_size (experts, top_k, moe_inter, shared_inter are 0); 0 on a MoE model. Its split-K cells:
+  // Qwen3.8-27B's S8 / S4 at its
   // shape, else the nearest Flash-Next cell (gate||up S1 as qkv||z, down S8 as out_proj; under tp its half
   // is out_proj's send-folded S4 cell). The MTP head's MLP is the
   // model's kind (config.json gives a dense model no expert widths for a MoE head): loader::q4_mtp_desc keeps it.
@@ -167,12 +175,16 @@ struct Qwen4ExpDesc {
   // Not the checkpoint's either: the prompt pass's backend (`--prefill-backend l0-int8`): true = the four int4 dense
   // linears on the rotated int8 walk (runtime::qwen4exp::pf_int8_bytes), everything else as l0.
   bool pf_int8 = false;
+  // The int8 pass launches its own binary of the GDN's intra-chunk stages, where one is built (ModelDesc::gdn_intra_i8):
+  // Qwen4-35B-A3B. Not Flash-Next, where its loss is not judged; a tensor-parallel card of it has Qwen3.8's 8 / 24
+  // heads and so the same binaries.
+  bool gdn_intra_i8 = false;
   // Not the checkpoint's either: a vision tower is loaded (`--vision`), so the target's attention and indexer preps
   // bind their M-RoPE twins (kernels::qwen4exp::shapes_of gives the set's kMropeSets form) and every prompt chunk
   // stages its rotary positions; false binds the plain binaries at index positions.
   bool mrope = false;
-  // int4 split-K (gemv.cl S, layout 0), PROVISIONAL until sweep - copied from Qwen3.8's measured map
-  // at the nearest shapes (q||k||v S2); out_proj / o_proj S8 (a tp card's half at S4 launches 640 sub-groups
+  // int4 split-K (gemv.cl S, layout 0): Qwen3.8's map at the nearest shapes
+  // (q||k||v S2); out_proj / o_proj S8 (a tp card's half at S4 launches 640 sub-groups
   // instead of 320, and a tp slice stays one card's). qkv||z is S 1, fixed: gdn_step and prep_gated_head read S 1
   // (prep.cl:118-123).
   uint32_t gdn_out_s = 0, qkvg_s = 0, o_s = 0;

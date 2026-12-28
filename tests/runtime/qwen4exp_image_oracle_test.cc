@@ -13,7 +13,7 @@
 //      bf16 / int8.json: qwen4exp_ref.py image --hc int8 [--lm-head int8]; the plain fp32 run where the set lacks it).
 //      The prompt prefilled (positions and rows from the media), then each of the judge's ids prefilled after it while
 //      the bf16, fp32 and judge runs agree: over the ids in all three runs' top 5, the most our logit sits from the
-//      judge's is at most kOracle x the most the bf16 run's sits from the fp32 run's, plus kSlack (measured: ours at
+//      judge's is at most kOracle x the most the bf16 run's sits from the fp32 run's, plus kSlack (ours is at
 //      up to 4.0 x on Qwen4-35B-A3B, 2.25 logits against 0.56, tp with the int8 cache and pass). The engine sits that
 //      far from the judge on the image's own tokens too (fp32 features in place of the tower's: no closer), so a bar
 //      this wide cannot see swapped h and w axes in the kernels (qwen4exp_kv8_test's _MR writers hold mrope.h's axes

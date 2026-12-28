@@ -1,6 +1,6 @@
 // Host only: b70-serve --metrics (server/metrics.h). The Prometheus text itself - HELP / TYPE lines, cumulative
 // buckets ending in +Inf with _count and _sum, vLLM's bucket bounds, label escaping - and what requests through the
-// server record over HTTP, on the serial server (tests/server/mock.h MockEngine with MTP bursts, StateMockEngine with
+// server record over HTTP, on the one-request server (tests/server/mock.h MockEngine with MTP bursts, StateMockEngine with
 // the prefix cache) and under the scheduler (MockBatchEngine: two slots on one KV page pool, DFlash-like drafts): a
 // request ended by EOS, one by max_tokens, one whose client hung up, a prefix cache hit and the speculative counters;
 // without the flag there is no route.
@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "server/engine_slots.h"
 #include "server/metrics.h"
 #include "server/mock.h"
 #include "server/server.h"
@@ -192,7 +193,7 @@ server::Options options(bool metrics) {
   return o;
 }
 
-// The serial server with MTP bursts: a request ended by EOS, then one by max_tokens; the speculative counters.
+// The one-request server with MTP bursts: a request ended by EOS, then one by max_tokens; the speculative counters.
 void test_serial_spec() {
   MockTok tok;
   MockTemplate tmpl;
@@ -201,7 +202,8 @@ void test_serial_spec() {
   engine.bursts = {2};   // every K = 3 iteration keeps one draft
   server::Options o = options(true);
   o.parallel_desc = "1 card";
-  server::Server srv({tok, tmpl, engine}, o);
+  EngineSlots srv_slots(engine);
+  server::Server srv({tok, tmpl, engine}, o, &srv_slots);
   CHECK(srv.start());
   Http h{srv.bound_port()};
   engine.script = tok.encode("a b c d e f");
@@ -251,7 +253,7 @@ struct SlowState : StateMockEngine {
   }
 };
 
-// The serial server with the prefix cache: a second turn is a hit; a client that hangs up mid-decode is an abort,
+// The one-request server with the prefix cache: a second turn is a hit; a client that hangs up mid-decode is an abort,
 // and while it runs the request is running and holds KV.
 void test_serial_prefix_and_cancel() {
   MockTok tok;
@@ -262,7 +264,8 @@ void test_serial_prefix_and_cancel() {
   server::Options o = options(true);
   o.prefix_cache_bytes = size_t(1) << 20;
   o.prefix_alloc = &alloc;
-  server::Server srv({tok, tmpl, engine}, o);
+  EngineSlots srv_slots(engine, /*hooked=*/true);
+  server::Server srv({tok, tmpl, engine}, o, &srv_slots);
   CHECK(srv.start());
   Http h{srv.bound_port()};
   const json first = h.chat("one two three four five six seven eight nine", 4);
@@ -288,6 +291,14 @@ void test_serial_prefix_and_cancel() {
   CHECK_EQ(value(t, s("vllm:kv_cache_usage_perc")), 0.0);
   CHECK_EQ(value(t, s("vllm:e2e_request_latency_seconds_count")), 3.0);
   CHECK(value(t, s("vllm:generation_tokens_total")) < 8 + 100);   // it stopped long before its 900
+
+  // a request behind another: its queue time is its wait for the slot, not its arrival to its place in the queue
+  const double waited = value(t, s("vllm:request_queue_time_seconds_sum"));
+  std::thread ahead([&] { (void)h.chat("goes first", 60); });
+  while (value(h.get("/metrics"), s("vllm:num_requests_running")) == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  (void)h.chat("waits its turn", 4);
+  ahead.join();
+  CHECK(value(h.get("/metrics"), s("vllm:request_queue_time_seconds_sum")) - waited > 0.05);   // 60 steps of 3 ms
   srv.stop();
   std::printf("serial, prefix cache: %g of the second turn's ids hit; a hang-up is an abort (kv %.4f while it ran)\n",
               cached, kv);
@@ -347,7 +358,8 @@ void test_off() {
   MockTok tok;
   MockTemplate tmpl;
   MockEngine engine;
-  server::Server srv({tok, tmpl, engine}, options(false));
+  EngineSlots srv_slots(engine);
+  server::Server srv({tok, tmpl, engine}, options(false), &srv_slots);
   CHECK(srv.start());
   Http h{srv.bound_port()};
   int status = 0;

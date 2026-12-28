@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
   const std::vector<uint32_t> prompt = qwen4exp_rig::read_ids(argv[6], full.vocab);
   CHECK(!prompt.empty());
   const loader::Q4PleHost ple(loader::q4_ple_dir(snap));
-  a.cards = cli::hardware_gate().cards;
+  a.cards = cli::hardware_gate(cli::Parallel::Tp).cards;
   auto c0 = std::make_unique<l0::Context>(0u);
   auto c1 = std::make_unique<l0::Context>(*c0, 1u);
   std::vector<l0::Context*> ctx = {c0.get(), c1.get()};

@@ -3,7 +3,7 @@
 # test as it is. With B70_TRACE_DIR set (a validation run sets it), it runs
 # the test under strace and keeps the list of files the test - and every process it starts - looked
 # at, plus the environment it saw: the validation run turns that into the test's inputs, so
-# a later run whose inputs are byte-identical takes the old PASS instead of running the test again.
+# a later run whose inputs are byte-identical reuses the recorded PASS instead of running the test again.
 # strace stops only the traced file and exec calls (seccomp-bpf); the GPU work is untouched.
 if [ -z "${B70_TRACE_DIR:-}" ] || ! command -v strace > /dev/null; then exec "$@"; fi
 name=${B70_TEST_NAME:-unnamed}

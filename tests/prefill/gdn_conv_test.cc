@@ -25,16 +25,16 @@
 //   3. the ragged tail: C = 1, C = 2, then C = 64 - the cases where fewer than
 //      three ring slots are written.
 //   4. `pf_gdn_l2norm`: bit-exact, and the stored q word is the UNSCALED one.
-//   5. `pf_gdn_gate`: `beta` and `gc` against the reference, with the measured
+//   5. `pf_gdn_gate`: `beta` and `gc` against the reference, with the
 //      ulp printed and pinned.
 //   6. the chunk-boundary reset: `gc` restarts at every multiple of 64. A
 //      running cumsum across the whole call is the single most likely
-//      transcription error in this task, so it is asserted directly.
+//      transcription error here, so it is asserted directly.
 //   7. **bar: `pf_gdn_conv` BITWISE IDENTICAL to
-//      `pf_gdn_conv_legacy`**, the kernel exactly as it stood before the
-//      position range was blocked. The rewrite moves no rounding point and
-//      re-associates no sum, so bit equality is the pre-registered outcome
-//      rather than a band; and device-vs-device is the only comparison that can
+//      `pf_gdn_conv_legacy`**, the same arithmetic without the blocked position
+//      range. Blocking moves no rounding point and
+//      re-associates no sum, so the bar is bit equality;
+//      device-vs-device is the only comparison that can
 //      be bit-exact, because case 1's `exp` gap makes the host reference a
 //      2-ulp bar. Two shapes: one chunk of 4096 (the halo at every block
 //      boundary, the ring writeback in the last block) and the 1 + 2 + 64
@@ -73,8 +73,7 @@ constexpr uint32_t kConvGroups = R::kConvRows / 256;   // 40
 // loader's, not a test's.
 constexpr size_t kSmallFloats = R::kDtBiasOff + R::kHeads;
 
-// The fixture is the one pre-registered in
-// docs/prefill-l1-preregistration-2026-09-05.md - a gate in the
+// A gate in the
 // long-memory regime the real checkpoint is in (negA in [-4,-1], dt_bias -4 =>
 // decay ~ 0.92..0.99), not a degenerate one where the state resets every
 // position and every path agrees trivially.
@@ -356,15 +355,14 @@ int main() {
     std::puts("case 6: gc restarts at every 64-boundary");
   }
 
-  // --- 7. bar: BITWISE IDENTITY to the pre-rewrite kernel ------
-  // `pf_gdn_conv` was re-partitioned over the position range (grid.y = position
-  // blocks) and moves no rounding point, so the pre-registered bar is not a
-  // band but bit equality against `pf_gdn_conv_legacy`, which is the kernel
-  // exactly as it stood before. Device-vs-device is the only comparison that
+  // --- 7. bar: BITWISE IDENTITY to pf_gdn_conv_legacy ------
+  // `pf_gdn_conv` blocks the position range (grid.y = position
+  // blocks) and moves no rounding point, so the bar is bit equality against
+  // `pf_gdn_conv_legacy`, the unblocked form. Device-vs-device is the only comparison that
   // CAN be bit-exact here: `silu`'s `exp` is 3 ulp on the device and correctly
   // rounded on the host, which is why case 1's bar is <= 2 bf16 ulp.
   //
-  // Two shapes, because they exercise the two halves of the change: one chunk
+  // Two shapes, because they exercise the two halves of the blocking: one chunk
   // of 4096 (the halo re-read at every block boundary, and the ring writeback
   // landing in the LAST block) and the 1 + 2 + 64 ragged walk (fewer than three
   // ring slots written, and a chunk narrower than one block).

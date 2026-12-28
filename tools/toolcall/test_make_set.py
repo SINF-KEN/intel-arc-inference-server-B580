@@ -3,7 +3,7 @@ Kolibri-1's German set - the German table, key-sorted renders, thinking off.
 
     python3 tools/toolcall/test_make_set.py     (pytest also collects it, where installed)
 
-A fake tokenizer stands in for the checkpoint's (no transformers on the Mac): it records what
+A fake tokenizer stands in for the checkpoint's (no transformers needed): it records what
 apply_chat_template was called with and returns 900 ids derived from it.
 """
 import hashlib

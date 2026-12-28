@@ -111,9 +111,7 @@ __kernel void pf_gemm_small(__global const ushort* restrict A, __global const us
                             ) {
   const uint s = get_sub_group_id();
   // Column tiles on grid dimension 0, row tiles on 1: consecutive work-groups share A's rows
-  // and walk B's columns. The other order (pf_gemm's, rows first) timed erratically on the
-  // engine's walk - 2x slower at some row counts (256, 320, 448 rows), not at their neighbours
-  // (probe_small_chunk, 2026-11-08) - and slower on average.
+  // and walk B's columns. The other order (pf_gemm's, rows first) is up to 2x slower at some row counts.
   const uint mb = get_group_id(1) * R;
   const uint nb = get_group_id(0) * (CN * SN) + CN * s;
 #if SILU_EPI

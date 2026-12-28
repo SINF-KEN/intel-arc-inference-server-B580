@@ -14,7 +14,7 @@
 //
 // THE HAZARD this kernel is built against: a loop the compiler deleted reports
 // an impressive and meaningless number. Three things stop that, and the .asm
-// dump checked in the record is the proof, not the intent:
+// disassembly is the proof:
 //   1. the operands come from `src` (a runtime pointer), so nothing is a
 //      compile-time constant and nothing can be folded;
 //   2. every accumulator is summed and STORED to `dst` unconditionally, so no
@@ -25,13 +25,12 @@
 // accumulators are round-robined so that `NACC` dpas separate any two writes
 // to the same accumulator, which covers the systolic pipe's latency.
 //
-// Per-call work (the number every ops/s in the record is derived from):
+// Per-call work (the number every ops/s is derived from):
 //   ops = 2 * M * N * K   with M = 8 (repeat count), N = 16 (sub-group width),
 //   K = the builtin's k-suffix. bf16 k16 -> 4096, i8 k32 -> 8192,
 //   i4 k64 -> 16384. "2 *" counts the multiply and the add.
 //
-// Operand shapes (read off IGC's own CTHeader.h via ocloc's overload
-// diagnostics, 2026-09-22, ocloc 26.35.39758.10):
+// Operand shapes (IGC's own CTHeader.h):
 //   A is M x K distributed over 16 lanes -> M*K/16 elements per lane;
 //   B is K x 16, one column per lane -> K elements per lane;
 //   C is M x 16 -> M elements per lane.
@@ -39,8 +38,8 @@
 // i4 k64, e2m1 k64) and char8 for i2 k64; B is int8 (32 B/lane) except i2's
 // int4; C is float8 or int8.
 //
-// This is a PROBE kernel. No runtime path binds it, no production file is
-// touched, and it computes a deliberately meaningless dot product.
+// This is a PROBE kernel. No runtime path binds it,
+// and it computes a meaningless dot product.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 

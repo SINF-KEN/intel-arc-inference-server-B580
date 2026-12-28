@@ -29,39 +29,54 @@ set(B70_HOST_TESTS
   cli_reject_serve_qwen4exp_seqs_five cli_reject_serve_qwen4exp_seqs_one cli_reject_serve_qwen4exp_seqs_replica
   cli_reject_serve_qwen4exp_tokenizer cli_reject_serve_flash_next_one cli_reject_serve_flash_next_replica
   cli_reject_serve_flash_next_layers_auto cli_reject_serve_replica_no_architecture cli_reject_serve_replica_no_model
-  cli_reject_serve_spec_value cli_reject_tg_with_ids cli_reject_tp_profile
+  cli_reject_serve_spec_value cli_reject_serve_vision_device_alone cli_reject_serve_sidecar_without_vision
+  cli_reject_tg_with_ids cli_reject_tp_profile
   cli_reject_tp_spec cli_reject_turbo_unknown cli_reject_unknown_flag cli_serve_help
   contract_loop_lint contract_loop_test copy_chunks_test
   cpu_expert_q4_test cpu_expert_test ct_loader_test dequant_fixture_test dflash_accept_test
   dflash_engine_accept_oracle_test dflash_engine_host_test dflash_head_test dflash_loader_test
-  dflash_lookup_server_test dflash_plan_test dflash_prefix_test dflash_ref_test dflash_rows_test dflash_scheduler_test
+  dflash_lookup_server_test dflash_plan_test dflash_prefix_test dflash_ref_test dflash_rows_test
+  dflash_sampled_slots_rows_test dflash_sampled_slots_behind1_test dflash_sampled_slots_behind2_test
+  dflash_sampled_slots_behind3_test dflash_sampled_slots_planned1_test dflash_sampled_slots_planned2_test
+  dflash_sampled_slots_planned3_test dflash_sampled_slots_scheduler_tp_test dflash_sampled_slots_scheduler_one_test
+  draft_pass_test
+  dflash_scheduler_test
   dflash_tp_split_test drafter_origin_test dspark_desc_test dspark_loader_test dspark_plan_test engine_adapter_dflash_test
-  engine_adapter_test expert_fp_test flash_next_dflash_desc_test flash_next_dflash_loader_test gemm_sm_names_test
+  engine_adapter_test engine_features_test prompt_calls_test round_planner_test round_ways_test
+  expert_fp_test flash_next_dflash_desc_test flash_next_dflash_loader_test gemm_sm_names_test
   gemm_sm_ref_test gemv_kind_test gpu_state_test gpu_state_unannotated_test gpu_state_unplanned_test greedy_tie_test
-  hardware_pair_test inkling2_dflash_desc_test inkling2_ops_test inkling2_variant_names_test inkling_server_test int4_test
-  json_test
+  group_args_test
+  hardware_pair_test ids_before_bench_test in_flight_test inkling2_dflash_desc_test inkling2_ops_test
+  inkling2_slots_test inkling2_variant_names_test
+  inkling_server_test int4_test json_test
   kernel_dir_test kolibri1_repack_test kolibri1_rope_test kolibri1_test kolibri_pf_ref_test
   kolibri_pf_variant_names_test kolibri_plan_test kolibri_ref_test kolibri_server_test kolibri_session_test
-  kolibri_spec_plan_test kolibri_variant_names_test kv8_sim_test kv8_test kv_elastic_test kv_pool_test lm_head_funnel_test lm_head_int8_test
+  kolibri_spec_plan_test kolibri_variant_names_test kv8_sim_test kv8_test kv_component_test kv_elastic_test
+  kv_pool_model_test kv_pool_test lm_head_int8_test
   lookup_in_dflash_test lookup_server_test loop_guard_test memory_plan_test metrics_test minja_ext_test model_desc_test
-  moe_ref_test mtp_lookup_server_test mtp_server_test no_truncation_test openai_test pcie_link_test pf_moe_ref_test
+  moe_ref_test mtp_lookup_server_test mtp_server_test muse15_repack_test muse15_test muse_fq4_fixture_test
+  muse_plan_test muse_rounds_test muse_tree_reach_test muse_server_test muse15_tokenizer_test template_muse15_test
+  no_truncation_test openai_test chat_history_test grammar_bounds_test
+  pcie_link_test pf_moe_ref_test
   pipeline_args_test pool_plan_test prefix_cache_size_test prefix_cache_test prefix_disk_test prefix_server_test
   probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test qwen3_test qwen35_test qwen38_dspine_desc_test
   qwen4_moe_dflash_desc_test qwen4exp_f32_judge_test qwen4exp_pf_ref_test qwen4exp_plan_test qwen4exp_ple_reader_test
-  qwen4exp_ple_test qwen4exp_pool_names_test qwen4exp_ref_test qwen4exp_repack_test qwen4exp_snapshot_test qwen4exp_test
-  qwen4exp_variant_names_test readme_cells_test ready_limits_server_test reasoning_memory_test reconfigure_server_test replica_engine_test
+  qwen4exp_ple_stage_test qwen4exp_ple_test qwen4exp_pool_names_test qwen4exp_ref_test qwen4exp_repack_test
+  qwen4exp_snapshot_test qwen4exp_test
+  qwen4exp_variant_names_test readme_cells_test ready_limits_server_test reconfigure_server_test replica_engine_test
   replica_lookup_server_test
-  replica_server_test safetensors_test sampling_test scheduler_test served_bench_test session_lookup_test
+  replica_server_test round_parts_test safetensors_test sampling_test scheduler_test served_bench_test session_lookup_test side_thread_test
   session_record_test session_store_build_test session_store_test spec_accept_test spec_judge_test step_k_test
   structured_output_test
-  tap_mean_test template_inkling2_test template_kolibri_test toolcall_inkling2_test toolcall_kolibri_test
+  tap_mean_test tap_staging_test template_inkling2_test template_kolibri_test toolcall_inkling2_test toolcall_kolibri_test
   toolcall_test trace_test tp_crossing_protocol_test tp_desc_test tp_plan_test tp_protocol_test tp_shapes_test tp_slice_test
   tp_wire_bf16_test trained_context_test update_check_test variant_names_test verify_attn_test verify_m8_names_test
-  vram_bars_test weights_cache_test
+  vram_bars_test vision_protocol_test vision_sidecar_test vision_spawn_test weights_cache_test
   dflash_variant_names_test dspark_names_test flash_next_dflash_names_test inkling2_dflash_names_test
   qwen38_tp_names_test qwen4_moe_dflash_names_test qwen4exp_mtp_names_test qwen4exp_pf_variant_names_test
   hostile_image_test hostile_image_test_no_webp parallel_for_test
-  image_test images_server_test images_test inkling_image_test inkling_vision_plan_test qwen4_vision_plan_test
+  image_test images_server_test images_test images_allocation_test inkling_image_test muse_image_test
+  inkling_vision_plan_test muse_vision_plan_test qwen4_vision_plan_test
   qwen_vision_plan_test vision_side_test cli_reject_serve_d1_vision cli_reject_serve_d1_request_timeout
   cli_reject_serve_qwen4_moe_vision_missing
   cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
@@ -114,13 +129,13 @@ endif()
 list(APPEND B70_HOST_TESTS fp32_operands_plan_test tp_plan_test_fp32_operands qwen4exp_plan_test_fp32_operands
      qwen4exp_plan_test_fp32_ops_none tp_plan_test_fp32_ops_none memory_plan_test_fp32_ops_none)
 list(APPEND B70_HOST_TESTS cli_reject_serve_vision_text_image_token cli_reject_serve_vision_text_mrope)
-list(APPEND B70_HOST_TESTS flash_split_rule_test spin_wait_test)
-list(APPEND B70_HOST_TESTS audio_decode_test hostile_audio_test log_mel_test)
-list(APPEND B70_HOST_TESTS benchy_n_test chrome_trace_analyze_test commit_range_test chrome_trace_test nvme_uring_test
-     mistral5_test vision_kernel_shapes_test)
-if(B70_LFM3)
-  list(APPEND B70_HOST_TESTS lfm3_plan_test d1_decide_test_d1-2B d1_decide_test_d1-Omni-2B)
+list(APPEND B70_HOST_TESTS flash_split_rule_test)
+if(TARGET gdn_intra_names_test)
+  list(APPEND B70_HOST_TESTS gdn_intra_names_test)
 endif()
+list(APPEND B70_HOST_TESTS audio_decode_test hostile_audio_test log_mel_test)
+list(APPEND B70_HOST_TESTS spin_wait_test lm_head_funnel_test reasoning_memory_test chrome_trace_test nvme_uring_test
+     benchy_n_test chrome_trace_analyze_test commit_range_test mistral5_test)
 set(host_targets)
 foreach(t IN LISTS B70_HOST_TESTS)
   get_test_property(${t} LABELS labels)
@@ -133,13 +148,15 @@ foreach(t IN LISTS B70_HOST_TESTS)
     list(APPEND host_targets ${t})
   endif()
 endforeach()
-# What the tests named otherwise run: the cli_* tests drive the shipped binaries, template_<model>_test template_test.
-list(APPEND host_targets b70-decode b70-serve)
+# What the tests named otherwise run: the cli_* tests drive the shipped binaries, template_<model>_test template_test,
+# dflash_sampled_slots_<part>_test dflash_sampled_slots_test.
+list(APPEND host_targets b70-decode b70-serve b70-visiond dflash_sampled_slots_test)
 if(TARGET template_test)
   list(APPEND host_targets template_test)
 endif()
-if(TARGET d1_decide_test)
-  list(APPEND host_targets d1_decide_test)
+list(APPEND host_targets vision_kernel_shapes_test)
+if(B70_LFM3)
+  list(APPEND host_targets lfm3_plan_test d1_decide_test)
 endif()
 list(REMOVE_DUPLICATES host_targets)
 add_custom_target(host_tests)

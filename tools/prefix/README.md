@@ -1,21 +1,24 @@
-# tools/prefix - request logs and the prefix reuse they allow
+# tools/prefix
+
+Measures how much of a recorded session a prefix cache can reuse.
 
 Record a session:
 
-    build/src/cli/b70-serve <snapshot> --max-len 131072 --log-requests $B70_DATA/logs/prefix/oc-log-1 --port 8000
+```sh
+b70-serve <snapshot-or-repo> --log-requests /path/to/log
+```
 
-Each served request becomes `$B70_DATA/logs/prefix/oc-log-1/NNNNNN.json` (counted from 1 per server
-start): `t_start`, `t_first_token`, `t_end` (steady-clock seconds), `endpoint`,
-`request` (the body as received), `prompt_ids`, `out_ids`, `response_text` (every
-generated piece, before tool-call parsing).
+Each request is written to `/path/to/log/NNNNNN.json`, counted from 1 at each server start: `t_start`, `t_first_token` and
+`t_end` (seconds of a monotonic clock), `endpoint`, `request` (the body as received), `prompt_ids`, `out_ids` and
+`response_text` (the generated text before tool calls are parsed). The files hold the full text of prompts and answers.
 
 Analyse it:
 
-    python3 tools/prefix/analyze_log.py $B70_DATA/logs/prefix/oc-log-1
+```sh
+python3 tools/prefix/analyze_log.py /path/to/log
+```
 
-prints, per request, the prompt length, the longest common prefix with the previous
-request's ids (prompt + generated) and with any earlier request's, where the best
-match ends (an earlier prompt's end, inside earlier generated ids, or elsewhere),
-and the prompt tokens a perfect prefix cache could reuse; then the total fraction.
+For each request it prints the prompt length, the longest prefix shared with the previous request and with any earlier one,
+where that match ends, and the prompt tokens a perfect prefix cache would reuse, then the total share.
 
-Tests: `python3 tools/prefix/test_analyze_log.py`.
+Tests: `python3 tools/prefix/test_analyze_log.py`

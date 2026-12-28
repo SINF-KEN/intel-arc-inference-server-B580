@@ -1,7 +1,7 @@
-// The production attn_verify_dpas[_kv8] (src/kernels/attn_verify_dpas.cl) against its frozen copy at main 865da900
-// (tests/kernels/attn_verify_control.cl, the same levers and options), every partial word (mx, sm, acc[256]) and every
+// The production attn_verify_dpas[_kv8] (src/kernels/attn_verify_dpas.cl) against its frozen copy
+// (tests/kernels/attn_verify_control.cl, the same options), every partial word (mx, sm, acc[256]) and every
 // word of v2's reduce over them, bf16 KV at M = 2..8 and 16 (the built lists; 16 against the frozen copy at the 16-row
-// line's own levers, KS 1 DSPLIT 128) and int8 KV at M = 2..8. Depths through the
+// line's own options, KS 1 DSPLIT 128) and int8 KV at M = 2..8. Depths through the
 // block-stride changes and the long tails, all rows and one inactive, two input fills (patterned scales with -0,
 // subnormals and the largest finite code; then every finite fp16 code cycled over the positions).
 //   attn_verify_bitwise_test [--negative] [--cand <prefix>] [--min-m <M>] [--max-m <M>]

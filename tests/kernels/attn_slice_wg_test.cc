@@ -158,6 +158,63 @@ size_t compare(pf_harness::Dev& d, Step& a, Step& b, size_t* finite) {
       if ((w & 0x7F80u) != 0x7F80u) ++*finite;
   return bad;
 }
+// The rows of a 5-, 6- or 7-row list of a tp card against the 8-row binary's at the same key blocks with as many rows
+// active: every word of the reduce's output, bf16 and int8 KV, 8 key blocks (unpaged and paged) and 32.
+size_t short_lists(pf_harness::Dev& d, Inputs& in) {
+  size_t cases = 0;
+  for (const uint32_t T : {8u, 32u})
+    for (const bool kv8 : {false, true})
+      for (const bool paged : {false, true}) {
+        if (paged && T == 32) continue;   // the 8-row binary at 32 blocks is built unpaged
+        const auto rows = [&](uint32_t M, uint32_t active, uint32_t pos) {
+          const std::string walk = M == kM && T == kT ? Step::name(false, kv8, paged)
+                                                      : Step::pg(kernels::attn_verify_dpas_variant(M, T, kv8, kQ, kKv), paged);
+          l0::Module dm(d.ctx, kernels::path(walk)), rm(d.ctx, kernels::path(Step::pg(
+              kv8 ? kernels::attn_v2_kv8_variant(M, T, kQ, kKv) : kernels::attn_v2_variant(M, T, kQ, kKv), paged)));
+          l0::Kernel dec = dm.kernel(kv8 ? "attn_verify_dpas_kv8" : "attn_verify_dpas"),
+                     red = rm.kernel(kv8 ? "attn_reduce_v2_kv8" : "attn_reduce_v2");
+          ze_kernel_properties_t p{};
+          p.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+          CHECK(zeKernelGetProperties(dec.handle(), &p) == ZE_RESULT_SUCCESS && p.requiredGroupSizeX >= 16);
+          dec.group_size(p.requiredGroupSizeX);
+          red.group_size(256);
+          l0::Mem part(d.ctx, l0::MemKind::Device, 2 * size_t(kQ) * T * M * kPart * 4),
+              out(d.ctx, l0::MemKind::Device, size_t(M) * kRow * 2);
+          d.imm.fill(out.ptr(), 0u, out.size());
+          in.set(pos, active);
+          uint32_t a = 0;
+          for (const void* b : {in.control.ptr(), in.q.ptr()}) dec.arg_ptr(a++, b);
+          if (kv8)
+            for (const void* b : {in.k8.ptr(), in.ks.ptr(), in.v8.ptr(), in.vs.ptr()}) dec.arg_ptr(a++, b);
+          else
+            for (const void* b : {in.k16.ptr(), in.v16.ptr()}) dec.arg_ptr(a++, b);
+          dec.arg_ptr(a++, part.ptr());
+          if (paged) dec.arg_ptr(a, in.pages.ptr());
+          red.arg_ptr(0, in.control.ptr()); red.arg_ptr(1, part.ptr());
+          red.arg_ptr(2, in.gate.ptr()); red.arg_ptr(3, out.ptr());
+          l0::CmdList list = l0::CmdList::regular(d.ctx);
+          list.launch(dec, kKv, T, 1);
+          list.launch(red, kQ, M);
+          list.close();
+          d.q.execute(list, &d.fence);
+          d.fence.wait();
+          std::vector<uint16_t> v(size_t(active) * kRow);
+          d.imm.copy(v.data(), out.ptr(), v.size() * 2);
+          return v;
+        };
+        for (const uint32_t M : {5u, 6u, 7u})
+          for (const uint32_t pos : {0u, 31u, 127u, 2047u, 4096u, 11585u, 32768u, 40945u}) {
+            const std::vector<uint16_t> got = rows(M, M, pos), want = rows(kM, M, pos);
+            size_t bad = 0, finite = 0;
+            for (size_t i = 0; i < got.size(); ++i) bad += got[i] != want[i], finite += (got[i] & 0x7F80u) != 0x7F80u;
+            if (bad) std::printf("%u rows, %u key blocks, %s %s, pos %u: %zu words differ from the 8-row list's\n", M, T,
+                                 kv8 ? "int8" : "bf16", paged ? "paged" : "unpaged", pos, bad);
+            CHECK(bad == 0 && finite > 0);
+            ++cases;
+          }
+      }
+  return cases;
+}
 double us_a_launch(pf_harness::Dev& d, Step& s, uint32_t reps) {
   s.run(d);   // warm
   const auto t0 = std::chrono::steady_clock::now();
@@ -223,5 +280,6 @@ int main(int argc, char** argv) {
     return 0;
   }
   std::printf("attn_slice_wg_test: %zu cases PASS, guards intact\n", cases);
+  std::printf("attn_slice_wg_test: 5, 6 and 7 rows against the 8-row list's, %zu cases bitwise\n", short_lists(d, input));
   return 0;
 }

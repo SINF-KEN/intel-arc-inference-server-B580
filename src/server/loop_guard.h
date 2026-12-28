@@ -45,11 +45,13 @@ struct GuardTags {
   bool starts_thinking = false;
   // The text that ends the reasoning when the server writes it for the model (tokenised with the model's own tokenizer).
   std::string close_text;
+  // The text of every later close in the same request, where it differs (empty: close_text again).
+  std::string close_again;
 };
 
 // The format's markers; `prompt` is the rendered prompt (its ending says whether the output opens in the reasoning,
-// as make_output_parser reads it).
-GuardTags guard_tags(const ChatFormat& format, const std::string& prompt);
+// as make_output_parser reads it). `calls`: the request may call a tool (Muse's close texts depend on it).
+GuardTags guard_tags(const ChatFormat& format, const std::string& prompt, bool calls = false);
 
 // The shortest cycle worth a verdict (an id sequence this long repeated verbatim three times is not chance: a table
 // row or a list marker is shorter) and the longest one looked for. Each pushed id updates one counter per period:
@@ -58,8 +60,8 @@ GuardTags guard_tags(const ChatFormat& format, const std::string& prompt);
 inline constexpr uint32_t kLoopMinPeriod = 16, kLoopMaxPeriod = 256, kLoopRepeats = 3;
 
 // Longer verbatim cycles, up to kLoopLongMaxPeriod ids: a model that drafts a whole file and its deliberation in the
-// reasoning can write the same 2,743 ids eleven times over (a 32k-id greedy reasoning of Qwen4-35B-A3B at 55k of
-// context), far past a counter per period. Each id's last kLoopWindow ids are hashed; the window's previous end, when
+// reasoning can write the same few thousand ids many times over, far past a counter per period. Each id's last
+// kLoopWindow ids are hashed; the window's previous end, when
 // more than kLoopMaxPeriod and at most kLoopLongMaxPeriod ids back and its ids equal, is a candidate period, followed
 // id by id while the ids keep equal to the ones that far back. One hash and one map lookup an id.
 inline constexpr uint32_t kLoopWindow = 32, kLoopLongMaxPeriod = 16384;

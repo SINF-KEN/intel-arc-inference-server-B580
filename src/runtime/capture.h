@@ -56,7 +56,7 @@ struct ProfileEvents {
 struct CapturedStep {
   l0::CmdList list;                                            // closed; in order but for its groups (l0::CmdList::group)
   size_t kernel_count = 0;                                     // 774 at M = 1
-  std::map<std::string, std::unique_ptr<l0::Module>> modules;  // by variant name
+  std::map<std::string, std::shared_ptr<l0::Module>> modules;  // by variant name
   std::vector<std::unique_ptr<l0::Kernel>> kernels;            // append order
   // One per launch, walk order: "L<layer> <kernel> <variant>", and
   // "-- <kernel> <variant>" for the six token-boundary launches that belong to
@@ -70,6 +70,13 @@ struct CapturedStep {
   // and one card's prep_silu_mul after gate||up): kernel_count + folded_launches is the walk's decode_launches count
   // (Qwen3.8 one card's plain step 16, q||k||v's finishes: 758 launches)
   size_t folded_launches = 0;
+  // a Qwen4 list over several requests: its rows end at this position at most (ListSpec::reach), and the steps in a row
+  // it ran far short of it (qwen4exp::list_reach)
+  uint32_t reach = 0, shallow = 0;
+  void replace(CapturedStep&& o) {   // a list not on the card, captured again
+    std::destroy_at(this);
+    std::construct_at(this, std::move(o));
+  }
 };
 
 // Builds the whole per-token list against `m`'s weights and `b`'s allocations
@@ -83,18 +90,14 @@ struct CapturedStep {
 // are commands, not kernels, so `kernel_count` does not count them and
 // determinism is unaffected. The tap runs after the layer's LAST kernel, and
 // the residual stream is only advanced by `prep_res_fold` - whose per-element
-// arithmetic is the single-work-group `prep_res_norm`'s, unchanged, so one
+// arithmetic is the single-work-group `prep_res_norm`'s, so one
 // launch of it writes the same `resid` bytes for the same inputs.
 //
 // **That is a per-launch property and NOT a claim that the tap tensors are
-// stable across a numerics change**, which is what an earlier draft of this
-// comment asserted about the split norm. The split reordered the norm's global
-// Σx², which moves `x` in the last bf16 ulp and therefore moves every
-// subsequent layer's input; the taps this parameter produces were **measured**
-// to move in both directions across it (`code`'s worst cosine 0.829 → 0.914,
-// `prose`'s 0.99945 → 0.99481) while the gate's token ids stayed 96/96
-// element-exact. Read the taps as diagnostics of one engine build, never as a
-// contract between two (docs/14, "How the tap is compared, and why it is not a layer output").
+// stable across a numerics change**: another order of the norm's global
+// Σx² moves `x` in the last bf16 ulp and therefore moves every
+// subsequent layer's input. Read the taps as diagnostics of one engine build, never as a
+// contract between two (docs/14-golden-gate.md).
 //
 // So tap[L]
 // holds the hidden state with layer L's *mixer* contribution folded in and
@@ -117,10 +120,9 @@ struct CapturedStep {
 // completion - so a profiled list is never a bench list: it prices
 // shares and per-kernel deltas, not the absolute step.
 //
-// M: the rows in flight (consecutive positions), default 1 - what ships. M > 1
+// M: the rows in flight (consecutive positions), default 1. M > 1
 // binds the `_M<M>` variants (B70_MTP builds M = 2..4 at max_len 16384).
-// every capture binds decode attention v2 (attn_v2.cl; v1 was removed in
-// the zero-config cleanup).
+// every capture binds decode attention v2 (attn_v2.cl).
 
 // at M >= 2 every tuned int4 / int8 linear binds gemm_sm (runtime::gemv_kind, runtime/gemv_kind.h);
 // `opt` (tests and probes only) forces gemv or gemm_sm at every M - build, build_verify and build_verify_taps
@@ -191,7 +193,7 @@ size_t draft_launches(const model::ModelDesc& d);
 // argmax into hctl.out_token[0] AND hctl.cur_token[0], hctl.pos += 1 - so replaying the
 // lists for i = 0, 1, ... chains the drafts.
 // `prof` (probe_verify_m --verify8): per-launch events exactly as build's - an
-// observer only; null (every engine call) appends the identical list it always did.
+// observer only; null (every engine call) appends the same list without them.
 CapturedStep build_verify(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b,
                           const MtpBuffers& mtp, uint32_t M, ProfileEvents* prof = nullptr,
                           const CaptureOptions& opt = {}, const SlotBind& slot = {});
@@ -237,7 +239,7 @@ CapturedStep build_verify_taps(l0::Context& ctx, const loader::LoadedModel& m, D
 // state). `slot` - the sequence slot's Control, state and ring (each null: the buffers' own).
 CapturedStep build_gdn_flush(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const SlotBind& slot);
 
-// --- rows of different sequences (probe build, promoted) -----------------------------------------
+// --- rows of different sequences ----------------------------------------------------------------
 //
 // build_rows: the decode list at M rows whose per-sequence sites read the row table (runtime/batch_rows.h) - gdn_step,
 // attn_prep and decode attention v2 bound to their `_ROWS` builds (kernels/batch_kernels.h), every row-agnostic kernel
@@ -288,7 +290,16 @@ struct BatchRowsBind {
   // sequence's keys once instead of once a row. Bound where the engine has the wide lists (their binaries,
   // attn_blocks theirs); false: attn_v2's row build.
   bool dpas = false;
+  // a list whose requests' rows are draft trees (runtime/draft_tree.h): the rows' table (TreeRow, one a list row, shared)
+  // and the delta-net step's saved states (tree_states_bytes; free while the layers run). It binds the TREE builds of the
+  // attention, the delta-net prep and step (rows_trees_built) - on DPAS, with the pending rows. Null: chains.
+  const void* tree = nullptr;
+  void* tree_x = nullptr;
 };
+// The TREE builds the row lists of draft trees bind for this card's heads, and whether the build has them all.
+std::vector<std::string> rows_tree_names(const model::ModelDesc& d, bool kv8);
+bool rows_trees_built(const model::ModelDesc& d, bool kv8);
+size_t tree_states_bytes(const model::ModelDesc& d, uint32_t M);
 // `prof` (probes only, probe_pool_speed --profile-rows): per-launch events exactly as build's - an observer only.
 CapturedStep build_rows(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const BatchRowsBind& br,
                         uint32_t M, ProfileEvents* prof = nullptr);

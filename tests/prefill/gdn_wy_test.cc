@@ -14,8 +14,8 @@
 //      equal `nchunks * 48 * L(L-1)/2`.
 //   2. `pf_gdn_solve` - **the algebraic identity, not a reference.** Read `T`
 //      back and form `(I + A) * T` on the host in fp64 from the DEVICE's own
-//      `A` and `T`, so the bar tests the kernel and not the host's solve. The earlier
-//      stated `<= 1e-9` is replaced by the DERIVED bound `L * u * max|T|`
+//      `A` and `T`, so the bar tests the kernel and not the host's solve. The
+//      bar is the DERIVED bound `L * u * max|T|`
 //      (~3.8e-6 at L = 64, u = 2^-24): `T` is fp32, and no
 //      triangular solve can put the residual of an fp32 inverse below its own
 //      unit round-off, whichever precision the product is formed in. The
@@ -25,9 +25,8 @@
 //      `fma` in a stated order with one RNE at the end, so `u` is
 //      **bit-identical**; `w` carries the one `exp(gc[j])` factor and is pinned
 //      at <= 2 bf16 ulp on every element with `|ref| >= rms/4`, with the whole
-//      gate ladder (rms/8, rms/4, rms/2, rms) printed. The gate, not the
-//      number, is what moved from the plan's text, and the block below says
-//      why.
+//      gate ladder (rms/8, rms/4, rms/2, rms) printed; the block below says
+//      why the gate.
 //   4. `pf_gdn_A2` vs `gdn_chunk_ref::mat_A2` - as case 1, and **the diagonal
 //      is non-zero**, which is the direct test for the `>` / `<=` mask pair.
 //   5. `L < 64`: `C = 100` (chunks of 64 and 36). Every entry with `i >= L` or
@@ -35,20 +34,19 @@
 //      the kernel must not write the identity past L) and `A2`, and `w`/`u`
 //      rows >= L are untouched.
 //   6. **bar: `pf_gdn_wu` BITWISE IDENTICAL to
-//      `pf_gdn_wu_legacy`**, the kernel exactly as it stood before it was
-//      re-tiled. The rewrite re-associates nothing - every output is still one
+//      `pf_gdn_wu_legacy`**, the untiled form. The tiling re-associates nothing - every output is one
 //      accumulator over `j` ascending with `fma` over the same `T` and the same
-//      Q1/Q2-rounded operands - so bit equality is the pre-registered outcome
-//      rather than a band, and device-vs-device is the only comparison that can
+//      Q1/Q2-rounded operands - so the bar is bit equality, and
+//      device-vs-device is the only comparison that can
 //      carry it for `w` (whose Q2 factor is an `exp`). The two runs are filled
 //      with different patterns first, so the memcmp is a coverage bar too.
 //   7. **bar: `pf_gdn_A2` BITWISE IDENTICAL to `pf_gdn_A2_legacy`,
-//      and `pf_gdn_A` to `pf_gdn_A_legacy`** - both re-tiled onto a quadrant
+//      and `pf_gdn_A` to `pf_gdn_A_legacy`** - both tiled on a quadrant
 //      grid with fp32 operands in SLM, and `tile_dot` is `band_dot`'s tree
 //      written as its own expression, so neither moves a rounding point and
 //      neither re-associates. Same two-fill coverage trick as case 6.
-//   8. **stage S4's bar: `pf_gdn_solve_register` BITWISE IDENTICAL to
-//      `pf_gdn_solve`** - the separate-A/T solve that drops the two per-row
+//   8. **bar: `pf_gdn_solve_register` BITWISE IDENTICAL to
+//      `pf_gdn_solve`** - the separate-A/T solve without the two per-row
 //      barriers. Same operands, same ascending `l`, same `fma`, so the bar is
 //      a full memcmp of `T` from two independently filled, memcmp-equal device
 //      `A` buffers. It is sharper than case 5's tail check because a memcmp
@@ -270,25 +268,23 @@ void run_case(Dev& d, uint32_t C, bool exhaustive) {
             for (uint32_t l = 0; l < L; ++l) {
               // (I + A), not (I - A): FLA negates A on the way into the solve
               // (solve_tril.py:82), so the object pf_gdn_solve produces is
-              // (I + A)^-1. Checking the wrong identity is exactly what let a
-              // sign error through until the end-to-end band in
-              // gdn_chunk_test.cc caught it -- an (I - A) T = I check passes
-              // whichever sign the kernel and the check AGREE on.
+              // (I + A)^-1. An (I - A) T = I check would pass
+              // whichever sign the kernel and the check AGREE on; gdn_chunk_test.cc's end-to-end band
+              // catches the sign.
               const double im = (i == l ? 1.0 : 0.0) + double(Aa[size_t(i) * R::kCT + l]);
               acc += im * double(Tt[size_t(l) * R::kCT + j]);
             }
             worst = std::max(worst, std::fabs(acc - (i == j ? 1.0 : 0.0)));
           }
       }
-    // **stated bar of 1e-9 is not achievable in principle and is
-    // replaced by a DERIVED one, before this measurement was taken as a pass.**
+    // The bar is a DERIVED one.
     // `T` is fp32 (it stays fp32 where FLA rounds it to bf16), and a
     // triangular solve's computed inverse satisfies (T + dT) with
     // |dT| <= L * u * |T|, u = 2^-24 the fp32 unit round-off. The residual
-    // |(I-A)T - I| is therefore bounded below by ~L * u * max|T| ~= 3.8e-6 at
-    // L = 64, max|T| ~ 1 - three orders of magnitude ABOVE 1e-9, whatever the
-    // kernel does. Computing the product in host fp64, as the plan asks, does
-    // not help: the fp32 T it is given already carries that error. The bar
+    // |(I+A)T - I| is therefore ~L * u * max|T| ~= 3.8e-6 at
+    // L = 64, max|T| ~ 1, whatever the
+    // kernel does; forming the product in host fp64 does
+    // not lower it: the fp32 T it is given already carries that error. The bar
     // below is that bound, printed alongside the measurement so the arithmetic
     // is checkable, and it is still sharp: a transposed T, a missing barrier or
     // an off-by-one in the substitution moves this residual to O(1e-2) or
@@ -301,11 +297,11 @@ void run_case(Dev& d, uint32_t C, bool exhaustive) {
     CHECK(worst <= bound);
   }
 
-  // --- 8. stage S4's bar: pf_gdn_solve_register BITWISE IDENTICAL ----------
+  // --- 8. bar: pf_gdn_solve_register BITWISE IDENTICAL ----------
   // The register entry keeps `A` immutable in SLM and gives `T` its own array,
-  // which deletes the two per-row barriers. It re-associates nothing -- same
+  // so it needs no per-row barriers. It re-associates nothing -- same
   // staging expression, same initial accumulator, same ascending `l`, same
-  // `fma` -- so the pre-registered bar is a full memcmp of `T` and not a band.
+  // `fma` -- so the bar is a full memcmp of `T`.
   //
   // The two solves are fed from SEPARATE device buffers filled with DIFFERENT
   // patterns and each written by its own `pf_gdn_A` launch, and the inputs are
@@ -438,13 +434,13 @@ void run_case(Dev& d, uint32_t C, bool exhaustive) {
     CHECK(gate_ulp[1] <= 2);   // >= rms/4
   }
 
-  // --- 6. bar: BITWISE IDENTITY to the pre-rewrite kernel ------
-  // `pf_gdn_wu` was re-tiled (an 8 x 2 output tile on a mirror-paired position
+  // --- 6. bar: BITWISE IDENTITY to pf_gdn_wu_legacy ------
+  // `pf_gdn_wu` is tiled (an 8 x 2 output tile on a mirror-paired position
   // block, fp32 operands in SLM, T staged transposed, grid.z splitting the 128
-  // output columns) and **re-associates nothing**: every output is still one
+  // output columns) and **re-associates nothing**: every output is one
   // accumulator over `j` ascending with `fma`, over the same `T` and the same
-  // Q1/Q2-rounded operands. So the pre-registered bar is bit equality against
-  // `pf_gdn_wu_legacy` -- the kernel exactly as it stood -- and not a band.
+  // Q1/Q2-rounded operands. So the bar is bit equality against
+  // `pf_gdn_wu_legacy`, the untiled form.
   //
   // It is a device-vs-device comparison because that is the only one that can
   // be bit-exact for `w`: Q2 carries `exp(gc[j])`, 3 ulp on the device and
@@ -509,13 +505,13 @@ void run_case(Dev& d, uint32_t C, bool exhaustive) {
     CHECK(c.max_ulp <= 4);
   }
 
-  // --- 7. bar: BITWISE IDENTITY to the pre-rewrite pf_gdn_A2 ---
-  // `pf_gdn_A2` was re-tiled (a 2 x 2 output tile on a quadrant grid, fp32
+  // --- 7. bar: BITWISE IDENTITY to pf_gdn_A2_legacy ---
+  // `pf_gdn_A2` is tiled (a 2 x 2 output tile on a quadrant grid, fp32
   // operands in SLM with Q_SCALE folded into the staged q, SIMD16) and
   // **re-associates nothing**: `tile_dot` is `band_dot`'s 16 x 8 band tree
-  // written as its own expression, term for term. So the pre-registered bar is
-  // bit equality against `pf_gdn_A2_legacy` -- the kernel exactly as it stood --
-  // and not a band, and it is a device-vs-device comparison because the host's
+  // written as its own expression, term for term. So the bar is
+  // bit equality against `pf_gdn_A2_legacy`, the untiled form;
+  // it is a device-vs-device comparison because the host's
   // `exp` is correctly rounded where the device's is 3 ulp (which is why case
   // 4's host bar is 4 fp32 ulp and not equality). Run at every width `main`
   // asks for, so C = 100's ragged L = 36 tail is covered.

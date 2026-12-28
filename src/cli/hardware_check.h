@@ -1,7 +1,7 @@
 #pragma once
-// The CLIs run on 1, 2 or 4 Intel Arc Pro B70/B65/B60 or Intel Arc B580 cards (with 3 visible, the best P2P pair is used).
+// The CLIs run on 1, 2 or 4 Intel Arc Pro B70/B65/B60/B580 or D270 cards (with 3 visible, the best P2P pair is used).
 // Multi-card modes require same card model and bidirectional peer access per pair. All cards use the B70's
-// kernels and grid shapes (the B60's compiled for its own die, bmg-g21).
+// kernels and grid shapes (the B60's compiled for its own die, bmg-g21, the D270's for cri).
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -15,7 +15,7 @@
 
 namespace cli {
 
-enum class CardSupport { Tested, Untested };
+enum class CardSupport { Full, Experimental };
 
 struct CardModel {
   uint32_t device_id;
@@ -24,10 +24,20 @@ struct CardModel {
 };
 inline constexpr uint32_t kIntelVendor = 0x8086;
 inline constexpr CardModel kCardModels[] = {
-    {0xE223, "Intel Arc Pro B70", CardSupport::Tested},
-    {0xE222, "Intel Arc Pro B65", CardSupport::Untested},
-    {0xE211, "Intel Arc Pro B60", CardSupport::Untested},
-    {0xE20B, "Intel Arc B580", CardSupport::Untested},
+    {0xE223, "Intel Arc Pro B70", CardSupport::Full},
+    {0xE222, "Intel Arc Pro B65", CardSupport::Full},
+    {0xE211, "Intel Arc Pro B60", CardSupport::Full},
+    {0xE20B, "Intel Arc B580", CardSupport::Experimental},
+    // Crescent Island
+    {0x674C, "Intel D270", CardSupport::Experimental},
+    {0x674D, "Intel D270", CardSupport::Experimental},
+    {0x674E, "Intel D270", CardSupport::Experimental},
+    {0x674F, "Intel D270", CardSupport::Experimental},
+    {0x6750, "Intel D270", CardSupport::Experimental},
+    {0x6751, "Intel D270", CardSupport::Experimental},
+    {0x6754, "Intel D270", CardSupport::Experimental},
+    {0x6755, "Intel D270", CardSupport::Experimental},
+    {0x6756, "Intel D270", CardSupport::Experimental},
 };
 
 using CardPair = std::array<uint32_t, 2>;
@@ -37,9 +47,10 @@ inline CardPair active_pair = {0, 1};
 
 struct Hardware {
   uint32_t cards = 0;       // active cards usable by the engine: 1, 2 or 4
+  std::string no_peer;      // why only one of two or three visible cards is usable ("" otherwise)
   uint32_t visible = 0;     // visible supported cards before 2-of-3 reduction
   size_t card_bytes = 0;    // smallest active card's memory (zeDeviceGetMemoryProperties)
-  bool untested = false;
+  bool experimental = false;
   std::vector<l0::GpuInfo> gpus;
   std::vector<CardPair> pairs;      // {} for 1 card; {{a,b}} for 2 or 3 cards; {{a,b},{c,d}} for 4 cards
   std::vector<double> pair_bw_gbps; // measured min bidirectional bandwidth per selected pair (3 or 4 cards)
@@ -70,19 +81,20 @@ inline std::string card_line(const l0::GpuInfo& gpu, uint32_t index) {
 inline void validate_visible_gpus(const std::vector<l0::GpuInfo>& gpus) {
   if (gpus.empty())
     throw std::runtime_error("no GPU: Level Zero shows none (is ZE_AFFINITY_MASK hiding the cards?) - b70 supports "
-                             "the Intel Arc Pro B70, B65, B60 and Intel Arc B580");
+                             "the Intel Arc Pro B70, B65, B60, B580 and the D270");
   if (gpus.size() > 4)
     throw std::runtime_error(std::to_string(gpus.size()) + " GPUs visible: b70 supports 1, 2 or 4 Intel Arc Pro B70, "
-                             "B65, B60 or Intel Arc B580 cards - pick them with ZE_AFFINITY_MASK (e.g. ZE_AFFINITY_MASK=0,1,2,3)");
+                             "B65, B60, B580 or D270 cards - pick them with ZE_AFFINITY_MASK (e.g. ZE_AFFINITY_MASK=0,1,2,3)");
   for (size_t i = 0; i < gpus.size(); ++i) {
     const l0::GpuInfo& g = gpus[i];
     const std::string which = "GPU " + std::to_string(i) + " (" + g.name + ", device id " + hex4(g.device_id) + ")";
     if (g.vendor_id != kIntelVendor)
       throw std::runtime_error(which + " is not an Intel GPU (vendor " + hex4(g.vendor_id) +
-                               "): b70 supports the Intel Arc Pro B70, B65, B60 and Intel Arc B580");
+                               "): b70 supports the Intel Arc Pro B70, B65, B60, B580 and the D270");
     const CardModel* m = card_model(g.device_id);
     if (m == nullptr)
-      throw std::runtime_error(which + " is not a supported card: b70 supports the Intel Arc Pro B70, B65, B60 and Intel Arc B580");
+      throw std::runtime_error(which + " is not a supported card: b70 supports the Intel Arc Pro B70, B65, B60, B580 "
+                               "and the D270");
     if (i != 0 && g.device_id != gpus[0].device_id)
       throw std::runtime_error(std::string("cannot use an ") + card_model(gpus[0].device_id)->name + " with an " +
                                m->name + ": use one visible card (ZE_AFFINITY_MASK=0 or 1) or matching cards");
@@ -121,7 +133,8 @@ inline std::vector<std::pair<uint32_t, uint32_t>> candidate_probe_pairs(uint32_t
   return out;
 }
 
-// The pairing rule over the peer access matrix and the measured pair bandwidths (GB/s, symmetric).
+// The pairing rule over the peer access matrix and the measured pair bandwidths (GB/s, symmetric); {} for one card, and for
+// two or three no two of which can access each other's memory.
 inline std::vector<CardPair> select_best_pairs(uint32_t n_gpus, const std::vector<std::vector<bool>>& peer,
                                                const std::vector<std::vector<double>>& bw,
                                                std::vector<double>* out_bw = nullptr) {
@@ -129,10 +142,7 @@ inline std::vector<CardPair> select_best_pairs(uint32_t n_gpus, const std::vecto
   if (out_bw) out_bw->clear();
   if (n_gpus <= 1) return {};
   if (n_gpus == 2) {
-    if (!peer_both(peer, 0, 1))
-      throw std::runtime_error("two GPUs visible but they cannot access each other's memory (zeDeviceCanAccessPeer is "
-                               "false; docs/01-hardware.md) - b70 needs peer access between its two cards; run on one "
-                               "with ZE_AFFINITY_MASK=0");
+    if (!peer_both(peer, 0, 1)) return {};
     return {{0, 1}};
   }
   if (n_gpus == 3) {
@@ -148,9 +158,7 @@ inline std::vector<CardPair> select_best_pairs(uint32_t n_gpus, const std::vecto
           best_bw = bw[i][j];
         }
       }
-    if (!have)
-      throw std::runtime_error("three GPUs visible but no two can access each other's memory (zeDeviceCanAccessPeer "
-                               "is false; docs/01-hardware.md) - run on one with ZE_AFFINITY_MASK=0");
+    if (!have) return {};
     if (out_bw) out_bw->push_back(best_bw);
     return {best};
   }
@@ -189,14 +197,17 @@ inline Hardware check_hardware(const std::vector<l0::GpuInfo>& gpus, const std::
   hw.visible = uint32_t(gpus.size());
   hw.gpus = gpus;
   hw.pairs = select_best_pairs(hw.visible, peer, bw, &hw.pair_bw_gbps);
-  hw.cards = hw.visible == 1 ? 1u : (hw.visible == 4 ? 4u : 2u);
+  hw.cards = hw.pairs.empty() ? 1u : (hw.visible == 4 ? 4u : 2u);
+  if (hw.visible > 1 && hw.pairs.empty())
+    hw.no_peer = std::string(hw.visible == 2 ? "the two visible cards cannot" : "no two of the three visible cards can") +
+                 " access each other's memory (zeDeviceCanAccessPeer is false; docs/01-hardware.md)";
   for (size_t i = 0; i < gpus.size(); ++i)
-    hw.untested |= card_model(gpus[i].device_id)->support == CardSupport::Untested;
+    hw.experimental |= card_model(gpus[i].device_id)->support == CardSupport::Experimental;
   auto min_mem = [&](uint32_t idx) {
     const size_t m = gpus[idx].memory_bytes;
     if (hw.card_bytes == 0 || m < hw.card_bytes) hw.card_bytes = m;
   };
-  if (hw.visible == 1) {
+  if (hw.pairs.empty()) {
     min_mem(0);
   } else {
     for (const CardPair& p : hw.pairs) {
@@ -207,10 +218,7 @@ inline Hardware check_hardware(const std::vector<l0::GpuInfo>& gpus, const std::
   return hw;
 }
 
-// The GuC firmware a model split over two cards needs: 70.83.0, which reports submission interface 1.46.0 (read from
-// the firmware file's header). With 70.58.0 (interface 1.30.1, what Ubuntu 26.04 ships) a prompt pass split over two
-// cards hung a card now and then: Qwen3.8-Flash-Next tp 4 of 5 loads, Inkling 2 Mini tp 1 of 2; with 70.83.0 10 of 10
-// clean each.
+// GuC firmware 70.83.0, as the submission interface version it reports (1.46.0): the oldest one model over two cards runs on.
 inline constexpr uint32_t kGucMinInterface = (1u << 16) | (46u << 8);
 
 // One warning per card of a pair whose GuC reports an older interface than kGucMinInterface; one card and cards whose
@@ -223,7 +231,7 @@ inline std::vector<std::string> guc_warnings(const Hardware& hw) {
       if (v == 0 || v >= kGucMinInterface) continue;
       out.push_back(std::format(
           "warning: card {}: GuC firmware older than 70.83.0 (submission interface {}.{}.{}, 70.83.0 reports 1.46.0) - "
-          "a prompt pass split over two cards (--parallel tp or pp) can hang the card now and then; how to update it: "
+          "one model over two cards (--parallel tp) needs 70.83.0 or newer, or the driver can reset a card; update it: "
           "https://github.com/urakozz/intel-arc-inference-server/blob/main/docs/guc-firmware.md",
           i, v >> 16, (v >> 8) & 0xff, v & 0xff));
     }

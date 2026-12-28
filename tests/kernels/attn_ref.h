@@ -7,11 +7,11 @@
 // the same order**, every bf16 rounding and every reduction/merge order
 // included, so the device can be held to a few ulp rather than to a hand-waved
 // tolerance. Every block below has a twin in attn.cl and the two must be edited
-// together. The maths itself is docs/03-models.md, "Layer math, verified against the
-// modeling file" (the full-attention block), which wins over any other text.
+// together. The maths itself is docs/03-models.md, "Layer math"
+// (the full-attention block), which wins over any other text.
 //
 // ---------------------------------------------------------------------------
-// Column map of the fused qkv linear (doc 03; model::Qwen35's `LinearId::Qkv`)
+// Column map of the fused qkv linear (docs/03-models.md; model::Qwen35's `LinearId::Qkv`)
 // ---------------------------------------------------------------------------
 // `q_proj ‖ k_proj ‖ v_proj` = 12288 + 1024 + 1024 = 14336 columns, split-K
 // S = 2. Inside q_proj the 24 heads are **interleaved per head**, not two
@@ -19,7 +19,7 @@
 // k-head `j` is at `12288 + j·256`, v-head `j` at `13312 + j·256`.
 //
 // ---------------------------------------------------------------------------
-// The orders, stated identically in attn.cl and docs/12-kernels.md
+// The orders, stated identically in attn.cl
 // ---------------------------------------------------------------------------
 //  1. **The RMSNorm sum of squares** (`attn_prep`): the work-group is 256 lanes
 //     and the head is 256 wide, so lane `i` contributes exactly one term,
@@ -35,7 +35,7 @@
 //  3. **The online softmax wave** (`attn_decode`): a block of `kBlock` = 64
 //     positions is walked in 4 waves of 16. The wave is 16 because the
 //     work-group has 16 subgroups; the wave *count* is `kBlock / 16`, which is
-//     the one thing the block cut changed. Given the wave's scores
+//     the one thing the block size sets. Given the wave's scores
 //     `sc[0..15]` (−INF where the causal bound masks the position),
 //         nmx  = max(mx, sc[0], sc[1], …, sc[15])        (ascending s)
 //         resc = exp(mx − nmx)                            (0 when mx = −INF)
@@ -71,9 +71,7 @@
 //   * **RoPE runs on that fp32 widened normalised value.** `attn_q` keeps the
 //     fp32 result; the k written to the cache is `rne_bf16` of it. torch reaches
 //     the same value through bf16 tensor ops and therefore rounds once more,
-//     inside the cos/sin multiply-add - a **≤ 1-op difference**, taken
-//     deliberately and recorded in
-//     docs/12-kernels.md;
+//     inside the cos/sin multiply-add - a **≤ 1-op difference**, by design;
 //   * `attn_gate[m][h][i] = f32(rne_bf16(partials_gate))` - the linear's
 //     rounding, widened for the sigmoid that comes at the very end;
 //   * `kv_v` is just `rne_bf16(partials)`: v is never normed and never roped;
@@ -111,12 +109,10 @@ constexpr uint32_t kKOff = 12288, kVOff = 13312;
 constexpr uint32_t kRotHalf = 32, kRotDim = 64;   // partial RoPE: dims 0..63
 constexpr uint32_t kQNormOff = 0;       // FA small block, in floats: 0 / 4
 constexpr uint32_t kKNormOff = 256;     //                         1024 / 4
-// KV positions per attn_decode work-group - attn.cl's ATTN_BLOCK, which was
-// cut from 256 to 64. Everything block-shaped in this file is
+// KV positions per attn_decode work-group - attn.cl's ATTN_BLOCK. Everything block-shaped in this file is
 // DERIVED from it (`kWaves` below, `nblocks = max_len / kBlock` in both
 // kernels, `nb = (pos + m)/kBlock + 1` in the merge), so the reference follows
-// the kernel's blocking by construction and cannot be left modelling the old
-// one. Only the *wave* is fixed at 16 positions: it is the work-group's
+// the kernel's blocking by construction. Only the *wave* is fixed at 16 positions: it is the work-group's
 // subgroup count, not a function of the block.
 constexpr uint32_t kBlock = 64;
 constexpr uint32_t kWaveP = 16;                   // positions per wave = subgroups

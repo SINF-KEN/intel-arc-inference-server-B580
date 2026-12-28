@@ -48,7 +48,7 @@ def main() -> None:
     ids = encode(text)
     needle_at = len(encode(head))
     # A truncating tokenizer drops the tail - the question - and every placement then "fails"
-    # with the filler's own continuation (2026-11-01: every prompt came out 2048 ids).
+    # with the filler's own continuation.
     if len(ids) < 0.9 * target:
         sys.exit(f"passkey: {len(ids)} ids for a target of {target} - the tokenizer truncated the prompt")
     with open(out, "w") as f:

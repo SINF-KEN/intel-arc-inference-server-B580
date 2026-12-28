@@ -24,6 +24,7 @@
 #include "check.h"
 #include "golden_common.h"
 #include "kernels/qwen4exp_kernels.h"
+#include "runtime/memory_plan.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 #include "runtime/qwen4exp_rig.h"
 
@@ -75,7 +76,7 @@ int main(int argc, char** argv) {
   }
   const model::Qwen4ExpDesc pre = loader::qwen4exp_checkpoint_desc(snap, o.layers);
   const std::array<size_t, model::kQ4TpCards> caps = {size_t(32530000000ull), size_t(32530000000ull)};
-  if (!rq::fits(rq::plan(pre, model::Q4Placement::one(pre), o.max_len, o.int8_head, false, true), caps, size_t(1.5e9))) {
+  if (!rq::fits(rq::plan(pre, model::Q4Placement::one(pre), o.max_len, o.int8_head, false, true), caps, size_t(runtime::kDefaultReserveGb * 1e9))) {
     std::printf("SKIP: %u layers do not fit one card at max_len %u\n", o.layers, o.max_len);
     return 77;
   }

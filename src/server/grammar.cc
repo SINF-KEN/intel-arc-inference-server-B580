@@ -4,6 +4,7 @@
 #include <bit>
 #include <cstring>
 #include <stdexcept>
+#include <tuple>
 
 namespace server::grammar {
 
@@ -12,7 +13,10 @@ uint32_t Grammar::add_rule() {
   return static_cast<uint32_t>(rules_.size() - 1);
 }
 
-void Grammar::alt(uint32_t rule, std::vector<Elem> seq) { rules_.at(rule).push_back(std::move(seq)); }
+void Grammar::alt(uint32_t rule, std::vector<Elem> seq) {
+  elements_ += seq.size();
+  rules_.at(rule).push_back(std::move(seq));
+}
 
 uint32_t Grammar::seq(std::vector<Elem> elems) {
   const uint32_t r = add_rule();
@@ -54,13 +58,114 @@ std::vector<Elem> Grammar::lit(std::string_view s) {
 
 void Grammar::finish() {
   if (root_ == kNoRule) throw std::logic_error("grammar::Grammar: no root rule");
-  elems_.clear();
-  alt_at_.assign(rules_.size(), {});
-  for (size_t r = 0; r < rules_.size(); ++r) {
+  const size_t n = rules_.size();
+  for (size_t r = 0; r < n; ++r)
     if (rules_[r].empty()) throw std::logic_error("grammar::Grammar: rule " + std::to_string(r) + " has no alternative");
-    for (const std::vector<Elem>& a : rules_[r]) {
+  // The rules with an alternative that holds - one whose terminals pass and whose references all hold - found from
+  // the alternatives without references outwards, each reference looked at once. `left[r][a]`: the references of
+  // alternative a of rule r not yet known to hold (kNever: it has a terminal that does not pass).
+  constexpr uint32_t kNever = UINT32_MAX;
+  const auto closure = [&](bool empty_text, std::vector<std::vector<uint32_t>>& left) {
+    std::vector<uint8_t> holds(n, 0);
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> users(n);   // a rule's references: (rule, alternative)
+    std::vector<uint32_t> ready;
+    left.assign(n, {});
+    for (uint32_t r = 0; r < n; ++r) {
+      for (uint32_t a = 0; a < rules_[r].size(); ++a) {
+        uint32_t refs = 0;
+        bool never = false;
+        for (const Elem& e : rules_[r][a]) {
+          if (e.kind == Elem::Ref) {
+            ++refs;
+            users[e.arg].emplace_back(r, a);
+          } else if (empty_text && e.kind != Elem::Free) {
+            never = true;
+          }
+        }
+        left[r].push_back(never ? kNever : refs);
+        if (!never && refs == 0 && !holds[r]) {
+          holds[r] = 1;
+          ready.push_back(r);
+        }
+      }
+    }
+    while (!ready.empty()) {
+      const uint32_t r = ready.back();
+      ready.pop_back();
+      for (const auto& [ur, ua] : users[r]) {
+        uint32_t& open = left[ur][ua];
+        if (open == kNever || --open != 0 || holds[ur]) continue;
+        holds[ur] = 1;
+        ready.push_back(ur);
+      }
+    }
+    return holds;
+  };
+  // An alternative ends when every rule it refers to has an alternative that ends; one that does not is left out.
+  std::vector<std::vector<uint32_t>> ends, unused;
+  const std::vector<uint8_t> ending = closure(/*empty_text=*/false, ends);
+  if (!ending[root_]) throw GrammarError("no text can follow it to its end: every way through it leads back into it");
+  const std::vector<uint8_t> empty = closure(/*empty_text=*/true, unused);   // the rules that may write nothing
+
+  // The rules an alternative may open before it writes anything (its references up to the first element that must
+  // write), and whether text is still owed after each. A rule that comes back to itself that way with text owed
+  // would open without end; coming back with nothing owed adds nothing and is opened once (Matcher::expand).
+  std::vector<std::vector<std::pair<uint32_t, bool>>> first(n);   // (rule, owed)
+  for (uint32_t r = 0; r < n; ++r) {
+    for (uint32_t a = 0; a < rules_[r].size(); ++a) {
+      if (ends[r][a] != 0) continue;
+      const std::vector<Elem>& alt = rules_[r][a];
+      for (size_t i = 0; i < alt.size(); ++i) {
+        if (alt[i].kind == Elem::Ref) first[r].emplace_back(alt[i].arg, i + 1 < alt.size());
+        if (alt[i].kind == Elem::Free || (alt[i].kind == Elem::Ref && empty[alt[i].arg])) continue;
+        break;
+      }
+    }
+  }
+  // the rules that reach each other that way (Tarjan's strongly connected components, with its own stack)
+  constexpr uint32_t kUnseen = UINT32_MAX;
+  std::vector<uint32_t> order(n, kUnseen), low(n, 0), group(n, kUnseen), open;
+  std::vector<std::pair<uint32_t, size_t>> path;   // a rule and its next reference to follow
+  uint32_t seen = 0, groups = 0;
+  for (uint32_t start = 0; start < n; ++start) {
+    if (order[start] != kUnseen) continue;
+    path.emplace_back(start, 0);
+    while (!path.empty()) {
+      const uint32_t r = path.back().first;
+      if (order[r] == kUnseen) {
+        order[r] = low[r] = seen++;
+        open.push_back(r);
+      }
+      if (path.back().second < first[r].size()) {
+        const uint32_t to = first[r][path.back().second++].first;
+        if (order[to] == kUnseen) path.emplace_back(to, 0);
+        else if (group[to] == kUnseen) low[r] = std::min(low[r], order[to]);
+        continue;
+      }
+      if (low[r] == order[r]) {
+        for (uint32_t member = kUnseen; member != r;) {
+          member = open.back();
+          open.pop_back();
+          group[member] = groups;
+        }
+        ++groups;
+      }
+      path.pop_back();
+      if (!path.empty()) low[path.back().first] = std::min(low[path.back().first], low[r]);
+    }
+  }
+  for (uint32_t r = 0; r < n; ++r)
+    for (const auto& [to, owed] : first[r])
+      if (owed && group[to] == group[r])
+        throw GrammarError("a rule refers to itself before the text that follows the reference");
+
+  elems_.clear();
+  alt_at_.assign(n, {});
+  for (uint32_t r = 0; r < n; ++r) {
+    for (uint32_t a = 0; a < rules_[r].size(); ++a) {
+      if (ends[r][a] != 0) continue;
       alt_at_[r].push_back(static_cast<uint32_t>(elems_.size()));
-      elems_.insert(elems_.end(), a.begin(), a.end());
+      elems_.insert(elems_.end(), rules_[r][a].begin(), rules_[r][a].end());
       elems_.push_back({Elem::End, 0});
     }
   }
@@ -85,39 +190,44 @@ uint32_t Matcher::node(uint32_t pos, uint32_t parent) {
 
 // The stacks a position opens: a terminal (Bytes, Marker, Free) on top, or the empty stack once the root's
 // alternative ends. A Ref whose alternative ends right after it returns straight to its parent, so a right-recursive
-// rule (a repetition) does not deepen the stack.
+// rule (a repetition) does not deepen the stack. The positions are opened from a work list, each once for the state
+// being built (opened_, which state() empties): a rule that reaches itself with nothing written is opened once, and a
+// chain of rules that write nothing costs no call depth.
 void Matcher::expand(uint32_t pos, uint32_t parent, std::vector<uint32_t>& out) {
   const std::vector<Elem>& elems = g_->elems();
-  const Elem e = elems[pos];
-  switch (e.kind) {
-    case Elem::End:
-      if (parent == kNone) {
-        out.push_back(kAccept);
-      } else {
-        const Node p = nodes_[parent];
-        expand(p.pos, p.parent, out);
+  work_.assign(1, {pos, parent});
+  while (!work_.empty()) {
+    std::tie(pos, parent) = work_.back();
+    work_.pop_back();
+    if (!opened_.insert(uint64_t(pos) << 32 | parent).second) continue;
+    const Elem e = elems[pos];
+    switch (e.kind) {
+      case Elem::End:
+        if (parent == kNone) out.push_back(kAccept);
+        else work_.emplace_back(nodes_[parent].pos, nodes_[parent].parent);
+        break;
+      case Elem::Ref: {
+        const uint32_t ret = elems[pos + 1].kind == Elem::End ? parent : node(pos + 1, parent);
+        for (const uint32_t a : g_->alts(e.arg)) work_.emplace_back(a, ret);
+        break;
       }
-      return;
-    case Elem::Ref: {
-      const uint32_t ret = elems[pos + 1].kind == Elem::End ? parent : node(pos + 1, parent);
-      for (const uint32_t a : g_->alts(e.arg)) expand(a, ret, out);
-      return;
+      case Elem::Free:
+        out.push_back(node(pos, parent));
+        work_.emplace_back(pos + 1, parent);
+        break;
+      case Elem::Bytes:
+      case Elem::Marker:
+        out.push_back(node(pos, parent));
+        break;
     }
-    case Elem::Free:
-      out.push_back(node(pos, parent));
-      expand(pos + 1, parent, out);
-      return;
-    case Elem::Bytes:
-    case Elem::Marker:
-      out.push_back(node(pos, parent));
-      return;
   }
 }
 
 uint32_t Matcher::state(std::vector<uint32_t>& stacks) {
+  opened_.clear();   // the next state's positions are opened afresh
   std::ranges::sort(stacks);
   stacks.erase(std::unique(stacks.begin(), stacks.end()), stacks.end());
-  if (stacks.empty()) return kDead;
+  if (stacks.empty() || stacks.size() > kMaxStacks) return kDead;
   const std::string key(reinterpret_cast<const char*>(stacks.data()), stacks.size() * sizeof(uint32_t));
   const auto [it, fresh] = state_ids_.emplace(key, static_cast<uint32_t>(states_.size()));
   if (!fresh) return it->second;

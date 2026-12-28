@@ -222,7 +222,7 @@ int main(int argc, char** argv) {
         uint32_t tp_cap[ri::kMaxTpSeqs + 1] = {};   // the auto pools' caps, which the 1,048,576 run reads
         for (const bool full : {false, true}) {
           const cli::MaxLenArg length = full ? million : automatic;
-          // one card, N 1..4 (N = 1: today's planner)
+          // one card, N 1..4 (N = 1: the one-request planner)
           for (uint32_t n = 1; n <= ri::kMaxSeqs; ++n) {
             if (drafter == 2 && n > 1) continue;
             ++combos;
@@ -246,11 +246,16 @@ int main(int argc, char** argv) {
             const std::string why = refusal(run);
             CHECK(full ? !why.empty() : why.empty());   // one card never holds 1,048,576
             if (full) {
-              if (n > 1) CHECK(why.find(kv8 ? "--parallel tp --kv-cache int8" : "--kv-cache int8") != std::string::npos);
+              if (n > 1) {   // the refusal names two cards with the int8 cache where they hold it
+                const auto two_cards = ri::tp_pool_that_fits(cd, w, std::min(n, ri::kMaxTpSeqs), kCapacity, kReserve,
+                                                             kMillion, draft, kChunk, true, int8_pass, 0);
+                CHECK((why.find(cli::inkling2::kTwoCardFlags) != std::string::npos) ==
+                      (two_cards.pages != 0 && two_cards.cap >= kMillion));
+              }
               if (n == 2 && !int8_pass && drafter == 1) std::printf("one card N 2 refusal (%s): %s\n", form, why.c_str());
             }
           }
-          // replica N 2..8: N = 2 one request a card (today's engines), else card 0 the odd request's pool
+          // replica N 2..8: N = 2 one request a card (the one-request engines), else card 0 the odd request's pool
           for (uint32_t n = 2; n <= 2 * ri::kMaxSeqs; ++n) {
             if (drafter == 2 && n > 2) continue;
             ++combos;
@@ -267,7 +272,7 @@ int main(int argc, char** argv) {
             });
             CHECK(full ? !why.empty() : why.empty());
           }
-          // tp N 1..8
+          // tp N 1..16
           for (uint32_t n = 1; n <= ri::kMaxTpSeqs; ++n) {
             if (drafter == 2 && n > 1) continue;
             ++combos;
@@ -295,8 +300,14 @@ int main(int argc, char** argv) {
               if (n > 1) tp_cap[n] = cli::inkling2::served_tp_pool(cd, w, kCapacity, kReserve, length, n, draft,
                                                                    kChunk, kv8, int8_pass).cap;
             } else if (!kv8) {
-              CHECK(!why.empty() && (n == 1 || why.find("--kv-cache int8") != std::string::npos));
-            } else if (n == 1) {   // today's planner, unchanged
+              CHECK(!why.empty());
+              if (n > 1) {   // the refusal names the int8 cache where it holds the length
+                const auto int8 = ri::tp_pool_that_fits(cd, w, n, kCapacity, kReserve, kMillion, draft, kChunk, true,
+                                                        int8_pass, 0);
+                CHECK((why.find(cli::inkling2::kInt8CacheFlag) != std::string::npos) ==
+                      (int8.pages != 0 && int8.cap >= kMillion));
+              }
+            } else if (n == 1) {   // the one-request planner
               std::printf("tp N 1, %s int8, drafter %s, --max-len 1048576: %s\n", pass, who, why.empty() ? "starts" : why.c_str());
             } else if (!int8_pass) {
               CHECK(why.empty());
@@ -309,20 +320,17 @@ int main(int argc, char** argv) {
       }
     }
   // N above the modes' limits and DSpark beside N > 1 are refused before the device
-  CHECK(!refusal([] { cli::inkling2::check_seqs("1", 5, "auto"); }).empty());
-  CHECK(refusal([] { cli::inkling2::check_seqs("1", 4, "auto"); }).empty());
-  CHECK(!refusal([] { cli::inkling2::check_seqs("replica", 9, "auto"); }).empty());
-  CHECK(refusal([] { cli::inkling2::check_seqs("replica", 8, "dflash"); }).empty());
-  CHECK(!refusal([] { cli::inkling2::check_seqs("tp", 9, "auto"); }).empty());
-  CHECK(refusal([] { cli::inkling2::check_seqs("tp", 8, "off"); }).empty());
-  // the DFlash 2 drafter's commit under tp holds four requests' tables
-  CHECK(!refusal([] { cli::inkling2::check_seqs("tp", 5, "dflash"); }).empty());
-  CHECK(refusal([] { cli::inkling2::check_seqs("tp", 4, "dflash"); }).empty());
-  CHECK(refusal([] { cli::inkling2::check_seqs("tp", 8, "auto"); }).empty());   // auto: the drafter off above four
+  CHECK(!refusal([] { cli::inkling2::check_seqs("1", 9, "auto"); }).empty());
+  CHECK(refusal([] { cli::inkling2::check_seqs("1", 8, "auto"); }).empty());
+  CHECK(!refusal([] { cli::inkling2::check_seqs("replica", 17, "auto"); }).empty());
+  CHECK(refusal([] { cli::inkling2::check_seqs("replica", 16, "dflash"); }).empty());
+  CHECK(!refusal([] { cli::inkling2::check_seqs("tp", 17, "auto"); }).empty());
+  CHECK(refusal([] { cli::inkling2::check_seqs("tp", 16, "off"); }).empty());
+  CHECK(refusal([] { cli::inkling2::check_seqs("tp", 16, "dflash"); }).empty());
   CHECK(refusal([] { cli::inkling2::check_seqs("1", 1, "mtp"); }).empty());
   CHECK(!refusal([] { cli::inkling2::check_seqs("tp", 2, "mtp"); }).empty());
-  std::printf("one card N 4: %u pages bf16 / %u int8; tp N 4: %u / %u (l0, DFlash 2)\n", one[0][4], one[1][4], two[0][4],
-              two[1][4]);
+  std::printf("one card N 4: %u pages bf16 / %u int8, N 8: %u / %u; tp N 4: %u / %u, N 8: %u / %u (l0, DFlash 2)\n",
+              one[0][4], one[1][4], one[0][8], one[1][8], two[0][4], two[1][4], two[0][8], two[1][8]);
   vision_plans(dspark, dflash, argv[1]);
   std::printf("inkling2_pool_plan_test OK (%u combinations)\n", combos);
   return 0;

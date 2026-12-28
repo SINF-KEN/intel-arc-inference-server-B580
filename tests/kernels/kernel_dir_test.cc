@@ -44,11 +44,18 @@ void check_lookup() {
   { std::FILE* f = std::fopen((root / "kernels" / "extra_a.bin").string().c_str(), "w"); CHECK(f); std::fclose(f); }
   CHECK_EQ(kernels::variant_path(kd, "a"), kd + "/extra_a.bin");
   CHECK_EQ(kernels::variant_path(kd, "b"), kd + "/b.bin");
-  setenv("B70_EXTRA_KERNELS", "0", 1);   // the public form, as a test of it runs
+  // A second binary for a use: named where it is built, the variant itself (and so its own path) everywhere else.
+  { std::FILE* f = std::fopen((root / "kernels" / "short_a.bin").string().c_str(), "w"); CHECK(f); std::fclose(f); }
+  CHECK_EQ(kernels::variant_for(kd, "short", "a"), std::string("short_a"));
+  CHECK_EQ(kernels::variant_path(kd, kernels::variant_for(kd, "short", "a")), kd + "/short_a.bin");
+  CHECK_EQ(kernels::variant_for(kd, "short", "b"), std::string("b"));
+  CHECK_EQ(kernels::variant_for(kd, "wave", "a"), std::string("a"));
+  setenv("B70_EXTRA_KERNELS", "0", 1);   // the variant's own binary, as a test of it runs
   CHECK_EQ(kernels::variant_path(kd, "a"), kd + "/a.bin");
+  CHECK_EQ(kernels::variant_for(kd, "short", "a"), std::string("a"));
   unsetenv("B70_EXTRA_KERNELS");
   fs::remove_all(root);
-  std::printf("kernel_dir: the compiled-in path wins, <executable>/../kernels falls back, neither names both; an extra form stands in for its variant unless B70_EXTRA_KERNELS=0\n");
+  std::printf("kernel_dir: the compiled-in path wins, <executable>/../kernels falls back, neither names both; an extra form stands in for its variant and a second binary is named for its use, unless B70_EXTRA_KERNELS=0\n");
 }
 }  // namespace
 

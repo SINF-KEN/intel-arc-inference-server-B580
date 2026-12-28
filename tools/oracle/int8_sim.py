@@ -114,7 +114,7 @@ def _sat_rte(v: torch.Tensor) -> torch.Tensor:
     return torch.clamp(torch.round(v), -128.0, 127.0)   # convert_char_sat_rte
 
 
-# Design knobs for the l0-int8 accuracy study (r13.prefill), the default the engine's scheme:
+# Design knobs for the l0-int8 accuracy study, the default the engine's scheme:
 #   B70_SIM_I8_X  tok (h8: rotated, one scale per token) | blk (rotated, one scale per token and 1024-k block) |
 #                 g64 (unrotated, one scale per token and 64-k group) | two (rotated, per token, a second int8 limb
 #                 for the residual) | off (exact)

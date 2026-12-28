@@ -1,11 +1,11 @@
 // pf_gdn_intra.cl:
 // `gdn_chunk`'s intra-chunk WY stages in ONE launch - A, T = (I + A)^-1, W / U and A2 - one
-// work-group per (v-head, 64-position sub-chunk), every sub-chunk in parallel. It replaces
+// work-group per (v-head, 64-position sub-chunk), every sub-chunk in parallel. It stands in for
 // pf_gdn_A, pf_gdn_solve, pf_gdn_wu and pf_gdn_A2_hilo (pf_gdn_wy.cl) and writes the scan's
 // inputs in their layouts - w, u bf16 [C][heads][128] and A2's packed hi / lo words
-// (src/runtime/prefill/gdn_a2_pack.h) - so `pf_gdn_scan_dpas_split` reads them unchanged.
+// (src/runtime/prefill/gdn_a2_pack.h) - so `pf_gdn_scan_dpas_split` reads them as they are.
 //
-// The algebra is pf_gdn_wy.cl's header and tests/prefill/gdn_chunk_ref.h, unchanged:
+// The algebra is pf_gdn_wy.cl's header and tests/prefill/gdn_chunk_ref.h:
 //   A[i][j]  = beta[i] (k_i . k_j) exp(gc[i] - gc[j])          i > j
 //   T        = (I + A)^-1
 //   vb[j][x] = rne(v[j][x] beta[j])                             Q1
@@ -13,7 +13,7 @@
 //   u[i][x]  = rne(SUM_j T[i][j] vb[j][x])                      Q3
 //   w[i][k]  = rne(SUM_j T[i][j] kb[j][k])                      Q4
 //   A2[i][j] = (q_i . k_j) Q_SCALE exp(gc[i] - gc[j])           j <= i
-// What moves is the arithmetic's ORDER and form, so the kernel is JUDGED (the f32 judge), not
+// The arithmetic's ORDER and form differ from theirs, so the kernel is JUDGED (the f32 judge), not
 // bitwise:
 //   * A's and A2's dots are bf16 DPAS (k and q are bf16 words already: the operands are exact,
 //     only the sum order moves); Q_SCALE multiplies the fp32 dot instead of every q term.
@@ -22,7 +22,7 @@
 //     blocks as T_ij = -T_ii (SUM_{j<=k<i} A_ik T_kj), fp32 vector FMAs.
 //   * W / U are DPAS with T carried as a hi / lo bf16 pair (hi = rne(T), lo = rne(T - hi)),
 //     two chains summed once in fp32; vb / kb are bf16 by Q1 / Q2, so they are exact operands.
-//     No fp32 quantity is a single bf16 DPAS operand (the 2026-09-23 lesson, pf_gdn_scan.cl).
+//     No fp32 quantity is a single bf16 DPAS operand (pf_gdn_scan.cl entry (3) says why).
 // The GDN state is not touched here (the scan owns it, fp32). Deterministic: no atomics, fixed
 // orders.
 //

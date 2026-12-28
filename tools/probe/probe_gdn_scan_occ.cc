@@ -19,11 +19,10 @@
 // rounds in a rotating order. Medians.
 //
 // The production entry reads A2 as the packed hi / lo words `pf_gdn_A2_hilo` writes
-// (runtime/prefill/gdn_a2_pack.h; packed here on the host from the same fp32 tiles), and the earlier
-// entry is kept as `pf_gdn_scan_dpas_split_staged` (fp32 A2, split in its SLM). The probe times
+// (runtime/prefill/gdn_a2_pack.h; packed here on the host from the same fp32 tiles);
+// `pf_gdn_scan_dpas_split_staged` takes fp32 A2 and splits it in its SLM. The probe times
 // both: a second sanity line requires the two to agree bitwise over all 48 heads, and the arm
-// "staged 48" (the pre-3n kernel, all 192 work-groups) runs in the same rotation. (Candidate 2,
-// an 8-sub-group entry, was timed here at commit 2d320eca and dropped: the occupancy record.)
+// "staged 48" (all 192 work-groups) runs in the same rotation.
 //
 //   probe_gdn_scan_occ [--rounds 7] [--rows 2048]
 #include <algorithm>

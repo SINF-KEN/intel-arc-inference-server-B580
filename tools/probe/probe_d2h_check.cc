@@ -2,7 +2,7 @@
 // buffer holds a counter pattern that changes every round; the round copies it to host memory - an immediate list
 // (synchronous), or an asynchronous immediate list and its host_synchronize - into pinned host USM (one allocation
 // reused, as a staging buffer is) or into plain heap memory (a fresh std::vector each round), and compares every
-// byte at once. Card 1 is a view of card 0's context (l0::Context(card0, 1)), as `--parallel pp` runs it.
+// byte at once. Card 1 is a view of card 0's context (l0::Context(card0, 1)).
 //   probe_d2h_check [rounds=200] [MiB=8]
 #include <cstdio>
 #include <cstdlib>

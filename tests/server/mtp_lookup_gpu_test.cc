@@ -10,8 +10,8 @@
 //        tests/server/spec_judge.h), the golden tie rule without a judge; the tie census printed. Per prompt: lookup
 //        iterations / ids in lookup, MTP iterations, ids an iteration; per edit / copy prompt also plain --spec mtp's
 //        (per-step choice, no lookup) ids an iteration and the host-timed ms an id of plain / mtp / mtp-lookup
-//        (busy-machine timing, informational: the server A/B is the measurement).
-//   H    the head stays warm after an mtp-lookup run that used lookup (reemit-8k, 256 ids); (1):
+//        (informational).
+//   H    the head stays warm after an mtp-lookup run that used lookup (reemit-8k, 256 ids):
 //        (a) no stale row, threshold-free: the run twice, the head's KV cache filled with two different junk patterns
 //            between reset and prefill - every K and V row the run writes (the prompt's and the generated positions')
 //            bitwise equal between the two, the ids too. A row the run never writes keeps its junk and differs.
@@ -58,9 +58,8 @@
 namespace {
 using golden::read_ids;
 constexpr uint32_t kMaxLen = 40960, kGen = 256, kK = 3;
-// Part H (b): the MTP iterations after each lookup run that count, and the bar against plain MTP's acceptance - set
-// from the measured run of 2026-11-15: 117 / 117 (1.000, 39 iterations) after lookup runs against plain MTP's 1155 /
-// 1168 (0.989) on the edit / copy prompts, ratio 1.011; "clearly lower" is below 0.9 x plain MTP's.
+// Part H (b): the MTP iterations after each lookup run that count, and the bar: the acceptance after lookup runs at
+// least 0.9 x plain MTP's.
 constexpr uint32_t kAfterLookup = 4;
 constexpr double kAfterLookupBar = 0.9;
 

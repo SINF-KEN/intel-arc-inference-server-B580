@@ -1,4 +1,4 @@
-// Engine::reset()'s cost (branch cheap-reset, 2026-11-07): the persistent fills reset()
+// Engine::reset()'s cost: the persistent fills reset()
 // does - PersistentBuffers::zero and MtpBuffers::zero on Qwen3.8's descriptor - at a small
 // max_len and at --max-len auto's, timed as interleaved pairs after a warm-up (one arm
 // right after the other, so both see the same clock state). Also: what one fill of the

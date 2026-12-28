@@ -528,8 +528,9 @@ DSpineTables DFlashCheckpoint::serial_tables() const {
   if (!d_.dspine()) refuse(dir_, "the serial tables are DSpine's");
   const std::string path = dir_ + "serial_tables.safetensors";
   if (!exists(path))
-    refuse(dir_, "has no serial_tables.safetensors (TG / TSV: tools/quantize/dflash/finalize.py --serial-tables builds "
-                 "them beside the export)");
+    refuse(dir_, "has no serial_tables.safetensors (TG / TSV: the quantizer repo's tools/quantize/dflash/finalize.py "
+                 "--serial-tables builds them beside the export, "
+                 "https://github.com/urakozz/intel-arc-inference-server-quantizer)");
   DSpineTables t{MappedFile(path)};
   uint64_t hlen = 0;
   if (t.file.size() < 8) refuse(dir_, "serial_tables.safetensors is truncated");

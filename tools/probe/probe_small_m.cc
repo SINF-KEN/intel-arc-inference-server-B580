@@ -1,5 +1,5 @@
 // probe_small_m - Qwen3.8's decode linears at M = 1..16 rows through
-// today's kernels (gemv / gemv_i8w / gemv_bf16) and through stand-in small-M DPAS GEMMs
+// the production kernels (gemv / gemv_i8w / gemv_bf16) and through stand-in small-M DPAS GEMMs
 // (tools/probe/probe_small_m.cl), on one card.
 //
 //   probe_small_m check    [--shape all] [--m 1,2,4,8,16] [arm filters]
@@ -31,7 +31,7 @@
 //           in a rotating order per round after a warm-up (interleaved); medians over rounds of us/launch and of each round's ratios.
 //           Then the GEMM sum of a token (each shape x its layers + the head) per arm at each M
 //           against the control's at M = 1 - (a).
-// levers:   at M = 8 (bf16): per shape and orientation, the base arm against each lever one at
+// levers:   at M = 8 (bf16): per shape and orientation, the base arm against each alternate one at
 //           a time (in-work-group split-K 2x8 / 8x4, magic dequant, prefetch 1 / 2 / 3 groups,
 //           256 GRF), the S sweep, and the 2x8 work-group shape at M = 2 / 4 / 16 (8x4 at 16)
 //           against the base at that M; interleaved pairs with the control at M = 1.
@@ -43,7 +43,7 @@
 //           against gemv at the same M, real and random rows; property R over `trials` trials.
 //
 // Any timed arm whose binary carries a GRF mode other than its name says (the zebin's
-// .ze_info `grf_count`) is refused before it runs (pitfall).
+// .ze_info `grf_count`) is refused before it runs.
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -109,7 +109,7 @@ const Shape kShapes[] = {
 struct Arm {
   char t = 'b';          // b: bf16 DPAS, i: int DPAS on int8 rows
   char o = 'B';          // B: weights on B, A: weights on A
-  std::string tag;       // lever suffix ("" | _wg2x8 | _wg8x4 | _mg | _pf<G> | _g256)
+  std::string tag;       // alternate's suffix ("" | _wg2x8 | _wg8x4 | _mg | _pf<G> | _g256)
   uint32_t S = 0;        // 0: the shape's production S
   uint32_t nsgn = 4, ksl = 1;
   bool wg() const { return ksl > 1; }
@@ -187,7 +187,7 @@ struct Inputs {
 
 uint32_t xorshift(uint32_t& st) { st ^= st << 13; st ^= st >> 17; st ^= st << 5; return st; }
 
-// Random, incompressible weights of the shape (the B70 compresses constant fills, doc 01).
+// Random, incompressible weights of the shape (the B70 compresses constant fills, docs/01-hardware.md).
 void make_random_weights(Inputs& in, uint32_t seed) {
   const Shape& s = *in.sh;
   if (s.kind == 0) {
@@ -760,8 +760,8 @@ int run_shapes(l0::Context& ctx, const Opts& o) {
     done.push_back(&s);
   }
   // a: a token's linears (layers x us; the head x 1) at M through an arm, against the
-  // same shapes through today's kernels at M = 1. A shape the arm has no number for (a||b, or a
-  // missing binary) enters the arm's sum through the control at M - it stays on today's kernel.
+  // same shapes through the production kernels at M = 1. A shape the arm has no number for (a||b, or a
+  // missing binary) enters the arm's sum through the control at M - it stays on the production kernel.
   std::printf("\n## the GEMM sum of a token over the %zu shapes timed (layers x median us) - derived\n\n"
               "| arm | M | sum us | x control M=1 sum | shapes on the arm |\n|---|---|---|---|---|\n", done.size());
   auto ctl_total = [&](uint32_t M) {
@@ -844,9 +844,9 @@ int run_levers(l0::Context& ctx, const Opts& o) {
 }
 
 // ================================ prod ============================================
-// The production gemm_sm rows (kernels::kSmallMTuning) and their lever alternates (gemm_sm_levers.h) per Qwen3.8
-// shape at each M >= 2 of --m, interleaved with today's gemv at M = 1 and at M: the lever decision at
-// every M, and the GEMM sum of a token through the production rows against gemv's at M = 1 ((a)).
+// The production gemm_sm rows (kernels::kSmallMTuning) and their alternates (gemm_sm_levers.h) per Qwen3.8
+// shape at each M >= 2 of --m, interleaved with the production gemv at M = 1 and at M, and
+// the GEMM sum of a token through the production rows against gemv's at M = 1.
 std::unique_ptr<Launch> make_prod(l0::Context& ctx, const kernels::SmallMTuning& t, uint32_t M) {
   auto L = std::make_unique<Launch>();
   L->name = kernels::gemm_sm_variant(M, t);
@@ -1047,7 +1047,7 @@ std::unique_ptr<Launch> make_v2(l0::Context& ctx, const V2Arm& a, const kernels:
   L->S = kernels::gemm_sm_out_s(t);
   return L;
 }
-// The device's limits a v2 work-group must fit (read from the device, not assumed - review finding 4).
+// The device's limits a v2 work-group must fit (read from the device).
 void print_device_limits(l0::Context& ctx) {
   const ze_device_compute_properties_t& c = ctx.compute();
   std::printf("device limits (zeDeviceGetComputeProperties): maxTotalGroupSize %u, maxGroupSizeX %u, "
@@ -1199,7 +1199,7 @@ int run_prod(l0::Context& ctx, const Opts& o) {
       if (!grf_ok(kernels::gemm_sm_variant(M, *t), prod256)) continue;
       auto pr = make_timed(ctx, make_prod(ctx, *t, M), in, nl);
       std::vector<std::unique_ptr<Timed>> al;
-      // at 32 / 64 rows the production row's knobs at the other GRF mode is the one alternate (the lever
+      // at 32 / 64 rows the production row's knobs at the other GRF mode is the one alternate (the other
       // rows are not built there), and property R / N2 are checked before the timing.
       if (M > 16) {
         if (!deep_numerics(ctx, q, f, in, *t, M)) deep_fail = true;

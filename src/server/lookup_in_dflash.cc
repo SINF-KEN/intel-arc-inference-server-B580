@@ -7,7 +7,7 @@
 
 namespace server {
 
-LookupInDFlash::LookupInDFlash(const LookupInDFlashOptions& o) : o_(o), width_(o.wide_k) {
+LookupInDFlash::LookupInDFlash(const LookupInDFlashOptions& o) : o_(o), enter_(o.first_match), width_(o.wide_k) {
   if (o_.max_k == 0) throw std::invalid_argument("LookupInDFlash: max_k must be >= 1");
   if (o_.deep_k != 0 && o_.deep_k <= o_.wide_k)
     throw std::invalid_argument("LookupInDFlash: deep_k must exceed wide_k");
@@ -28,7 +28,7 @@ std::vector<uint32_t> LookupInDFlash::propose(const PromptLookup& m, uint32_t ca
   const uint32_t source_before = pos > o_.window ? pos - o_.window : 0;
   uint32_t k = o_.max_k;
   if (cap_k > 0) k = std::min(k, cap_k);
-  const uint32_t min_n = std::min(lookup_ ? kStayMatch : kEnterMatch, m.options().max_match);
+  const uint32_t min_n = std::min(lookup_ ? kStayMatch : enter_, m.options().max_match);
   std::vector<uint32_t> d;
   double empirical_expected = -1.0;
   const auto fetch = [&](uint32_t ask_k, uint32_t req_n, uint32_t before) {
@@ -126,7 +126,10 @@ std::vector<uint32_t> LookupInDFlash::propose(const PromptLookup& m, uint32_t ca
     return d;
   }
   if (cascade_active_) ++cascade_hits;
-  if (!lookup_) ++enters;
+  if (!lookup_) {
+    ++enters;
+    entry_ = true;
+  }
   if (store_active_ && !(was_store && continued)) ++session_counts.entries;
   lookup_ = true;
   return d;
@@ -151,6 +154,9 @@ void LookupInDFlash::observe(uint32_t proposed, uint32_t kept) {
   drafted += proposed;
   accepted += kept;
   look_.add(kept, kept + (kept < proposed), kDecay);
+  const bool entry = std::exchange(entry_, false), left = kept < std::min(kStayAccepted, proposed);
+  if (entry && left) enter_ = o_.first_match;
+  if (!entry && kept == proposed && kept >= kStayAccepted) enter_ = kEnterMatch;
   const bool was_wide = proposed > o_.max_k;
   wide += was_wide;
   deep += o_.deep_k != 0 && proposed > o_.wide_k;
@@ -183,7 +189,7 @@ void LookupInDFlash::observe(uint32_t proposed, uint32_t kept) {
       ++cascade_standdowns;
     }
   }
-  if (kept < std::min(kStayAccepted, proposed)) {
+  if (left) {
     lookup_ = hot_ = store_active_ = false;
     width_ = o_.wide_k;
     streak_ = 0;
@@ -244,7 +250,7 @@ std::vector<uint32_t> LookupInDFlash::propose_jacobi(uint32_t pending, uint32_t 
 bool LookupInDFlash::step_store(const PromptLookup& m, uint32_t source_before) {
   auto answer = store_.take();
   const size_t previous = std::exchange(previous_size_, m.size());
-  if (source_before && m.match(std::min(kEnterMatch, m.options().max_match), source_before).end !=
+  if (source_before && m.match(std::min(enter_, m.options().max_match), source_before).end !=
                            PromptLookup::kNone) {
     store_run_.reset();
     return false;

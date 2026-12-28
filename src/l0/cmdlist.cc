@@ -4,6 +4,7 @@
 #include "common/copy_chunks.h"
 #include "l0/error.h"
 #include "l0/event.h"
+#include "l0/in_flight.h"
 #include "l0/kernel.h"
 #include "l0/spin_wait.h"
 
@@ -56,7 +57,9 @@ CmdList CmdList::regular_grouped(Context& ctx, uint32_t ordinal) {
 }
 
 CmdList::~CmdList() {
-  if (l_) zeCommandListDestroy(l_);
+  if (!l_) return;
+  if (!immediate_) lists_in_flight().destroyed(l_);
+  zeCommandListDestroy(l_);
 }
 CmdList::CmdList(CmdList&& o) noexcept
     : l_(o.l_), immediate_(o.immediate_), grouped_(o.grouped_), in_group_(o.in_group_), pending_(o.pending_) {
@@ -114,25 +117,14 @@ void CmdList::close() {
   ZE_CHECK(zeCommandListClose(l_));
 }
 void CmdList::host_synchronize() {
-  const ze_result_t r =
-      spin_sync_enabled()
-          ? spin_then_block_batched(
-                ZE_RESULT_NOT_READY, UINT64_MAX, kSpinSyncPauseNs, kSpinSyncLimitNs,
-                [this] { return zeCommandListHostSynchronize(l_, 0); },
-                [this](uint64_t rem) { return zeCommandListHostSynchronize(l_, rem); })
-          : zeCommandListHostSynchronize(l_, UINT64_MAX);
-  ZE_CHECK(r);
+  const ze_result_t r = wait_in_pieces(UINT64_MAX, [&](uint64_t t) { return zeCommandListHostSynchronize(l_, t); });
+  check(r, "zeCommandListHostSynchronize");
 }
 bool CmdList::host_synchronize(uint64_t timeout_ns) {
-  const ze_result_t r =
-      spin_sync_enabled() && timeout_ns > 0
-          ? spin_then_block_batched(
-                ZE_RESULT_NOT_READY, timeout_ns, kSpinSyncPauseNs, kSpinSyncLimitNs,
-                [this] { return zeCommandListHostSynchronize(l_, 0); },
-                [this](uint64_t rem) { return zeCommandListHostSynchronize(l_, rem); })
-          : zeCommandListHostSynchronize(l_, timeout_ns);
+  const ze_result_t r = wait_in_pieces(timeout_ns, [&](uint64_t t) { return zeCommandListHostSynchronize(l_, t); });
+  overdue_.waited("zeCommandListHostSynchronize", timeout_ns, r);
   if (r == ZE_RESULT_NOT_READY) return false;
-  ZE_CHECK(r);
+  check(r, "zeCommandListHostSynchronize");
   return true;
 }
 }  // namespace l0

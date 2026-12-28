@@ -1,6 +1,6 @@
 // probe_ink_w4a8 - Inkling's NVFP4 expert GEMMs at the 4k chunk's shape (4,096 rows x top 8 over 128
-// experts, every expert 256 rows: one full work item each), today's bf16 GEMM (pf_moe_q4gemm_*_BF16_INK_NVFP4) against
-// the int8 forms of probe_ink_w4a8.cl (ARM 1 exact, 2 the refused per-32 fold, 3 the int8 core alone), random codes and
+// experts, every expert 256 rows: one full work item each), the production bf16 GEMM (pf_moe_q4gemm_*_BF16_INK_NVFP4)
+// against the int8 forms of probe_ink_w4a8.cl (ARM 1 exact, 2 a per-32 fold, 3 the int8 core alone), random codes and
 // block scales, random activations. ARM 1 is checked bitwise against a host twin (the same int8 rows, the same fma
 // chain) on two experts' rows before any time; ARM 2 / 3 are timing ceilings and not checked.
 //

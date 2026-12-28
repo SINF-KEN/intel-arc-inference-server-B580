@@ -1,13 +1,13 @@
-// on the card, through EngineAdapter - exactly what b70-serve's loop calls, no HTTP: the engine with the
+// DFlash on the card, through EngineAdapter - exactly what b70-serve's loop calls, no HTTP: the engine with the
 // DFlash drafter (int8, beside the gate checkpoint's int8 head, bf16 KV).
 //
 //   Greedy: 256 ids, K = 7, 3 and the AdaptiveK policy over MtpCost::dflash (the server's --spec dflash
 //        default), against the plain step() loop of the same engine, on the three golden prompts and the 36 A4
 //        tool-call prompts: the M = k + 1 rows run gemm_sm
-//        and are no longer bitwise M = 1, so a run passes when it is identical or the f32 judge rejects no more of
+//        and are not bitwise M = 1, so a run passes when it is identical or the f32 judge rejects no more of
 //        its ids than of the plain run's from their first divergence (tests/server/spec_judge.h; B70_DUMP_FORCED /
-//        B70_FORCED_JUDGE); without a judge the golden tie rule decides. The tie census stays printed (before
-//        gemm_sm: identity). Acceptance and ids per iteration printed per
+//        B70_FORCED_JUDGE); without a judge the golden tie rule decides. The tie census, the acceptance and the ids per
+//        iteration are printed per
 //        prompt (DFlash's teacher-forced E_K is the expectation: A4 ~7.2 at K = 7, code ~6.2, prose ~2.2).
 //   RF1  a run truncated inside an accepted burst (truncate_to) and then continued equals the plain run.
 //   S    a seeded sampled run (T 0.7, top-k 20, top-p 0.95) twice from fresh adapters: ids bitwise (the drafter's

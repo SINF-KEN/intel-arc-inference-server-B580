@@ -83,9 +83,9 @@ class InklingVisionSide : public server::VisionIface {
   Decoded decode(const std::string& url) override {
     vision::Patches p = vision::preprocess_inkling(vision::decode_picture(vision::decode_data_url(url)), cfg_,
                                                    desc_.patch, max_tokens_);
-    return {{p.grid_t, p.grid_h, p.grid_w, p.digest, nullptr}, std::move(p.bf16)};
+    return {{p.grid_t, p.grid_h, p.grid_w, p.digest, nullptr}, std::move(p.bf16), {}};
   }
-  std::vector<uint16_t> run(const Decoded& d) override {
+  std::vector<uint16_t> run(Decoded& d) override {
     const Image& im = d.image;
     std::vector<uint16_t> features(size_t(im.grid_h) * im.grid_w * desc_.text_hidden);
     tower_.encode(d.patches.data(), im.grid_t, im.grid_h, im.grid_w, features.data());

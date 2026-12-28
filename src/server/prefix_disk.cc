@@ -24,7 +24,7 @@ namespace fs = std::filesystem;
 
 namespace {
 constexpr char kMagic[8] = {'B', '7', '0', 'P', 'F', 'X', 'D', '1'};
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;
 constexpr uint32_t kMaxIds = 1u << 24;            // a header claiming more is not ours
 constexpr size_t kMaxQueuedBytes = size_t(2) << 30;   // the stores' steady flow (past_queue writes are not counted)
 constexpr size_t kMaxTouches = 4096;
@@ -37,6 +37,7 @@ struct FileHeader {
   uint8_t ns[16];
   uint64_t root, id, parent_id;
   uint32_t begin, end, n_ids, flags;
+  uint32_t ring_from, spare;
   uint64_t state_bytes, kv_bytes, payload_sum;
   uint64_t header_sum;                   // over everything above and the ids
 };
@@ -215,6 +216,14 @@ uint64_t disk_snapshot_hash(const std::string& snapshot) {
   return h;
 }
 
+std::string disk_flags_identity(const std::string& prefill_backend, const std::string& layers, bool deterministic) {
+  std::string id;
+  if (!prefill_backend.empty()) id += " prefill-backend " + prefill_backend;
+  if (!layers.empty()) id += " layers " + layers;
+  if (deterministic) id += " deterministic";
+  return id;
+}
+
 uint64_t auto_disk_cap(uint64_t free_bytes, uint64_t held_bytes) {
   const uint64_t half = (free_bytes + held_bytes) / 2;
   return half < (uint64_t(1) << 30) ? 0 : std::min(half, kAutoDiskCapMax);
@@ -285,6 +294,7 @@ bool PrefixDisk::read_header(int fd, uint64_t file_bytes, DiskMeta& m, uint64_t&
   m.kv_bytes = h.kv_bytes;
   m.head = (h.flags & 1) != 0;
   m.anywhere = (h.flags & 2) != 0;
+  m.ring_from = h.ring_from;
   payload_sum = h.payload_sum;
   payload_at = at;
   return true;
@@ -371,6 +381,7 @@ bool PrefixDisk::write_file(const Task& t) {
   h.end = m.end;
   h.n_ids = uint32_t(m.ids.size());
   h.flags = (m.head ? 1 : 0) | (m.anywhere ? 2 : 0);
+  h.ring_from = m.ring_from;
   h.state_bytes = m.state_bytes;
   h.kv_bytes = m.kv_bytes;
   h.payload_sum = disk_checksum(t.kv, m.kv_bytes, disk_checksum(t.state, m.state_bytes));

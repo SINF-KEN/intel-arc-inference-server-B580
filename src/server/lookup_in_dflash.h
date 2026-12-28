@@ -6,17 +6,20 @@
 // DFlash stays the proposer; lookup takes over only where it is near-certain and the drafter is blind:
 //   - ENTER lookup when the matcher finds a continuation match of >= kEnterMatch (8) ids whose source lies BEYOND the
 //     drafter's window (source position < pos - window, pos = the pending id's position; the drafter's ring holds
-//     positions pos - window .. pos - 1, so a copy from inside it is DFlash's own business);
+//     positions pos - window .. pos - 1, so a copy from inside it is DFlash's own business). With first_match the first
+//     entry needs that many ids instead: the fixed text around a tool call (its tags, a parameter's name) repeats 8 ids
+//     and more of an earlier call or of the tool definitions and then goes on differently, and such a verify keeps
+//     fewer ids than a drafter round. A run whose second or later verify keeps every draft is a copy: from then on 8
+//     ids enter, until an entry's first verify falls below the STAY bar;
 //   - STAY while each lookup verify keeps >= kStayAccepted (3) drafts (or every draft, when fewer than 3 were
 //     verified: a match cut short by a boundary or the engine's max_verify_k is not a miss) AND a match of
 //     >= kStayMatch (3) ids beyond the window still exists; EXIT to DFlash otherwise - and re-entering needs 8 again
-//     (the published policy's ENTER 8 / HOT 3 / STAY 3: "any match >= 3" loses on free generation, so a short match
-//     only continues a copy that is already paying);
+//     (a match of 3 alone does not pay on free generation, so a short match only continues a copy that is already
+//     paying);
 //   - full-depth lookup verify: K = max_k (the server's --spec-max, the drafter's deepest K), capped by the drafts the
 //     match has (PromptLookup::propose stops at a boundary) - not AdaptiveK's DFlash-tuned K.
-// The constants are the published policy's (sly-radiance), code constants by the plan (no flags); the
-// window is the drafter's own (runtime::TapDrafter::window(), 2048 for Qwen3.8's DFlash2), so a second drafter with
-// another window needs no change here.
+// The constants are code constants, not flags; the window is the drafter's own (runtime::TapDrafter::window(), 2048 for
+// Qwen3.8's DFlash2), so a drafter with another window needs no change here.
 //
 // What the engine does with the answer (EngineIface::step_drafts_or_many): drafts -> they are verified on the tap
 // verify list (the drafter's draft pass skipped, its projection of the committed rows kept, so the ring is warm at the
@@ -37,16 +40,14 @@ namespace server {
 //   - a short match the drafter confirms (candidate() / confirmed()): outside lookup, the continuation of the context's
 //     longest match of any length >= 2, when it holds >= kWideMin drafts; the engine adapter checks it against the MTP
 //     head's first two drafts and, when they agree, verifies the candidate wide and calls confirmed() - lookup is
-//     entered hot. (Step 1's recordings: after the head's two drafts agree, the source continues 4-9 ids on average;
-//     a suffix match alone, below 8 ids, does not pay against MTP.)
+//     entered hot (a suffix match alone, below 8 ids, does not pay against MTP).
 // wide_k 0 (the default, every engine without the wide list) is the policy above unchanged.
 // deep_k, the engine's widest list: 31 or 63 drafts: a run earns its width - a hot run's first wide verify
 // asks for wide_k drafts; one that keeps every draft it checked lets the next one ask for deep_k (checked in the
-// narrowest list that holds what the source still has: this jump was priced 1.18x against 1.14x for a width at a
-// time), one that keeps at least half drops the next one a width, one that keeps fewer goes back to wide_k
-// (below kWideMin kept the run is no longer hot, as above). a request whose last two wide verifies both
-// missed (kept fewer than they checked) stays at wide_k to its end - renames, whose copied runs break every few dozen
-// ids, lost 1-7 % at 32 rows without it.
+// narrowest list that holds what the source still has), one that keeps at least half drops the next one a width, one
+// that keeps fewer goes back to wide_k (below kWideMin kept the run is no longer hot, as above). A request whose last
+// two wide verifies both missed (kept fewer than they checked) stays at wide_k to its end: text whose copied runs break
+// every few dozen ids does not pay at the wider lists.
 struct LookupInDFlashOptions {
   uint32_t window = 2048;   // the drafter's window: a source must lie before pos - window
   uint32_t max_k = 7;       // the lookup verify's depth (--spec-max)
@@ -68,6 +69,7 @@ struct LookupInDFlashOptions {
   uint32_t spec_offset = 2;
   // Jacobi carry: reuse already-verified unaccepted target tail tokens when suffix lookup misses.
   bool jacobi_carry = false;
+  uint32_t first_match = 8;   // ENTER's ids until this request has copied (LookupInDFlash::kFirstMatch in a drafter)
 };
 
 // lookup inside MTP: the head's round a lookup verify would replace, in plain steps of the server's round costs
@@ -87,6 +89,7 @@ struct SessionLookupCounts {
 class LookupInDFlash {
  public:
   static constexpr uint32_t kEnterMatch = 8;     // ENTER: a match of >= 8 ids beyond the window
+  static constexpr uint32_t kFirstMatch = 12;    // ... and first_match for lookup inside a drafter
   static constexpr uint32_t kStayAccepted = 3;   // STAY: each lookup verify keeps >= 3 drafts ...
   static constexpr uint32_t kStayMatch = 3;      // ... and a match of >= 3 ids beyond the window remains
   static constexpr uint32_t kWideMin = 8;        // a wide verify needs >= 8 drafts (and keeps it hot)
@@ -96,7 +99,8 @@ class LookupInDFlash {
 
   // A request starts in DFlash (the counters are kept: they are the server's whole run).
   void reset(SessionStore::Client store = {}, bool confirm_store = false) {
-    lookup_ = hot_ = narrow_ = false;
+    lookup_ = hot_ = narrow_ = entry_ = false;
+    enter_ = o_.first_match;
     width_ = o_.wide_k;
     misses_ = streak_ = 0;
     head_ = Rate{kHeadPrior};
@@ -139,6 +143,7 @@ class LookupInDFlash {
   void confirmed();
 
   bool in_lookup() const { return lookup_; }
+  double alpha() const { return look_.alpha(); }   // the odds a lookup draft is kept (this request's lookup verifies)
   const LookupInDFlashOptions& options() const { return o_; }
 
   SessionLookupCounts session_counts;  // this request
@@ -172,6 +177,8 @@ class LookupInDFlash {
   size_t previous_size_ = 0, store_cursor_ = 0;
   bool confirm_store_ = false, store_active_ = false, store_candidate_ = false, store_ahead_ = false;
   bool lookup_ = false;
+  bool entry_ = false;   // the run's first verify is still to come
+  uint32_t enter_;       // the ids ENTER needs now: first_match, or kEnterMatch once the request has copied
   bool hot_ = false;
   uint32_t width_ = 0;   // the drafts a hot run's next wide verify may ask for (wide_k .. deep_k)
   uint32_t misses_ = 0;  // wide verifies in a row that missed, this request

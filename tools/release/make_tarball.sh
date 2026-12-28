@@ -9,9 +9,7 @@
 #
 # Run it in the Dockerfile's builder stage (Ubuntu 26.04, GCC 16.2), so the glibc floor is that release's:
 #
-#   docker build --target tarball -t urakozz/intel-arc-inference-server:tarball .
-#   docker create --name tarball urakozz/intel-arc-inference-server:tarball
-#   docker cp tarball:/out/. <output dir>/ && docker rm tarball
+#   docker build --target tarball --output <output dir> .
 #
 # The B60's tarball: the same with --build-arg B70_OCLOC_DEVICE=bmg-g21 on the docker build.
 set -eu
@@ -31,14 +29,15 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$name/bin" "$stage/$name/kernels" "$stage/$name/lib"
 
-cp "$build/src/cli/b70-serve" "$build/src/cli/b70-decode" "$stage/$name/bin/"
+cp "$build/src/cli/b70-serve" "$build/src/cli/b70-decode" "$build/src/cli/b70-visiond" "$stage/$name/bin/"
 cp -a "$build/kernels/." "$stage/$name/kernels/"
 # GCC 16's libstdc++ and libgcc_s, which the binaries find through their $ORIGIN/../lib rpath.
 cxx=${CXX:-/usr/local/bin/g++-16.2}
 libdir=$(dirname "$("$cxx" -print-file-name=libstdc++.so)")
 cp -a "$libdir"/libstdc++.so.6* "$libdir/libgcc_s.so.1" "$stage/$name/lib/"
 cp "$root/tools/release/README.md" "$stage/$name/README.md"
-cp "$root/LICENSE" "$root/LICENSING.md" "$root/ADDITIONAL-PERMISSIONS.md" "$root/THIRD-PARTY-NOTICES" "$stage/$name/"
+cp "$root/LICENSE" "$root/LICENSING.md" "$root/ADDITIONAL-PERMISSIONS.md" "$root/THIRD-PARTY-NOTICES" \
+  "$root/LICENSES/LicenseRef-Proprietary-Components.txt" "$stage/$name/"
 printf 'Source code: https://github.com/urakozz/intel-arc-inference-server\nTag: v%s\n' "$version" > "$stage/$name/SOURCE"
 
 mkdir -p "$out"

@@ -4,7 +4,7 @@
 // layout-1 weights (two copies, alternated by layer-chunk, so no launch finds the last one's weights in L2), random
 // bf16 activations; the routes - so the tile tables, the expert row counts and the item tables - are the dump's.
 //
-//   control   today's production walk per layer-chunk: the gate||up dequant + grouped GEMM in two weight batches,
+//   control   the production walk per layer-chunk: the gate||up dequant + grouped GEMM in two weight batches,
 //             the down dequant + GEMM in one (pf_moe.cl / q4_pf_moe.cl + pf_moe_gemm.cl)
 //   F1.*      fused bf16, per-sub-group conversion          (probe_moe_prefill.cl FORM 1)
 //   F2.*      fused bf16, the B slab converted once into SLM (FORM 2)
@@ -13,7 +13,7 @@
 //   c4 F1 with the EXACT integer weights (q - 8) and the g64 scale on the accumulator, per
 //             64-k group: acc = fma(tile, scale, acc); checked bitwise against a host oracle of the same order on
 //             integer-valued A rows (the DPAS partial sums are then exact whatever its summation order)
-//   o9        (the plan's `o8`) F1.a8b2m1n8.c2x0o1 with A read through row_tok from the chunk's x;
+//   o9        F1.a8b2m1n8.c2x0o1 with A read through row_tok from the chunk's x;
 //             bitwise the chosen arm; reported with the gather's own ms
 //
 // Gates before any time: the mw sort's four buffers equal the one-work-group sort's (Flash-Next, C <= 2048) and the
@@ -90,8 +90,7 @@ struct Arm {
     return b;
   }
 };
-// Round 1 (2026-11-12, the record's first table) also ran c0 / c1 conversions, 64-row sub-groups (not bitwise:
-// dropped) and MI 64 / 256 SLM items; round 2 keeps the fastest shapes and adds the OPT bits.
+// c = the conversion, x = the row-table shape, o = the OPT bits (probe_moe_prefill.cl).
 const Arm kArms[] = {
     {1, 4, 4, 1, 4, 0, 0, 0}, {1, 4, 4, 1, 4, 2, 0, 0}, {1, 4, 4, 1, 4, 2, 0, 1}, {2, 4, 4, 4, 4, 2, 0, 0},
     {2, 4, 4, 4, 4, 2, 0, 1}, {2, 4, 4, 4, 4, 2, 0, 2}, {2, 4, 4, 4, 4, 2, 0, 3}, {2, 4, 4, 8, 4, 2, 0, 3},
@@ -99,14 +98,14 @@ const Arm kArms[] = {
     {3, 4, 2, 4, 8, 0, 0, 1}, {3, 4, 4, 1, 4, 0, 1, 1}, {3, 4, 2, 4, 8, 0, 1, 1},
     // DIAGNOSTIC (not checked): c9 = no conversion, o4 = no DPAS
     {1, 4, 4, 1, 4, 9, 0, 1}, {1, 4, 4, 1, 4, 2, 0, 5}, {2, 4, 4, 4, 4, 9, 0, 3}, {2, 4, 4, 4, 4, 2, 0, 7},
-    // round 3: 64-row sub-groups again (A's row offset in the base: bitwise now), half the conversion per DPAS
+    // 64-row sub-groups (A's row offset in the base), half the conversion per DPAS
     {1, 8, 2, 1, 8, 2, 0, 1}, {1, 8, 2, 2, 8, 2, 0, 1}, {2, 8, 2, 2, 8, 2, 0, 3}, {1, 8, 2, 1, 8, 9, 0, 1},
-    // round 4: the inline-vISA conversion (bfe, int -> f32, one mixed-mode bf16 multiply)
+    // the inline-vISA conversion (bfe, int -> f32, one mixed-mode bf16 multiply)
     {1, 4, 4, 1, 4, 3, 0, 1}, {1, 8, 2, 1, 8, 3, 0, 1}, {2, 4, 4, 4, 4, 3, 0, 3},
     // c4 = exact integer weights, the scale on the group's partial sum (NA 4: a tile per atom);
     // o9 = the chosen arm with A read through row_tok
     {1, 4, 2, 1, 8, 4, 0, 1}, {1, 4, 4, 1, 4, 4, 0, 1}, {1, 8, 2, 1, 8, 2, 0, 9},
-    // E1 arm d (research 2026-11-18), DIAGNOSTIC: a4b2 without the register double buffer (OPT 16) at 128 GRF (OPT
+    // DIAGNOSTIC: a4b2 without the register double buffer (OPT 16) at 128 GRF (OPT
     // 32, 8 threads) and at 256 GRF - full, c9 (no conversion), o4 (no DPAS): is full ~ max(c9, o4) at 8 threads?
     {1, 4, 2, 1, 8, 2, 0, 49}, {1, 4, 2, 1, 8, 9, 0, 49}, {1, 4, 2, 1, 8, 2, 0, 53},
     {1, 4, 2, 1, 8, 2, 0, 17}, {1, 4, 2, 1, 8, 9, 0, 17}, {1, 4, 2, 1, 8, 2, 0, 21},
@@ -334,7 +333,7 @@ int run(const Model& m, const Routes& rt, uint32_t C, int rounds, uint32_t check
   };
   const bool have_old = m.q4exp && C <= 2048;
 
-  // control: gate||up and down, today's walk
+  // control: gate||up and down, the production walk
   auto ctl_gu = [&](const l0::Mem& tl, const l0::Mem& hd, int copy, void* hout) {
     for (uint32_t b0 = 0; b0 < B; b0 += per_gu) {
       const uint32_t nb = std::min(per_gu, B - b0);
@@ -414,7 +413,7 @@ int run(const Model& m, const Routes& rt, uint32_t C, int rounds, uint32_t check
     LayerChunk& L = lcs[lc];
     L.route = droute.as<uint32_t>() + roff;
     const pf_moe_ref::Sorted ref = pf_moe_ref::sort(rt.rows.data() + roff, C, shp);
-    // the mw sort, checked against the host twin (and the old sort) on the first check_lc layer-chunks
+    // the mw sort, checked against the host twin (and the one-work-group sort) on the first check_lc layer-chunks
     sort_mw(L.route);
     cx.wait();
     std::vector<uint32_t> rowtok_h(rows);
@@ -665,7 +664,7 @@ int run(const Model& m, const Routes& rt, uint32_t C, int rounds, uint32_t check
     std::printf("RESULT {\"model\":\"%s\",\"C\":%u,\"arm\":\"%s\",\"ms_per_lc\":%.6f,\"walk_ms\":%.4f,\"lc\":%u}\n",
                 m.tag, C, tw[i].name.c_str(), w / nlc, w, nlc);
   }
-  // ---- the gates, per layer-chunk (the record copies the verdicts) ----
+  // ---- the gates, per layer-chunk ----
   std::map<std::string, double> per_lc;
   for (size_t i = 0; i < tw.size(); ++i) per_lc[tw[i].name] = median(ms[i]) / nlc;
   auto have = [&](const std::string& k) { return per_lc.count(k) > 0; };

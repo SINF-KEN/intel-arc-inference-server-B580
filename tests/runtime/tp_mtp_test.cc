@@ -57,6 +57,7 @@
 #include "model/qwen35.h"
 #include "runtime/control.h"
 #include "runtime/engine.h"
+#include "runtime/prefill_chunks.h"
 #include "runtime/tp_engine.h"
 
 namespace {
@@ -77,6 +78,50 @@ struct Run {
   uint64_t drafted = 0, accepted = 0;
   std::vector<uint8_t> state, kv;
 };
+
+// The conv rings of a saved state (the one-card layout): each GDN layer's kRing places of `row` bytes, from `at` on.
+struct ConvRings {
+  static constexpr size_t kD = model::Qwen35::kGdnHeadDim, kRing = runtime::PersistentDims::kConvRing;
+  const model::ModelDesc& d = model::qwen38();
+  size_t at = size_t(d.gdn_layers) * d.gdn_v_heads * kD * kD * 4, row = size_t(d.gdn_conv_dim()) * 2;
+  size_t end() const { return at + d.gdn_layers * kRing * row; }
+  size_t place(size_t layer, size_t p) const { return at + (layer * kRing + p) * row; }
+  // whether the row at `pos` reads place `p`: the three positions before it
+  static bool read(uint32_t pos, size_t p) { return (pos - 1 - p) % kRing < 3; }
+};
+
+// The parts of two saved states (the one-card layout) that differ at position `pos`: the GDN states, the three rows of
+// each layer's conv ring that the next row reads - a prompt chunk writes its last three rows only, so the other places
+// hold what an earlier chunk's end left there - and the head's hidden row. Empty: the same state. The places not read that
+// differ are printed.
+std::string state_parts(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, uint32_t pos) {
+  const ConvRings c;
+  const size_t hidden = c.end();
+  CHECK(a.size() == b.size() && a.size() == hidden + size_t(c.d.hidden) * 2);
+  const auto same = [&](size_t at, size_t n) { return std::equal(a.begin() + long(at), a.begin() + long(at + n), b.begin() + long(at)); };
+  std::string out;
+  if (!same(0, c.at)) out += " the GDN states";
+  uint32_t rows = 0;
+  std::string unread;
+  size_t bytes = 0;
+  for (size_t p = 0; p < c.kRing; ++p) {
+    size_t n = 0;
+    for (size_t l = 0; l < c.d.gdn_layers; ++l) {
+      if (c.read(pos, p)) rows += !same(c.place(l, p), c.row);
+      else
+        for (size_t i = c.place(l, p); i < c.place(l, p) + c.row; ++i) n += a[i] != b[i];
+    }
+    if (n != 0) unread += " " + std::to_string(p);
+    bytes += n;
+  }
+  if (rows != 0) out += " " + std::to_string(rows) + " conv rows";
+  if (!same(hidden, a.size() - hidden)) out += " the head's hidden row";
+  if (bytes != 0)
+    std::printf("the conv rings at %u: the next row reads the places %zu, %zu and %zu of %zu; different and not read: the "
+                "places%s, %zu bytes in %u layers\n", pos, (pos - 3) % c.kRing, (pos - 2) % c.kRing, (pos - 1) % c.kRing,
+                c.kRing, unread.c_str(), bytes, c.d.gdn_layers);
+  return out;
+}
 
 std::vector<uint8_t> bytes_of(size_t n, const std::function<void(void*)>& save) {
   std::vector<uint8_t> v(n);
@@ -430,7 +475,8 @@ int main(int argc, char** argv) {
     e.prepare_prefill();
     CHECK(e.mtp());
     CHECK_EQ(e.verify_step(0, 1).kernel_count + e.verify_step(0, 1).folded_launches,
-             runtime::tp_verify_launches(*e.model(0).desc));
+             runtime::tp_verify_launches(*e.model(0).desc) +
+                 2 * size_t(e.model(0).desc->layers));   // one form at every row count: each layer's two sends their own
     std::printf("tp with the head: verify lists M = 1..4 (%u captured twice by depth), %zu launches each, draft lists "
                 "%zu launches\n", e.verify_deep_lists(), e.verify_step(0, 1).kernel_count,
                 e.draft_step(0, 0).kernel_count);
@@ -467,12 +513,15 @@ int main(int argc, char** argv) {
     });
     e.prefill(six);
     e.set_block_hook({});
-    CHECK(hook_ends == (std::vector<uint32_t>{kSnap, 6000u}));   // the pair stride (also the last block end), the end
+    // the pair stride (also the last block end), the restore point near the end, the end
+    const auto near_end = uint32_t(runtime::prefill_grid_point(6000));
+    CHECK(hook_ends == (std::vector<uint32_t>{kSnap, near_end, 6000u}));
     CHECK_EQ(tp_state.size(), one_state.size());   // the one-card host layouts
     CHECK_EQ(tp_kv.size(), one_kv.size());
     const std::vector<uint8_t> cold_state = bytes_of(e.state_bytes(), [&](void* h) { e.save_state(h); });
     const std::vector<uint8_t> cold_kv = bytes_of(e.kv_bytes(e.pos()), [&](void* h) { e.save_kv(0, e.pos(), h); });
     tp_cold = speculative(e, 3, false, pinned, true);
+    const std::vector<uint8_t> cold_after = bytes_of(e.state_bytes(), [&](void* h) { e.save_state(h); });
     e.reset();
     e.load_state(tp_state.data(), kSnap);
     e.load_kv(0, kSnap, tp_kv.data());
@@ -480,9 +529,32 @@ int main(int argc, char** argv) {
     const std::vector<uint8_t> st = bytes_of(e.state_bytes(), [&](void* h) { e.save_state(h); });
     const std::vector<uint8_t> kvr = bytes_of(e.kv_bytes(e.pos()), [&](void* h) { e.save_kv(0, e.pos(), h); });
     const Run warm = speculative(e, 3, false, pinned, true);
-    const bool s1 = st == cold_state && kvr == cold_kv && warm.ids == tp_cold.ids;
-    std::printf("S1: the hook at %u and %u; restored at %u and the rest prefilled: state %s, KV %s, 64 ids at "
-                "K = 3 %s\n", hook_ends[0], hook_ends[1], kSnap, st == cold_state ? "bitwise" : "DIFFERS",
+    // The places of the conv rings that are not read, overwritten in the snapshot: the same rest, ids and state. The 64
+    // ids go once round the rings, so the state after them is compared whole.
+    std::vector<uint8_t> pattern = tp_state;
+    const ConvRings c;
+    for (size_t l = 0; l < c.d.gdn_layers; ++l)
+      for (size_t q = 0; q < c.kRing; ++q)
+        if (!c.read(kSnap, q)) std::fill_n(pattern.begin() + long(c.place(l, q)), c.row, uint8_t(0x5A));
+    e.reset();
+    e.load_state(pattern.data(), kSnap);
+    e.load_kv(0, kSnap, tp_kv.data());
+    e.prefill(rest);
+    const std::string pattern_parts =
+        state_parts(bytes_of(e.state_bytes(), [&](void* h) { e.save_state(h); }), cold_state, 6000);
+    const bool pattern_kv = bytes_of(e.kv_bytes(e.pos()), [&](void* h) { e.save_kv(0, e.pos(), h); }) == cold_kv;
+    const Run over = speculative(e, 3, false, pinned, true);
+    const bool after = bytes_of(e.state_bytes(), [&](void* h) { e.save_state(h); }) == cold_after;
+    const bool unread = pattern_parts.empty() && pattern_kv && over.ids == tp_cold.ids && after;
+    std::printf("S1: 0x5A in the %zu places of each conv ring not read at %u: state at 6000 %s%s, KV %s, 64 ids %s, the whole "
+                "state after them (%u) %s\n", c.kRing - 3, kSnap, pattern_parts.empty() ? "bitwise" : "DIFFERS in",
+                pattern_parts.c_str(), pattern_kv ? "bitwise" : "DIFFERS", over.ids == tp_cold.ids ? "identical" : "DIFFER",
+                e.pos(), after ? "bitwise" : "DIFFERS");
+    ok &= unread;
+    const std::string parts = state_parts(st, cold_state, 6000);
+    const bool s1 = parts.empty() && kvr == cold_kv && warm.ids == tp_cold.ids;
+    std::printf("S1: the hook at %u, %u and %u; restored at %u and the rest prefilled: state %s%s, KV %s, 64 ids at "
+                "K = 3 %s\n", hook_ends[0], hook_ends[1], hook_ends[2], kSnap, parts.empty() ? "bitwise" : "DIFFERS in", parts.c_str(),
                 kvr == cold_kv ? "bitwise" : "DIFFERS", warm.ids == tp_cold.ids ? "identical" : "DIFFER");
     ok &= s1;
 

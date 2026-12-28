@@ -1,5 +1,5 @@
-// verify_dpas_ablate.cl: src/kernels/attn_verify_dpas.cl as on main 5bf86b58 (the PAIR / PVX
-// split of 2026-11-10 included; the EAGER build, KV_PAGED and the tensor-parallel heads dropped) with one part of the
+// verify_dpas_ablate.cl: src/kernels/attn_verify_dpas.cl (the PAIR / PVX
+// split included; the EAGER build, KV_PAGED and the tensor-parallel heads dropped) with one part of the
 // work removed per define - TIMING ONLY, outputs are meaningless (with no define it is bitwise the production kernel
 // at the same levers: tests/kernels/attn_verify_bitwise_test.cc --cand). Every removal is a function of the loop
 // index (a register formed from the key and the atom), never a constant: IGC hoists a constant load.
@@ -110,7 +110,7 @@
 #define NKA (KT / 16)                 /* key atoms per tile */
 #define DS (HD / DSPLIT)              /* sub-groups sharing a row block */
 #define NDD (DSPLIT / 16)             /* dim atoms a sub-group owns */
-#define SSCALE 0.0625f                /* attn_v2's shipped form: exp and 1/16 */
+#define SSCALE 0.0625f                /* attn_v2's form: exp and 1/16 */
 #if PACK_H
 #define MB ((M + 7) / 8)
 #define RB (GQA * MB)

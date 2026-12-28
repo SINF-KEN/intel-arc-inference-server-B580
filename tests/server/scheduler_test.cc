@@ -4,18 +4,25 @@
 // stops, disconnects, per-request seeds, the bounded queue, the prefix plan taken at the
 // slot grant, both admission policies, and prefill fairness in mock ticks.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <memory>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "check.h"
+#include "cli/replica_engine.h"
+#include "server/engine_slots.h"
+#include "server/grammar.h"
 #include "server/mock.h"
 #include "server/chat_qwen4.h"
 #include "server/scheduler.h"
@@ -29,8 +36,12 @@ using server::Scheduler;
 using server::SchedulerOptions;
 
 struct MallocAlloc : server::HostAlloc {
-  void* alloc(size_t n) override { return std::malloc(n); }
-  void free(void* p, size_t) override { std::free(p); }
+  std::set<void*> live;
+  void* alloc(size_t n) override { return *live.insert(std::malloc(n)).first; }
+  void free(void* p, size_t) override {
+    live.erase(p);
+    std::free(p);
+  }
 };
 
 // What one request saw.
@@ -315,6 +326,192 @@ void test_ends_after_every_truncate() {
   std::printf("rows ending in one step (%u): every truncate_to before the first end snapshot\n", shared);
 }
 
+// A run that holds the request's end and, behind it, an id its mask bans (SchedRequest::masked): the run is cut once, at
+// the end, and the request ends as it does without drafts.
+void test_end_before_banned() {
+  constexpr uint32_t kAlt = 7777;
+  const std::vector<Spec> specs = {{P(31, 6), 40, {}}, {P(32, 6), 40, {}}};
+  const auto run = [&](uint32_t spec_k, const std::vector<uint32_t>& banned, uint32_t most) {
+    MockBatchEngine eng(2);
+    eng.spec = spec_k;
+    eng.redraws = true;
+    eng.masked_alt = kAlt;
+    Scheduler s(eng, opts(512));
+    std::vector<Out> outs(specs.size());
+    for (size_t i = 0; i < specs.size(); ++i) {
+      SchedRequest r = make(specs[i], outs[i], eng);
+      r.max_tokens = most;
+      if (!banned.empty()) {
+        r.masked = r.sampling;
+        r.masked->ban(banned);
+      }
+      CHECK(s.submit(std::move(r)) != nullptr);
+    }
+    drain(s);
+    return outs;
+  };
+  const std::vector<uint32_t> free = run(0, {}, 40)[0].ids;   // the first request's ids with no mask
+  for (uint32_t most = 16; most <= 23; ++most)
+    for (uint32_t behind = 0; behind < 3; ++behind) {
+      const std::vector<uint32_t> banned = {free.at(most + behind)};
+      const std::vector<Out> want = run(0, banned, most), got = run(3, banned, most);
+      for (size_t i = 0; i < specs.size(); ++i) {
+        CHECK_EQ(want[i].fin.reason, Finish::Length);
+        if (got[i].fin.reason != Finish::Length)
+          std::fprintf(stderr, "%u ids, the banned one %u behind: %s\n", most, behind, got[i].fin.error.c_str());
+        CHECK_EQ(got[i].fin.reason, Finish::Length);
+        CHECK(got[i].ids == want[i].ids);
+      }
+    }
+  std::printf("a run with a banned id behind its request's end is cut once, at the end\n");
+}
+
+// A request's end snapshot copied beside the next steps of the others: the entry becomes restorable once the copies have
+// ended, and a follow-up on another slot restores the bytes the slot held when the request ended.
+void test_end_snapshot_beside() {
+  std::vector<Out> outs[2];
+  for (const bool beside : {false, true}) {
+    MockBatchEngine eng(3);
+    configure(eng);
+    eng.has_beside = beside;
+    eng.spec = 3;
+    MallocAlloc alloc;
+    server::PrefixSlots cache(eng, 1 << 20, alloc);
+    Scheduler s(eng, opts(), &cache);
+    const Spec a{P(51, 9), 7, {}}, b{P(52, 6), 60, {}}, c{P(53, 5), 7, {}};
+    std::vector<Out> out(4);
+    CHECK(s.submit(make(a, out[0], eng)) != nullptr);
+    CHECK(s.submit(make(b, out[1], eng)) != nullptr);
+    CHECK(s.submit(make(c, out[2], eng)) != nullptr);
+    while (out[0].done_calls == 0 || out[2].done_calls == 0) CHECK(s.tick());
+    const size_t before = eng.steps_beside;
+    CHECK(s.tick());
+    if (beside) CHECK(!eng.copies.empty());   // no step waits for them
+    for (uint32_t i = 0; i < 3 && !eng.copies.empty(); ++i) CHECK(s.tick());
+    CHECK(eng.copies.empty());   // taken in at the first step after which they have ended
+    if (beside) CHECK(before + eng.steps_beside > 0);
+    else CHECK_EQ(eng.steps_beside, size_t(0));
+    Spec next{a.prompt, 9, {}};   // A's next turn, in another slot: A's was given to other requests
+    next.prompt.insert(next.prompt.end(), out[0].ids.begin(), out[0].ids.end());
+    for (uint32_t i = 0; i < 5; ++i) next.prompt.push_back(7100 + i);
+    eng.reset(uint32_t(out[0].fin.slot));
+    cache.fail(uint32_t(out[0].fin.slot));
+    CHECK(s.submit(make(next, out[3], eng)) != nullptr);
+    drain(s);
+    CHECK_EQ(cache.last_kind(uint32_t(out[3].fin.slot)), server::PrefixCache::Plan::Restore);
+    same_as_alone("end snapshot beside, the next turn", next, out[3]);
+    same_as_alone("end snapshot beside, the request that ran on", b, out[1]);
+    outs[beside] = std::move(out);
+  }
+  for (size_t i = 0; i < outs[0].size(); ++i) CHECK(outs[0][i].ids == outs[1][i].ids);
+  std::printf("end snapshots beside the next steps: restorable once copied, the bytes of the request's end\n");
+}
+
+// The wait for a snapshot's copies gives up: they may still land, so their entries are never a hit and their memory goes to
+// no other entry.
+void test_snapshot_copies_never_end() {
+  MockBatchEngine eng(1);
+  configure(eng);
+  eng.has_beside = true;
+  eng.copy_asks = ~0u;
+  MallocAlloc alloc;
+  server::PrefixSlots cache(eng, 1 << 20, alloc);
+  Scheduler s(eng, opts(), &cache);
+  const Spec a{P(71, 9), 1, {}};
+  Out out[3];
+  eng.stuck_copies = true;
+  CHECK(s.submit(make(a, out[0], eng)) != nullptr);
+  drain(s);
+  cache.settle();
+  const auto late = std::exchange(eng.copies, {});
+  CHECK(!late.empty());
+  eng.stuck_copies = false;
+  const std::set<void*> held = alloc.live;
+  CHECK(!held.empty());
+  CHECK(s.submit(make(a, out[1], eng)) != nullptr);
+  drain(s);
+  CHECK_EQ(cache.last_kind(0), server::PrefixCache::Plan::Cold);
+  for (void* p : held) CHECK(alloc.live.contains(p));
+  CHECK(alloc.live.size() > held.size());
+  for (const auto& c : late) c.take();
+  Spec next{P(71, 9), 9, {}};   // the second run's own snapshot, whole
+  next.prompt.push_back(7100);
+  CHECK(s.submit(make(next, out[2], eng)) != nullptr);
+  drain(s);
+  same_as_alone("after copies that never ended", next, out[2]);
+  std::printf("snapshot copies that never end: no hit, and their memory stays theirs\n");
+}
+
+// A step's ids go to the request's reader (on_ready) once a request while the next step waits for the cards, the first
+// id at once; an engine that never waits on the scheduler's thread hands them over after the step.
+void test_ready_beside() {
+  for (const uint32_t spec : {0u, 3u})
+    for (const bool waits : {true, false}) {
+      MockBatchEngine eng(3);
+      configure(eng);
+      eng.spec = spec;
+      eng.waits = waits;
+      Scheduler s(eng, opts());
+      const Spec specs[3] = {{P(61, 9), 7, {}}, {P(62, 6), 30, {}}, {P(63, 5), 18, {}, 11}};
+      Out out[3];
+      size_t held[3] = {}, calls[3] = {}, late = 0, waited = 0;
+      for (int i = 0; i < 3; ++i) {
+        SchedRequest r = make(specs[i], out[i], eng);
+        r.on_token = [&, i, on_token = r.on_token](uint32_t id) {
+          ++held[i];
+          return on_token(id);
+        };
+        r.on_ready = [&, i] {
+          CHECK_EQ(out[i].done_calls, 0);
+          if (out[i].ids.size() == 1) CHECK_EQ(held[i], size_t(1));   // the first id waits for no step
+          calls[i] += held[i] != 0;
+          held[i] = 0;
+        };
+        r.on_done = [&, i, on_done = r.on_done](const Finish& f) {
+          held[i] = 0;   // the end wakes the reader itself
+          on_done(f);
+        };
+        CHECK(s.submit(std::move(r)) != nullptr);
+      }
+      eng.at_wait = [&] {
+        ++waited;
+        for (size_t h : held) late += h != 0;
+      };
+      while (s.tick()) {
+        size_t most = 0;
+        for (size_t h : held) most = std::max(most, h);
+        CHECK(most <= size_t(spec) + 1);   // one step's ids at most
+      }
+      CHECK_EQ(late, size_t(0));
+      CHECK_EQ(waited != 0, waits);
+      for (int i = 0; i < 3; ++i) {
+        same_as_alone("ids handed over beside the next step", specs[i], out[i]);
+        CHECK_EQ(held[i], size_t(0));
+        CHECK(calls[i] > 1 && calls[i] <= out[i].ids.size());
+      }
+    }
+  {   // a prompt call beside a decoding request: the step's ids are out before it starts, whatever the engine waits on
+    MockBatchEngine eng(2);
+    configure(eng);
+    Scheduler s(eng, opts());
+    Out a, b;
+    size_t held = 0, calls = 0;
+    SchedRequest r = make({P(64, 9), 30, {}}, a, eng);
+    r.on_token = [&, on_token = r.on_token](uint32_t id) { return ++held, on_token(id); };
+    r.on_ready = [&] { held = 0; };
+    CHECK(s.submit(std::move(r)) != nullptr);
+    while (a.ids.size() < 3) s.tick();
+    eng.at_prefill = [&] {
+      ++calls;
+      CHECK_EQ(held, size_t(0));
+    };
+    CHECK(s.submit(make({P(65, 40), 3, {}}, b, eng)) != nullptr);
+    drain(s);
+    CHECK(calls > 0);
+  }
+  std::printf("a step's ids are handed to the readers while the next step runs, and before a prompt call\n");
+}
+
 // a disconnect frees the slot at the next tick; the others keep going.
 void test_disconnect() {
   MockBatchEngine eng(2);
@@ -338,10 +535,9 @@ void test_disconnect() {
   CHECK_EQ(b.ids.size(), b_before + 1);   // B's row did not stall
   CHECK_EQ(s.waiting(), size_t(0));       // C took A's slot at the same tick
   CHECK_EQ(c.ids.size(), size_t(1));
-  // A waiting request cancelled before its grant never touches the engine.
+  // A waiting request cancelled before its grant ends there, whatever the engine is doing, and never touches it.
   auto jd = s.submit(make({P(24, 5), 30, {}}, d, eng));
   s.cancel(jd);
-  s.tick();
   CHECK_EQ(d.done_calls, 1);
   CHECK_EQ(d.fin.reason, Finish::Cancelled);
   CHECK_EQ(d.fin.slot, -1);
@@ -722,7 +918,7 @@ void test_split_last() {
   CHECK_EQ(b.fin.cached_tokens, uint32_t(prompt.size() - 1));
   CHECK_EQ(cache.last_kind(1), server::PrefixCache::Plan::Restore);
   same_as_alone("split-last, restored at len - 1", {pb, 5, {}}, b);
-  // Without a cache split_last is ignored (PrefixSession's rule): one prefill of the whole prompt.
+  // Without a cache split_last is ignored: one prefill of the whole prompt.
   MockBatchEngine e2(1);
   Scheduler s2(e2, opts());
   Out c;
@@ -901,7 +1097,7 @@ void test_slot_failure() {
 // The engine's prefill cut and the overlapped prefill: a replica engine's chunks end where
 // its card's one call would cut, and each prefill call runs beside the other card's step.
 void test_prefill_cut_and_overlap() {
-  // Review: a card's prefill must not slow the other card's decode. Each chunk keeps its card busy for
+  // A card's prefill must not slow the other card's decode. Each chunk keeps its card busy for
   // 5 polls (6 ticks); A, decoding, still gets one id EVERY tick while B's 30 ids prefill in 8 / 8 / 8 / 6.
   MockBatchEngine eng(2, 4096);
   configure(eng);
@@ -941,7 +1137,7 @@ void test_prefill_cut_and_overlap() {
               b_prefill_ticks);
 }
 
-// Review: two prompts arriving together prefill at the same time, one on each card.
+// Two prompts arriving together prefill at the same time, one on each card.
 void test_parallel_prefill() {
   MockBatchEngine eng(2, 4096);
   configure(eng);
@@ -971,7 +1167,7 @@ void test_parallel_prefill() {
   std::printf("parallel prefill: two prompts prefilled side by side, 3 chunks each\n");
 }
 
-// Review: a callback that throws ends its own request with Error and nothing else - mid-step beside the
+// A callback that throws ends its own request with Error and nothing else - mid-step beside the
 // other slot's prefill in flight, and beside another row of the same step; on_done throwing changes nothing either.
 void test_callback_throws() {
   {
@@ -1040,8 +1236,7 @@ void test_callback_throws() {
 
 }  // namespace
 
-// PrefixSlots keys its cache by the batched engine's KV form, as PrefixSession
-// does for EngineIface, so a bf16 entry is never restored into an int8 engine.
+// PrefixSlots keys its cache by the batched engine's KV form, so a bf16 entry is never restored into an int8 engine.
 void test_kv_form() {
   struct Int8Engine : MockBatchEngine {
     using MockBatchEngine::MockBatchEngine;
@@ -1057,9 +1252,10 @@ void test_kv_form() {
   std::printf("kv form: PrefixSlots keys by the engine's KV form OK\n");
 }
 
-// with an engine that peeks (pending_id), each request's first id goes out after the prompt's last chunk,
-// before the first step - plain and speculative - and every request ends exactly as without the peek: the same ids,
-// reasons and engine calls, also when the first id ends it (EOS, max_tokens 1, a stop string at once). The chunk that
+// with an engine that peeks (pending_id), each request's first id goes out after the prompt's last chunk, before the
+// first step, and every later one with the step that made it - plain and speculative - and every request ends exactly
+// as without the peek: the same ids, reasons and engine calls, also when a peeked id ends it (the first one or a later
+// one: EOS, max_tokens, a stop string, the slot's end). The chunk that
 // ends the prompt carries the request's sampling: a sampled request's first id is drawn there.
 // `pool`: the same with the slots' lengths as one page pool.
 void test_first_id_peek(bool pool = false) {
@@ -1071,9 +1267,13 @@ void test_first_id_peek(bool pool = false) {
       {P(3, 7), 1, {}},        // max_tokens 1
       {P(4, 8), 12, {}, 1},    // a stop string at its first id
       {P(5, 9), 12, seeded(9)},
+      {P(11, 6), 12, {}},      // EOS as its third id
+      {P(6, 8), 12, {}, 4},    // a stop string at its fourth
+      {P(7, 1000), 100, {}},   // its slot ends first
   };
   for (const uint32_t spec : {0u, 2u}) {
     std::vector<Out> outs[2];
+    std::vector<std::vector<size_t>> sent[2];   // the engine's calls so far when each id went out
     std::vector<std::string> events[2];
     std::vector<std::string> at_first(specs.size());
     for (const bool peek : {false, true}) {
@@ -1085,13 +1285,17 @@ void test_first_id_peek(bool pool = false) {
       eng.spec = spec;
       eng.peek = peek;
       eng.sample_first = true;
-      Scheduler s(eng, opts(4));
+      SchedulerOptions o = opts(4);
+      o.queue_depth = specs.size();
+      Scheduler s(eng, o);
       std::vector<Out>& out = outs[peek];
       out.resize(specs.size());
+      sent[peek].resize(specs.size());
       for (size_t i = 0; i < specs.size(); ++i) {
         SchedRequest r = make(specs[i], out[i], eng);
         auto inner = r.on_token;
         r.on_token = [&, i, inner, peek](uint32_t id) {
+          sent[peek][i].push_back(eng.events.size());
           if (peek && out[i].ids.empty()) at_first[i] = eng.events.back();
           return inner(id);
         };
@@ -1100,7 +1304,19 @@ void test_first_id_peek(bool pool = false) {
       drain(s);
       events[peek] = eng.events;
     }
-    CHECK(events[0] == events[1]);
+    // the same calls; a speculative step that only consumes a request's last id drafts nothing for it, so its rows' K
+    // differ there and no run is handed back
+    const auto calls = [&](const std::vector<std::string>& all) {
+      std::vector<std::string> out;
+      for (std::string e : all) {
+        if (spec != 0 && e.starts_with("truncate")) continue;
+        for (size_t at; spec != 0 && e.starts_with("spec") && (at = e.find(':')) != std::string::npos;)
+          e.erase(at, e.find(' ', at) - at);
+        out.push_back(e);
+      }
+      return out;
+    };
+    CHECK(calls(events[0]) == calls(events[1]));
     for (size_t i = 0; i < specs.size(); ++i) {
       const Out &a = outs[0][i], &b = outs[1][i];
       CHECK(a.ids == b.ids);
@@ -1109,6 +1325,8 @@ void test_first_id_peek(bool pool = false) {
       CHECK_EQ(b.done_calls, 1);
       CHECK(!b.token_after_done);
       if (!b.ids.empty()) CHECK(at_first[i].rfind("prefill", 0) == 0);   // sent before the first step
+      for (size_t n = 0; n < b.ids.size(); ++n)
+        CHECK(sent[1][i][n] < sent[0][i][n] || ((spec != 0 || pool) && sent[1][i][n] == sent[0][i][n]));
     }
     MockBatchEngine ref(1);
     CHECK(outs[1][2].ids.empty() && outs[1][2].fin.reason == Finish::Stop);
@@ -1118,8 +1336,35 @@ void test_first_id_peek(bool pool = false) {
     CHECK_EQ(outs[1][1].ids.at(0), ref.first_draw(specs[1].s));
     CHECK_EQ(outs[1][6].ids.at(0), ref.first_draw(specs[6].s));
   }
-  std::printf("first id peeked%s: sent after the prompt's last chunk, the same ids and ends as without, plain and "
+  std::printf("pending ids peeked%s: the first sent after the prompt's last chunk, a later one with its step, the same ids and ends as without, plain and "
               "speculative; a sampled first id drawn at the prompt's end\n", pool ? " (a page pool)" : "");
+}
+
+// A request cancelled with a peeked id out: its ids are the first ones it gets alone, it ends once, and the request that
+// takes its slot gets its own ids.
+void test_peek_cancelled() {
+  for (const uint32_t spec : {0u, 2u}) {
+    MockBatchEngine eng(1);
+    configure(eng);
+    eng.spec = spec;
+    eng.peek = true;
+    Scheduler s(eng, opts());
+    const Spec a{P(1, 10), 40, {}}, b{P(3, 7), 12, {}};
+    Out oa, ob;
+    const auto id = s.submit(make(a, oa, eng));
+    CHECK(id != nullptr);
+    CHECK(s.submit(make(b, ob, eng)) != nullptr);
+    while (oa.ids.size() < 5) s.tick();
+    s.cancel(id);
+    drain(s);
+    const Out ref = alone(a);
+    CHECK_EQ(oa.fin.reason, Finish::Cancelled);
+    CHECK_EQ(oa.done_calls, 1);
+    CHECK(!oa.token_after_done);
+    CHECK(oa.ids.size() < ref.ids.size() && std::equal(oa.ids.begin(), oa.ids.end(), ref.ids.begin()));
+    same_as_alone("after a cancelled request", b, ob);
+  }
+  std::printf("a request cancelled with a peeked id out: its ids so far, one end, the slot's next request unchanged\n");
 }
 
 // the per-step draft choice without lookup inside MTP (SchedulerOptions::step_k alone) - greedy rows
@@ -1253,10 +1498,12 @@ void test_pool_evicts_idle() {
   }
 }
 
-// A full pool with no idle session: the newest decoding request pauses into the prefix store (its pages back) and
-// resumes by a restore when pages free; every request's ids are those it gets alone. Without a store, the old rule:
-// the request whose growth finds no page ends with length.
+// A full pool with no idle session: the newest decoding request pauses, its session into the store's host memory (its
+// pages back), and goes on when pages free; every request's ids are those it gets alone, on an engine whose prompt pass
+// rounds its own way: no id of an answer is read by it. Without a store, the request whose growth finds no page ends
+// with length.
 void test_pool_pauses_newest() {
+  MockBatchEngine::pass_rounds = true;
   const Spec a{P(81, 2000), 2600, {}}, b{P(82, 2000), 2600, {}}, c{P(83, 2000), 2600, {}};
   for (const bool store : {true, false})
   for (const bool peek : {false, true})   // an engine that says its pending id (the first id peeked at a resume)
@@ -1286,13 +1533,208 @@ void test_pool_pauses_newest() {
       CHECK(cut >= 1);
     }
   }
-  std::printf("pool: the newest request paused into the prefix store when no page was left, resumed with the ids it "
-              "gets alone; without a store the asker ends with length\n");
+  // the newest one at every point of its answer when the pause comes, its last id already sent among them
+  // - with room for its session in the store's memory, and without (its prompt read again, its answer replayed), and
+  // where the store keeps nothing decode wrote (recompute_answers)
+  size_t replays[2] = {}, reads[2] = {};
+  for (const uint32_t spec : {0u, 2u})
+    for (uint32_t c = 0; c < 4 * 60; ++c) {
+      const uint32_t n = 1 + c % 60;
+      const bool room = c / 60 % 2 == 0, recompute = c >= 120;
+      const Spec x{P(84, 60), 120, {}}, y{P(85, 60), 120, {}}, z{P(86, 60), n, {}};
+      MockBatchEngine eng(3, 512);
+      eng.spec = spec;
+      eng.blk = 16;
+      eng.pool = 16;   // 256 positions: the prompts and 76 ids
+      eng.peek = true;
+      configure(eng);
+      MallocAlloc alloc;
+      server::PrefixSlots cache(eng, room ? size_t(1) << 26 : size_t(200), alloc, nullptr, recompute);
+      Scheduler s(eng, opts(), &cache);
+      Out ox, oy, oz;
+      CHECK(s.submit(make(x, ox, eng)) != nullptr);
+      CHECK(s.submit(make(y, oy, eng)) != nullptr);
+      CHECK(s.submit(make(z, oz, eng)) != nullptr);
+      drain(s);
+      for (const std::string& e : eng.events) {
+        replays[room] += e.starts_with("replay");
+        reads[room] += e.starts_with("prefill");
+      }
+      same_as_alone("pause, X", x, ox, 512);
+      same_as_alone("pause, Y", y, oy, 512);
+      const std::string what = std::string("pause, the newest") + (room ? "" : ", no room") +
+                               (recompute ? ", recompute" : "") + (spec ? ", drafts" : "");
+      same_as_alone(what.c_str(), z, oz, 512);
+    }
+  CHECK(replays[1] > 0 && replays[0] > replays[1] && reads[0] > reads[1]);
+  // a paused request that is cancelled gives its session's memory back
+  {
+    MockBatchEngine eng(3, 512);
+    eng.blk = 16;
+    eng.pool = 16;
+    eng.peek = true;
+    configure(eng);
+    MallocAlloc alloc;
+    server::PrefixSlots cache(eng, size_t(1) << 26, alloc);
+    Scheduler s(eng, opts(), &cache);
+    const Spec x{P(84, 60), 120, {}}, y{P(85, 60), 120, {}}, z{P(86, 60), 120, {}};
+    Out ox, oy, oz;
+    CHECK(s.submit(make(x, ox, eng)) != nullptr);
+    CHECK(s.submit(make(y, oy, eng)) != nullptr);
+    const auto jz = s.submit(make(z, oz, eng));
+    CHECK(jz != nullptr);
+    for (int t = 0; t < 1000 && !(s.waiting() == 1 && !oz.ids.empty()); ++t) s.tick();
+    CHECK(s.waiting() == 1 && s.active() == 2);
+    const size_t before = cache.cache().bytes_used();
+    s.cancel(jz);
+    s.tick();
+    CHECK_EQ(oz.done_calls, 1);
+    CHECK(cache.cache().bytes_used() + (60 + oz.ids.size() - 1) * 4 <= before);
+    drain(s);
+    same_as_alone("pause cancelled, X", x, ox, 512);
+    same_as_alone("pause cancelled, Y", y, oy, 512);
+  }
+  MockBatchEngine::pass_rounds = false;
+  std::printf("pool: the newest request paused when no page was left, resumed with the ids it gets alone: %zu replays "
+              "with its session in host memory, %zu without room for it; cancelled while paused, its memory is back; "
+              "without a store the asker ends with length\n", replays[1], replays[0]);
+}
+
+// A call whose second card came too late, at every point of three requests' lives: each request the call lost is computed
+// again once, every id it sent kept and none sent twice, and gets the ids it gets alone - on an engine whose prompt pass
+// rounds its own way; one that kept its state goes on. A second time the error says what to do, and the requests after it
+// are served.
+void test_late_partner() {
+  MockBatchEngine::pass_rounds = true;
+  size_t again = 0;
+  for (const uint32_t spec : {0u, 2u})
+    for (const bool pool : {false, true})
+      for (const bool store : {false, true})
+        for (const bool beside : {false, true})
+          for (uint32_t n = 1; n <= 40; ++n) {
+            const Spec x{P(84, 60), 30, {}}, y{P(85, 9), 34, {}}, z{P(86, 33), 21, {}};
+            MockBatchEngine eng(3, 512);
+            eng.spec = spec;
+            eng.blk = 16;
+            eng.pool = pool ? 40 : 0;
+            eng.peek = n % 2 == 0;
+            eng.late_calls = {n};
+            eng.late_beside = beside;
+            configure(eng);
+            MallocAlloc alloc;
+            server::PrefixSlots cache(eng, size_t(1) << 26, alloc);
+            Scheduler s(eng, opts(), store ? &cache : nullptr);
+            Out ox, oy, oz;
+            std::vector<uint32_t> fed;
+            SchedRequest rx = make(x, ox, eng);
+            rx.on_fed = [&](uint32_t id) { fed.push_back(id); };
+            CHECK(s.submit(std::move(rx)) != nullptr);
+            CHECK(s.submit(make(y, oy, eng)) != nullptr);
+            for (uint32_t t = 0; t < n % 5; ++t) s.tick();
+            CHECK(s.submit(make(z, oz, eng)) != nullptr);
+            drain(s);
+            again += eng.calls >= n;
+            same_as_alone("late partner, X", x, ox, 512);
+            same_as_alone("late partner, Y", y, oy, 512);
+            same_as_alone("late partner, Z", z, oz, 512);
+            CHECK(fed.size() + 1 >= ox.ids.size() && std::equal(fed.begin(), fed.end(), ox.ids.begin()));
+            if (!store) continue;   // what the store kept is no failed call's: the same prompts again
+            Out px, pz;
+            CHECK(s.submit(make(x, px, eng)) != nullptr);
+            CHECK(s.submit(make(z, pz, eng)) != nullptr);
+            drain(s);
+            same_as_alone("late partner, X once more", x, px, 512);
+            same_as_alone("late partner, Z once more", z, pz, 512);
+          }
+  for (const bool drive : {false, true}) {   // the error names what came late: a card, or the n-gram table's drive
+    const Spec x{P(84, 60), 30, {}}, y{P(85, 9), 34, {}};
+    MockBatchEngine eng(2, 512);
+    configure(eng);
+    if (drive) eng.late_error = "the n-gram table: a step's rows did not come from the drive within 2 s";
+    for (uint32_t n = 10; n < 30; ++n) eng.late_calls.insert(n);
+    Scheduler s(eng, opts());
+    Out ox, oy, oz;
+    CHECK(s.submit(make(x, ox, eng)) != nullptr);
+    CHECK(s.submit(make(y, oy, eng)) != nullptr);
+    drain(s);
+    for (const Out* o : {&ox, &oy}) {
+      CHECK_EQ(o->fin.reason, Finish::Error);
+      CHECK(o->fin.error.find("a second time") != std::string::npos &&
+            (o->fin.error.find("--prefix-cache-gb") != std::string::npos) == !drive &&
+            (o->fin.error.find("model's drive") != std::string::npos) == drive);
+    }
+    eng.late_calls.clear();
+    CHECK(s.submit(make(x, oz, eng)) != nullptr);
+    drain(s);
+    same_as_alone("late partner, the request after", x, oz, 512);
+  }
+  MockBatchEngine::pass_rounds = false;
+  CHECK(again > 400);
+  std::printf("late partner: %zu calls that lost their requests' states, every request computed again once with the ids "
+              "it gets alone; a second time an error that says what to do\n", again);
+}
+
+// The ids a request consumed (SchedRequest::on_fed: what its penalties and its grammar stand after) across a pause at any
+// point, also right after its first id went out and before a step consumed it: every id once and in order, before each
+// step as many as the slot holds past the prompt, and a grammar that allows only this text follows it to the end.
+void test_pause_counts_ids_once() {
+  const auto letter = [](uint32_t id) { return char('a' + id - 1000); };   // the mock engine's ids: 1000 .. 1023
+  std::vector<std::string> bytes(1024);
+  for (uint32_t id = 1000; id < 1024; ++id) bytes[id] = letter(id);
+  const auto table = server::grammar::TokenTable::make(bytes, std::vector<uint8_t>(bytes.size(), 0));
+  for (const uint32_t spec : {0u, 2u}) {
+    size_t before_a_step = 0;
+    for (uint32_t i = 0; i < 600; ++i) {   // the tick it arrives at, and the prompts' lengths
+      const uint32_t at = i % (spec ? 41 : 97), n = 17 + i % 23;
+      const Spec x{P(84, 60 + i % 5), 120, {}}, y{P(85, 60 + i % 7), 120, {}}, z{P(86, n), 60, {}};
+      const std::vector<uint32_t> ids = alone(z, 512).ids;
+      std::string text;
+      for (const uint32_t id : ids) text += letter(id);
+      const auto g = std::make_shared<server::grammar::Grammar>();
+      g->set_root(g->seq(g->lit(text)));
+      g->finish();
+      MockBatchEngine eng(3, 512);
+      eng.spec = spec;
+      eng.blk = 16;
+      eng.pool = 16;
+      eng.peek = true;
+      configure(eng);
+      MallocAlloc alloc;
+      server::PrefixSlots cache(eng, size_t(1) << 26, alloc);
+      Scheduler s(eng, opts(), &cache);
+      Out ox, oy, oz;
+      std::vector<uint32_t> fed;
+      server::grammar::Constraint constraint(g, table);
+      eng.on_row = [&](const server::Sampling&, const MockBatchEngine::Slot& slot) {
+        if (slot.kv[0] == z.prompt[0]) CHECK_EQ(fed.size(), size_t(slot.p - n));
+      };
+      SchedRequest rz = make(z, oz, eng);
+      rz.on_fed = [&](uint32_t id) {
+        const std::string& last = eng.events.back();
+        before_a_step += !last.starts_with("step") && !last.starts_with("spec");   // the pause's, no step returned it
+        fed.push_back(id);
+        constraint.advance(id);
+        CHECK(!constraint.off());
+      };
+      CHECK(s.submit(make(x, ox, eng)) != nullptr);
+      CHECK(s.submit(make(y, oy, eng)) != nullptr);
+      for (uint32_t t = 0; t < at; ++t) s.tick();
+      CHECK(s.submit(std::move(rz)) != nullptr);
+      drain(s);
+      CHECK(oz.ids == ids);
+      // (a request that a pause ends has its last id out and no step to consume it)
+      CHECK(fed.size() + 1 >= ids.size() && std::equal(fed.begin(), fed.end(), ids.begin()));
+    }
+    CHECK(before_a_step > 0);
+    std::printf("a paused request's consumed ids%s: each once and in order from 600 arrivals, %zu paused "
+                "between the first id and its step\n", spec ? " (speculative)" : "", before_a_step);
+  }
 }
 
 // A full pool with no idle session grows into the expert cache, a segment at a time, before anyone pauses: three
 // requests that need 54 pages run on 40 and four borrowed segments of 4, each with the ids it gets alone and none cut
-// even without a prefix store (where a pause is impossible). At the ceiling it borrows no more and the old rule takes
+// even without a prefix store (where a pause is impossible). At the ceiling it borrows no more and the pool's own rule
+// takes
 // over: the newest pauses (with a store) or the asker ends with length. When the requests end, every segment goes back
 // (the idle sessions holding their pages leave the card for it: their snapshots are in the store).
 void test_pool_borrows() {
@@ -1342,6 +1784,51 @@ void test_pool_borrows() {
   }
   std::printf("pool: grew into the expert cache before pausing anyone (4 segments, every request its ids alone, none "
               "cut without a store); at the ceiling the newest paused; every segment back at the requests' end\n");
+}
+
+// The pool's growth throws while a request is being granted: that request ends with the error, one running beside it and
+// one sent after it get their ids, on the scheduler's own thread.
+void test_grant_throws() {
+  struct Refuse : MockBatchEngine {
+    using MockBatchEngine::MockBatchEngine;
+    bool borrow_pages(uint32_t) override { throw std::runtime_error("the pool cannot grow"); }
+  };
+  Refuse eng(3, 8192);
+  eng.blk = 256;
+  eng.pool = 6;
+  eng.seg = 4;
+  eng.segments = 4;
+  eng.step_us = 200;
+  Scheduler s(eng, opts());
+  s.start();
+  std::array<std::atomic<bool>, 3> done{};
+  std::array<Finish, 3> fin;
+  std::atomic<bool> running{false};
+  const auto send = [&](size_t i, uint32_t prompt, uint32_t max_tokens) {
+    SchedRequest r;
+    r.prompt = P(90 + uint32_t(i), prompt);
+    r.max_tokens = max_tokens;
+    r.on_token = [&running](uint32_t) { return running = true; };
+    r.on_done = [&, i](const Finish& f) { fin[i] = f; done[i] = true; };
+    CHECK(s.submit(std::move(r)) != nullptr);
+  };
+  const auto wait = [](const std::atomic<bool>& b) {
+    for (int ms = 0; !b && ms < 20000; ++ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(b);
+  };
+  send(0, 8, 200);
+  wait(running);
+  send(1, 2000, 8);   // more pages than the pool holds
+  wait(done[1]);
+  send(2, 8, 20);
+  wait(done[0]);
+  wait(done[2]);
+  s.stop();
+  CHECK_EQ(fin[1].reason, Finish::Error);
+  CHECK(fin[1].error.find("the pool cannot grow") != std::string::npos);
+  CHECK_EQ(fin[0].completion_tokens, 200u);
+  CHECK_EQ(fin[2].completion_tokens, 20u);
+  std::printf("a grant that throws: that request ends with the error, the others are served\n");
 }
 
 // Every slot holds an idle session, so new requests take a slot whose session they do not continue. Those sessions
@@ -1818,8 +2305,7 @@ void test_replica_busy_card(bool pass = false) {
 
 // Replica x slots, each card stepping on its own (steps_per_card): a request that arrives while both cards decode
 // starts within a few steps, on the card with fewer running requests, and no card is asked for its pages while its
-// step runs. (Each card's next step used to start in the tick that joined the last one, so the grants never saw a
-// card idle and the request waited until one card had no row left.)
+// step runs.
 void test_replica_stepping_cards() {
   struct TwoCards : MockBatchEngine {
     using MockBatchEngine::MockBatchEngine;
@@ -1923,9 +2409,10 @@ std::vector<std::vector<std::pair<uint32_t, uint32_t>>> pass_calls(const MockBat
   return out;
 }
 
-// pack_pass: a pass engine shares each call's rows max-min among the prefilling requests (spec: a request alone gets
-// today's cut; short prompts take their whole rest; long prompts sent together end in the same pass; no chunk crosses
-// a snapshot point; split-last replays after the pass; a request without pages sits out; pass_rows() == 0 is today).
+// pack_pass: a pass engine shares each call's rows max-min among the prefilling requests (a request alone gets
+// the serial cut; short prompts take their whole rest; long prompts sent together end in the same pass; no chunk
+// crosses a snapshot point; split-last replays after the pass; a request without pages sits out; pass_rows() == 0 is
+// one a call).
 // An idle pass engine holds a submitted request while the server still renders another it received (incoming()):
 // the two are granted together and share the first pass; a request with none behind it, and one arriving beside
 // running requests, is granted at once.
@@ -2168,6 +2655,522 @@ void test_pass_sub_block_snaps() {
   std::printf("pass sub-block snapshots: 4 mid-chunk shadows in one pass, wide cuts, aggregate df_staging_cap, restore at sub-block\n");
 }
 
+// Two cards of several requests behind cli::ReplicaEngine (--parallel replica).
+struct TwoCards {
+  explicit TwoCards(uint32_t slots, uint32_t len = 8192) : a(slots, len), b(slots, len) {}
+  MockBatchEngine a, b;
+  std::unique_ptr<cli::ReplicaEngine> both;
+  cli::ReplicaEngine& start() {   // once the cards are set up: their facts are read here
+    both = std::make_unique<cli::ReplicaEngine>(
+        std::vector<cli::ReplicaEngine::Card>{{nullptr, 2048, &a}, {nullptr, 2048, &b}}, /*hooked=*/true,
+        /*wide_stride=*/true);
+    return *both;
+  }
+};
+
+// The snapshot point inside a card's pass, as test_pass_snap's on one card: one prompt call where the cards' engines
+// copy the state there, two where they do not, and the point restored on the card's other slot.
+void test_replica_pass_snap() {
+  for (const bool snaps : {false, true}) {
+    TwoCards two(2);
+    for (MockBatchEngine* c : {&two.a, &two.b}) {
+      configure(*c);
+      c->blk = 2048;
+      c->pass = 2048;
+      c->grid = 64;
+      c->snaps = snaps;
+    }
+    cli::ReplicaEngine& eng = two.start();
+    CHECK_EQ(eng.pass_snaps(), snaps);
+    MallocAlloc alloc;
+    server::PrefixSlots cache(eng, 1 << 20, alloc);
+    Scheduler s(eng, opts(), &cache);
+    const std::vector<uint32_t> pa = P(221, 200);
+    std::vector<uint32_t> pb(pa.begin(), pa.begin() + 195);
+    for (uint32_t i = 0; i < 40; ++i) pb.push_back(7000 + i);
+    Out a, b;
+    CHECK(s.submit(make({pa, 8, {}}, a, two.a)) != nullptr);
+    drain(s);
+    size_t calls = 0;
+    bool saved = false;
+    for (const std::string& e : two.a.events) {
+      calls += e.rfind("prefill ", 0) == 0;
+      saved = saved || (e.rfind("save_state ", 0) == 0 && e.ends_with(" @192"));
+    }
+    CHECK_EQ(calls, size_t(snaps ? 1 : 2));
+    CHECK(saved);
+    CHECK(s.submit(make({pb, 8, {}}, b, two.a)) != nullptr);
+    drain(s);
+    CHECK_EQ(b.fin.cached_tokens, 192u);
+    same_as_alone("replica pass snap, A", {pa, 8, {}}, a, 8192);
+    same_as_alone("replica pass snap, B", {pb, 8, {}}, b, 8192);
+  }
+  std::printf("replica, snapshot point inside a card's pass: the grid tail in the call before it, the point restored\n");
+}
+
+// A request's end snapshot on one card, copied beside that card's next step (snap_beside): the ids and the follow-up's
+// restore are those without it; the scheduler's wait for the copies does not wait for a card's running step.
+void test_replica_end_snapshot_beside() {
+  std::vector<Out> outs[2];
+  for (const bool beside : {false, true}) {
+    TwoCards two(2, 1024);
+    for (MockBatchEngine* c : {&two.a, &two.b}) {
+      configure(*c);
+      c->has_beside = beside;
+      c->copy_asks = ~0u;   // the scheduler asks again and again while a card steps: they end when somebody waits
+      c->spec = 3;
+    }
+    cli::ReplicaEngine& eng = two.start();
+    CHECK_EQ(eng.snap_beside(false), beside);
+    MallocAlloc alloc;
+    server::PrefixSlots cache(eng, 1 << 20, alloc);
+    Scheduler s(eng, opts(), &cache);
+    const Spec specs[] = {{P(51, 9), 7, {}}, {P(52, 6), 60, {}}, {P(53, 5), 60, {}}, {P(54, 8), 7, {}}};
+    std::vector<Out> out(5);
+    for (size_t i = 0; i < 4; ++i) CHECK(s.submit(make(specs[i], out[i], two.a)) != nullptr);
+    drain(s);
+    CHECK_EQ(two.a.steps_beside + two.b.steps_beside > 0, beside);
+    Spec next{specs[0].prompt, 9, {}};
+    next.prompt.insert(next.prompt.end(), out[0].ids.begin(), out[0].ids.end());
+    for (uint32_t i = 0; i < 5; ++i) next.prompt.push_back(7100 + i);
+    eng.reset(uint32_t(out[0].fin.slot));
+    cache.fail(uint32_t(out[0].fin.slot));
+    CHECK(s.submit(make(next, out[4], two.a)) != nullptr);
+    drain(s);
+    CHECK_EQ(cache.last_kind(uint32_t(out[4].fin.slot)), server::PrefixCache::Plan::Restore);
+    same_as_alone("replica, end snapshot beside, the next turn", next, out[4]);
+    outs[beside] = std::move(out);
+  }
+  for (size_t i = 0; i < outs[0].size(); ++i) CHECK(outs[0][i].ids == outs[1][i].ids);
+
+  TwoCards two(2, 1024);
+  std::promise<void> go;
+  std::shared_future<void> held = go.get_future().share();
+  for (MockBatchEngine* c : {&two.a, &two.b}) {
+    configure(*c);
+    c->has_beside = true;
+    c->spec = 3;
+  }
+  two.a.on_row = [held](const server::Sampling&, const MockBatchEngine::Slot&) { held.wait(); };
+  cli::ReplicaEngine& eng = two.start();
+  const std::vector<uint32_t> p = P(61, 9);
+  const server::Sampling greedy;
+  std::mt19937_64 rng;
+  for (const uint32_t slot : {0u, 1u}) {
+    eng.reset(slot);
+    eng.prefill({{slot, p.data(), uint32_t(p.size()), true}});
+  }
+  std::vector<uint8_t> state(eng.state_bytes());
+  CHECK(eng.snap_beside(true));
+  eng.save_state(1, state.data());
+  eng.snap_beside(false);
+  CHECK(two.a.copying());
+  eng.step_spec_begin({{0, &greedy, &rng, 0}});   // card 0 runs a step until told to go on
+  auto waited = std::async(std::launch::async, [&] { eng.snap_beside_wait(); });
+  const bool at_once = waited.wait_for(std::chrono::seconds(20)) == std::future_status::ready;
+  go.set_value();
+  waited.get();
+  CHECK_EQ(eng.step_spec_end(0).size(), size_t(1));
+  CHECK(at_once && !two.a.copying());
+  std::printf("replica, end snapshots beside the card's next step: the bytes of the request's end, waited for without "
+              "waiting for a step\n");
+}
+
+// The log's name for what a pool grows into is the cards' engine's, not the interface's.
+void test_replica_pool_lender() {
+  struct Lends : MockBatchEngine {
+    using MockBatchEngine::MockBatchEngine;
+    const char* pool_lender() override { return "the mock's shelf"; }
+  };
+  Lends a(2), b(2);
+  cli::ReplicaEngine eng({{nullptr, 2048, &a}, {nullptr, 2048, &b}}, /*hooked=*/false, /*wide_stride=*/true);
+  CHECK_EQ(std::string(eng.pool_lender()), std::string("the mock's shelf"));
+  std::printf("replica, pool lender: the cards' engine names it\n");
+}
+
+// The end of a chat's system prompt and tools (SchedRequest::system, 1500 ids here) is a snapshot point once an earlier
+// chat had them: two chats with different ones, admitted together, take none; two more with those system prompts,
+// together again, each stop there (1472, the 64-grid) whether calls carry one chunk or a pass; the next two start there.
+// Without `system`, or with one under a quarter of a block (500 ids), every new chat starts cold. Every request is served as
+// alone.
+void test_system_point() {
+  for (const int form : {0, 1, 2}) {   // one chunk a call; a pass; a pass that copies the state at a grid point
+    for (const uint32_t system : {1500u, 500u, 0u}) {
+      MockBatchEngine eng(4, 8192);
+      configure(eng);
+      eng.blk = 2048;
+      eng.grid = 64;
+      if (form != 0) eng.pass = 2048;
+      eng.snaps = form == 2;
+      MallocAlloc alloc;
+      server::PrefixSlots cache(eng, 1 << 20, alloc);
+      Scheduler s(eng, opts(), &cache);
+      const auto chat = [&](uint32_t key, uint32_t user) {
+        std::vector<uint32_t> p = P(key, system == 500 ? 500 : 1500);
+        for (uint32_t i = 0; i < 300; ++i) p.push_back(user + i);
+        return Spec{p, 8, {}};
+      };
+      const Spec specs[] = {chat(301, 20000), chat(302, 21000), chat(301, 22000),
+                            chat(302, 23000), chat(301, 24000), chat(302, 25000)};
+      Out outs[6];
+      const auto pair = [&](int i) {
+        for (const int k : {i, i + 1}) {
+          SchedRequest r = make(specs[k], outs[k], eng);
+          r.system = system;
+          CHECK(s.submit(std::move(r)) != nullptr);
+        }
+        drain(s);
+      };
+      const auto stored = [&eng] {
+        size_t n = 0;
+        for (const std::string& e : eng.events) n += e.rfind("save_state ", 0) == 0 && e.ends_with(" @1472");
+        return n;
+      };
+      pair(0);
+      CHECK_EQ(stored(), size_t(0));
+      pair(2);
+      CHECK_EQ(stored(), size_t(system == 1500 ? 2 : 0));
+      pair(4);
+      for (const int k : {0, 1, 2, 3, 4, 5}) {
+        CHECK_EQ(outs[k].fin.cached_tokens, k >= 4 && system == 1500 ? 1472u : 0u);
+        same_as_alone("system point", specs[k], outs[k], 8192);
+      }
+    }
+  }
+  std::printf("system point: new chats start at the end of an earlier chat's system prompt and tools, two at once, "
+              "each served as alone\n");
+}
+
+// Where each prompt call says a drafter goes on from (Chunk::reach): at the end of the system prompt and tools once an
+// earlier chat had them, at the prompt's grid point, at its end; a call that ends at a block end before names the next of
+// them. Without a prefix cache only the prompt's end is one.
+void test_reach() {
+  struct Asked : MockBatchEngine {
+    using MockBatchEngine::MockBatchEngine;
+    std::vector<std::array<uint32_t, 3>> calls;   // a call's end, its cut's, its reach
+    void prefill(const std::vector<Chunk>& chunks) override {
+      for (const Chunk& c : chunks) calls.push_back({pos(c.slot) + c.n, c.cut_end, c.reach});
+      MockBatchEngine::prefill(chunks);
+    }
+  };
+  using Calls = std::vector<std::array<uint32_t, 3>>;
+  for (const bool cached : {true, false}) {
+    Asked eng(4, 16384);
+    configure(eng);
+    eng.blk = eng.cut = eng.pass = 2048;
+    eng.grid = 64;
+    MallocAlloc alloc;
+    server::PrefixSlots cache(eng, 1 << 20, alloc);
+    Scheduler s(eng, opts(), cached ? &cache : nullptr);
+    const auto chat = [&](uint32_t user) {   // 3000 ids of system prompt and tools, 7000 of the user's
+      std::vector<uint32_t> p = P(401, 3000);
+      for (uint32_t i = 0; i < 7000; ++i) p.push_back(user + i % 900);
+      return Spec{p, 4, {}};
+    };
+    Out first, second;
+    const auto ask = [&](const Spec& spec, Out& out) {
+      eng.calls.clear();
+      SchedRequest r = make(spec, out, eng);
+      r.system = 3000;
+      CHECK(s.submit(std::move(r)) != nullptr);
+      drain(s);
+      same_as_alone("reach", spec, out, 16384);
+      return eng.calls;
+    };
+    const uint32_t turn = cached ? 9984 : 10000;
+    const Calls tail = {{4096, 4096, turn}, {6144, 6144, turn}, {8192, 8192, turn}, {9984, 9984, turn}, {10000, 10000, 10000}};
+    Calls want{{2048, 2048, turn}};
+    want.insert(want.end(), tail.begin(), tail.end());
+    CHECK(ask(chat(20000), first) == want);
+    // the same system prompt again: read again from its last block end to its own, 2944 on the grid
+    if (cached) want = {{2944, 2944, 2944}}, want.insert(want.end(), tail.begin(), tail.end());
+    CHECK(ask(chat(30000), second) == want);
+  }
+  std::printf("reach: a drafter's ring is filled for the end of the system prompt, the grid point and the prompt's end\n");
+}
+
+// The rows a request's drafter starts with (Finish::ring_rows): the whole ring after a prompt read from its start, on the
+// point an earlier prompt's drafter went on from, and behind a block end where the prompt goes on for a ring's rows; at a
+// block end no ring was filled for, the rows read behind it alone.
+void test_ring_rows() {
+  struct Ring : MockBatchEngine {
+    using MockBatchEngine::MockBatchEngine;
+    uint32_t drafter_ring() override { return 2048; }
+  };
+  Ring eng(4, 16384);
+  configure(eng);
+  eng.blk = eng.cut = eng.pass = 2048;
+  eng.grid = 64;
+  MallocAlloc alloc;
+  server::PrefixSlots cache(eng, 1 << 20, alloc);
+  Scheduler s(eng, opts(), &cache);
+  const auto rows = [&](const std::vector<uint32_t>& p, uint32_t cached) {
+    Out out;
+    const Spec spec{p, 4, {}};
+    CHECK(s.submit(make(spec, out, eng)) != nullptr);
+    drain(s);
+    same_as_alone("ring rows", spec, out, 16384);
+    CHECK_EQ(out.fin.cached_tokens, cached);
+    CHECK_EQ(out.fin.ring_most, std::min<uint32_t>(uint32_t(p.size()), 2048));
+    return out.fin.ring_rows;
+  };
+  const std::vector<uint32_t> first = P(501, 6243);   // its grid point is 6208: the ring holds 4160 on
+  const auto leaves = [&](uint32_t at, uint32_t n) {   // the first prompt's ids up to `at`, then others, n in all
+    std::vector<uint32_t> p(first.begin(), first.begin() + at);
+    for (uint32_t i = at; i < n; ++i) p.push_back(40000 + n + i % 700);
+    return p;
+  };
+  CHECK_EQ(rows(P(601, 100), 0), 100u);
+  CHECK_EQ(rows(first, 0), 2048u);
+  CHECK_EQ(rows(leaves(4100, 4166), 4096), 70u);
+  CHECK_EQ(rows(leaves(4100, 6200), 4096), 2048u);
+  CHECK_EQ(rows(leaves(6150, 6300), 6144), 2048u);
+  CHECK_EQ(rows(leaves(6215, 6260), 6208), 2048u);
+  std::printf("ring rows: a prompt that leaves another at a block end no ring was filled for starts its drafter with the rows "
+              "behind it, every other with the whole ring\n");
+}
+
+// A prompt nobody waits behind, on an engine whose chunks run into each other (Chunk::walk): one call over every snapshot
+// point, each stored on the way. The call ends early for a request that can start, for the prompt's own cancellation and
+// for a card that comes too late, and the prompt goes on, or is read again, from the last point behind it.
+void test_walk() {
+  constexpr uint32_t kLen = 32768, kCut = 4096;
+  struct Walks {
+    MockBatchEngine eng;
+    MallocAlloc alloc;
+    server::PrefixSlots cache;
+    Scheduler s;
+    explicit Walks(uint32_t slots, bool walks = true, uint32_t pool = 0)
+        : eng(slots, kLen), cache((setup(eng, walks, pool), eng), size_t(1) << 26, alloc), s(eng, opts(), &cache) {}
+    static void setup(MockBatchEngine& e, bool walks, uint32_t pool) {
+      configure(e);
+      e.blk = 2048;
+      e.cut = e.pass = kCut;
+      e.grid = 64;
+      e.pool = pool;
+      e.walks = walks;
+      e.peek = pool != 0;
+      e.has_beside = true;
+      e.copy_asks = ~0u;   // a copy ends when somebody waits for it
+    }
+    size_t count(const std::string& start) const {
+      return size_t(std::ranges::count_if(eng.events, [&](const std::string& e) { return e.starts_with(start); }));
+    }
+    bool has(const std::string& e) const { return std::ranges::contains(eng.events, e); }
+  };
+  const Spec x{P(501, 20000), 12, {}};
+  const auto next_turn = [&](uint32_t keep, uint32_t key) {   // a prompt that leaves x's after `keep` ids
+    Spec n{std::vector<uint32_t>(x.prompt.begin(), x.prompt.begin() + keep), 8, {}};
+    for (uint32_t i = 0; i < 300; ++i) n.prompt.push_back(key + i);
+    return n;
+  };
+
+  for (const uint32_t slots : {1u, 4u}) {   // alone: one call, and every point serves the next prompt
+    Walks w(slots);
+    Out a;
+    CHECK(w.s.submit(make(x, a, w.eng)) != nullptr);
+    drain(w.s);
+    same_as_alone("walk, alone", x, a, kLen);
+    CHECK_EQ(w.count("prefill "), size_t(1));
+    for (const uint32_t at : {4096u, 8192u, 12288u, 16384u, 19968u})
+      CHECK(w.has("save_state 0 @" + std::to_string(at)));
+    for (const auto& [keep, at] : {std::pair{9000u, 8192u}, {19990u, 19968u}}) {
+      const Spec n = next_turn(keep, 9000 + keep);
+      Out b;
+      CHECK(w.s.submit(make(n, b, w.eng)) != nullptr);
+      drain(w.s);
+      CHECK_EQ(b.fin.cached_tokens, at);
+      same_as_alone("walk, a point on the way", n, b, kLen);
+    }
+  }
+
+  // a request that comes in the middle: no more is read before its first call than without the walk
+  const Spec y{P(502, 700), 10, {}};
+  for (const uint32_t slots : {1u, 4u}) {
+    for (const bool walks : {false, true}) {
+      Walks w(slots, walks);
+      Out a, b;
+      CHECK(w.s.submit(make(x, a, w.eng)) != nullptr);
+      if (walks) {
+        w.eng.on_walk = [&](uint32_t at) {
+          if (at == 8192) CHECK(w.s.submit(make(y, b, w.eng)) != nullptr);
+        };
+        drain(w.s);
+        CHECK_EQ(w.has("walk ends 0 @8192"), slots > 1);   // a server of one request has no place for it
+      } else {
+        while (w.eng.pos(0) < 8192) w.s.tick();
+        CHECK(w.s.submit(make(y, b, w.eng)) != nullptr);
+        drain(w.s);
+      }
+      same_as_alone("walk, the long prompt", x, a, kLen);
+      same_as_alone("walk, the one that came", y, b, kLen);
+      if (slots > 1)   // the very next call reads its prompt too
+        for (size_t i = 0, seen = 0; i < w.eng.events.size(); ++i) {
+          const std::string& e = w.eng.events[i];
+          if (!e.starts_with("prefill ")) continue;
+          if (e.find(" 1:") != std::string::npos) {
+            CHECK_EQ(seen, size_t(walks ? 1 : 2));
+            break;
+          }
+          ++seen;
+        }
+    }
+  }
+
+  {   // cancelled in the middle: the rest is not read, and the points behind it serve the next prompt
+    Walks w(1);
+    Out a, b;
+    const std::shared_ptr<server::Job> job = w.s.submit(make(x, a, w.eng));
+    w.eng.on_walk = [&](uint32_t at) {
+      if (at == 12288) w.s.cancel(job);
+    };
+    drain(w.s);
+    CHECK_EQ(a.fin.reason, Finish::Cancelled);
+    CHECK(a.ids.empty() && w.has("walk ends 0 @12288"));
+    const Spec n = next_turn(13000, 9100);
+    CHECK(w.s.submit(make(n, b, w.eng)) != nullptr);
+    drain(w.s);
+    CHECK_EQ(b.fin.cached_tokens, 12288u);
+    same_as_alone("walk, behind a cancelled one", n, b, kLen);
+  }
+
+  for (const uint32_t slots : {1u, 4u}) {   // a late card: read again from the last point, not from 0
+    Walks w(slots);
+    w.eng.late_at = 13000;
+    Out a;
+    CHECK(w.s.submit(make(x, a, w.eng)) != nullptr);
+    drain(w.s);
+    CHECK(w.has("load_state 0 @12288"));
+    CHECK_EQ(w.count("prefill "), size_t(1));   // the late one is not logged
+    same_as_alone("walk, a late card", x, a, kLen);
+  }
+
+  {   // it came in the middle, and the pool runs out while both write: the newest is paused and resumed
+    const Spec p{P(503, 20000), 4000, {}}, q{P(504, 9000), 4000, {}};
+    Walks w(4, true, /*pool=*/17);   // full once the long one takes its 12th page beside the other's 6
+    Out a, b;
+    CHECK(w.s.submit(make(p, a, w.eng)) != nullptr);
+    w.eng.on_walk = [&](uint32_t at) {
+      if (at == 4096) CHECK(w.s.submit(make(q, b, w.eng)) != nullptr);
+    };
+    drain(w.s);
+    CHECK(w.has("walk ends 0 @4096"));
+    CHECK(w.count("load_state ") >= 1);   // the paused one's session came back
+    same_as_alone("walk, paused beside it, the long prompt", p, a, kLen);
+    same_as_alone("walk, paused beside it, the newest", q, b, kLen);
+  }
+
+  {   // beside running answers a prompt call stays a cut
+    Walks w(4);
+    Out a, b;
+    const Spec runs{P(505, 40), 400, {}};
+    CHECK(w.s.submit(make(runs, b, w.eng)) != nullptr);
+    while (b.ids.size() < 3) w.s.tick();
+    CHECK(w.s.submit(make(x, a, w.eng)) != nullptr);
+    drain(w.s);
+    CHECK(w.count("prefill ") >= 6);
+    same_as_alone("walk, not beside answers", x, a, kLen);
+    same_as_alone("walk, the running answer", runs, b, kLen);
+  }
+  std::printf("walk: a prompt alone read in one call over its snapshot points; ended by a request that can start, a "
+              "cancellation, a late card; the points on the way serve the next prompts\n");
+}
+
+// A prompt that goes back to a point of the rows its slot still holds keeps them: the state alone is loaded, the pages
+// behind the point go back to the pool, and the prefix cache is read only for what the card does not hold. Every text is
+// the one of the request alone, and that of an engine that gives all its pages back.
+void test_kept_rows() {
+  constexpr uint32_t kLen = 16384, kBlk = 256;
+  for (const uint32_t slots : {1u, 4u})
+    for (const bool keeps : {true, false}) {
+      MockBatchEngine eng(slots, kLen);
+      configure(eng);
+      eng.blk = kBlk;
+      eng.cut = eng.pass = 1024;
+      eng.grid = 64;
+      eng.pool = 80;
+      eng.peek = true;
+      eng.keeps = keeps;
+      eng.has_beside = true;
+      eng.copy_asks = ~0u;
+      MallocAlloc alloc;
+      server::PrefixSlots cache(eng, size_t(1) << 26, alloc);
+      Scheduler s(eng, opts(), &cache);
+      const auto ask = [&](const char* what, const Spec& spec) {
+        Out out;
+        eng.kv_loaded = 0;
+        CHECK(s.submit(make(spec, out, eng)) != nullptr);
+        drain(s);
+        same_as_alone(what, spec, out, kLen);
+        return out;
+      };
+      const auto grown = [](const Spec& from, uint32_t keep, uint32_t key, uint32_t more) {
+        Spec n{std::vector<uint32_t>(from.prompt.begin(), from.prompt.begin() + keep), 40, {}};
+        for (uint32_t i = 0; i < more; ++i) n.prompt.push_back(key + i);
+        return n;
+      };
+      const Spec chat{P(601, 5000), 40, {}};
+      (void)ask("kept rows, the first prompt", chat);
+      // the same prompt again: its end is a point (the head image), or the grid point before it
+      const Out same = ask("kept rows, the same prompt again", chat);
+      CHECK(same.fin.cached_tokens >= 4992);
+      if (keeps) CHECK_EQ(eng.kv_loaded, size_t(0));
+      else CHECK(eng.kv_loaded >= 4992);
+      // a turn that drops the answer (its thinking): back to the grid point before the prompt's end
+      const Spec turn = grown(chat, 4995, 9000, 700);
+      const Out next = ask("kept rows, a turn without the thinking", turn);
+      CHECK_EQ(next.fin.cached_tokens, 4992u);
+      if (keeps) CHECK_EQ(eng.kv_loaded, size_t(0));
+      CHECK(eng.pages_held(uint32_t(next.fin.slot)) <= (5695u + 2 * kBlk) / kBlk);
+      // back to a point far behind, twice: the second leaves the rows the first gave back, read from the prefix cache
+      const Out far = ask("kept rows, far back", grown(chat, 2060, 9500, 30));
+      CHECK_EQ(far.fin.cached_tokens, 2048u);
+      if (keeps) CHECK(eng.kv_loaded <= (slots == 1 ? 0 : kBlk));   // on a slot of its own beside others, whole pages mapped
+      const Out again = ask("kept rows, on from rows given back", turn);
+      CHECK(again.fin.cached_tokens >= 4992);
+      if (keeps && slots == 1) CHECK(eng.kv_loaded > 0 && eng.kv_loaded <= 5695 - 2048);
+      // two texts that part at a block's end, the deeper point the prefix cache's
+      if (slots == 1) {
+        const Spec left = grown(chat, 2 * kBlk, 9900, 900), right = grown(chat, 2 * kBlk, 9950, 900);
+        (void)ask("kept rows, one branch", left);
+        (void)ask("kept rows, the other branch", right);
+        const Out back = ask("kept rows, the branch again", left);
+        CHECK(back.fin.cached_tokens > 2 * kBlk);
+        if (keeps) CHECK(eng.kv_loaded >= back.fin.cached_tokens - 2 * kBlk + kBlk);   // the block before the parting too
+      }
+    }
+
+  {   // a paused request's rows come back whole, beside sessions that went back to a point
+    MockBatchEngine eng(3, 2048);
+    configure(eng);
+    eng.blk = 64;
+    eng.cut = eng.pass = 512;
+    eng.grid = 64;
+    eng.pool = 40;
+    eng.peek = true;
+    MallocAlloc alloc;
+    server::PrefixSlots cache(eng, size_t(1) << 26, alloc);
+    Scheduler s(eng, opts(), &cache);
+    const Spec chat{P(611, 700), 20, {}};
+    Out first;
+    CHECK(s.submit(make(chat, first, eng)) != nullptr);
+    drain(s);
+    Spec a{std::vector<uint32_t>(chat.prompt.begin(), chat.prompt.begin() + 660), 900, {}}, b{P(612, 600), 900, {}},
+        c{P(613, 500), 900, {}};
+    a.prompt.push_back(7001);
+    Out oa, ob, oc;
+    CHECK(s.submit(make(a, oa, eng)) != nullptr);
+    CHECK(s.submit(make(b, ob, eng)) != nullptr);
+    CHECK(s.submit(make(c, oc, eng)) != nullptr);
+    drain(s);
+    same_as_alone("kept rows, beside a pause, A", a, oa, 2048);
+    same_as_alone("kept rows, beside a pause, B", b, ob, 2048);
+    same_as_alone("kept rows, beside a pause, C", c, oc, 2048);
+  }
+  std::printf("kept rows: a prompt that goes back to a point keeps the rows below it on the card, one request and several; "
+              "only what the card does not hold is read from the prefix cache\n");
+}
+
 void test_pass_packing() {
   // one prefilling request: the same chunks as the engine without a pass
   for (const uint32_t pass : {0u, 2048u}) {
@@ -2395,10 +3398,69 @@ void test_replica_pass() {
   std::printf("replica pass: each card's two requests shared its pass (1,024 rows each), both cards together\n");
 }
 
+// Replica x slots, an answer running on card 0 alone: card 0's prompts are read in turn, one ending after the other, and
+// card 1's, where nothing decodes, end together; each card's rule sees its own requests only.
+void test_replica_prompts_in_turn() {
+  struct TwoCards : MockBatchEngine {
+    using MockBatchEngine::MockBatchEngine;
+    uint32_t card_of(uint32_t s) override { return s / 4; }
+    uint32_t card_pool_pages(uint32_t) override { return pool / 2; }
+    uint32_t card_pages_free(uint32_t c) override {
+      uint32_t held = 0;
+      for (uint32_t s = 4 * c; s < 4 * c + 4; ++s) held += pages_held(s);
+      return pool / 2 - held;
+    }
+  };
+  constexpr uint32_t kIds = 6000;
+  TwoCards eng(8, 8192);
+  eng.overlap = true;
+  eng.cut = 2048;
+  eng.pass = 2048;
+  eng.beside_rows = 512;
+  eng.pool = 8 * eng.maxlen / eng.blk;
+  Scheduler s(eng, opts());
+  const Spec answer{P(180, 100), 600, {}};
+  Out a;
+  CHECK(s.submit(make(answer, a, eng)) != nullptr);
+  while (a.ids.empty()) s.tick();
+  const uint32_t card = eng.card_of(0);   // the first request's: slot 0
+  eng.events.clear();
+  std::vector<Out> outs(7);
+  std::vector<Spec> specs;
+  for (uint32_t i = 0; i < 7; ++i) {
+    specs.push_back({P(181 + i, kIds), 6, {}});
+    CHECK(s.submit(make(specs[i], outs[i], eng)) != nullptr);
+  }
+  drain(s);
+  std::map<uint32_t, uint32_t> read;
+  std::array<uint32_t, 2> ended{}, prompts{};
+  for (const Out& o : outs) ++prompts[eng.card_of(uint32_t(o.fin.slot))];
+  CHECK(prompts[card] == 3 && prompts[1 - card] == 4);
+  for (const auto& e : eng.events) {
+    if (e.rfind("prefill ", 0) != 0) continue;
+    for (const auto& [slot, n] : pass_calls_of(e)) {
+      if ((read[slot] += n) != kIds) continue;
+      const uint32_t c = eng.card_of(slot);
+      ++ended[c];
+      for (const auto& [other, rows] : read) {
+        if (eng.card_of(other) != c || rows == kIds) continue;
+        if (c == card) CHECK(rows <= 1024);        // has only had what the one before it left of a call
+        else CHECK(kIds - rows <= 2048 / 4 + 64);   // its last share of the same pass
+      }
+    }
+  }
+  CHECK(ended[card] == 3 && ended[1 - card] == 4);
+  same_as_alone("replica, the running answer", answer, a, 8192);
+  for (uint32_t i = 0; i < 7; ++i) same_as_alone("replica, prompts in turn", specs[i], outs[i], 8192);
+  std::printf("replica: beside an answer a card's prompts end one after the other, the other card's end together\n");
+}
+
 // Row groups (BatchEngineIface::row_cost; Qwen4-35B-A3B tp past 4 requests verifies slots 0..3 and 4..7 one group
 // after the other): three earlier requests leave idle sessions on slots 0..2, X runs on slot 3, and Y, sent while X
 // decodes, joins X's group on the free slot holding least there (one group a step) instead of the empty slot 4 (two
-// groups: two drafts and two verifies a step). An engine without a cost table (row_cost 0) keeps the old rule: slot 4.
+// groups: two drafts and two verifies a step). With the requests drafting, the slots are priced at their drafts: a step
+// without drafts is cheaper across both groups in this table, and Y still joins X's. An engine without a cost table
+// (row_cost 0) takes slot 4.
 void test_row_groups() {
   struct RowGroups : MockBatchEngine {
     using MockBatchEngine::MockBatchEngine;
@@ -2407,14 +3469,16 @@ void test_row_groups() {
       if (!table) return 0;
       std::set<uint32_t> groups;
       for (uint32_t s : slots) groups.insert(s / 4);
+      if (spec != 0 && std::ranges::none_of(ks, [](uint32_t k) { return k > 0; })) return 1.0 / double(groups.size());
       double c = double(groups.size());
       for (uint32_t k : ks) c += 0.1 * k;
       return c;
     }
   };
-  for (const bool table : {true, false}) {
+  for (const auto& [table, drafts] : {std::pair{true, 0u}, std::pair{true, 3u}, std::pair{false, 0u}}) {
     RowGroups eng(8, 2048);
     eng.table = table;
+    eng.spec = drafts;
     eng.blk = 16;
     eng.pool = 8 * 2048 / 16;
     MallocAlloc alloc;
@@ -2534,6 +3598,44 @@ void test_stall_budget() {
     CHECK_EQ(at, 4000u);
     same_as_alone("stall budget at the engine's floor, B", {P(302, 4000), 4, {}}, b, 8192);
   }
+  for (const uint32_t passes : {1u, 2u}) {   // three prompts beside A whose rests are all under the floor: the runs that take
+      // their whole cut stay within the engine's passes, the others wait, and no call but a prompt's last rows is under
+      // the floor
+    MockBatchEngine eng(4, 8192);
+    configure(eng);
+    eng.cut = 2048;
+    eng.pass = 2048 / passes;
+    eng.n_passes = passes;
+    eng.min_pass = 704;
+    eng.step_cost = 0.01;
+    eng.prefill_rate = 10000;
+    eng.prefill_fixed = 0.02;
+    SchedulerOptions o = opts();
+    o.clock = [&eng] { return eng.clock; };
+    o.stall_ms = 50;
+    Out a, b[3];
+    size_t before = 0;
+    {
+      Scheduler s(eng, o);
+      CHECK(s.submit(make({P(301, 1000), 300, {}}, a, eng)) != nullptr);
+      while (a.ids.empty()) s.tick();
+      before = pass_calls(eng).size();
+      for (uint32_t i = 0; i < 3; ++i) CHECK(s.submit(make({P(310 + i, 800), 4, {}}, b[i], eng)) != nullptr);
+      drain(s);
+    }
+    const auto calls = pass_calls(eng);
+    uint32_t at = 0;
+    for (size_t k = before; k < calls.size(); ++k) {
+      uint32_t n = 0;
+      for (const auto& c : calls[k]) n += c.second;
+      CHECK(n <= 2048u);
+      CHECK(n >= 704u);
+      at += n;
+    }
+    CHECK_EQ(at, 2400u);
+    for (uint32_t i = 0; i < 3; ++i)
+      same_as_alone("several rests under the engine's floor", {P(310 + i, 800), 4, {}}, b[i], 8192);
+  }
   {   // two passes in flight (tp): a cut call runs as two halves on the grid, the first rounded up; a call whose second
       // half would be under a minimum run (192) stays one pass; the ids as alone
     MockBatchEngine eng(2, 8192);
@@ -2553,10 +3655,43 @@ void test_stall_budget() {
     CHECK_EQ(eng.pass_caps[before], 192u);   // B's first call: 384 rows, 192 + 192
     same_as_alone("stall budget on two passes, B", {P(302, 4000), 4, {}}, b, 8192);
   }
+  {   // an engine that runs calls of up to 512 rows faster in one pass: only the longer ones are halved
+    MockBatchEngine eng(2, 8192);
+    configure(eng);
+    eng.n_passes = 2;
+    eng.one_pass_rows = 512;
+    Out a, b;
+    const size_t before = run(50, a, b, eng);
+    const auto calls = pass_calls(eng);
+    CHECK_EQ(eng.pass_caps[before], 0u);   // B's first call: 384 rows
+    for (size_t k = before; k < calls.size(); ++k) CHECK_EQ(eng.pass_caps[k] != 0, calls[k][0].second > 512);
+    same_as_alone("one pass where it is faster, B", {P(302, 4000), 4, {}}, b, 8192);
+  }
+  {   // equal calls: 4,000 rows, cut at 2,048, at up to 576 rows a call: no call is much shorter than the others
+    MockBatchEngine eng(2, 8192);
+    configure(eng);
+    eng.equal = true;
+    Out a, b;
+    const size_t before = run(50, a, b, eng);
+    const auto calls = pass_calls(eng);
+    uint32_t at = 0;
+    for (size_t k = before; k < calls.size(); ++k) {
+      const uint32_t n = calls[k][0].second;
+      CHECK(n >= 320 && n <= 576);
+      at += n;
+    }
+    CHECK_EQ(at, 4000u);
+    same_as_alone("stall budget in equal calls, B", {P(302, 4000), 4, {}}, b, 8192);
+  }
   // A cut call's budget is at least kStallFixedFactor (4) x the fitted fixed cost: a 130 ms fixed cost cuts at ~520 ms
   // of rows, a 20 ms one at the 200 ms budget. A's call (1000 rows) and B's first (one point: all per row) fit the line;
   // B's second call is the one checked.
-  for (const auto& [fixed, second] : {std::pair{0.13, 3840u}, std::pair{0.02, 1792u}}) {
+  // An engine's own factor (stall_factor) in its place: 3 x 130 ms.
+  struct Case {
+    double fixed, factor;
+    uint32_t second;
+  };
+  for (const auto& [fixed, factor, second] : {Case{0.13, 4, 3840}, Case{0.02, 4, 1792}, Case{0.13, 3, 2560}}) {
     MockBatchEngine eng(2, 32768);
     configure(eng);
     eng.cut = 8192;
@@ -2564,6 +3699,7 @@ void test_stall_budget() {
     eng.step_cost = 0.01;
     eng.prefill_rate = 10000;   // 0.1 ms a row
     eng.prefill_fixed = fixed;
+    eng.factor = factor;
     SchedulerOptions o = opts();
     o.clock = [&eng] { return eng.clock; };
     o.stall_ms = 200;
@@ -2579,6 +3715,98 @@ void test_stall_budget() {
     CHECK_EQ(calls[before][0].second, fixed > 0.1 ? 832u : 1664u);   // 200 ms at A's all-per-row 0.23 / 0.12 ms
     CHECK_EQ(calls[before + 1][0].second, second);   // (520 - 130) / 0.1 = 3900; (200 - 20) / 0.1 = 1800
     same_as_alone("stall budget at 4 x the fixed cost, B", {P(306, 16000), 4, {}}, b, 32768);
+  }
+  {   // three short prompts sent together beside a decoding request: their asks (100 rows each, under a minimum run)
+      // fit the budget's 384 rows, so one call takes all three whole (a minimum run each would fit two); ids as alone
+    MockBatchEngine eng(4, 8192);
+    configure(eng);
+    eng.cut = 2048;
+    eng.pass = 2048;
+    eng.step_cost = 0.01;
+    eng.prefill_rate = 10000;
+    eng.prefill_fixed = 0.02;
+    SchedulerOptions o = opts();
+    o.clock = [&eng] { return eng.clock; };
+    o.stall_ms = 50;
+    Scheduler s(eng, o);
+    Out a;
+    std::vector<Out> b(3);
+    CHECK(s.submit(make({P(307, 1000), 300, {}}, a, eng)) != nullptr);
+    while (a.ids.empty()) s.tick();   // A decodes: its one call measured (1000 rows, 120 ms: 384 rows in 50 ms)
+    const size_t before = pass_calls(eng).size();
+    for (uint32_t i = 0; i < 3; ++i) CHECK(s.submit(make({P(308 + i, 100), 4, {}}, b[i], eng)) != nullptr);
+    drain(s);
+    const auto calls = pass_calls(eng);
+    CHECK_EQ(calls.size(), before + 1);
+    CHECK(calls[before] == (std::vector<std::pair<uint32_t, uint32_t>>{{1, 100}, {2, 100}, {3, 100}}));
+    for (uint32_t i = 0; i < 3; ++i) same_as_alone("stall budget, short prompts together", {P(308 + i, 100), 4, {}}, b[i], 8192);
+  }
+  for (const uint32_t floor : {0u, 256u}) {   // an engine without passes whose calls end on the grid (cut_rows): B's calls
+      // beside A take 512 rows, one request a call, and leave none under the engine's floor; with nothing decoding, the
+      // engine's whole cut
+    MockBatchEngine eng(3, 8192);
+    configure(eng);
+    eng.cut = 2048;
+    eng.beside_rows = 512;
+    eng.min_pass = floor;
+    Out a, b[2];
+    size_t before = 0;
+    {
+      Scheduler s(eng, opts());
+      CHECK(s.submit(make({P(311, 2100), 60, {}}, a, eng)) != nullptr);
+      while (a.ids.empty()) s.tick();
+      before = pass_calls(eng).size();
+      CHECK_EQ(before, size_t(2));   // 2048 + 52
+      for (uint32_t i = 0; i < 2; ++i) CHECK(s.submit(make({P(312 + i, 2700), 60, {}}, b[i], eng)) != nullptr);
+      drain(s);
+    }
+    const auto calls = pass_calls(eng);
+    const std::vector<uint32_t> each = floor != 0 ? std::vector<uint32_t>{512, 512, 512, 512, 652}
+                                                  : std::vector<uint32_t>{512, 512, 512, 512, 512, 140};
+    CHECK_EQ(calls.size(), before + 2 * each.size());
+    for (size_t k = before; k < calls.size(); ++k) {
+      CHECK_EQ(calls[k].size(), size_t(1));
+      CHECK_EQ(calls[k][0].second, each[(k - before) % each.size()]);
+    }
+    for (uint32_t i = 0; i < 2; ++i) same_as_alone("one request a call, cut", {P(312 + i, 2700), 60, {}}, b[i], 8192);
+  }
+  for (const uint32_t floor : {0u, 256u}) {   // the same width on an engine with passes: B's long prompt and C's short
+      // one share the calls beside A, a part of B's never under the floor but for a cut's whole rest
+    MockBatchEngine eng(3, 8192);
+    configure(eng);
+    eng.cut = 2048;
+    eng.pass = 4096;
+    eng.beside_rows = 512;
+    eng.min_pass = floor;
+    Out a, b, c;
+    size_t before = 0;
+    {
+      Scheduler s(eng, opts());
+      CHECK(s.submit(make({P(321, 1000), 60, {}}, a, eng)) != nullptr);
+      while (a.ids.empty()) s.tick();
+      before = pass_calls(eng).size();
+      CHECK(s.submit(make({P(322, 2700), 20, {}}, b, eng)) != nullptr);
+      CHECK(s.submit(make({P(323, 100), 20, {}}, c, eng)) != nullptr);
+      drain(s);
+    }
+    const auto calls = pass_calls(eng);
+    CHECK(calls.size() > before);
+    CHECK(calls[before] == (std::vector<std::pair<uint32_t, uint32_t>>{{1, 384}, {2, 100}}));
+    uint32_t read = 0;
+    for (size_t k = before; k < calls.size(); ++k) {
+      uint32_t rows = 0;
+      for (const auto& [slot, n] : calls[k]) {
+        rows += n;
+        if (slot != 1) continue;
+        read += n;
+        CHECK(n % 64 == 0 || read == 2700u);
+        CHECK(n >= floor || read % 2048 == 0 || read == 2700u);
+      }
+      CHECK(rows <= 512);
+    }
+    CHECK_EQ(read, 2700u);
+    same_as_alone("one pass at the engine's width, long", {P(322, 2700), 20, {}}, b, 8192);
+    same_as_alone("one pass at the engine's width, short", {P(323, 100), 20, {}}, c, 8192);
   }
   {   // no budget: B's calls take the whole pass, A waits 225 ms and 215 ms for them
     MockBatchEngine eng(2, 8192);
@@ -2838,12 +4066,377 @@ void test_prefix_hint_snap() {
   std::printf("prefix_hint_snap: system/turn boundary checkpointing works with and without pass_snaps\n");
 }
 
-int main() {
-  test_prompt_kv();
+// A prompt's end is stored with its head image: the same prompt sent again runs no pass and writes the same ids, greedy
+// and seeded. Its first id leaves before any of the prompt's snapshots is taken. Beside another request a prompt seen
+// for the first time leaves its end out; a chat's next turn restores as far as it does with it.
+void test_prompt_end() {
+  const auto passes = [](const MockBatchEngine& e, size_t from) {
+    return std::count_if(e.events.begin() + std::ptrdiff_t(from), e.events.end(),
+                         [](const std::string& x) { return x.starts_with("prefill"); });
+  };
+  const auto saves = [](const MockBatchEngine& e, size_t from, uint32_t at) {
+    return std::count_if(e.events.begin() + std::ptrdiff_t(from), e.events.end(), [&](const std::string& x) {
+      return x.starts_with("save_state") && x.ends_with(" @" + std::to_string(at));
+    });
+  };
+  constexpr uint32_t grid = 64;
+  // the prompt's end off the block's 4 and the grid, on the grid; a call a chunk, or a pass that copies the state at the
+  // grid point, so one call stores both points (cli::SlotsEngineT's)
+  for (int form = 0; form < 8; ++form) {
+    const uint32_t n = form & 4 ? 128 : 75;
+    const bool sampled = form & 1, pass = form & 2;
+    MockBatchEngine eng(1);
+    eng.peek = eng.sample_first = eng.heads = true;
+    eng.grid = grid;
+    if (pass) eng.pass = 2048;
+    eng.snaps = pass;
+    MallocAlloc alloc;
+    server::PrefixSlots cache(eng, 1 << 20, alloc);
+    Scheduler s(eng, opts(), &cache);
+    const Spec a{P(60, n), 9, sampled ? seeded(5) : server::Sampling{}};
+    Out first, other, again, none;
+    size_t at_first = 0;
+    SchedRequest r = make(a, first, eng);
+    r.on_token = [&, keep = r.on_token](uint32_t id) {
+      if (first.ids.empty()) at_first = eng.events.size();
+      return keep(id);
+    };
+    CHECK(s.submit(std::move(r)) != nullptr);
+    drain(s);
+    CHECK_EQ(saves(eng, 0, n), 1);
+    CHECK_EQ(saves(eng, at_first, n), 1);   // after the first id
+    CHECK(first.fin.begun != 0);
+    CHECK(s.submit(make({P(61, 7), 4, {}}, other, eng)) != nullptr);
+    drain(s);
+    size_t from = eng.events.size();
+    CHECK(s.submit(make(a, again, eng)) != nullptr);
+    drain(s);
+    CHECK_EQ(passes(eng, from), 0);
+    CHECK_EQ(again.fin.cached_tokens, n);
+    CHECK(again.ids == first.ids && again.ids.size() == 9);
+    from = eng.events.size();
+    Spec zero = a;   // nothing to generate: the restore alone
+    zero.max_tokens = 0;
+    CHECK(s.submit(make(zero, none, eng)) != nullptr);
+    drain(s);
+    CHECK_EQ(none.done_calls, 1);
+    CHECK(none.ids.empty() && passes(eng, from) == 0);
+  }
+  {
+    const uint32_t n = 75;
+    MockBatchEngine eng(4);
+    eng.peek = eng.heads = true;
+    eng.grid = grid;
+    MallocAlloc alloc;
+    server::PrefixSlots cache(eng, 1 << 20, alloc);
+    Scheduler s(eng, opts(), &cache);
+    Out writer, turn[4];
+    CHECK(s.submit(make({P(70, 6), 900, {}, 0, 0, true}, writer, eng)) != nullptr);
+    s.tick();
+    const auto beside = [&](const Spec& a, Out& out) {
+      const size_t from = eng.events.size();
+      CHECK(s.submit(make(a, out, eng)) != nullptr);
+      while (out.done_calls == 0) s.tick();
+      CHECK_EQ(writer.done_calls, 0);
+      return from;
+    };
+    const Spec a{P(71, n), 6, {}};
+    size_t from = beside(a, turn[0]);
+    CHECK_EQ(saves(eng, from, n), 0);
+    CHECK_EQ(saves(eng, from, grid), 1);
+    Spec next = a;                          // the chat's next turn, on the session of its answer
+    next.prompt.insert(next.prompt.end(), turn[0].ids.begin(), turn[0].ids.end());
+    next.prompt.push_back(7300);
+    beside(next, turn[1]);
+    CHECK_EQ(turn[1].fin.cached_tokens, uint32_t(n + turn[0].ids.size()));
+    from = beside(a, turn[2]);   // the first prompt again: read from the grid point, and its end stored
+    CHECK_EQ(turn[2].fin.cached_tokens, grid);
+    CHECK_EQ(saves(eng, from, n), 1);
+    from = beside(a, turn[3]);
+    CHECK_EQ(passes(eng, from), 0);
+    CHECK_EQ(turn[3].fin.cached_tokens, n);
+    CHECK(turn[2].ids == turn[0].ids && turn[3].ids == turn[0].ids);
+    s.cancel_all();
+    drain(s);
+  }
+  std::printf("a prompt's end: the first id before its snapshot; sent again no pass, the same ids; beside others from its "
+              "second time on\n");
+}
+
+// A request cancelled inside its prompt (its client hung up, or the server stops) ends after the prompt call in progress;
+// what was stored by then stays: the same prompt again restores there and generates a cold run's ids.
+void test_cancel_in_prompt() {
+  StateMockEngine e, cold;
+  for (uint32_t i = 0; i < 24; ++i) e.words.push_back(1000 + i);
+  cold.words = e.words;
+  EngineSlots slots(e, /*hooked=*/true);
+  MallocAlloc alloc;
+  server::PrefixSlots cache(slots, 1 << 20, alloc);
+  Scheduler s(slots, SchedulerOptions{}, &cache);
+  const std::vector<uint32_t> prompt = P(500, 30);
+  Finish fin;
+  std::shared_ptr<server::Job> job;
+  e.on_prefill_id = [&](uint32_t pos) {
+    if (pos == 10) s.cancel(job);   // inside the call that ends at 12
+  };
+  SchedRequest r;
+  r.prompt = prompt;
+  r.max_tokens = 8;
+  r.on_done = [&](const Finish& f) { fin = f; };
+  job = s.submit(r);
+  while (!job->finished()) CHECK(s.tick());
+  CHECK(fin.reason == Finish::Cancelled);
+  CHECK_EQ(e.p, 12u);
+  e.on_prefill_id = {};
+  std::vector<uint32_t> ids, want;
+  r.on_token = [&](uint32_t id) {
+    ids.push_back(id);
+    return true;
+  };
+  job = s.submit(r);
+  while (!job->finished()) CHECK(s.tick());
+  CHECK_EQ(fin.cached_tokens, 12u);
+  CHECK_EQ(e.prefilled, size_t(30));
+  cold.prefill(prompt);
+  for (int i = 0; i < 8; ++i) want.push_back(cold.step({}));
+  CHECK(ids == want);
+  std::printf("cancel in the prompt: stopped after the call to 12 of 30, the same prompt restores there, a cold run's ids "
+              "OK\n");
+}
+
+// Prompts beside a running answer that one call cannot hold are read in turn (pack_pass): the shortest first, those of
+// about one length in the order they came, the oldest never below one row in kOldestShare; with nothing decoding they
+// end together. Over a stand-in engine with each model's measured times: a prompt call's fixed time, a row and a further
+// request in it, a decode round by the requests in it.
+struct Timed {
+  const char* name;
+  uint32_t requests;                              // the server's
+  uint32_t cut, pass, passes, beside, one_pass;   // the engine's prompt calls (MockBatchEngine's)
+  bool equal;
+  double factor, run;               // run: ms of each further prompt in a call
+  std::vector<std::pair<double, double>> call;   // rows, ms: calls of one prompt; between them a line
+  std::array<double, 5> round;      // ms, of 1, 2, 4, 8 and 16 requests
+  std::array<double, 5> ids;        // a request's ids a round there
+};
+const Timed kTimed[] = {
+    {"Inkling 2 Mini, two cards", 16, 4096, 2048, 2, 0, 1024, true, 4, 25,
+     {{35, 74}, {192, 100}, {384, 143}, {704, 181}, {960, 215}, {1344, 280}, {1920, 345}, {2624, 440}, {4096, 580}, {8105, 1256}},
+     {13, 18, 25.8, 34, 46}, {2.85, 2.62, 2.5, 2, 1.6}},
+    {"Inkling 2 Mini, one card", 8, 4096, 2048, 1, 0, 0, false, 4, 25, {{35, 99}, {1792, 483}, {4096, 796}},
+     {15, 21, 30, 44, 60}, {2.85, 2.62, 2.5, 2, 1.6}},
+    {"Qwen3.8-27B, two cards", 16, 8192, 4096, 2, 0, 0, false, 4, 7,
+     {{32, 42}, {192, 135}, {320, 176}, {576, 261}, {832, 370}, {1408, 568}, {2048, 735}, {4096, 1308}, {8192, 2175}},
+     {23.6, 28.1, 38.4, 42.8, 60}, {3.6, 3.5, 3.2, 2.8, 2}},
+    {"Qwen3.8-27B, one card", 8, 4096, 4096, 1, 0, 0, false, 4, 4, {{32, 60}, {192, 180}, {512, 397}, {2048, 1094}, {4096, 2137}},
+     {38, 45, 58, 75, 110}, {3.6, 3.5, 3.2, 2.8, 2}},
+    {"Muse Glimmer 1.5, two cards", 16, 4096, 4096, 1, 512, 0, false, 4, 0,
+     {{33, 46}, {160, 135}, {384, 225}, {712, 353}, {2048, 632}, {6148, 1982}}, {22.1, 24.7, 27, 34.1, 48}, {3.7, 3.3, 2.6, 2.5, 2}},
+    {"Muse Glimmer 1.5, one card", 8, 4096, 4096, 1, 256, 0, false, 4, 0,
+     {{33, 65}, {160, 134}, {256, 215}, {704, 541}, {2048, 1148}, {4096, 2300}}, {34, 38, 44, 56, 80}, {3.7, 3.3, 2.6, 2.5, 2}},
+    {"Qwen4-35B-A3B, two cards", 16, 8192, 2048, 4, 0, 0, false, 4, 5,
+     {{43, 30}, {768, 136}, {2656, 243}, {3766, 321}, {6577, 558}, {8192, 680}}, {8.4, 10.4, 15.4, 21.8, 35.3}, {2.6, 2.5, 2.5, 2.5, 2.5}},
+    {"Qwen4-35B-A3B, one card", 8, 4096, 4096, 1, 0, 0, false, 4, 4, {{43, 32}, {251, 98}, {2679, 352}, {4096, 436}},
+     {10, 13, 18, 29, 45}, {2.6, 2.5, 2.5, 2.5, 2.5}},
+    {"Flash-Next, two cards", 16, 8192, 2048, 4, 0, 2048, true, 3, 10, {{32, 62}, {1659, 452}, {4072, 754}, {8192, 1383}},
+     {12.5, 18, 25, 38.7, 66.3}, {2.8, 3, 2.65, 2.6, 2.4}},
+};
+double call_ms(const Timed& m, double rows, size_t prompts) {
+  size_t i = 1;
+  while (i + 1 < m.call.size() && rows > m.call[i].first) ++i;
+  const auto [r0, t0] = m.call[i - 1];
+  const auto [r1, t1] = m.call[i];
+  return std::max(t0 + (rows - r0) * (t1 - t0) / (r1 - r0), 0.5 * m.call[0].second) + m.run * double(prompts - 1);
+}
+
+struct Arrival {
+  double at;
+  uint32_t ids;
+  uint32_t rounds = 150;   // its answer's
+};
+
+struct Read {
+  std::vector<double> first;   // s from its arrival to its first id, a prompt each
+  double pause = 0;            // the running answer's longest, s
+  double usual = 0;            // ... the median of those that hold a prompt call
+  double read = 0;             // the prompts' ids over the time to the last first id, t/s
+  double rate = 0;             // ... and its t/s, until the last prompt's first id
+  double total = 0;            // s to the last answer's end
+  std::vector<std::vector<std::pair<uint32_t, uint32_t>>> calls;
+  double median() const {
+    std::vector<double> f = first;
+    std::ranges::sort(f);
+    return f[f.size() / 2];
+  }
+};
+
+double at_width(const std::array<double, 5>& v, size_t n) {   // between the widths measured: a line
+  const double x = std::log2(double(n));
+  const size_t i = std::min<size_t>(3, size_t(x));
+  return v[i] + (v[i + 1] - v[i]) * (x - double(i));
+}
+
+Read read_beside(const Timed& m, const std::vector<Arrival>& in, bool answer, uint32_t pool_ids = 0, uint32_t slots = 16,
+                 uint32_t answer_ids = 1000) {
+  MockBatchEngine eng(slots, 131072);
+  configure(eng);
+  eng.cut = m.cut;
+  eng.pass = m.pass;
+  eng.n_passes = m.passes;
+  eng.beside_rows = m.beside;
+  eng.one_pass_rows = m.one_pass;
+  eng.equal = m.equal;
+  eng.factor = m.factor;
+  eng.grid = 64;
+  std::mt19937 noise(7);   // a call takes up to 6 % more or less than the figure
+  eng.prefill_cost = [&](uint32_t rows, size_t prompts) {
+    return call_ms(m, rows, prompts) * (0.94 + 0.12 * double(noise()) / double(std::mt19937::max())) / 1e3;
+  };
+  for (size_t n = 1; n <= slots; ++n) eng.step_costs.push_back(at_width(m.round, n) / 1e3);
+  if (pool_ids != 0) {
+    eng.blk = 2048;
+    eng.pool = (pool_ids + eng.blk - 1) / eng.blk;
+  }
+  SchedulerOptions o = opts();
+  o.clock = [&eng] { return eng.clock; };
+  o.queue_depth = 4096;
+  Scheduler s(eng, o);
+  Out a;
+  if (answer) {
+    CHECK(s.submit(make({P(400, answer_ids), 100000, {}, 0, 0, true}, a, eng)) != nullptr);
+    while (a.ids.size() < 20) s.tick();
+  }
+  const double t0 = eng.clock;
+  const size_t calls = pass_calls(eng).size(), rounds = a.ids.size();
+  std::vector<Out> out(in.size());
+  size_t sent = 0;
+  const auto done = [&] { return std::ranges::all_of(out, [](const Out& x) { return x.done_calls != 0; }); };
+  while (!done()) {
+    if (sent < in.size() && s.waiting() == 0 && s.active() == 0) eng.clock = std::max(eng.clock, t0 + in[sent].at);
+    for (; sent < in.size() && t0 + in[sent].at <= eng.clock; ++sent)
+      CHECK(s.submit(make({P(uint32_t(500 + sent), in[sent].ids), in[sent].rounds, {}, 0, 0, true}, out[sent], eng)) != nullptr);
+    s.tick();
+  }
+  Read r;
+  r.total = eng.clock - t0;
+  double last = 0;
+  for (size_t i = 0; i < in.size(); ++i) {
+    CHECK_EQ(out[i].ids.size(), size_t(in[i].rounds));
+    r.first.push_back(out[i].t[0] - t0 - in[i].at);
+    last = std::max(last, out[i].t[0]);
+  }
+  std::vector<size_t> width;   // the requests of each round the answer is in
+  for (const std::string& e : eng.events)
+    if (e.rfind("step", 0) == 0) width.push_back(size_t(std::ranges::count(e, ' ')));
+  double ids = 0;
+  std::vector<double> held;
+  for (size_t i = rounds; answer && i < a.t.size() && a.t[i] <= last; ++i) {
+    r.pause = std::max(r.pause, a.t[i] - a.t[i - 1]);
+    if (a.t[i] - a.t[i - 1] > at_width(m.round, width.at(i)) / 1e3 + 0.02) held.push_back(a.t[i] - a.t[i - 1]);
+    ids += at_width(m.ids, width.at(i));
+  }
+  r.rate = ids / (last - t0);
+  std::ranges::sort(held);
+  r.usual = held.empty() ? 0 : held[held.size() / 2];
+  for (const Arrival& x : in) r.read += x.ids / (last - t0);
+  s.cancel_all();
+  drain(s);
+  r.calls = pass_calls(eng);
+  r.calls.erase(r.calls.begin(), r.calls.begin() + long(calls));
+  return r;
+}
+
+// The same where the call beside the answer is a whole pass (no budget, or one the measured calls say a pass fits).
+void test_whole_pass_in_turn() {
+  MockBatchEngine eng(4, 8192);
+  configure(eng);
+  eng.cut = 2048;
+  eng.pass = 2048;
+  SchedulerOptions o = opts();
+  o.stall_ms = 0;
+  Scheduler s(eng, o);
+  const Spec answer{P(330, 100), 60, {}};
+  Out a, b[3];
+  CHECK(s.submit(make(answer, a, eng)) != nullptr);
+  while (a.ids.empty()) s.tick();
+  const size_t before = pass_calls(eng).size();
+  for (uint32_t i = 0; i < 3; ++i) CHECK(s.submit(make({P(331 + i, 6000), 4, {}}, b[i], eng)) != nullptr);
+  drain(s);
+  const auto calls = pass_calls(eng);
+  CHECK(calls.at(before) == (std::vector<std::pair<uint32_t, uint32_t>>{{1, 2048}}));
+  CHECK(calls.at(before + 1) == (std::vector<std::pair<uint32_t, uint32_t>>{{1, 2048}}));
+  CHECK_EQ(calls.at(before + 2).at(0).second, 1904u);   // the first ends in its third call
+  same_as_alone("a whole pass in turn, the answer", answer, a, 8192);
+  for (uint32_t i = 0; i < 3; ++i) same_as_alone("a whole pass in turn", {P(331 + i, 6000), 4, {}}, b[i], 8192);
+}
+
+void test_prompts_in_turn(bool every) {   // `every`: each model's figures (--prompts), else two models'
+  const auto many = [](size_t n, uint32_t ids) { return std::vector<Arrival>(n, Arrival{0, ids}); };
+  const auto say = [](const char* what, const Read& r) {
+    std::printf("  %-44s first ids %6.1f / %6.1f / %6.1f s (first, median, last), answer %5.1f t/s, pause usual %4.0f "
+                "longest %4.0f ms, read %5.0f t/s, %4zu calls, all done %6.1f s\n", what, std::ranges::min(r.first), r.median(),
+                std::ranges::max(r.first), r.rate, r.usual * 1e3, r.pause * 1e3, r.read, r.calls.size(), r.total);
+  };
+  for (const Timed& m : kTimed) {
+    if (!every && &m != &kTimed[0] && &m != &kTimed[8]) continue;
+    const uint32_t slots = m.requests, n = slots - 1;
+    std::printf("%s, %u prompts of 32,000 ids:\n", m.name, n);
+    const Read beside = read_beside(m, many(n, 32000), true, 0, slots), idle = read_beside(m, many(n, 32000), false, 0, slots);
+    say("one of them beside an answer", read_beside(m, many(1, 32000), true, 0, slots));
+    say("beside an answer", beside);
+    say("one beside an answer over 20,000 ids", read_beside(m, many(1, 32000), true, 0, slots, 20000));
+    say("beside an answer over 20,000 ids", read_beside(m, many(n, 32000), true, 0, slots, 20000));
+    say("nothing running", idle);
+    std::vector<Arrival> one = many(n, 32000);
+    one.back().ids = 500;
+    const Read small = read_beside(m, one, true, 0, slots), small_idle = read_beside(m, one, false, 0, slots);
+    say("one of them 500 ids, beside an answer", small);
+    std::printf("  %-44s %.2f s beside an answer, %.2f s with nothing running\n", "... its first id after", small.first.back(),
+                small_idle.first.back());
+    const double rate = 1024 / (call_ms(m, 1024, 1) + m.round[1]);   // ids a ms beside an answer
+    std::vector<double> share;
+    for (const double load : {0.8, 1.2}) {   // 1,000-id prompts at that share of what the card reads beside an answer
+      const double alone = read_beside(m, {{0, 100000}}, true, 0, slots).first[0];
+      std::vector<Arrival> stream{{0, 100000}};
+      for (double t = 0.01; t < 4.5 * alone; t += 1.0 / (rate * load)) stream.push_back({t, 1000, 20});
+      const Read r = read_beside(m, stream, true, 0, slots);
+      std::vector<double> shorts(r.first.begin() + 1, r.first.end());
+      std::ranges::sort(shorts);
+      share.push_back(r.first[0] / alone);
+      if (load < 1) say("... the answer beside them", r);
+      std::printf("  100,000 ids beside 1,000-id prompts at %3.0f %%    %6.1f s (alone %.1f s), the short ones %.2f s median, %.2f s "
+                  "at the 95th percentile\n", load * 100, r.first[0], alone, shorts[shorts.size() / 2], shorts[shorts.size() * 95 / 100]);
+    }
+    const Read tight = read_beside(m, many(n, 32000), true, 5 * 34816 + 8192, slots);
+    say("a pool of five such prompts", tight);
+    const Read tiny = read_beside(m, many(n, 33), true, 0, slots);
+    say("prompts of 33 ids", tiny);
+    std::string calls;
+    for (const auto& c : tiny.calls) calls += " " + std::to_string(c.size());
+    std::printf("  %-44s%s\n", "... prompts in each call", calls.c_str());
+
+    CHECK(std::ranges::min(beside.first) < std::ranges::max(beside.first) / 4);
+    CHECK(beside.median() < 0.65 * std::ranges::max(beside.first));
+    CHECK(small.first.back() < 3);
+    CHECK(share[0] < server::kOldestShare * 1.4 && share[1] < server::kOldestShare * 1.4);
+    for (const auto& c : tiny.calls)
+      for (const auto& [slot, k] : c) CHECK_EQ(k, 33u);
+    CHECK(std::ranges::min(idle.first) > 0.95 * std::ranges::max(idle.first));   // nothing decoding: they end together
+  }
+  std::printf("prompts beside an answer end one after the other, the shortest first; the oldest gets its share of a stream of "
+              "short ones; with nothing decoding they end together\n");
+}
+
+void run_all() {
+  test_cancel_in_prompt();
+  test_prompt_end();
   test_recompute_answers();
   test_batch_independence();
   test_per_row_stops();
   test_ends_after_every_truncate();
+  test_end_before_banned();
+  test_end_snapshot_beside();
+  test_snapshot_copies_never_end();
+  test_ready_beside();
   test_disconnect();
   test_cancel_all();
   test_queue_and_plan_at_grant();
@@ -2861,6 +4454,7 @@ int main() {
   test_callback_throws();
   test_first_id_peek();
   test_first_id_peek(true);
+  test_peek_cancelled();
   test_step_k_without_lookup();
   test_batched_admission(true);
   test_slot_lengths_pool();
@@ -2869,7 +4463,10 @@ int main() {
   test_pool_shared_first_id();
   test_pool_given_up_session_holds_nothing();
   test_pool_pauses_newest();
+  test_pause_counts_ids_once();
+  test_late_partner();
   test_pool_borrows();
+  test_grant_throws();
   test_pool_shared_pages();
   test_pool_full();
   test_replica_spread();
@@ -2880,16 +4477,38 @@ int main() {
   test_pairs_queue();
   test_replica_busy_card();
   test_replica_stepping_cards();
+  test_reach();
+  test_ring_rows();
+  test_walk();
+  test_kept_rows();
   test_pass_packing();
   test_pass_burst_hold();
   test_pass_snap();
   test_pass_sub_block_snaps();
+  test_replica_pass_snap();
+  test_replica_end_snapshot_beside();
+  test_replica_pool_lender();
+  test_system_point();
   test_replica_busy_card(true);
   test_replica_pass();
+  test_replica_prompts_in_turn();
   test_row_groups();
   test_stall_budget();
+  test_prompt_kv();
   test_layer_sliced_prefill();
   test_prefix_hint_snap();
+  test_whole_pass_in_turn();
+}
+
+int main(int argc, char** argv) {
+  if (argc > 1 && std::string(argv[1]) == "--prompts") {
+    test_prompts_in_turn(true);
+    return 0;
+  }
+  run_all();
+  test_prompts_in_turn(false);
+  MockBatchEngine::besides = true;   // every case again on engines whose end snapshots copy beside the steps
+  run_all();
   std::printf("scheduler_test: all cases passed\n");
   return 0;
 }

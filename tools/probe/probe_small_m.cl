@@ -1,7 +1,7 @@
 // probe_small_m.cl - stand-in small-M GEMMs: M = 1..16 activation
 // rows against Qwen3.8's decode weights through DPAS, one dequant per weight tile.
 //
-// PROBE kernels: no runtime path binds `psm` / `psm_quant`, no production file is touched.
+// PROBE kernels: no runtime path binds `psm` / `psm_quant`.
 // They read exactly the bytes gemv / gemv_i8w read (int4 g64 symmetric in layout 0 or 1,
 // the int8 lm_head's tiled bytes) and write exactly the partials gemv writes
 // (out[(s M + m) N + n]; the head's out[m N + n], already scaled), so the control and the
@@ -15,7 +15,7 @@
 //                or q (int8), exact; 2: int DPAS (k32) on int8 activations (psm_quant's per-row
 //                scale) - i8 x i4 for int4, i8 x i8 for the head
 //   ORIENT       0 (wB): weights on the B operand - a sub-group owns 16 output columns, one
-//                per lane, the rows are the A operand in blocks of 8 (sketch);
+//                per lane, the rows are the A operand in blocks of 8;
 //                1 (wA): weights on the A operand, 8 output columns per DPAS row, the tokens
 //                on B, one per lane - M <= 16 in one DPAS column block (oneDNN's)
 //   SPLITK       0 (grid): dimension 1 of the grid is the slice, as gemv; 1 (wg): NSGN

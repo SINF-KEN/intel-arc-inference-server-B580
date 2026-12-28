@@ -1,12 +1,7 @@
-// P-A: our own OpenCL C bf16 DPAS GEMM (`pf_gemm_bf16.cl`) on the Level Zero
-// list, timed, and checked against the sampled host reference. Until 2026-10-27 it was
-// also timed and checked against `gemm_bf16` (sycl-tla, the C2 control); that arm left with
-// the sycl-tla backend and the recorded comparison stands.
-//
-// Pre-registration: docs/08-decode-vs-prefill.md ("How prefill got here")
-// (folded there), committed before this file was built or run. Protocol: 8
+// A bf16 DPAS GEMM in OpenCL C (`pf_gemm_bf16.cl`) on the Level Zero
+// list, timed, and checked against the sampled host reference. Protocol: 8
 // replays, first 3 discarded, median of the last 5, 4 enqueues/replay, one
-// discarded warm-up -- the project standard every prefill probe uses.
+// discarded warm-up.
 //
 // The OpenCL kernel is launched through the raw L0 immediate list
 // (`runtime::prefill::Context::launch`).
@@ -57,7 +52,7 @@ uint32_t xorshift(uint32_t& v) {
 }
 
 // Exponent fixed at 124: magnitude in [0.125, 0.25), so no dot product over
-// K = 17408 reaches the fp32 range. Same generator P2/A24/A28's probes use.
+// K = 17408 reaches the fp32 range.
 uint16_t random_bf16(uint32_t& s) { return uint16_t((xorshift(s) & 0x807fu) | 0x3e00u); }
 
 std::vector<uint16_t> random_bf16s(size_t n, uint32_t seed) {
@@ -95,8 +90,7 @@ bool bitwise_equal(l0::Context& ctx, const void* a, const void* b, size_t bytes)
   return true;
 }
 
-// gemm_batched_test.cc's own bar, transcribed verbatim (the addendum's
-// pre-registered fallback): S = sum_k |A[m][k]*B[k][n]| in double;
+// The error bar: S = sum_k |A[m][k]*B[k][n]| in double;
 // |C_dev - C_ref| <= 64 * 2^-24 * S + 2^-24.
 struct Ratio {
   double max_abs_err = 0.0;

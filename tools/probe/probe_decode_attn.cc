@@ -1,11 +1,10 @@
 // probe_decode_attn - decode attention at depth.
 //
-//
 //   probe_decode_attn capture <snapshot> <ids> <outdir> [--steps 8] [--depths a,b,...] [--rows 4]
 //   probe_decode_attn arms <outdir> --M 1|4 [--depths a,b] [--arms t1,t2,...] [--tgt N]
 //                          [--rounds 5] [--reps 10] [--time]
 //
-// capture (P0 + the real inputs): loads the checkpoint at max_len 131072, prefills the
+// capture (the profile and the real inputs): loads the checkpoint at max_len 131072, prefills the
 // ids (tiled to the deepest depth), then for every depth rewinds Control::pos there and
 //   * replays the PROFILED captured list --steps times (pos rewound before each), and
 //     reports attn_prep / attn_decode / attn_reduce summed over the 16 FA layers, the
@@ -15,7 +14,7 @@
 //     m = 0..3 of an M = 4 verify at `depth`, and production's own M = 1 output for each.
 // Finally it writes that layer's KV (FA index 15) for positions [0, deepest + R) (R up to 8, the q of an M = 8 verify).
 //
-// arms (P1): standalone, no checkpoint. Arm 0 is src/kernels/attn.cl's attn_decode +
+// arms: standalone, no checkpoint. Arm 0 is src/kernels/attn.cl's attn_decode +
 // attn_reduce compiled at the probe's M (pda_v1_M<M>); every other arm is
 // probe_decode_attn.cl at one -D set (pda_<tag>_M<M>, tag P<ppw>_L<load>_D<dot>_F<pf>_R<red>,
 // optionally _Q<qblk>_G<256-GRF>_E<exp2>).
@@ -23,8 +22,6 @@
 // bitwise repeatability (two runs), arm 0's bitwise agreement with production's dumped
 // output, and (--time) interleaved rounds of --reps launches each, per-kernel L0
 // timestamps, median per arm and the median paired ratio arm 0 / arm.
-//
-// PROBE-ONLY: no production file is edited.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -124,7 +121,7 @@ float bf16f(uint16_t h) {
 }
 
 // ============================================================================
-// capture: P0 and the inputs
+// capture: the profile and the inputs
 // ============================================================================
 int run_capture(int argc, char** argv) {
   if (argc < 5) throw std::runtime_error("capture <snapshot> <ids> <outdir> [--steps S] [--depths ..] [--rows R]");

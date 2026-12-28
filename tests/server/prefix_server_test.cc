@@ -1,7 +1,7 @@
 // the request path with the prefix cache, over HTTP, on a
 // mock engine whose output depends on its state AND its KV cache (tests/server/mock.h,
 // StateMockEngine). Every sequence runs against two servers, the cache on and the cache
-// off (--prefix-cache-gb 0, today's reset() + full prefill); the responses must be equal,
+// off (--prefix-cache-gb 0: reset() + full prefill); the responses must be equal,
 // and the cached run's `cached_tokens` must be what the plan says.
 #include <algorithm>
 #include <atomic>
@@ -19,6 +19,8 @@
 
 #include "check.h"
 #include "runtime/prefill_chunks.h"
+#include "server/chat_format.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/prefix_cache.h"
 #include "server/server.h"
@@ -44,7 +46,8 @@ struct Fixture {
   // grid as the engines' 2048 is of 64, wide enough that the grid point (runtime::kGridMargin ids before the prompt's
   // end) of these tests' prompts lies above their last block end
   explicit Fixture(size_t cache_bytes, bool split = true, const std::string& disk_dir = "", uint32_t grid = 1,
-                   bool recompute = false) {
+                   bool recompute = false, size_t state_extra = 0) {
+    engine.state_extra = state_extra;
     for (int i = 0; i < 24; ++i) engine.words.push_back(tok.id_of("w" + std::to_string(i)));
     engine.grid = grid;
     if (grid > 1) engine.blk = 8 * grid;
@@ -59,7 +62,7 @@ struct Fixture {
     options.prefix_disk.dir = disk_dir;
     options.prefix_disk.cap_bytes = size_t(1) << 30;
     options.prefix_disk.model = "mock";
-    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options);
+    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options, &slots);
     CHECK(server->start());
   }
   ~Fixture() { server->stop(); }
@@ -80,7 +83,10 @@ struct Fixture {
     CHECK(response);
     Reply r;
     r.status = response->status;
-    if (r.status != 200) return r;
+    if (r.status != 200) {
+      r.content = response->body;
+      return r;
+    }
     const json j = json::parse(response->body);
     const json& msg = j.at("choices").at(0).at("message");
     r.content = msg.at("content").is_null() ? "" : msg.at("content").get<std::string>();
@@ -94,6 +100,7 @@ struct Fixture {
   MockTok tok;
   MockTemplate tmpl;
   StateMockEngine engine;
+  EngineSlots slots{engine};
   MallocAlloc alloc;
   server::Options options;
   std::unique_ptr<server::Server> server;
@@ -148,22 +155,28 @@ void test_rewind_without_snapshots() {
     }
   } engine;
   engine.words = {1, 2, 3};
-  server::PrefixSession session(engine, 0, nullptr);
+  server::PromptKv session;
+  const auto ask = [&](const std::vector<uint32_t>& prompt, uint32_t limit) {
+    const uint32_t restart = session.begin(prompt, engine.max_len(), limit, [&](uint32_t rows, uint32_t at) {
+      engine.move_prompt_kv(rows, at);
+    });
+    engine.truncate_to(restart);
+    engine.prefill({prompt.begin() + restart, prompt.end()});
+    session.ids = prompt;
+    return restart;
+  };
   const std::vector<uint32_t> ids{1, 2, 3, 4};
-  const auto serve = [&] { return session.begin(ids, false, false, {}, nullptr, true).restart; };
+  const auto serve = [&] { return ask(ids, 1); };
   CHECK_EQ(serve(), 0u);
   const uint64_t cold = engine.state;
   engine.consume(5);
-  session.fed(5);
   CHECK_EQ(serve(), 3u);
   CHECK_EQ(engine.state, cold);
-  session.fail();
-  CHECK_EQ(serve(), 0u);
-  CHECK_EQ(session.begin(ids).restart, 0u);
+  session = {};
   CHECK_EQ(serve(), 0u);
   bool threw = false;
   try {
-    session.begin({1, 7, engine.bad_id}, false, false, {}, nullptr, true);
+    ask({1, 7, engine.bad_id}, 1);
   } catch (const std::runtime_error&) {
     threw = true;
   }
@@ -174,9 +187,6 @@ void test_rewind_without_snapshots() {
   // The title and its reply fit exactly in the free tail. A retry of the title must
   // preserve the long prompt, including every row the reply wrote over.
   const std::vector<uint32_t> review(1000, 7), title{8, 9, 10, 11};
-  const auto ask = [&](const std::vector<uint32_t>& prompt, uint32_t limit) {
-    return session.begin(prompt, false, false, {}, nullptr, true, limit).restart;
-  };
   CHECK_EQ(ask(review, 8), 0u);
   const uint64_t expected = engine.state;
   CHECK_EQ(ask(title, 20), 0u);
@@ -190,7 +200,7 @@ void test_rewind_without_snapshots() {
   CHECK_EQ(ask(title, 5), 3u);   // grows beyond the saved rows
   CHECK_EQ(ask(review, 8), 0u);
   CHECK_EQ(ask(title, 4), 0u);
-  session.fail();
+  session = {};
   CHECK_EQ(ask(review, 8), 0u);
   CHECK_EQ(engine.state, expected);
 }
@@ -265,6 +275,45 @@ void test_failure() {
               " continues (Review Focus 3) OK\n", r2.cached);
 }
 
+// A call whose second card came too late, at every call of a request (its prompt pass, its first step, a later one): the
+// request is computed again and answers as a server where nothing happened, and what the failed pass's hooks stored is
+// never restored. A second time it is a 500 that says what to do, and the next request is served.
+void test_late_partner() {
+  const json conv = json::array({msg("system", words("sys", 21)), msg("user", "hello there")});
+  json next = conv;
+  next.push_back(msg("assistant", "w1 w2"));
+  next.push_back(msg("user", "y z"));
+  Fixture plain{0};
+  const auto want = plain.chat(conv, 9), after = plain.chat(next, 5);
+  for (const size_t bytes : {size_t(0), size_t(1) << 20})
+    for (const bool split : {false, true}) {
+      Fixture whole{bytes, split};
+      CHECK(whole.chat(conv, 9).out_ids == want.out_ids);
+      const uint32_t calls = whole.engine.calls;   // the request's where nothing happens
+      CHECK(calls >= 9);
+      for (uint32_t n = 1; n <= calls; ++n) {
+        Fixture f{bytes, split};
+        f.engine.late_calls = {n};
+        const auto r = f.chat(conv, 9);
+        CHECK_EQ(r.status, 200);
+        CHECK(r.out_ids == want.out_ids && r.content == want.content);
+        // computed again, but after the last call: the ids are all out by then
+        CHECK(n < calls ? f.engine.calls > calls : f.engine.calls == calls);
+        CHECK(f.chat(conv, 9).out_ids == want.out_ids);
+        CHECK(f.chat(next, 5).out_ids == after.out_ids);
+      }
+    }
+  Fixture f{size_t(1) << 20};
+  for (uint32_t n = 4; n < 20; ++n) f.engine.late_calls.insert(n);
+  const auto bad = f.chat(conv, 9);
+  CHECK_EQ(bad.status, 500);
+  CHECK(bad.content.find("--prefix-cache-gb") != std::string::npos);
+  f.engine.late_calls.clear();
+  CHECK(f.chat(conv, 9).out_ids == want.out_ids);
+  std::printf("late partner: a request computed again after each of its calls, the same answer; a second time a 500 "
+              "that says what to do OK\n");
+}
+
 // A client that hangs up during its prompt pass stops it at the next snapshot point (every 4 ids here), not at the
 // prompt's end: the same request again restores from the last block the pass stored and answers as a server with no
 // cache does, and the request after it runs normally.
@@ -275,7 +324,7 @@ void test_hang_up_mid_prompt() {
   t.on.engine.on_prefill_id = [&](uint32_t pos) {
     if (pos != 10 || hung_up) return;
     while (!hung_up) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));   // the client's close reaches the server's socket
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));   // outlive one kClientPoll (200 ms) after close
   };
   {
     httplib::Client client("127.0.0.1", t.on.server->bound_port());
@@ -490,7 +539,41 @@ void test_small_budget() {
   std::printf("small budget: 4 turns under a 96-byte budget agree with the cold server OK\n");
 }
 
-// Thinking budget 0 without the split: the close is fed before the first id, after the prompt-end hook whose snapshot
+// Sixteen chats, one after the other, on a cache with room for three snapshots of each (every prompt takes one at each
+// block end): each chat's next turn starts where its first ended and answers as the server without a cache.
+void test_sixteen_chats() {
+  constexpr size_t kExtra = 248, kState = kExtra + sizeof(uint64_t), kKv = sizeof(uint32_t);
+  constexpr uint32_t kChats = 16, kAnswer = 9;
+  const auto first = [](uint32_t i) {
+    return json::array({msg("system", words("s" + std::to_string(i) + "x", 40)), msg("user", "first question")});
+  };
+  Fixture off(0, false);
+  std::vector<Fixture::Reply> want;
+  size_t room = 0, all = 0;
+  for (uint32_t i = 0; i < kChats; ++i) {
+    want.push_back(off.chat(first(i), kAnswer));
+    const size_t n = want.back().prompt_ids.size() + kAnswer;
+    room += n * kKv + 3 * (kState + 4 * kKv);
+    all += n * kKv + n / 4 * kState;
+  }
+  CHECK(all > 3 * room);
+  Fixture on(room, false, "", 1, false, kExtra);
+  for (uint32_t i = 0; i < kChats; ++i) CHECK(on.chat(first(i), kAnswer).out_ids == want[i].out_ids);
+  for (uint32_t i = 0; i < kChats; ++i) {
+    json next = first(i);
+    next.push_back(msg("assistant", want[i].content));
+    next.push_back(msg("user", "more"));
+    const auto a = on.chat(next, kAnswer), b = off.chat(next, kAnswer);
+    CHECK(a.status == 200 && b.status == 200);
+    CHECK(a.out_ids == b.out_ids);
+    CHECK_EQ(a.cached, uint32_t(want[i].prompt_ids.size()) + kAnswer);
+    CHECK(on.alloc.live <= room);
+  }
+  std::printf("sixteen chats: every next turn starts where its chat ended, in %zu B for %zu B of entries OK\n", room,
+              all);
+}
+
+// Thinking budget 0 without the split: the close is fed before the first id, after the prompt's end whose snapshot
 // stores its state and KV only after the first id is out. That snapshot must still hold the state at the prompt's end -
 // a prompt that continues the first one restores there and answers as the cold server does, which it could not if the
 // stored state had already read the close.
@@ -516,20 +599,18 @@ void test_budget_zero_unsplit() {
 }
 
 // A restarted server (a new Server over the same disk directory) restores turn 2 of a conversation from the files its
-// first life wrote, and answers as a server with no cache does. `late_kv`: the first life's engine lands the block
-// hooks' KV copies only as its prefill returns, so a file written before then would hold bytes that never were KV, and
-// the system prompt is long enough that the prefill holds back more entries (a block and a snapshot every 4 ids) than
+// first life wrote, and answers as a server with no cache does. `long_prompt`:
+// the system prompt is long enough that its pass stores more entries (a block and a snapshot every 4 ids) than
 // the write queue takes (64): every one of them must still reach the disk, and the request end's snapshot after them.
-void test_disk_restart(bool late_kv) {
+void test_disk_restart(bool long_prompt) {
   const char* tmp = std::getenv("TMPDIR");
   std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/prefix_server_disk.XXXXXX";
   CHECK(::mkdtemp(dir.data()) != nullptr);
-  const std::string system = words("sys", late_kv ? 150 : 37);
+  const std::string system = words("sys", long_prompt ? 150 : 37);
   json conv = json::array({msg("system", system), msg("user", "first question here")});
   Fixture::Reply r1;
   {
     Fixture first(size_t(1) << 20, true, dir);
-    first.engine.late_kv = late_kv;
     r1 = first.chat(conv, 9);
     CHECK_EQ(r1.cached, 0u);
   }
@@ -547,15 +628,123 @@ void test_disk_restart(bool late_kv) {
   CHECK_EQ(r2.cached, uint32_t(r1.prompt_ids.size() + 9));
   std::filesystem::remove_all(dir);
   std::printf("disk restart%s: a new server over the directory restores turn 2 at %u ids from disk, the reply a "
-              "cache-off server's\n", late_kv ? " (KV copies landing as the prefill returns)" : "", r2.cached);
+              "cache-off server's\n", long_prompt ? " (a prompt of more entries than the queue takes)" : "", r2.cached);
+}
+
+// The end of the system prompt and tools in a prompt's ids (server::SystemEnd), each format's markers one id each.
+void test_system_end() {
+  using server::ChatFormat, server::SystemEnd;
+  MockTok tok;
+  const auto end = [&](const ChatFormat& f, const std::string& prompt) -> uint32_t {
+    if (!SystemEnd::opens(f, prompt)) return 0;
+    const std::vector<uint32_t> ids = tok.encode(prompt);
+    return SystemEnd(f, tok)(ids);
+  };
+  const ChatFormat qwen, qwen4 = ChatFormat::qwen4(), inkling = ChatFormat::inkling();
+  const std::string sys = "<|im_start|> system \n a b c <|im_end|> \n ";
+  const std::string user = "<|im_start|> user \n hi <|im_end|> \n ";
+  CHECK_EQ(end(qwen, sys + user), 8u);
+  CHECK_EQ(end(qwen4, sys + sys + user), 16u);   // Qwen4's effort turn, then the request's system turn
+  CHECK_EQ(end(qwen, user + sys + user), 0u);    // the prompt opens with a user turn
+  CHECK_EQ(end(ChatFormat::kolibri(), sys + user), 0u);
+  CHECK_EQ(end(qwen, "user: hi"), 0u);           // another template
+  const std::string effort = "<|message_system|> effort <|end_message|> ", ask = "<|message_user|> hi <|end_message|> ";
+  const std::string tools = "<|message_system|> tools <|end_message|> <|message_system|> a b <|end_message|> ";
+  CHECK_EQ(end(inkling, tools + effort + ask), 7u);   // before the effort
+  CHECK_EQ(end(inkling, effort + ask), 0u);
+  std::printf("system end: each format's markers OK\n");
+}
+
+// Chats with the same system prompt and tools and different user texts: the first takes no snapshot of its own for them,
+// the second stores one at their end (on the engine's grid), the third starts there - by either API - and all answer as
+// the server without a cache. Other tools start cold. A system prompt under a quarter of a block gets no point, and a chat's
+// next turn, which restores past the point, takes none.
+void test_system_prompt() {
+  constexpr uint32_t kGrid = 8;
+  // `recompute`: a next turn restores prompt-pass state alone, what the server without a cache computes (the mock's decode
+  // writes an answer's ids without their place in a call's grid)
+  Fixture on(size_t(1) << 20, false, "", kGrid, /*recompute=*/true), off(0, false, "", kGrid, /*recompute=*/true);
+  on.tmpl.chatml = off.tmpl.chatml = true;
+  const auto both = [&](const json& conv, const json& extra) {
+    const auto a = on.chat(conv, 6, extra), b = off.chat(conv, 6, extra);
+    CHECK(a.status == 200 && b.status == 200);
+    CHECK(a.prompt_ids == b.prompt_ids);
+    CHECK(a.out_ids == b.out_ids);
+    return a;
+  };
+  const auto tool = [](const std::string& name) {
+    return json::parse(R"({"tools": [{"type": "function", "function": {"name": ")" + name +
+                       R"(", "parameters": {"type": "object"}}}]})");
+  };
+  const std::string system = words("sys", 100);
+  // user texts long enough that a prompt's own grid point lies inside them
+  const auto chat = [&](const std::string& user) {
+    return json::array({msg("system", system), msg("user", words(user, 12))});
+  };
+  const auto a = both(chat("alpha"), tool("read"));
+  CHECK_EQ(a.cached, 0u);
+  const uint32_t open = on.tok.id_of("<|im_start|>");
+  const auto point = [&](const Fixture::Reply& r) {   // the end of the system prompt and tools, on the grid
+    return uint32_t(std::find(r.prompt_ids.begin() + 1, r.prompt_ids.end(), open) - r.prompt_ids.begin()) / kGrid * kGrid;
+  };
+  const auto stops = [&](uint32_t p) { return std::ranges::count(on.slots.call_ends, p); };   // the prompt calls that end there
+  const uint32_t at = point(a);
+  CHECK(at % on.engine.blk != 0);   // no block end: the point is its own
+  CHECK_EQ(stops(at), 0);   // the first chat with them pays nothing
+  json turn = chat("alpha");
+  turn.push_back(msg("assistant", a.content));
+  turn.push_back(msg("user", words("more", 12)));
+  CHECK(both(turn, tool("read")).cached > at);
+  CHECK_EQ(stops(at), 0);
+  const auto second = both(chat("omega"), tool("read"));
+  CHECK(second.cached < at);
+  CHECK_EQ(stops(at), 1);
+  const auto b = both(chat("beta"), tool("read"));
+  CHECK_EQ(b.cached, at);
+  CHECK_EQ(stops(at), 1);   // stored already
+  const auto c = both(chat("alpha"), tool("write"));
+  CHECK_EQ(c.cached, 0u);
+  CHECK_EQ(stops(point(c)), point(c) == at ? 1 : 0);
+
+  // the Messages API: the same system text, no tools, after two chat completions with it
+  const auto g = both(chat("gamma"), json::object());
+  CHECK_EQ(g.cached, 0u);
+  const uint32_t bare = point(g);
+  const auto bare0 = stops(bare);
+  both(chat("epsilon"), json::object());
+  CHECK_EQ(stops(bare), bare0 + 1);
+  httplib::Client client("127.0.0.1", on.server->bound_port());
+  const json body = {{"model", "m"}, {"max_tokens", 6}, {"system", system},
+                     {"messages", json::array({msg("user", words("delta", 12))})}};
+  const auto response = client.Post("/v1/messages", body.dump(), "application/json");
+  CHECK(response);
+  CHECK_EQ(response->status, 200);
+  // to the other server too: the mock tokenizers number words in the order they meet them
+  CHECK(httplib::Client("127.0.0.1", off.server->bound_port()).Post("/v1/messages", body.dump(), "application/json"));
+  const json usage = json::parse(response->body).at("usage");
+  CHECK_EQ(usage.at("cache_read_input_tokens").get<uint32_t>(), bare);
+  CHECK_EQ(stops(bare), bare0 + 1);
+
+  const auto small = [&](const std::string& user) {
+    return json::array({msg("system", words("few", 10)), msg("user", words(user, 12))});
+  };
+  const uint32_t few = point(both(small("alpha"), json::object()));
+  both(small("omega"), json::object());
+  CHECK_EQ(both(small("beta"), json::object()).cached, 0u);
+  CHECK_EQ(stops(few), 0);
+  std::printf("system prompt: a new chat with the same system prompt and tools restores at %u of %u, by either API; "
+              "other tools and a short system prompt start cold OK\n", at, uint32_t(b.prompt_ids.size()));
 }
 
 }  // namespace
 
 int main() {
   test_rewind_without_snapshots();
+  test_system_end();
+  test_system_prompt();
   test_conversation();
   test_failure();
+  test_late_partner();
   test_hang_up_mid_prompt();
   test_sampling();
   test_same_prompt();
@@ -565,6 +754,7 @@ int main() {
   test_grid();
   test_grid_recompute();
   test_small_budget();
+  test_sixteen_chats();
   test_budget_zero_unsplit();
   test_disk_restart(false);
   test_disk_restart(true);

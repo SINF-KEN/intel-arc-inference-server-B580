@@ -3,11 +3,14 @@
 //   1. pack_rows: blocks first fit into 8-row blocks in run order, never across an 8-row edge; the list is the first
 //      whose rows hold the blocks used and whose slots hold the runs (four requests at K 3 take the 16-row list, not
 //      the 32-row one; without a 16-row list the 32-row one; eight blocks the 32- or 64-row list over eight slots).
+//      every_list_rows: the lists over every request - past eight requests the 64-row one, which takes sixteen requests
+//      at K 3 and refuses blocks past eight 8-row blocks (each session group then has its own list).
 //   2. fill_seqs_table / fill_proj_table: the words the SEQS kernels read, and their refusals (a block outside the
 //      list, twice, two blocks on a row, K not rows - 1, a draft block across an 8-row edge).
 //   3. A mock drafter over the table - row-wise steps and a block-aware step that reads a block's rows from its first
 //      row on, as the DPAS attention part does - gives every request's rows the same values packed beside others as
-//      drafted alone in the 8-row list, at every list and every mix of K.
+//      drafted alone in the 8-row list, at every list and every mix of K; sixteen requests in the one 64-row list also as
+//      in the two groups' 32-row lists.
 //   4. A mock rows projection: one table-driven pass a group writes each session's ring the same as each session's
 //      own projection of its committed rows.
 #include <cstdint>
@@ -20,6 +23,7 @@
 #include "check.h"
 #include "kernels/dflash_dims.h"
 #include "runtime/dflash/dflash_rows.h"
+#include "runtime/draft_deeper.h"
 
 namespace rd = runtime::dflash;
 namespace kd = kernels::dflash;
@@ -97,6 +101,7 @@ int main() {
   const std::vector<rd::SeqsList> four = {{kd::kM, kd::kSeqs}, {kd::kSeqsRowsHalf, kd::kSeqs}, {kd::kSeqsRows, kd::kSeqs}};
   const std::vector<rd::SeqsList> no16 = {{kd::kM, kd::kSeqs}, {kd::kSeqsRows, kd::kSeqs}};
   const std::vector<rd::SeqsList> every = {{kd::kSeqsRows, kd::kSeqsWide}, {kd::kSeqsRowsWide, kd::kSeqsWide}};
+  const std::vector<rd::SeqsList> sixteen = {{kd::kSeqsRowsWide, kd::kSeqsMost}};   // nine to sixteen requests
 
   // 1. packing and the list
   {
@@ -122,6 +127,32 @@ int main() {
     CHECK_EQ(rd::pack_rows(eight_k7, every).rows, kd::kSeqsRowsWide);
     const uint32_t five_k7[] = {8, 8, 8, 8, 8};
     CHECK_EQ(rd::pack_rows(five_k7, four).rows, 0u);   // five blocks: no list of four
+    // the lists over every request, by the requests and the scratch's rows
+    using Rows = std::vector<uint32_t>;
+    CHECK((rd::every_list_rows(4, 32) == Rows{32}));
+    CHECK((rd::every_list_rows(8, 64) == Rows{32, 64}));
+    CHECK((rd::every_list_rows(8, 32) == Rows{32}));
+    CHECK(rd::every_list_rows(8, 8).empty());
+    for (const uint32_t n : {9u, 12u, 16u}) {
+      CHECK((rd::every_list_rows(n, 64) == Rows{64}));
+      CHECK_EQ(kd::seqs_blocks(n), kd::kSeqsMost);
+    }
+    // Qwen4-35B-A3B's drafter takes sixteen requests in one pass, Flash-Next's eight
+    CHECK(rd::one_pass_requests(2048) == kd::kSeqsMost && rd::one_pass_requests(kd::kFlashNextHidden) == kd::kSeqsWide);
+    CHECK(kd::seqs_blocks(4) == kd::kSeqs && kd::seqs_blocks(5) == kd::kSeqsWide && kd::seqs_blocks(8) == kd::kSeqsWide);
+    CHECK_EQ(rd::pack_rows(Rows(16, 4), sixteen).rows, kd::kSeqsRowsWide);   // sixteen at K 3: all 64 rows
+    CHECK_EQ(rd::pack_rows(Rows(15, 4), sixteen).rows, kd::kSeqsRowsWide);
+    CHECK_EQ(rd::pack_rows(Rows(2, 4), sixteen).rows, kd::kSeqsRowsWide);    // two, one a group: the one list there is
+    CHECK_EQ(rd::pack_rows(Rows(8, 8), sixteen).rows, kd::kSeqsRowsWide);    // eight at K 7
+    CHECK_EQ(rd::pack_rows(Rows(9, 8), sixteen).rows, 0u);                   // nine: a list a group
+    CHECK_EQ(rd::pack_rows(Rows(16, 5), sixteen).rows, 0u);                  // sixteen at K 4: an 8-row block each
+    Rows deep(16, 4);
+    deep[5] = 5;   // one at K 4 among sixteen: a ninth 8-row block
+    CHECK_EQ(rd::pack_rows(deep, sixteen).rows, 0u);
+    deep.pop_back();
+    deep.pop_back();   // fourteen: thirteen at K 3 and the deeper one in eight
+    CHECK_EQ(rd::pack_rows(deep, sixteen).rows, kd::kSeqsRowsWide);
+    CHECK_EQ(rd::pack_rows(Rows(17, 1), sixteen).rows, 0u);
     const uint32_t bad[] = {9};
     CHECK(throws([&] { rd::pack_rows(bad, four); }));
   }
@@ -150,6 +181,15 @@ int main() {
     CHECK(throws([&] { rd::fill_seqs_table(t.data(), kd::kSeqsRowsHalf, kd::kSeqs, edge); }));
     const rd::SeqsBlock k_rows[] = {{0, 0, 4, 0, 2, 0, 0.0f, 0, 0}};
     CHECK(throws([&] { rd::fill_seqs_table(t.data(), kd::kSeqsRowsHalf, kd::kSeqs, k_rows); }));
+
+    {   // sixteen blocks in 64 rows: 192 words, the last block's at words 184 ..
+      CHECK_EQ(rd::seqs_table_words(kd::kSeqsRowsWide, kd::kSeqsMost), size_t(192));
+      std::vector<uint32_t> w(192, 0xABu);
+      const rd::SeqsBlock last[] = {{15, 60, 4, 9000, 3, 55, 0.7f, 3, 4}};
+      rd::fill_seqs_table(w.data(), kd::kSeqsRowsWide, kd::kSeqsMost, last);
+      for (uint32_t r = 0; r < kd::kSeqsRowsWide; ++r) CHECK_EQ(w[r], r < 60 ? 0xFFFFFFFFu : 15u);
+      CHECK(w[184] == 60 && w[185] == 4 && w[186] == 9000 && w[187] == 3 && w[188] == 55 && w[190] == 3 && w[191] == 4);
+    }
 
     std::vector<uint32_t> p(rd::seqs_table_words(kd::kSeqsRows, kd::kSeqs), 0xABu);
     const rd::ProjBlock c[] = {{1, 5, 3, 200}, {3, 12, 1, 40}};   // committed rows may sit across 8-row edges
@@ -196,6 +236,24 @@ int main() {
       for (size_t i = 0; i < runs.size(); ++i)
         CHECK(packed[i] == draft_pass(std::vector<Run>{Run{0, k, runs[i].pos, runs[i].anchor}}, four)[0]);
     }
+    // sixteen requests in the one list, K 3 for all and mixed, against the two groups' lists (sessions 0..7 and 8..15,
+    // block z session 8 g + z)
+    for (const bool mixed : {false, true}) {
+      std::vector<Run> runs, group[2];
+      for (uint32_t s = 0; s < kd::kSeqsMost; ++s) {
+        const Run r{s, mixed ? s % 3 + 1 : 3, 100 + 61 * s, 7 + 5 * s};
+        runs.push_back(r);
+        group[s / 8].push_back({s % 8, r.k, r.pos, r.anchor});
+      }
+      uint32_t rows = 0;
+      const auto one = draft_pass(runs, sixteen, &rows);
+      CHECK_EQ(rows, kd::kSeqsRowsWide);
+      for (uint32_t g = 0; g < 2; ++g) {
+        const auto two = draft_pass(group[g], every, &rows);
+        CHECK_EQ(rows, kd::kSeqsRows);
+        for (uint32_t z = 0; z < 8; ++z) CHECK(one[8 * g + z] == two[z]);
+      }
+    }
   }
 
   // 4. the rows projection: one pass over every session's commits (eight blocks) writes every ring as each session's
@@ -221,6 +279,39 @@ int main() {
       table[t[r]][(f[2] + r - f[0]) % ring] = taps[r];
     }
     CHECK(own == table);
+  }
+
+  // 5. a draft behind a verify goes as deep as its list has room (draft_deeper): the lists of 16 and 32 rows in 8-row
+  // blocks, each run up to its own most
+  {
+    struct Run {
+      uint32_t k;
+    };
+    constexpr rd::SeqsList kLists[] = {{kd::kSeqsRowsHalf, kd::kSeqs}, {kd::kSeqsRows, kd::kSeqs}};
+    const auto deeper = [&](std::vector<uint32_t> ks, const std::vector<uint32_t>& most) {
+      const auto rows = [&](const std::vector<Run>& runs) {
+        std::vector<uint32_t> need;
+        for (const Run& r : runs) need.push_back(r.k + 1);
+        return rd::pack_rows(need, kLists).rows;
+      };
+      std::vector<Run> runs;
+      for (const uint32_t k : ks) runs.push_back({k});
+      const uint32_t before = rows(runs);
+      runtime::draft_deeper(runs, most, rows);
+      CHECK_EQ(rows(runs), before);
+      for (size_t i = 0; i < ks.size(); ++i) {
+        CHECK(runs[i].k >= ks[i]);
+        ks[i] = runs[i].k;
+      }
+      return ks;
+    };
+    using V = std::vector<uint32_t>;
+    CHECK((deeper({3, 1}, {7, 7}) == V{7, 7}));                   // two requests: a block each
+    CHECK((deeper({1, 1}, {7, 2}) == V{7, 2}));                   // no deeper than its most
+    CHECK((deeper({3, 3, 3, 3}, {7, 7, 7, 7}) == V{3, 3, 3, 3}));   // 16 rows, all taken
+    CHECK((deeper({3, 1, 3, 1}, {7, 7, 7, 7}) == V{3, 3, 3, 3}));   // the rows two left free
+    CHECK((deeper({7, 7, 1, 1}, {7, 7, 7, 7}) == V{7, 7, 7, 7}));   // 32 rows
+    CHECK((deeper({7, 7, 7, 7, 7}, {7, 7, 7, 7, 7}) == V{7, 7, 7, 7, 7}));   // no list takes five: as asked
   }
 
   std::printf("dflash_rows_test: PASS\n");

@@ -11,6 +11,7 @@ inline constexpr unsigned kSpineM = 16;
 // DSpine's draft attention part on DPAS (df_attn_dpas.cl at M 16): its KS and the ring keys a work-group
 inline constexpr unsigned kSpineAttnKs = 1, kSpineAttnPb = 128;
 inline constexpr unsigned kTopK = 16, kQs = 16;
+inline constexpr unsigned kFlashNextHidden = 2560;   // Flash-Next's drafter (kernels::dflash::kFlashNext)
 inline constexpr unsigned kWg = 256;       // df_prep's, df_topk's, df_select's work-group
 inline constexpr unsigned kAttnPb = 64, kAttnWg = 128;   // df_attn_part: ring offsets per block, its work-group
 // the batched draft's blocks - one a sequence slot of a card (runtime::SlotDims::kMaxSeqs).
@@ -22,6 +23,13 @@ inline constexpr unsigned kSeqsRows = kSeqs * kM;
 // serves four requests)
 inline constexpr unsigned kSeqsWide = 8;
 inline constexpr unsigned kSeqsRowsWide = kSeqsWide * kM;
+// the most requests on two cards (nine to sixteen) in one pass of those 64 rows: sixteen blocks of up to four rows
+// (K 3), or fewer deeper ones - as many as the eight 8-row blocks hold
+inline constexpr unsigned kSeqsMost = 16;
+// the blocks a list over `requests` requests binds: four, eight or sixteen
+inline constexpr unsigned seqs_blocks(unsigned requests) {
+  return requests > kSeqsWide ? kSeqsMost : requests > kSeqs ? kSeqsWide : kSeqs;
+}
 // the batched lists between: up to four blocks in two 8-row DPAS row blocks (16 rows), and a block may share its 8-row
 // block with others in every list - the host packs each block (k + 1 rows) into the first 8-row block with room
 // (runtime/dflash/dflash_rows.h), so four requests at K 3 take 16 rows and eight take 32 (eight blocks in a 32-row

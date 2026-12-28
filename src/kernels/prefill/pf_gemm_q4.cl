@@ -1,15 +1,13 @@
 // pf_gemm_q4 - pf_gemm_small (pf_gemm_small.cl) reading the int4 weights directly: no bf16 slab
-// (the short-chunk int4 path). After pf_gemm_small a short chunk's five Qwen3.8 linears cost ~220 ms, ~100 of it
-// pf_dequant_slab writing every weight as bf16 whatever the row count. Here each sub-group loads
+// (the short-chunk int4 path; pf_dequant_slab writes every weight as bf16 whatever the row count). Each sub-group loads
 // its columns' int4 words and group scales and converts them in registers, one launch for the
-// linear's whole N; nothing else of pf_gemm_small changes.
+// linear's whole N; the rest is pf_gemm_small's.
 //
 // **Bit-identical to the slab walk** (pf_dequant_slab, then pf_gemm / pf_gemm_small). The B
 // value is pf_dequant_slab's statement for statement - the same `^ 0x88888888`, the same
 // `((int)(u << (28 - 4 i))) >> 28` sign extension, `(float)qm8 * scale` with the f16 group scale
 // widened, the same single rne_bf16 - and the B fragment is the register image the slab's VNNI
-// transform read returns (element j of a k16 half = the pair (k 2j, k 2j + 1), the even k low;
-// the 2026-09-22 probe's pf_dequant8, measured bitwise over 71 M outputs). Each accumulator takes
+// transform read returns (element j of a k16 half = the pair (k 2j, k 2j + 1), the even k low). Each accumulator takes
 // pf_gemm_small's DPAS chain (per 32-k tile the k16 half 0 then 1, from zero), so the output is
 // pf_gemm's. tests/prefill/pf_gemm_test.cc holds the equality.
 //
@@ -224,9 +222,7 @@ __kernel void pf_gemm_q4(__global const ushort* restrict A, __global const uint*
       const uint k0 = g * GROUP + (uint)h * WG_K;
       ushort afrag[NR][2 * RA];
       // A's k moves in the BASE (k0 bf16 = 64-byte multiples), not the block's x coordinate: with
-      // the coordinate, IGC 2.41's layout-1 build read k 0..63 in every group (the read's payload
-      // kept its first x; the layout-0 build, with 2D weight reads beside it, did not) - found by
-      // probe_fused_small's bitwise gate, 2026-11-08.
+      // the coordinate, IGC's layout-1 build keeps the read payload's first x and reads k 0..63 in every group.
 #pragma unroll
       for (int r = 0; r < NR; ++r) read_a(A + k0, a_w - (int)(2u * k0), a_h, a_p, 0, (int)mb + RA * r, afrag[r]);
       if (g + 1 < num_groups)

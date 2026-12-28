@@ -1,5 +1,5 @@
 // under --parallel replica, host only: prompt lookup inside MTP on each card (server::Scheduler over
-// cli::ReplicaEngine over two scripted MTP cards with lookup inside them) against the serial server on one such card.
+// cli::ReplicaEngine over two scripted MTP cards with lookup inside them) against the one-request server on one such card.
 //   - each request's reply, and every iteration its card ran (the pending ids, the lookup proposals - wide ones and
 //     confirmed entries included - the per-step chosen MTP iterations), equal the same request alone on the serial
 //     server, sent one at a time and two at once (one a card): the policy state is the request's own;
@@ -18,6 +18,7 @@
 
 #include "check.h"
 #include "cli/replica_engine.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
 
@@ -91,7 +92,7 @@ std::vector<uint32_t> reemit(MockTok& t, const std::string& stem) {
   return s;
 }
 
-// `replica`: two cards behind the scheduler; otherwise the serial server on c0. MockTok numbers a word at its first
+// `replica`: two cards behind the scheduler; otherwise the one-request server on c0. MockTok numbers a word at its first
 // sight: every fixture sees the prompts in one order, then the script (the `stem` file re-emitted, on both cards).
 struct Fixture {
   Fixture(bool replica, const std::vector<std::string>& prompts, const std::string& stem, bool lookup = true) {
@@ -104,7 +105,7 @@ struct Fixture {
           std::vector<cli::ReplicaEngine::Card>{{&c0, 4096}, {&c1, 4096}}, false, true);
       server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options(lookup), engine.get());
     } else {
-      server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options(lookup));
+      server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options(lookup), &slots);
     }
     CHECK(server->start());
   }
@@ -120,6 +121,7 @@ struct Fixture {
   MockTok tok;
   MockTemplate tmpl;
   Card c0, c1;
+  EngineSlots slots{c0};
   std::unique_ptr<cli::ReplicaEngine> engine;
   std::unique_ptr<server::Server> server;
 };
@@ -161,7 +163,7 @@ void same(const char* what, const Trace& got, const Trace& want) {
   }
 }
 
-// The request alone on a fresh serial server.
+// The request alone on a fresh one-request server.
 Trace serial(const std::vector<std::string>& seen, const std::string& stem, const json& body) {
   Fixture s(false, seen, stem);
   const json choices = s.post(body);
@@ -186,7 +188,7 @@ void one_at_a_time() {
       CHECK(got.confirmed > 0 && got.wide > 0);   // entry and wide runs on the card
     }
     CHECK(rep.c1.proposals.empty());
-    std::printf("one request (%s): equal to the serial server, %zu lookup iterations (%zu wide, %zu confirmed), "
+    std::printf("one request (%s): equal to the one-request server, %zu lookup iterations (%zu wide, %zu confirmed), "
                 "%zu MTP (%zu per-step chosen)\n",
                 seeded ? "seeded" : "greedy", got.lookup, got.wide, got.confirmed, got.mtp, got.chosen);
   }

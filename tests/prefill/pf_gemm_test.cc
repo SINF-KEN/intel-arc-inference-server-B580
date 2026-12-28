@@ -1,6 +1,5 @@
 // pf_gemm (our DPAS GEMM on the L0 list) against a HOST fp64 reference at every shape the
-// prefill walk will hand it (until 2026-10-27 the reference was sycl-tla's
-// gemm_bf16_batched, matched bitwise). Only the LOGICAL rectangle (rows < M, cols < N) is
+// prefill walk will hand it. Only the LOGICAL rectangle (rows < M, cols < N) is
 // compared: pf_gemm computes 256-padded rows and columns that the walk never reads. P·V's
 // device K is the 256-padded depth; the extra P columns are exact +0.0 and add nothing.
 //
@@ -166,7 +165,7 @@ void slab_case(Dev& d, uint32_t M, uint32_t K, uint32_t Nfull) {
   verdict(name, t, K);
 }
 
-// (d) Parity program S2(a): the gate||up slab walk with `pf_silu_mul` fused into each slab
+// (d) The gate||up slab walk with `pf_silu_mul` fused into each slab
 // GEMM's epilogue, against the unfused pair -- the same GEMM into fp32 `partials` followed
 // by `pf_silu_mul` -- on the SAME operands. Device against device, and bitwise: a host
 // reference would be grading the device's `exp` as well, which is not what is in question.
@@ -462,6 +461,16 @@ int main() {
   }
   for (uint32_t M : {1u, 16u, 200u}) q4_case(d, M, 17408, 5120, 0, false);
   for (uint32_t M : {1u, 8u, 9u, 54u, 192u}) q4_case(d, M, 5120, 34816, 0, true);
+  // Qwen4-35B-A3B's and Flash-Next's mixer linears (one card, a tp card), which a short prompt chunk runs as pf_gemm_q4
+  // (runtime::qwen4exp::pf_q4_direct), and the hyper-connections' K (the up's 512 / 640, the down's 8192) on
+  // pf_gemm_small at a short chunk's rows
+  const std::pair<uint32_t, uint32_t> mixers[] = {{2048, 12288}, {2048, 9216}, {4096, 2048}, {2048, 6144},
+                                                  {2048, 2048},  {2560, 16384}, {2560, 13312}, {2560, 8192},
+                                                  {3072, 5120}};
+  for (const auto& [K, N] : mixers)
+    for (uint32_t M : {33u, 64u, 103u, 128u, 192u, 256u, 384u}) q4_case(d, M, K, N, 0, false);
+  for (uint32_t K : {512u, 640u, 8192u})
+    for (uint32_t M : {16u, 48u, 80u, 103u, 256u}) small_case(d, M, K, false);
   std::puts("pf_gemm_test OK");
   return 0;
 }

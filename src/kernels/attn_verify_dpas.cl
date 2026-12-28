@@ -1,6 +1,6 @@
 // attn_verify_dpas.cl - the verify step's attention on DPAS, in v2's blocking and partials.
 //
-// `attn_verify_dpas` (bf16 KV) / `attn_verify_dpas_kv8` (int8 KV, KV8 = 1) replace attn_v2.cl's
+// `attn_verify_dpas` (bf16 KV) / `attn_verify_dpas_kv8` (int8 KV, KV8 = 1) stand in for attn_v2.cl's
 // `attn_decode_v2` / kv8.cl's `attn_decode_v2_kv8` in an M >= 2 verify list when the capture's rule
 // (src/runtime/verify_attn.h) says so. They read the same attn_q and KV cache and write the SAME
 // partials, so the reduce is the existing `attn_reduce_v2` (`attn_reduce_v2_kv8`) of the
@@ -34,8 +34,7 @@
 // Per tile (pf_flash_attn.cl's idioms):
 //   S (8 rows x 16 keys per key atom) = sum over 16 dim atoms of DPAS(q atom, K^T atom): q from SLM
 //     (bf16, staged once), K^T by the transposed 32-bit 2D block read, surface height `end` (KV8: the
-//     same read over the int8 rows, 16 keys x 32 dims a message, each byte widened to its exact bf16 -
-//     it was one 16-byte load a key and dim atom);
+//     same read over the int8 rows, 16 keys x 32 dims a message, each byte widened to its exact bf16);
 //   QSPLIT = 1: q = hi + lo, hi = rne_bf16(q), lo = rne_bf16(q - hi), two DPAS per atom (hi first) -
 //     ~16 significant bits of q, against fp32 q in v2; QSPLIT = 0: hi alone (prefill's rounding);
 //   s = S * 1/16 (KV8: (S * k_scale) * 1/16); a row's keys past its bound pos + m, and every key of a
@@ -47,31 +46,28 @@
 //     as the DPAS A operand - S's layout, so P goes to PV with no data movement; V by the
 //     VNNI-transform 2D read (KV8: the 8-bit transform read, key pairs widened to exact bf16);
 //   PSPLIT = 1: P = hi + lo like q's (QSPLIT), two DPAS per key atom pair (hi first) - ~16 significant
-//     bits of p; PSPLIT = 0: hi alone. Why 1 ships (2026-11-04, docs/07-open-questions.md, "Recently answered"): P's
+//     bits of p; PSPLIT = 0: hi alone. Production builds take 1: P's
 //     bf16 rounding (2^-9 a weight) is not averaged away on real heads - their blocks' P V partly
-//     cancel in the merge, so a row's error grows to 1 - cos ~2e-5 against fp64 (v2: ~1e-8), and over
-//     16 FA layers that moved a DFlash verify row's logits by up to 9 and its argmax off the f32 top
-//     (t6_usage-loader, position 103). Random-data tests (cos ~0.99999 either way) cannot see it.
+//     cancel in the merge, so a row's error grows to 1 - cos ~2e-5 against fp64 (v2: ~1e-8), enough over
+//     16 FA layers to move a verify row's argmax. Random-data tests (cos ~0.99999 either way) cannot see it.
 // The KS slices of a row block merge in SLM in slice order 0, 1, ..., KS - 1 (attn_reduce_v2's
 // formulas: nmx = max; a = exp(m_a - nmx), b = exp(m_b - nmx); sm = fma(sm_a, a, sm_b b),
 // acc = fma(acc_a, a, acc_b b); both -INF: unchanged), the last slice writing the partial.
 //
 // ---------------------------------------------------------------------------------------------
-// PAIR = 1 (who computes what - every value, operand and order above is unchanged)
+// PAIR = 1 (who computes what - every value, operand and order is as above)
 // ---------------------------------------------------------------------------------------------
-// KT 32, DSPLIT 128 (two key atoms a tile, two sub-groups a row block). The profile at 150k, M = 4
-// found the walk latency-bound: one 12- or 24-
-// sub-group work-group a core, every row block's sub-groups reading (and, KV8, widening) the whole
-// V tile, the int8 K by one gather a key and atom, and ~100 registers spilled. Per tile step:
-//   S: sub-group ds of row block rb computes key atom ds only (its DPAS chain as before), scales and
+// KT 32, DSPLIT 128 (two key atoms a tile, two sub-groups a row block). It reads (and, KV8, widens) each V tile once
+// a slice instead of once a row block. Per tile step:
+//   S: sub-group ds of row block rb computes key atom ds only (its DPAS chain as above), scales and
 //     masks it, and the pair swaps the two atoms through SLM (barrier 1) - both then hold S whole
 //     and run the same softmax (bit-identical inputs, so identical P, corr, m, sm);
 //   P V: the pair publishes P (hi, lo) and corr in SLM (barrier 2); the slice's SPS sub-groups own
 //     dim atoms [a0, a0 + na) for EVERY row block, so each V element is read (and widened) once a
-//     slice. Each O accumulator takes corr then hi kh 0, hi kh 1, lo kh 0, lo kh 1 as before;
+//     slice. Each O accumulator takes corr then hi kh 0, hi kh 1, lo kh 0, lo kh 1 as above;
 //   PVX extra sub-groups a slice (M >= 3: 6 + 2 = 8, so a work-group is 32 sub-groups - a whole core
 //     at 256 GRF) only own dim atoms; while the pairs compute S they prefetch the step's V rows;
-//   the slice merge runs as before, split the same way: the dim owners merge O, the pair's ds 0 its
+//   the slice merge is split the same way: the dim owners merge O, the pair's ds 0 its
 //     sums and maxima; each slice's own row maxima go to SLM, and the merged maximum before slice k
 //     is their fmax chain (= the one-owner merge's nmx, or both -INF).
 // The steps a slice takes are ceil(ntile / KS) for every sub-group (two barriers each); a step past
@@ -85,15 +81,15 @@
 // its state bit for bit (corr = exp(0) = 1, p = 0, 0 x V = 0; or the whole-skip above); a DPAS output
 // row depends only on its A row; the row max and sum are per row (one component of the sub-group
 // reductions). So nothing in a row's result depends on M, its slot, or the other rows - PROVIDED one
-// lever setting (KT, KS, QSPLIT, PSPLIT) serves every M of a KV form. PACK changes a row's
+// setting (KT, KS, QSPLIT, PSPLIT) serves every M of a KV form. PACK changes a row's
 // slot only; DSPLIT, PAIR, PVX and GRF change who computes a value, not the value (production's M = 2..4
-// lines differ from M = 5..8's there, tests/kernels/attn_verify_bitwise_test.cc holds every M to the frozen
-// kernel word for word). Checked bitwise on the card, not assumed.
+// lines differ from M = 5..8's there; tests/kernels/attn_verify_bitwise_test.cc holds every M to one
+// reference build word for word).
 //
 // ---------------------------------------------------------------------------------------------
-// The levers (one define each; tools/probe sweeps them from this source) and what #errors
+// The knobs (one define each) and what #errors
 // ---------------------------------------------------------------------------------------------
-//   M       2..8 (16: the probe's record only - no reduce or list exists there)
+//   M       2..8 (16: tools/probe only - no reduce or list exists there)
 //   KT      32 | 64            keys per tile (16 is not built: the PV loop takes key atoms in pairs)
 //   PACK_H  0 (g) | 1 (h)
 //   KS      1 | 2 | 4 | 8      key slices per work-group
@@ -120,7 +116,7 @@
 // builds the 1024-lane shapes at 128 GRF only. SLM: q (RB x 4 KB, x 2 at QSPLIT) + the slice merge
 // (RB x 8 KB at KS > 1) + PAIR's exchange (512 B a sub-group, 1.5 KB a slice and row block) <= 128 KB.
 //
-// Heads: Qwen3.8's 24 q / 4 kv (Agnes shares them), or a tensor-parallel card's half, 12 q / 2 kv - the
+// Heads: Qwen3.8's 24 q / 4 kv, or a tensor-parallel card's half, 12 q / 2 kv - the
 // same groups of 6, so a work-group's walk, operands and order are the 24 / 4 build's for those heads (property R:
 // row for row bitwise the one-card kernel's heads 12 r .. 12 r + 11); the grid is (2, TGT). 16 q /
 // 2 kv (groups of 8, GQA 8) in wide lookup verify lists only - an M 8 build in row chunks (RCHUNK 16 / 32 / 64),
@@ -178,7 +174,7 @@
 // atom) runs the row's P V over V gathered in its path's order from that O - the same DPAS chain on the same operands -
 // and the slice merge, and writes the row's O words of the partial. So a row is bitwise the chain list's row of its
 // path, whatever the rest of the tree holds; a chain's tree is the one form's 16-row list exactly. The walk carries no
-// per-row loop: compiled into it, one made the whole walk 1.69x the one form's even where it never ran.
+// per-row loop: compiled into it, one slows the whole walk even where it never runs.
 #ifdef TREE
 #if M != 8 || !defined(RCHUNK) || KV8 || defined(KV_PAGED) || defined(BATCH_ROWS) || EAGER || !defined(CTRL_TREE)
 #error "attn_verify_dpas TREE: the one-card 8-row line in row chunks of the 16-row list, bf16 KV, unpaged, CTRL_TREE"
@@ -238,7 +234,7 @@
 // Xe cores, each walking its block over KS slices; split, the card runs 32 of KS / 2 slices each. Work-group z holds
 // slices z KSL .. z KSL + KSL - 1 (KSL = KS / 2) and walks their tiles exactly as the whole work-group's slices do (tile
 // i of the block in slice i % KS, the same steps and operands): each slice's state is the unsplit walk's. Work-group
-// 0 merges its slices in slice order into the partial as before (the merged state of slices 0 .. KSL - 1); work-group
+// 0 merges its slices in slice order into the partial (the merged state of slices 0 .. KSL - 1); work-group
 // 1 writes each of its slices' own state (mx, sm, acc[256]) after the list's partials in attn_part (XPART_AT: slice
 // s - KSL at [s - KSL][Q_HEADS][TGT][M][258]), and attn_verify_slice_merge, launched after it, adds them to the partial
 // in slice order by the walk's merge, op for op. So every partial word is the unsplit kernel's: bitwise.
@@ -291,7 +287,7 @@
 #define NKA (KT / 16)                 /* key atoms per tile */
 #define DS (HD / DSPLIT)              /* sub-groups sharing a row block */
 #define NDD (DSPLIT / 16)             /* dim atoms a sub-group owns */
-#define SSCALE 0.0625f                /* attn_v2's shipped form: exp and 1/16 */
+#define SSCALE 0.0625f                /* attn_v2's form: exp and 1/16 */
 #if PACK_H
 #define MB ((M + 7) / 8)
 #define RB (GQA * MB)
@@ -579,7 +575,7 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
 // S += q K^T for key atom `kbase` (16 keys from it, lane = key) of row block rb: 16 dim atoms ascending, hi then lo.
 #if KV8
 // int8 K: 16 keys x 32 dims a transposed 2D read (lane = key, dword z = its dims 32 kp + 4 z .. + 3; rows past
-// `end` read as 0 - widened, the zeros the old per-key load gave there), each dim atom widened to exact bf16.
+// `end` read as 0), each dim atom widened to exact bf16.
 #define S_ATOM(sacc_b, kbase)                                                                          \
   _Pragma("unroll") for (uint kp = 0; kp < NDA / 2; ++kp) {                                           \
     uint k8[8];                                                                                       \

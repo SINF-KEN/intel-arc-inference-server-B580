@@ -33,7 +33,7 @@ fi
     set_tests_properties(${name} PROPERTIES TIMEOUT 60
       ENVIRONMENT "B70_REQUIRE_GPU_LOCK=1" ENVIRONMENT_MODIFICATION "B70_GPU_LOCK_HELD=unset:")
   endfunction()
-  # The flag parser's own refusals, and every flag accepted (pinned before the flags became one struct, src/cli/flags.h).
+  # The flag parser's own refusals, and every flag accepted.
   b70_serve_reject(cli_reject_serve_flag_needs_value ${B70_NO_MODEL} --port EXPECT "--port needs a value")
   b70_serve_reject(cli_reject_serve_flag_u32 ${B70_NO_MODEL} --port x EXPECT "--port expects a non-negative integer, got 'x'")
   b70_serve_reject(cli_reject_serve_flag_port ${B70_NO_MODEL} --port 65536 EXPECT "--port is out of range")
@@ -72,6 +72,10 @@ fi
   b70_serve_reject(cli_accept_serve_flags_draft ${B70_NO_MODEL} --spec dflash --draft-model /nonexistent/drafter
     --prefix-cache-gb auto --parallel auto --max-len auto
     EXPECT "not a directory and not an <org>/<name> repo id: /nonexistent/drafter")
+  b70_serve_reject(cli_reject_serve_vision_device_alone ${B70_NO_MODEL} --vision-device 1
+    EXPECT "--vision-device belongs to a sidecar started here")
+  b70_serve_reject(cli_reject_serve_sidecar_without_vision ${B70_NO_MODEL} --vision-sidecar on
+    EXPECT "--vision-sidecar requires --vision on|RELEASE")
   add_test(NAME cli_serve_help COMMAND sh -c [==[
 bin=$1
 shift
@@ -80,7 +84,7 @@ for f in "$@"; do printf '%s\n' "$out" | grep -qF -- "$f" || { echo "cli_serve_h
 ]==] cli_serve_help $<TARGET_FILE:b70-serve> --spec --spec-max --draft-model --max-num-seqs --max-len --parallel
     --host --port --log-requests --metrics --otlp-traces-endpoint --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb --prefix-split-last
     --layers --kv-cache
-    --prefill-backend --vision --vision-max-pixels --vision-min-pixels --limit-mm-per-prompt)
+    --prefill-backend --vision --vision-max-pixels --vision-min-pixels --vision-sidecar --vision-device --limit-mm-per-prompt)
   # The flag tables (README.md: b70-serve, docs/18-development.md: b70-decode) against both binaries' generated --help:
   # the same flags, the same defaults.
   add_test(NAME cli_readme_flags COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/cli/readme_flags_test.py

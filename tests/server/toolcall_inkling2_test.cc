@@ -10,6 +10,7 @@
 //     any block, an unknown marker after the header, a name closed with no call, a stray turn end;
 //   - not a call: JSON that does not parse, args not an object, no name - content verbatim;
 //   - cut by the end of generation: reasoning / text keep what arrived; a call cut in its name or JSON is dropped;
+//   - calls a thinking block the model never closed ends in: calls when nothing but calls follows, else reasoning;
 //   - a fuzz: 1000 generated outputs (0-2 thinking / text blocks, 0-3 valid calls) parse to the generated structure,
 //     and cut at a random byte parse identically under every split.
 #include <cstdio>
@@ -202,6 +203,24 @@ int main(int argc, char** argv) {
   expect("name with space", H + "a b" + TJ + R"({"name":"a b","args":{}})" + E,
          want("", "a b" + TJ + R"({"name":"a b","args":{}})"), tools, rng);
 
+  // A call in the text block: the block begins with a tool's name and the call marker.
+  {
+    const auto in_text = [](const std::string& name, const std::string& args) {
+      return H + TX + name + TJ + "{\"name\":\"" + name + "\",\"args\":" + args + "}" + E;
+    };
+    const std::pair<std::string, ojson> b{"bash", ojson::parse(R"({"command":"ls"})")}, r{"read", ojson::parse(R"({"filePath":"/a"})")};
+    expect("text call", in_text("bash", R"({"command":"ls"})") + ET, want("", "", {b}), tools, rng);
+    expect("text call, call", in_text("bash", R"({"command":"ls"})") + call("read", R"({"filePath":"/a"})"), want("", "", {b, r}),
+           tools, rng);
+    expect("text call after thinking", H + TH + "plan" + E + in_text("bash", R"({"command":"ls"})"), want("plan", "", {b}), tools, rng);
+    expect("text is a name", H + TX + "bash" + E, want("", "bash"), tools, rng);
+    expect("text begins with a name", H + TX + "read it < now" + E, want("", "read it < now"), tools, rng);
+    expect("text cut in a name", H + TX + "ba", want("", "ba"), tools, rng);
+    expect("text call cut", H + TX + "bash" + TJ + R"({"name":"bash","args":{"comm)", want("", ""), tools, rng);
+    expect("text call, no tool", in_text("rm", "{}"), want("", "rm" + TJ + R"({"name":"rm","args":{}})"), tools, rng);
+    expect("text, then a name", H + TX + "Use bash" + TJ + "{}" + E, want("", "Use bash" + TJ + "{}"), tools, rng);
+  }
+
   // Cut by the end of generation.
   expect("cut reasoning", H + TH + "still thinking", want("still thinking", ""), tools, rng);
   expect("cut text", H + TX + "half an ans", want("", "half an ans"), tools, rng);
@@ -209,6 +228,29 @@ int main(int argc, char** argv) {
   expect("cut in name", H + TX + "ok" + E + H + "ba", want("", "ok"), tools, rng);
   expect("cut in marker", H + TX + "ok" + E + "<|message_mo", want("", "ok<|message_mo"), tools, rng);
   expect("empty", "", want("", ""), tools, rng);
+
+  // Calls the open thinking ends in.
+  {
+    const std::string read = call("read", R"({"filePath":"/a"})"), bash = call("bash", R"({"command":"ls"})");
+    const auto text_of = [](const std::string& block) { return block.substr(0, block.size() - E.size()); };
+    const std::pair<std::string, ojson> r{"read", ojson::parse(R"({"filePath":"/a"})")},
+        b{"bash", ojson::parse(R"({"command":"ls"})")};
+    expect("open call", H + TH + "plan" + read, want("plan", "", {r}), tools, rng);
+    expect("open calls", H + TH + "plan" + read + bash + ET, want("plan", "", {r, b}), tools, rng);
+    expect("open mention", H + TH + "a " + H + " b" + read, want("a " + H + " b", "", {r}), tools, rng);
+    // anything but calls after it: the first call is the thinking's text, the blocks after it are read as usual
+    expect("open call, text", H + TH + "plan" + read + H + TX + "ok" + E, want("plan" + text_of(read), "ok"), tools, rng);
+    expect("open call, call, text", H + TH + "plan" + read + bash + H + TX + "ok" + E,
+           want("plan" + text_of(read), "ok", {b}), tools, rng);
+    expect("open unknown", H + TH + "plan" + call("rm", "{}"), want("plan" + text_of(call("rm", "{}")), ""), tools, rng);
+    for (size_t n = 1; n <= text_of(read).size(); ++n)   // cut before its close
+      expect("open cut", H + TH + "plan" + read.substr(0, n), want("plan" + read.substr(0, n), ""), tools, rng);
+    Inkling2OutputStream s(tools);   // not ended by the model
+    std::vector<Delta> all = s.push(H + TH + "plan" + read);
+    CHECK_EQ(collect(all).reasoning, std::string("plan"));   // the call is held
+    for (auto& d : s.finish(false)) all.push_back(d);
+    CHECK(same(collect(all), want("plan" + text_of(read), "")));
+  }
 
   // The chat format picks this parser for model_type inkling2_loop.
   {
@@ -256,6 +298,10 @@ int main(int argc, char** argv) {
         CHECK_EQ(w.tool_calls.size(), 1U);
         CHECK_EQ(w.tool_calls.at(0).name, std::string("read"));
       }
+      const ParsedOutput direct = run(off_prompt, tools, "read" + (TJ + json_body) + E + ET, piece);   // no text before it
+      CHECK(direct.content.empty());
+      CHECK_EQ(direct.tool_calls.size(), 1U);
+      CHECK_EQ(direct.tool_calls.at(0).name, std::string("read"));
     }
   }
 

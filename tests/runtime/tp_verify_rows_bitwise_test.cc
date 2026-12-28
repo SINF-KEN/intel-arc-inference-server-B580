@@ -1,5 +1,5 @@
 // on the cards: Qwen3.8-27B under tp, a verified row's bits against the plain step's at every list width - what
-// `b70-serve --parallel tp --deterministic` promises (runtime::TpOptions::deterministic): a request's ids do not depend
+// `b70-serve --parallel tp` promises (runtime::TpOptions::deterministic): a request's ids do not depend
 // on the lists that compute its rows, so greedy speculative text is the plain greedy text and several requests at once
 // write what each writes alone.
 //
@@ -13,13 +13,15 @@
 //     row's logits and argmax must equal the plain step's at that position, bit for bit;
 //   with --seqs N (2..8): N slots on one KV page pool, each holding the prompt - slot 0's own lists at M = 1..8, then
 //     the row lists across slots (TpEngine::verify_rows: R runs of W rows each, every run the plain run's ids) at 2..8,
-//     16 and 32 rows, every row against the plain step's.
+//     16 and 32 rows, every row against the plain step's;
+//   with --seqs N --trees only draft trees over the slots (tree_walks.h), in a build with their kernels.
 //
-// usage: tp_verify_rows_bitwise_test <target snapshot> <drafter snapshot | mtp> [--deterministic] [--seqs N]
-//        [--steps N (256)] [--prompts code,prose,cjk,long4k] [kv8]
-// Without --deterministic the default lists are walked (their parts are printed; the exit is 1 where one parts).
+// usage: tp_verify_rows_bitwise_test <target snapshot> <drafter snapshot | mtp> [--no-deterministic] [--seqs N [--trees]]
+//        [--steps N (256)] [--prompts code,prose,cjk,long4k,page] [kv8]
+// --no-deterministic walks the lists in their fastest forms, which part (printed; the exit is 1 where one parts).
 // SKIP (77) when a checkpoint is missing or two cards with peer access are not visible.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -38,7 +40,9 @@
 #include "model/model_desc.h"
 #include "model/qwen35.h"
 #include "runtime/buffer_sizes.h"
+#include "runtime/memory_plan.h"
 #include "runtime/tp_engine.h"
+#include "runtime/tree_walks.h"
 
 namespace {
 using Ids = std::vector<uint32_t>;
@@ -149,6 +153,76 @@ Walk walk_rows(runtime::TpEngine& e, const std::vector<Snap>& s0, const Ref& ref
   return w;
 }
 
+// Draft trees over the slots at their snapshots.
+uint32_t walk_trees(runtime::TpEngine& e, const std::string& what, const std::vector<Snap>& s0, const Ref& ref) {
+  std::vector<float> buf;
+  const auto row = [&](const float* h, uint32_t id) {
+    const uint64_t x = row_hash(h);
+    const auto* p = reinterpret_cast<const uint8_t*>(&x);
+    return tree_walks::Row{id, {p, p + sizeof(x)}};
+  };
+  tree_walks::Ops ops;
+  ops.restore = [&](uint32_t q) {
+    e.select(q);
+    s0[q].restore(e);
+  };
+  ops.step = [&](const std::vector<tree_walks::Run>& runs) {
+    std::vector<runtime::TpEngine::Run> r;
+    uint32_t n = 0;
+    for (const auto& x : runs) {
+      r.push_back({x.slot, uint32_t(x.ids.size()) - 1, x.ids, x.parent});
+      n += uint32_t(x.ids.size());
+    }
+    e.verify_rows(r);
+    logits(e, 0, n, buf);
+    std::vector<tree_walks::Row> out;
+    for (uint32_t i = 0; i < n; ++i) out.push_back(row(buf.data() + size_t(i) * V, e.rows_ids()[i]));
+    return out;
+  };
+  ops.chain = [&](uint32_t q, const std::vector<uint32_t>& ids) {
+    e.select(q);
+    const uint32_t pos = e.pos(), pending = e.pending();
+    const tree_walks::Row last = ops.step({{q, ids, {}}}).back();
+    for (uint32_t r = 0; r < model::kTpSize; ++r) {   // one chain's list, the request's own, leaves it behind its rows
+      auto& ctl = const_cast<runtime::Control&>(e.control(r));
+      ctl.pos = pos;
+      ctl.cur_token[0] = pending;
+    }
+    return last;
+  };
+  ops.commit = [&](uint32_t q, const std::vector<uint8_t>& path, uint32_t next) {
+    e.select(q);
+    e.commit_path(path, next, /*defer_projection=*/true);
+  };
+  ops.state = [&](uint32_t q) {
+    e.select(q);
+    Snap s(e);
+    s.st.insert(s.st.end(), s.kv.begin(), s.kv.end());
+    const auto* p = reinterpret_cast<const uint8_t*>(&s.pending);
+    s.st.insert(s.st.end(), p, p + 4);
+    tree_walks::clear_stale_ring(s.st, model::qwen38(), s.pos);   // the one-card layout (TpEngine::save_state)
+    return s.st;
+  };
+  const tree_walks::Reference r{ref.g, [&](uint32_t i) { return row(ref.rows[i].data(), 0).bits; }};
+  uint32_t bad = 0;
+  if (!e.tap_drafter()->card(0).wide_block()) {   // DFlash 2
+    std::vector<runtime::TpEngine::DraftRun> runs;
+    for (uint32_t q = 0; q < e.slots(); ++q) {
+      ops.restore(q);
+      runs.push_back({q, e.slots() > 4 ? 3u : 7u, q % 2 ? 0.7f : 0.0f, 5 + q});
+    }
+    e.draft_tap_rows(runs);
+    for (const auto& x : runs)
+      bad += tree_walks::check_pairs(what + ", request " + std::to_string(x.slot), e.tap_readback(x.slot),
+                                     e.tap_drafter()->slot_pairs(x.slot), x.k);
+  }
+  bad += tree_walks::walk(what + ", one request", ops, r, e.max_rows(), tree_walks::lone_lists());
+  if (e.slots() > 1)
+    bad += tree_walks::walk(what + ", several", ops, r, e.max_rows(), tree_walks::shared_lists(e.slots()));
+  e.select(0);
+  return bad;
+}
+
 std::vector<std::string> split(const std::string& s) {
   std::vector<std::string> v;
   std::stringstream in(s);
@@ -182,10 +256,13 @@ int main(int argc, char** argv) {
     return 77;
   }
   uint32_t steps = 256, seqs = 0;
+  bool trees = false;
   std::vector<std::string> prompts{"code", "prose", "cjk", "long4k"};
   for (int i = 3; i < argc; ++i) {
     const std::string o = argv[i];
-    if (o == "--deterministic") a.deterministic = true;
+    if (o == "--deterministic") a.deterministic = true;   // the default
+    else if (o == "--no-deterministic") a.deterministic = false;
+    else if (o == "--trees") trees = true;
     else if (o == "kv8") a.kv_cache = runtime::KvCache::Int8;
     else if (i + 1 >= argc) throw std::runtime_error("option " + o + " needs a value");
     else if (o == "--steps") steps = uint32_t(std::stoul(argv[++i]));
@@ -195,16 +272,16 @@ int main(int argc, char** argv) {
   }
   if (a.snapshot_dir.back() != '/') a.snapshot_dir += '/';
   a.max_len_arg = {false, 8192};
-  a.mem_reserve = size_t(1.5e9);
+  a.mem_reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   a.trained = loader::trained_context(a.snapshot_dir);
   a.backend = runtime::PrefillBackend::L0;
   if (a.dflash.on) cli::dflash::resolve_format(a.dflash);
   const uint32_t vocab_used = model::qwen38().vocab_used;
   std::vector<Ids> ids;
   for (const std::string& p : prompts) {
-    if (p == "long4k") {
+    if (p == "long4k" || p == "page") {
       ids.push_back(golden::read_ids("tests/golden/prompts/long32k.ids"));
-      ids.back().resize(4096);
+      ids.back().resize(p == "page" ? 2040 : 4096);
     } else {
       ids.push_back(golden::read_ids("tests/golden/prompts/" + p + ".ids"));
     }
@@ -240,9 +317,11 @@ int main(int argc, char** argv) {
 
   bool ok = true;
   std::vector<float> buf;
+  const auto t0 = std::chrono::steady_clock::now();   // each line's time since here: where a long run spends it
   const auto report = [&](const std::string& p, const std::string& list, const Walk& w) {
     const bool same = w.bad_h == 0 && w.bad_id == 0;
-    std::printf("  %-6s %-14s %4u rows: ", p.c_str(), list.c_str(), w.rows);
+    std::printf("  %7.1f s %-6s %-14s %4u rows: ", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                p.c_str(), list.c_str(), w.rows);
     if (same)
       std::printf("bitwise the plain steps\n");
     else
@@ -257,7 +336,7 @@ int main(int argc, char** argv) {
     return false;
   };
 
-  {   // one sequence with the proposer
+  if (!trees) {   // one sequence with the proposer
     a.max_num_seqs = 1;
     cli::TpPair pair(d0, d1, a, vocab_used, false, "one: ");
     runtime::TpEngine& e = *pair.engine;
@@ -273,11 +352,16 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (seqs >= 2) {   // slots on one KV page pool: a slot's own lists, then the row lists across slots
+  // slots on one KV page pool (one request: its own cache): a slot's own lists, then the row lists across slots
+  if (seqs >= 2 || (seqs == 1 && trees)) {
     a.max_num_seqs = seqs;
     cli::TpPair pair(d0, d1, a, vocab_used, false, "slots: ");
     runtime::TpEngine& e = *pair.engine;
     const uint32_t own = std::min(e.max_draft() + 1, runtime::TpEngine::kMaxRows);
+    if (trees && !(e.takes_trees(8) && e.takes_trees(16))) {
+      std::printf("SKIP: no kernels for draft trees in this build\n");
+      return 77;
+    }
     // (runs, rows a run): 2..8 rows, and 16 and 32 where the wide lists are built
     std::vector<std::pair<uint32_t, uint32_t>> combos;
     for (uint32_t M = 2; M <= runtime::TpEngine::kMaxRows; ++M)
@@ -298,6 +382,10 @@ int main(int argc, char** argv) {
         same &= check_pending(prompts[p], s0.back().pending, refs[p].g[0]);
       }
       if (!same) continue;
+      if (trees) {
+        ok &= walk_trees(e, prompts[p], s0, refs[p]) == 0;
+        continue;
+      }
       e.select(0);
       for (uint32_t M = 1; M <= own; ++M) report(prompts[p], "slot M " + std::to_string(M), walk(e, s0[0], refs[p], M, buf));
       for (const auto& [R, W] : combos)

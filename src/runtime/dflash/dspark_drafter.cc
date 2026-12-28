@@ -237,7 +237,7 @@ class Walk {
   l0::Kernel& kernel(const std::string& variant, const char* entry, uint32_t wg) {
     auto it = step_.modules.find(variant);
     if (it == step_.modules.end())
-      it = step_.modules.emplace(variant, std::make_unique<l0::Module>(ctx_, kernels::path(variant))).first;
+      it = step_.modules.emplace(variant, ctx_.module(kernels::path(variant))).first;
     step_.kernels.push_back(std::make_unique<l0::Kernel>(*it->second, entry));
     l0::Kernel& k = *step_.kernels.back();
     k.group_size(wg);

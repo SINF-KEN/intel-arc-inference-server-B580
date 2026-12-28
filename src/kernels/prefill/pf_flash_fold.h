@@ -13,7 +13,7 @@
 // its output is a function of its position alone: the same bits in a 2048-row chunk's one-pass walk, which folds at
 // every span boundary it crosses, and in a short chunk's split, whose spans pf_flash_merge folds.
 //
-// The one-pass walk keeps the open span in its registers, as before, and the state in memory: O in pf_o's rows (read,
+// The one-pass walk keeps the open span in its registers and the state in memory: O in pf_o's rows (read,
 // folded and written back once a span, 8 KB a sub-group against the span's ~1 MB of keys at span 1024), M and L in
 // SLM, each sub-group its own slot. So the tile loop holds no register it did not hold before.
 //

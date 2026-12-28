@@ -1,8 +1,5 @@
-// pf_gemm_bf16 (P-A). PROBE-ONLY: our own OpenCL C bf16 DPAS GEMM on the
-// Level Zero list -- the go/no-go candidate for dropping sycl-tla from the
-// prefill path. Design pre-registered BEFORE this file was written, see
-// docs/08-decode-vs-prefill.md ("How prefill got here"). No runtime path
-// binds this kernel and no existing kernel is touched.
+// pf_gemm_bf16. PROBE-ONLY: a bf16 DPAS GEMM on the
+// Level Zero list. No runtime path binds this kernel.
 //
 // C[M][N] fp32 = A[M][K] bf16 . B[K][N] bf16 (lda = K, ldb = N, ldc = N) --
 // gemm_bf16's exact contract (src/runtime/prefill/gemm.h) and the layout
@@ -12,13 +9,11 @@
 // Work-group tile 256(m) x 256(n) x 32(k); 32 subgroups in an 8(m) x 4(n)
 // arrangement; subgroup tile 32(m) x 64(n) x 32(k); DPAS atom 8x16x16
 // (intel_sub_group_bf16_bf16_matrix_mad_k16 -> dpas.8x8, M=8 K=16 N=16,
-// sub-group 16). These are sycl-tla's own numbers (xe_gemm_config.h,
-// MainloopXeL1Staged<2>), kept because they are the only tile whose rate on
-// this part is measured (§A4.2 of the addendum argues each choice).
+// sub-group 16).
 //
-// Requirements, met by every production shape (derived, §A4.1): M % 256 == 0,
+// Requirements, met by every production shape: M % 256 == 0,
 // N % 256 == 0, K % 32 == 0; every pitch (K*2, N*2, N*4 bytes) a multiple of
-// 64 B. A tail-masked variant is a production item, not part of this probe.
+// 64 B. There is no tail mask.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_split_work_group_barrier : enable
@@ -77,7 +72,7 @@ __kernel void pf_gemm_bf16(__global const ushort* restrict A,
 
     // --- load A: 32(m) x 32(k), one message ---
     // afrag[c*32 + r] = A[m0+32sm+r][k0+16c+lane]: lane = k column,
-    // register = m row (sycl-tla's XE_LOAD_2D<16,32,32,16>).
+    // register = m row.
     ushort afrag[64];
     intel_sub_group_2d_block_read_16b_32r16x2c(
         (__global void*)A, (int)lda2, (int)M, (int)lda2,
@@ -139,16 +134,12 @@ __kernel void pf_gemm_bf16(__global const ushort* restrict A,
           (__private uint*)&acc[a][b]);
 }
 
-// pf_gemm_bf16_slab (P-B). Byte-for-byte pf_gemm_bf16 above, with ONE
+// pf_gemm_bf16_slab. pf_gemm_bf16 above with ONE
 // difference: `ldc` is a separate runtime argument from `N`, so a compact
 // `[K][Ns]` slab (B's own pitch, ldb = N = Ns) can be multiplied and its
 // result written into the correct N-column-block of a full-width `[M][kN]`
 // output (`C` pre-offset by the caller to `C_full + n0_global`, `ldc = kN`)
-// -- exactly `gemm_bf16_batched`'s ldb/ldc decoupling (GemmBatch), applied to
-// this kernel instead of sycl-tla's. `pf_gemm_bf16` itself is UNCHANGED
-// above (same source, same build, same gated binary as P-A's measurement);
-// this is an ADDITIONAL entry point in the same compilation unit, not an
-// edit to it.
+// -- gemm_bf16_batched's ldb/ldc decoupling (GemmBatch).
 __attribute__((reqd_work_group_size(512, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void pf_gemm_bf16_slab(__global const ushort* restrict A,

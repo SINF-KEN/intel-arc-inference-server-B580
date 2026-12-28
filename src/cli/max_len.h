@@ -23,6 +23,7 @@
 #include <print>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "kernels/kernels.h"
@@ -83,9 +84,9 @@ inline runtime::PrefillPath prefill_path(bool prefill, runtime::PrefillBackend b
   return {prefill, backend};
 }
 
-// the owner's decision of 2026-11-21: on a dense model l0-int8 runs on the int8 context - its attention
-// scores read the int8 keys - so it turns `--kv-cache int8` on and refuses an explicit bf16. `dense`: the checkpoint is
-// not a MoE model (cli::int8_context_model). Returns the KV cache form to run.
+// On a dense model l0-int8 runs on the int8 context - its attention scores read the int8 keys - so it turns
+// `--kv-cache int8` on and refuses an explicit bf16. `dense`: the checkpoint is not a MoE model
+// (cli::int8_context_model). Returns the KV cache form to run.
 inline runtime::KvCache int8_pass_kv(runtime::PrefillBackend backend, bool dense, const std::string& kv_cache_flag,
                                      runtime::KvCache kv) {
   if (backend != runtime::PrefillBackend::L0Int8 || !dense) return kv;
@@ -95,8 +96,8 @@ inline runtime::KvCache int8_pass_kv(runtime::PrefillBackend backend, bool dense
   return runtime::KvCache::Int8;
 }
 
-// A MoE model's l0-int8 (W4A8 experts) beside the int8 KV cache compounds two roundings - on Qwen3.8 with the MLP
-// alone int8, ~3 % of the tool calls that copy exact text from a long prompt went wrong - so it is refused there.
+// A MoE model's l0-int8 (W4A8 experts) beside the int8 KV cache compounds two roundings, which changes tool calls that
+// copy exact text from a long prompt - so it is refused there.
 inline void check_int8_prefill_kv8(runtime::PrefillBackend backend, runtime::KvCache kv, bool dense) {
   if (backend == runtime::PrefillBackend::L0Int8 && kv == runtime::KvCache::Int8 && !dense)
     throw std::runtime_error("--prefill-backend l0-int8 does not run with --kv-cache int8 on this model: the two "
@@ -104,19 +105,33 @@ inline void check_int8_prefill_kv8(runtime::PrefillBackend backend, runtime::KvC
                              "bf16 prompt pass (--prefill-backend l0) or the bf16 cache");
 }
 
-// The startup notice while the int8 prompt pass is on - what it costs, measured against the bf16 prompt pass. Printed
-// once, with the startup lines (b70-serve, b70-decode).
-// Measured 2026-11-21 on Qwen3.8-27B (card turn: every linear int8, the int8 context, int8 attention scores),
-// one card, served, MTP on, two interleaved rounds: 1.109 / 1.145 / 1.177 / 1.216x the earlier MLP-only int8 pass at
-// 3.9k / 30k / 61k / 122k ids (1.40-1.47x l0); top-1 582 / 585 over 4k-64k against l0 on the bf16 cache; 0 of 12
-// exact-copy requests (8k-99k) differ from l0; the golden gates 93 / 93 and the long gate 32 / 32.
-inline void notice_int8_prefill(runtime::PrefillBackend backend, const model::ModelDesc&) {
-  if (backend != runtime::PrefillBackend::L0Int8) return;
-  std::print(stderr, "the int8 prompt pass is on: every prompt linear, the context (KV cache) and the prompt's "
-                     "attention scores run in int8, 11-22 % faster than the earlier int8 pass (40-47 % faster than the "
-                     "bf16 pass). Measured on Qwen3.8-27B against the bf16 pass: the most likely next token differs at "
-                     "3 of 585 positions; 0 of 12 long exact-copy tool calls changed; the long-prompt gate passed. For "
-                     "full quality, use the default bf16 pass (--prefill-backend l0).\n");
+// The startup notice while the int8 prompt pass is on, for each model: its speed against the bf16 pass (docs/benchmarks.md)
+// and what it changes. The copies: 12 tool calls a model that write about 500 ids of a file back from prompts of 3k to
+// 32k ids, on two cards, counted over the ids the bf16 pass copies right. The line ranges: 48 calls more on prompts of 8k
+// ids, read to the end of the first line they copy.
+inline std::string int8_prefill_text(std::string_view model) {
+  struct Int8Pass {
+    std::string_view model, faster, copies;
+  };
+  static constexpr Int8Pass kModels[] = {
+      {"Qwen3.8-27B", "62 to 76 %", "of 6,504 ids copied from a file into tool calls it got 1 wrong, the first space of a copy"},
+      {"Qwen4-35B-A3B", "16 to 22 %", "of 6,505 ids copied from a file into tool calls it got none wrong"},
+      {"Qwen3.8-Flash-Next", "22 to 26 %",
+       "of 6,499 ids copied from a file into tool calls it got 2 wrong, the start of one copy and one digit of a hash; asked for "
+       "48 line ranges of a file, it began at the right line in 31 calls, as many as the bf16 pass"},
+      {"Inkling 2 Mini", "3 to 34 %", "of 6,170 ids copied from a file into tool calls it got none wrong"},
+      {"Muse Glimmer 1.5", "47 to 92 %", "of 5,035 ids copied from a file into tool calls it got 1 wrong, which ends a copy early"},
+  };
+  Int8Pass at{model, "", "what it changes is not measured"};
+  for (const Int8Pass& m : kModels)
+    if (m.model == model) at = m;
+  return std::format("the int8 prompt pass is on: it reads prompts {}{}faster than the bf16 pass and is less exact. On {} {}. "
+                     "For full quality, use the default bf16 pass (--prefill-backend l0)", at.faster,
+                     at.faster.empty() ? "" : " ", model, at.copies);
+}
+// Printed once, with the startup lines.
+inline void notice_int8_prefill(runtime::PrefillBackend backend, std::string_view model) {
+  if (backend == runtime::PrefillBackend::L0Int8) std::print(stderr, "{}\n", int8_prefill_text(model));
 }
 
 // `--kv-cache bf16|int8` (default runtime::default_kv_cache(): B70_KV_CACHE, unset
@@ -262,7 +277,6 @@ inline runtime::PoolShape settle_pool(l0::Context& ctx, loader::LoadedModel& m, 
 //
 // An asked cap (b70-decode's --prefill-chunk) is planned and kept as it is: an explicit 4096
 // shortens what auto gives the context. With nothing asked, every model plans context first
-// (Qwen3.8: 4096 rows ~5.6 % faster cold)
 // - max_len (and every request slot) is planned
 // at 2048 and 4096 is taken only when the plan at those lengths has room for it
 // (runtime::prefill_chunk_cap_that_fits, or runtime::plan_pool beside --max-num-seqs). Qwen3.8's
@@ -271,19 +285,11 @@ inline runtime::PoolShape settle_pool(l0::Context& ctx, loader::LoadedModel& m, 
 // environment variable for it: the engine side chooses. On the int8 pass an explicit --max-len takes 8192 or 16384
 // rows where kWideSlabRoom stays free (runtime::prefill_chunk_cap_that_fits, tp_chunk_cap_that_fits).
 //
-// One case since 2026-11-24 reverses that: --max-len auto on the bf16 prompt pass (l0) plans at
-// 4096 (the three-argument form below) - Qwen3.8 one card, MTP on: max_len 157,184 at 2048 against 133,120 at 4096,
-// prompts 4k 1,850 -> 1,974 t/s (+6.7 %), 30k 1,586 -> 1,685 (+6.2 %). The longer context stays with l0-int8 (its int8
-// cache), two cards, or an explicit --max-len N (4096 only when it fits beside N, as before). Kolibri-1 and Flash-Next settle elsewhere, unchanged. Qwen3.8's two-card
-// servers plan 4096 too (b70_serve.cc; tp keeps the full 262,144 context at it, tp_plan_test):
-// tp at 4096 rows a card for one request (served cold first token 16k 6.06 -> 5.69 s, 32k 13.28 -> 12.31 s, 4k and
-// decode level).
-// The int8 prompt pass (l0-int8) under --max-len auto plans at 4096 the same way, and runs the 4096-row chunks to
-// a prompt's end: its weights' requant runs once a chunk. Qwen3.8 one card, the default
-// server (DFlash drafter, int8 cache): max_len 262,144 -> 245,504, cold prompts' first token 4k 1.49 -> 1.33 s,
-// 16k 6.20 -> 5.57 s, 32k 13.61 -> 12.45 s, decode level; the full 262,144 is --max-len 262144 (at 2048-row chunks).
-// The bf16 pass runs its 4096-row chunks to the end too (it kept 2048-row ones over the last 6,144+ positions):
-// the default server's cold first token 4k 2.18 -> 2.04 s, 16k 8.55 -> 8.51, 32k 18.64 -> 18.87 s, decode level.
+// --max-len auto on one card is the exception, on either prompt pass (l0, l0-int8): it plans at 4096 (the
+// three-argument form below), whose prompts are faster, for a shorter context. An explicit --max-len N keeps the
+// context first: 4096 only when it fits beside N. Kolibri-1 and Flash-Next settle elsewhere. Qwen3.8's two-card
+// servers plan 4096 too for one request (b70_serve.cc; tp keeps the full 262,144 context at it, tp_plan_test).
+// Both passes run the 4096-row chunks to a prompt's end: the int8 pass's weights are requantised once a chunk.
 inline uint32_t planned_chunk_cap(uint32_t asked) {
   return asked != 0 ? asked : runtime::PrefillScratchDims::kCDefault;
 }
@@ -350,7 +356,7 @@ inline runtime::PrefillPath settle_chunk_cap(l0::Context& ctx, const loader::Loa
                                         path, kv, drafter, asked, pool, vision_bytes);
   const char* why = asked != 0 ? "--prefill-chunk" : nullptr;
   if (path.prefill && why == nullptr) {
-    // planned_chunk_cap's 2026-11-24 rule: auto sized the context for 4096 (so it fits), and says so.
+    // planned_chunk_cap's rule for auto: the context was sized for 4096 (so it fits), and the line says so.
     const bool sized = path.chunk_cap == runtime::PrefillScratchDims::kCMax;
     why = sized ? path.backend == runtime::PrefillBackend::L0Int8
                       ? "the context was sized for 4096-row chunks, the faster prompt pass; an explicit --max-len "

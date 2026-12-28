@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "kernels/dflash_dims.h"
+#include "runtime/draft_pass.h"
 
 // The batched draft's rows and the rows projection's table as host arithmetic: where each request's block goes in a
 // pass of several requests, which of the drafter's batched lists takes the pass, and the row tables the SEQS kernels
@@ -21,7 +22,7 @@
 namespace runtime::dflash {
 
 // A batched list a drafter has: its rows (8, 16, 32, 64) and the blocks it binds (its requests' rings, Controls and
-// readbacks: 4, or 8 for the lists over a tp card's eight requests).
+// readbacks: 4, 8 for the lists over five to eight requests, 16 for the 64-row list over nine to sixteen).
 struct SeqsList {
   uint32_t rows = 0, slots = 0;
 };
@@ -33,9 +34,78 @@ struct RowsPack {
   uint32_t used = 0;   // the rows the 8-row blocks in use span (a multiple of 8, or the rows used when one block)
 };
 
+// The rows of the batched lists over every one of `sessions` requests (the pass both session groups' runs share),
+// ascending, on a draft scratch of `draft_rows` rows: 32, and 64 where the scratch holds them; past kSeqsWide requests
+// the 64-row list alone (the one built over sixteen rings). Each binds kernels::dflash::seqs_blocks(sessions) blocks.
+constexpr std::vector<uint32_t> every_list_rows(uint32_t sessions, uint32_t draft_rows) {
+  namespace kd = kernels::dflash;
+  std::vector<uint32_t> v;
+  if (draft_rows >= kd::kSeqsRows && sessions <= kd::kSeqsWide) v.push_back(kd::kSeqsRows);
+  if (draft_rows >= kd::kSeqsRowsWide) v.push_back(kd::kSeqsRowsWide);
+  return v;
+}
+
+// The most requests one pass over both session groups drafts, by the drafter's hidden size. Past it each group has a
+// pass and the two overlap on the cards: Flash-Next's drafter (2560) past eight - at sixteen requests its one pass of 64
+// rows takes 6.50 ms against 6.41; at two, four and eight requests over both groups 3.55 against 3.78, 4.01 against 4.11
+// and 4.75 against 4.81.
+constexpr uint32_t one_pass_requests(uint32_t hidden) {
+  return hidden == kernels::dflash::kFlashNextHidden ? kernels::dflash::kSeqsWide : kernels::dflash::kSeqsMost;
+}
+
 // Packs blocks of `need[i]` rows (each 1..8) into 8-row blocks first fit, in run order, and picks the first list of
-// `lists` (ascending by rows) whose rows hold the blocks used and whose slots hold the runs.
+// `lists` (ascending by rows) whose rows hold the blocks used and whose slots hold the runs: one pass of
+// runtime::draft_passes over lists of one range.
 RowsPack pack_rows(std::span<const uint32_t> need, std::span<const SeqsList> lists);
+
+// How a DFlash drafter lies on the cards: whole on one (DFlashDrafter), its layers on one card and its head on the
+// other (DFlashDrafter's split draft), or a half of every layer on each of two (TpDFlashDrafter).
+enum class DraftSplit : uint8_t { Whole, LayersHead, Halves };
+
+// The table (runtime/draft_pass.h) of a DFlash drafter's batched lists over `sessions` requests, on a draft scratch of
+// `draft_rows` rows, at the drafter's hidden size. Up to kSeqs requests are one group; more are two groups of
+// (sessions + 1) / 2 and the rest. A group's lists: one of 8 rows on a scratch of 8 rows, else 8, 16 and 32 rows (a
+// group past kSeqs requests the 32-row list alone; the halves 16 and 32). Two groups of a whole or layers-and-head
+// drafter also have the lists over every request (every_list_rows), which hold one_pass_requests of them; the halves
+// have them where the build holds their kernels (`every`: 32 rows over eight requests' blocks). The halves past kSeqsWide
+// requests have no groups: their lists are recorded for the requests of a pass (runtime/request_sets.h) and so bind any
+// of them, four at 16 rows and eight at 32 (four without `every`), and where the build holds the part over sixteen rings
+// (`most`) up to sixteen at 32: a block each of nine to sixteen requests in one pass.
+// Throws std::invalid_argument for a number of cards the split is not built over: Whole is one card, the others two.
+constexpr DraftTable draft_table(DraftSplit split, uint32_t cards, uint32_t sessions, uint32_t draft_rows,
+                                 uint32_t hidden, bool every = false, bool most = false) {
+  namespace kd = kernels::dflash;
+  const uint32_t built = split == DraftSplit::Whole ? 1 : 2;
+  if (cards != built)
+    throw std::invalid_argument("runtime::dflash rows: the drafter's batched lists are built over " +
+                                std::to_string(built) + (built == 1 ? " card" : " cards") +
+                                " in this form, not over " + std::to_string(cards));
+  DraftTable t{.cards = cards, .edge = kd::kM, .deepest = kd::kM, .lists = {}};
+  if (split == DraftSplit::Halves && sessions > kd::kSeqsWide) {
+    t.lists = {{kd::kSeqsRowsHalf, 0, sessions, kd::kSeqs}, {kd::kSeqsRows, 0, sessions, every ? kd::kSeqsWide : kd::kSeqs}};
+    if (every && most) t.lists.push_back({kd::kSeqsRows, 0, sessions, std::min(sessions, kd::kSeqsMost)});
+    return t;
+  }
+  const uint32_t group1 = sessions > kd::kSeqs ? (sessions + 1) / 2 : 0;
+  const auto group = [&](uint32_t first, uint32_t span) {
+    std::vector<uint32_t> rows;
+    if (split == DraftSplit::Halves) rows = {kd::kSeqsRowsHalf, kd::kSeqsRows};
+    else if (draft_rows == kd::kM) rows = {kd::kM};
+    else if (span > kd::kSeqs) rows = {kd::kSeqsRows};
+    else rows = {kd::kM, kd::kSeqsRowsHalf, kd::kSeqsRows};
+    for (const uint32_t r : rows) t.lists.push_back({r, first, span, span});
+  };
+  group(0, group1 ? group1 : sessions);
+  if (group1 == 0) return t;
+  group(group1, sessions - group1);
+  const uint32_t holds = std::min(sessions, one_pass_requests(hidden));
+  if (split == DraftSplit::Halves) {
+    if (every) t.lists.push_back({kd::kSeqsRows, 0, sessions, holds});
+    return t;
+  }
+  for (const uint32_t r : every_list_rows(sessions, draft_rows)) t.lists.push_back({r, 0, sessions, holds});
+  return t;
+}
 
 // One block of a batched draft's row table: the list's block z (its request among the list's), its first row, its
 // rows (k + 1), its anchor's position, K, the anchor, and the walk's temperature and seed (set_draft_params' rules

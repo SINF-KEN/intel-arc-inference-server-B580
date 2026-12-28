@@ -27,10 +27,9 @@ struct TableTuning {
   RowTuning qkvz, out_proj, gate_up, down, qkv, o_proj;
 };
 
-// Qwen3.8's (layout, S): the decision block of the
-// GEMV probe, measured on the GPU machine:
+// Qwen3.8's (layout, S), the fastest cells of the B70's GEMV at each shape:
 //
-//   production map: out/o_proj L0 S4, q||k||v L0 S2,
+//   out/o_proj L0 S4, q||k||v L0 S2,
 //   qkv||z L1 S1, gate||up L0 S8, down L0 S4.
 constexpr TableTuning kQwen38Tuning = {{1, 1}, {4, 0}, {8, 0}, {4, 0}, {2, 0}, {4, 0}};
 
@@ -130,14 +129,13 @@ void make_small_tables(ModelDesc& d) {
 }
 
 // **`lm_head` is the ONE linear whose kind is a property of the checkpoint,
-// not of the model.** The shipped `Vishva007/Qwen3.8-27B-W4A16-AutoRound-GPTQ`
-// leaves it bf16 (2.543 GB read per token); the self-quantised
-// `qwen38-27b-w4g64-rtn` packs it int4 g64 sym (0.675 GB). The loader picks by
+// not of the model.** Most exports leave it bf16 (2.543 GB read per token on
+// Qwen3.8-27B); one may pack it int4 g64 sym (0.675 GB). The loader picks by
 // which tensors the checkpoint ships (`loader::LinearSrc::classify`), never by
-// a config label (docs/02, docs/13's "Classification" table).
+// a config label (docs/02-formats.md, docs/13-loader.md).
 //
 // The int4 row is `{K hidden, N 248320, S 1, layout 1}`: layout 1 because it is
-// the only int4 repack the loader implements and the measured winner at large
+// the only int4 repack the loader implements and the fastest at large
 // N; S = 1 because N/64 = 3880 work-groups
 // already saturate the device, and because S = 1 lets the capture bind the
 // output straight at `logits` (gemv.cl writes `out[(s*M + m)*N + n]`).
@@ -159,8 +157,8 @@ void make_lm_head_rows(ModelDesc& d) {
 // ab_out, gdn_step's AB_STRIDE and the prefill's pf_ab_proj (which reads a bf16 copy the
 // loader dequantises, loader/ab.h) see what they always saw. gemv.cl at S = 1 - its output
 // IS ab_out, [M][128] fp32, no partials for a fold to sum - and layout 1, qkv||z's (the
-// other int4 GEMV of the GDN mixer). 128 columns are 8 sub-groups at S 1 (gemv_bf16's L2
-// lesson, kernels.h), and an S > 1 form would need gdn_step to sum the slices.
+// other int4 GEMV of the GDN mixer). 128 columns are 8 sub-groups at S 1,
+// and an S > 1 form would need gdn_step to sum the slices.
 void make_ab_rows(ModelDesc& d) {
   d.ab_int4 = {LinearId::AB, {d.hidden, kAbPaddedN, 1, 1}, WeightKind::Int4, Fuse::Concat,
                {"linear_attn.in_proj_a", "linear_attn.in_proj_b"}, d.gdn_ab_n()};
@@ -229,8 +227,9 @@ ModelDesc make_qwen38() {
   d.gdn_layers = 48;
   set_qwen38_shapes(d);
   d.intermediate = 17408;
-  d.doc_w = 15.519e9;   // docs/03-models.md, measured 2026-08-24
+  d.doc_w = 15.519e9;   // docs/03-models.md
   d.vocab_used = Qwen35::kVocabUsed;
+  d.gdn_intra_i8 = true;
   finish(d, kQwen38Tuning);
   return d;
 }
@@ -256,6 +255,7 @@ ModelDesc make_tp_card(const ModelDesc& one, TpCrossing c) {
   d.intermediate = one.intermediate / kTpSize;
   d.doc_w = 0;
   d.vocab_used = one.vocab_used;   // the global count; each card's argmax masks its own half (runtime/tp_*)
+  d.gdn_intra_i8 = one.gdn_intra_i8;
   TableTuning t = kQwen38Tuning;
   if (c == TpCrossing::Slices) {
     t.out_proj.S /= kTpSize;
@@ -344,15 +344,15 @@ const ModelDesc& qwen38() {
 }
 
 const char* const kQwen35MoeRefusal =
-    "Ornith 1.5 35B-A3B is no longer supported (1.4.2 is the last release that runs it)";
+    "Ornith 1.5 35B-A3B is not supported (release 1.4.2 runs it)";
 
 const ModelDesc& desc_for_architecture(const std::string& architecture) {
   if (architecture == qwen38().architecture) return qwen38();
-  // Dropped models are refused by name (Agnes 3.0 Flash, dropped 2026-11-07; the Qwen3.5 MoE).
+  // Unsupported architectures with a message of their own.
   if (architecture == "Qwen3_5MoeForConditionalGeneration") throw std::runtime_error(kQwen35MoeRefusal);
   if (architecture == "AgnesForConditionalGeneration")
     throw std::runtime_error("config.json architectures[0] is 'AgnesForConditionalGeneration': Agnes 3.0 Flash "
-                             "was dropped (2026-11-07) and is not supported; this engine runs "
+                             "is not supported; this engine runs "
                              "Qwen3_5ForConditionalGeneration (Qwen3.8)");
   throw std::runtime_error("config.json architectures[0] is '" + architecture +
                            "'; this engine runs Qwen3_5ForConditionalGeneration (Qwen3.8)");

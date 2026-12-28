@@ -1,15 +1,7 @@
 // `pf_gated_head` and `pf_attn_prep` (src/kernels/prefill/) -- two kernels, at runtime `M` and S = 1.
 //
-// What is NOT here, and why: an earlier design also built an L1 attention route
-// (`attn_prep_l1` / `attn_l1` over decode's unmodified `attn_decode` /
-// `attn_reduce` recompiled at `M = 64`). A later decision
-// (interfaces.md, 2026-09-05) pivots L3 to **composed** attention -- QK^T and
-// PV through the inherited sycl-tla GEMM with one bandwidth-bound softmax of
-// ours -- which retires that route before it is written, and its host half
-// needs `runtime::prefill::Context` which does not exist yet.
-// The two kernels below are the half of that design that survives the pivot
-// unchanged: `pf_attn_prep` writes the KV cache and the normed, RoPE'd q that
-// EITHER attention consumes.
+// `pf_attn_prep` writes the KV cache and the normed, RoPE'd q that both
+// attention forms (composed and flash) consume.
 //
 // The bars are attn.cl's own (tests/kernels/attn_test.cc): `kv_k`, `kv_v`,
 // `attn_gate` and `attn_q` are held **bit-exact**, because the only op in this

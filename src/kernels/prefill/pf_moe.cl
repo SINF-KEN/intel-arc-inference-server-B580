@@ -101,8 +101,7 @@ __kernel void pf_moe_gather(__global const uint4* restrict x, __global const uin
 }
 
 // pf_moe_gather_routed - pf_moe_gather over the routed experts' rows only (r < hdr[H_SHARED_ROW]): l0's shared
-// expert reads its rows from x itself (pf_moe_q4gemm.cl's SH_X binary). Padding rows stay zeros: the gate||up GEMM
-// measured ~1.5 % slower over whatever the region held before (2026-11-18, profiled at 4k).
+// expert reads its rows from x itself (pf_moe_q4gemm.cl's SH_X binary). Padding rows stay zeros.
 __attribute__((reqd_work_group_size(WG_GATHER, 1, 1)))
 __kernel void pf_moe_gather_routed(__global const uint4* restrict x, __global const uint* restrict hdr,
                                    __global const uint* restrict row_tok, __global uint4* restrict xg) {

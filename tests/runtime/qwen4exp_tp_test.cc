@@ -10,8 +10,8 @@
 //       cards' H and route rows bitwise equal (tp). Not bitwise one card: each
 //       card weights and sums its own experts' halves before the MoE crossing (q4_moe_finish_mail and the narrow
 //       lists' combine), another fp32 order than one card's, and at --layers 18 the rows' ids part as the forced rows
-//       go on (2026-12-09: 26 of 32 argmax equal, 4 inside 2 ulps, 2 at 4.7 and 25.6 ulps; cosines 0.986700 - 0.999995, median
-//       0.998882; before the mailbox crossing 24 / 4 / 4 at 4.0 - 5.4 ulps, median 0.998224). The ids are the f32
+//       go on (26 of 32 argmax equal, 4 inside 2 ulps, 2 at 4.7 and 25.6 ulps; median cosine 0.998882). The ids are the
+//       f32
 //       judge's to hold (force:, below); this gate catches a crossing that delivers wrong data.
 //   (b) tp: `steps` greedy steps from position 0 with no crossing failure (submit throws on a timeout or stale word)
 //   (c) decode at the ids' length (4096 for q4exp_4k.ids): the prompt fed, a warm-up of 64, then `bench` runs of 64
@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
   std::unique_ptr<rq::Qwen4ExpEngine> one;
   std::unique_ptr<rq::Qwen4ExpTpEngine> tp;
   // The whole model: each engine's expert tier as the CLI plans it (the routing profile's most-routed experts, the
-  // budget with the prefill scratch planned, 32.53 GB cards less the 1 GB reserve); --layers N: every expert resident.
+  // budget with the prefill scratch planned, 32.53 GB cards less the default reserve); --layers N: every expert resident.
   const bool whole = layers == loader::qwen4exp_checkpoint_desc(snap).layers;
   const std::array<size_t, model::kTpSize> caps = {rig.c0->memory_bytes(), rig.c1->memory_bytes()};
   const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
-# The stand-alone icpx build of P-C, oneDNN's bf16_int4 W4A16 matmul (probe_gemm_onednn_int4.cc,
-# docs/08-decode-vs-prefill.md ("How prefill got here")) - a REFERENCE TARGET, not part of the engine.
+# The stand-alone icpx build of probe_gemm_onednn_int4.cc, oneDNN's bf16_int4 W4A16 matmul - a REFERENCE TARGET, not
+# part of the engine.
 # The engine build has no SYCL / icpx; this project is configured by hand,
 # after an engine build, and is in no test run:
 #

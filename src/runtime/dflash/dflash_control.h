@@ -12,7 +12,8 @@
 //                    1..7 - one list captured for every K: rows past K are masked), the walk's
 //                    temperature and 64-bit seed (Gumbel-argmax at the request's temperature), and the
 //                    projection's first position and row count (DFlash's commit list: the committed rows j + 1).
-//                    The host writes it before a replay under the drain rule (docs/04: a host write to a block the
+//                    The host writes it before a replay under the drain rule (docs/04-architecture.md: a host write to
+//                    a block the
 //                    list reads is preceded by a drain).
 //   DFlashDraftOut   the draft list's readback: per draft row j < K the chosen id and its index among the row's 16
 //                    candidates, the candidates (real ids), their head logits (unary) and the

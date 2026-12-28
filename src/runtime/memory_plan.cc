@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #include "loader/mtp_layout.h"
+#include "kernels/dflash_dims.h"
 #include "runtime/buffer_sizes.h"
 #include "runtime/prefill/fp32_operands.h"
 
@@ -73,6 +74,11 @@ MemoryPlan plan(const model::ModelDesc& desc, uint32_t max_len, bool mtp, size_t
   p.deep = es.gdn_pend + es.gdn_x + es.conv_x;
   // and the verify lists' head choice word, and the MTP head's snapshot staging (one for every sequence)
   p.decode_state += p.deep + es.head_gate + es.snap_stage;
+  // one sequence's row lists beside a drafter (draft trees): their Control, tables and page table
+  if (drafter.on() && EngineDims::deferred(desc)) {
+    p.slot_state = SlotDims::sizes(desc, 1, false, kv_pages(max_len)).total();
+    p.decode_state += p.slot_state;
+  }
   // the engine's side of a drafter - its slots or snapshot staging (EngineSizes::df_slots), and the prefill's tap
   // staging.
   if (drafter.on()) {
@@ -132,9 +138,8 @@ uint32_t prefill_chunk_cap_that_fits(const model::ModelDesc& desc, bool mtp, siz
   } catch (const std::invalid_argument&) {
     return PrefillScratchDims::kCDefault;   // a model that refuses 4096-row chunks
   }
-  // The int8 pass requantises its weights once a chunk: 16384-row chunks run Qwen3.8 one card 32k 2,631 -> 2,731 t/s
-  // (8192 rows 2,704) and 64k 2,131 -> 2,206 (2,188) at --max-len 131072, ids equal, with 4 GB left for the resident
-  // slabs. A wider chunk is taken while that much stays free; the bf16 pass has no requant and keeps 4096.
+  // The int8 pass requantises its weights once a chunk, so its wider chunks (8192, 16384 rows) are faster. One is
+  // taken while kWideSlabRoom stays free for the resident slabs; the bf16 pass has no requant and keeps 4096.
   if (path.backend == PrefillBackend::L0Int8)
     for (const uint32_t cap : {PrefillScratchDims::kCHuge, PrefillScratchDims::kCLong}) {
       wide.chunk_cap = cap;
@@ -178,6 +183,7 @@ MemoryPlan plan_sequences(const model::ModelDesc& desc, uint32_t positions, uint
   }
   // the further sequences' GDN state: MtpBuffers' with MTP off the pending rows, else SlotBuffers' one each
   const bool pending = EngineDims::deferred(desc);
+  p.decode_state -= p.slot_state;   // one sequence's
   p.slot_state = SlotDims::sizes(desc, seqs, mtp && !pending, table_pages).total();
   if (seqs > 1 && p.drafter_slots != 0) {   // several sequences beside a drafter hold neither
     p.decode_state -= p.drafter_slots;
@@ -185,6 +191,7 @@ MemoryPlan plan_sequences(const model::ModelDesc& desc, uint32_t positions, uint
   }
   for (uint32_t q = 1; q < seqs; ++q) p.slot_state += drafter.session(session_lens[q]);   // their sessions
   if (seqs > 1) p.slot_state += drafter.rows;   // and the row tables and row taps (unplanned before)
+  if (seqs > kernels::dflash::kSeqs) p.slot_state += drafter.rows_eight;
   if (seqs > 1) {   // several slots build no deep list; each its deferred GDN rows
     const EngineSizes es = EngineDims::sizes(desc, kv, seqs, mtp, drafter.on());
     p.decode_state -= p.deep;

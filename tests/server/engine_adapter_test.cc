@@ -26,7 +26,7 @@
 //   3. on the fake: draft / verify / commit with K = 1, 2, 3 and a varying K give the
 //      plain greedy ids, and the session (state, live slot, hidden row, KV with the head's
 //      layer) equal to the plain run's;
-//   4. request path (server::PrefixSession over the adapter, block 16): restore at the
+//   4. request path (server::Scheduler over PrefixSlots, request_path.h; block 16): restore at the
 //      prompt end / mid-block / on a block / after a side request / the same prompt - every
 //      cached turn's ids equal to a cold one-device run, without and with MTP (K = 2);
 //      the same prompt (after a side request, and at once) is restored whole, nothing prefilled;
@@ -37,8 +37,8 @@
 //      MTP), every id a word, and again from the cache (the first id drawn from the
 //      restored row - the device row is the last step's by then);
 //   6. pending_id after a prefill / ingest is the id the first step / iteration returns (a sampled first id
-//      drawn there, from the request's RNG first); peeking changes no later id; while a run's commit is deferred it
-//      cannot say. (The server in 5 peeks every request and checks the first call's id against it.)
+//      drawn there, from the request's RNG first); peeking changes no later id, after a run whose commit is deferred
+//      too. (The server in 5 peeks every request and checks the first call's id against it.)
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -60,8 +60,10 @@
 #include "runtime/buffer_sizes.h"
 #include "runtime/pipeline_plan.h"
 #include "runtime/prefill_chunks.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/prefix_cache.h"
+#include "server/request_path.h"
 #include "server/server.h"
 
 namespace {
@@ -103,7 +105,6 @@ struct FakeEngine {
   static constexpr uint32_t kTopLogits = 64;   // the adapter names it; the fake reads no top rows
   static constexpr uint32_t kChunk = 24;
   static constexpr uint32_t kMaxDraft = 3;
-  using BlockHook = std::function<void(uint32_t, bool)>;
 
   FakeEngine(uint32_t devices, uint32_t max_len, KvCache form, bool with_mtp, Ids vocab_words)
       : words(std::move(vocab_words)), mtp_on(with_mtp) {
@@ -259,11 +260,10 @@ struct FakeEngine {
       normalise_live();
       verify_k = kNone;
     }
-    const bool hooked = static_cast<bool>(hook);
     const uint32_t base = c().pos;
     uint32_t C = 0;
     for (size_t off = 0; off < ids.size(); off += C) {
-      C = runtime::prefill_chunk_rows(base + uint32_t(off), ids.size() - off, kChunk, hooked, kBlock, false, 0,
+      C = runtime::prefill_chunk_rows(base + uint32_t(off), ids.size() - off, kChunk, /*hooked=*/false, kBlock, false, 0,
                                       /*grid=*/false);
       for (uint32_t i = 0; i < C; ++i) {
         const uint32_t p = base + uint32_t(off) + i, x = ids[off + i];
@@ -278,14 +278,12 @@ struct FakeEngine {
       c().pos = end;
       c().n_active = 0;
       mirror();
-      if (hooked && off + C < ids.size() && end % kBlock == 0) hook(end, true);
     }
     c().out[0] = argmax(last_h[0]);
     c().cur[0] = c().out[0];
     c().n_active = 1;
     mirror();
     prefilled += ids.size();
-    if (hooked) hook(c().pos, c().pos % kBlock == 0);
   }
   void ingest(const Ids& ids) {
     for (uint32_t id : ids) {
@@ -322,7 +320,6 @@ struct FakeEngine {
   // three times in four.
   Ids truth(uint32_t k) const {
     FakeEngine copy = *this;
-    copy.hook = {};
     Ids t;
     copy.step1();
     for (uint32_t i = 0; i < k; ++i) {
@@ -500,6 +497,9 @@ struct FakeEngine {
       h += r.n;
     }
   }
+  void snap_beside(bool) {}
+  void snap_beside_wait() const {}
+  bool snap_beside_done() const { return true; }
   void load_kv(uint32_t b, uint32_t e, const void* host) {
     CHECK(b <= e && e <= max_len());
     const auto* h = static_cast<const uint8_t*>(host);
@@ -509,7 +509,6 @@ struct FakeEngine {
     }
     kv_loaded += e - b;
   }
-  void set_block_hook(BlockHook h) { hook = std::move(h); }
 
   Ids words;
   bool mtp_on;
@@ -523,7 +522,6 @@ struct FakeEngine {
   uint32_t verify_pos = 0, verify_k = kNone;
   Ids drafts;
   std::vector<float> rows;
-  BlockHook hook;
   size_t resets = 0, state_loads = 0, kv_loaded = 0, prefilled = 0;
 };
 
@@ -656,24 +654,6 @@ struct MallocAlloc : server::HostAlloc {
   }
 };
 
-Ids turn(server::PrefixSession& s, Adapter& ad, const Ids& prompt, uint32_t n, uint32_t mtp_k,
-         server::PrefixSession::Report* rep = nullptr) {
-  const auto r = s.begin(prompt);
-  if (rep) *rep = r;
-  Ids out;
-  server::Sampling greedy;
-  while (out.size() < n) {
-    const Ids burst = mtp_k ? ad.step_many(greedy, mtp_k) : Ids{ad.step(greedy)};
-    for (uint32_t id : burst) {
-      if (out.size() == n) break;
-      out.push_back(id);
-      s.fed(id);
-    }
-    if (out.size() == n && mtp_k) ad.truncate_to(uint32_t(prompt.size() + n));   // keep what the server keeps
-  }
-  s.end();
-  return out;
-}
 Ids cold(const Ids& prompt, uint32_t n) {
   FakeEngine e(1, 512, KvCache::Bf16, false, some_words());
   e.prefill(prompt);
@@ -697,30 +677,32 @@ void case_prefix() {
       Adapter ad(eng, 248077, kV, mtp_k);
       CHECK_EQ(ad.block(), FakeEngine::kBlock);
       CHECK_EQ(ad.kv_form(), uint64_t{0});   // the one-card store key: the bytes are the one-card layout's
-      server::PrefixSession s(ad, size_t(64) << 20, &alloc);
+      EngineSlots slots(ad);
+      RequestPath s(slots, size_t(64) << 20, &alloc, mtp_k);
       Ids final_prompt, turn1;
       const char n = name[0];
       if (n == 'b') {
         const Ids t1 = slice(L, 0, 100);
-        (void)turn(s, ad, t1, 8, mtp_k);
+        (void)s.turn(t1, 8);
         final_prompt = cat(t1, slice(C, 0, 30));
       } else if (n == 'c' || n == 'd') {
-        (void)turn(s, ad, slice(L, 0, 200), 8, mtp_k);
+        (void)s.turn(slice(L, 0, 200), 8);
         final_prompt = cat(slice(L, 0, n == 'c' ? 150 : 144), slice(C, 0, 30));
       } else if (n == 'e') {
         const Ids t1 = slice(L, 0, 158);
-        const Ids g1 = turn(s, ad, t1, 8, mtp_k);
-        (void)turn(s, ad, slice(L, 300, 340), 4, mtp_k);
+        const Ids g1 = s.turn(t1, 8).ids;
+        (void)s.turn(slice(L, 300, 340), 4);
         final_prompt = cat(cat(t1, g1), slice(L, 158, 190));
       } else {
         const Ids t1 = slice(L, 0, 120);
-        turn1 = turn(s, ad, t1, 16, mtp_k);
-        if (n == 'f') (void)turn(s, ad, slice(L, 300, 330), 4, mtp_k);
+        turn1 = s.turn(t1, 16).ids;
+        if (n == 'f') (void)s.turn(slice(L, 300, 330), 4);
         final_prompt = t1;
       }
-      server::PrefixSession::Report rep;
       const size_t prefilled = eng.prefilled;
-      const Ids got = turn(s, ad, final_prompt, 16, mtp_k, &rep);
+      const RequestPath::Turn last = s.turn(final_prompt, 16);
+      const Ids& got = last.ids;
+      const server::PrefixReport& rep = last.report;
       CHECK(rep.kind == K::Restore);
       CHECK(got == cold(final_prompt, 16));
       if (n == 'f' || n == 'h') {   // restored whole (h from the resident session), nothing prefilled
@@ -740,7 +722,8 @@ struct ServeFixture {
   ServeFixture(bool cache, uint32_t mtp_k, bool lookup, bool split_last = false)
       : eng(2, 512, KvCache::Bf16, mtp_k != 0 || lookup, words()),
         adapter(eng, 248077, kV, mtp_k, lookup),
-        server({tok, tmpl, adapter}, options(cache, lookup, split_last)) {
+        slots(adapter, /*hooked=*/cache),
+        server({tok, tmpl, adapter}, options(cache, lookup, split_last), &slots) {
     CHECK(server.start());
   }
   ~ServeFixture() { server.stop(); }
@@ -786,6 +769,7 @@ struct ServeFixture {
   MallocAlloc alloc;
   FakeEngine eng;
   Adapter adapter;
+  EngineSlots slots;
   server::Server server;
 };
 
@@ -835,7 +819,7 @@ void case_server() {
       a = g.chat(sampled).at("choices").at(0).at("token_ids").get<Ids>();
       words = g.eng.words;
       // The same server again, an unseeded sampled request between: the seed holds per request, not per
-      // process (the test machine's r12.d2 found the second identical seeded request differing, 2026-10-22).
+      // process.
       g.chat({{"temperature", 0.8}, {"top_k", 8}});
       again = g.chat(sampled).at("choices").at(0).at("token_ids").get<Ids>();
     }
@@ -900,9 +884,15 @@ void case_pending_id() {
       CHECK(ad.pending_id(s) == first);   // a second peek draws nothing
     }
     Ids out;
+    std::optional<uint32_t> next;   // peeked after every call, a run's commit deferred or not: the next call's first id
     while (out.size() < 64) {
-      for (uint32_t id : mtp_k ? ad.step_many(s, mtp_k) : Ids{ad.step(s)}) out.push_back(id);
-      if (mtp_k && out.size() < 64) CHECK(!ad.pending_id(s).has_value());   // the run's commit is deferred
+      const Ids got = mtp_k ? ad.step_many(s, mtp_k) : Ids{ad.step(s)};
+      if (next) CHECK(got[0] == *next);
+      out.insert(out.end(), got.begin(), got.end());
+      if (peek) {
+        next = ad.pending_id(s);
+        CHECK(next.has_value() && ad.pending_id(s) == next);
+      }
     }
     if (peek) CHECK(out[0] == *first);
     out.resize(64);
@@ -929,7 +919,7 @@ void case_pending_id() {
   CHECK(not_argmax > 0);   // the peek drew sampled first ids, not only the argmax
   std::printf("pending_id: the first call's id, the same 64 ids with and without the peek (greedy and 4 seeds, one "
               "device and two, +- MTP 2, after a prefill and an ingest; %u sampled first ids off the argmax); "
-              "nullopt while a commit is deferred\n", not_argmax);
+              "peeked after every call too\n", not_argmax);
 }
 
 }  // namespace

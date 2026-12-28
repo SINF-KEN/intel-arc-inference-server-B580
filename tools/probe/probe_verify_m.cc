@@ -25,7 +25,7 @@
 // 4. Host round trip: execute + fence of a one-noop list; a 4-byte and a 5 MB
 //    device -> host readback on an immediate list; medians of 200 / 200 / 20.
 //
-// the 1v rows also time each M >= 2 list forced onto today's gemv (runtime::CaptureOptions), interleaved,
+// the 1v rows also time each M >= 2 list forced onto the gemv (runtime::CaptureOptions), interleaved,
 // and the profile groups gemm_sm / gemm_sm_i8w with the GEMVs they replace.
 // `--verify8 1` replaces all of the above with the VERIFY lists at
 // M = 1..8: the model loaded with its MTP head and the int8 lm_head, M = 1..4 over the engine's
@@ -121,7 +121,7 @@ int run_verify8(l0::Context& ctx, const std::string& path, uint32_t depth, uint3
   std::map<uint32_t, runtime::CapturedStep> lists, lists_g;
   for (uint32_t M = 1; M <= max_m; ++M)
     lists.emplace(M, runtime::build_verify(ctx, e.model(), e.buffers(), buf_for(M), M, nullptr, {}, bind_for(M)));
-  // the same lists forced onto today's gemv (runtime::CaptureOptions) - the earlier step, in the same
+  // the same lists forced onto gemv (runtime::CaptureOptions), in the same
   // session, interleaved with the production (gemm_sm) one.
   const runtime::CaptureOptions force_gemv{runtime::LinearForce::Gemv};
   for (uint32_t M = 2; M <= max_m; ++M)

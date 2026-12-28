@@ -18,7 +18,7 @@
 #include "model/qwen4exp.h"
 
 int main(int argc, char** argv) {
-  const std::string arg = argc > 1 ? argv[1] : "urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ";
+  const std::string arg = argc > 1 ? argv[1] : "urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ";
   const unsigned threads = argc > 2 ? unsigned(std::stoul(argv[2])) : loader::kQ4PleReaderThreads;
   const size_t batch = argc > 3 ? std::stoul(argv[3]) : 1;
   const double seconds = argc > 4 ? std::stod(argv[4]) : 10.0;

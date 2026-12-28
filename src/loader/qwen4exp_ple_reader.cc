@@ -53,15 +53,17 @@ std::unique_ptr<Q4PleReader> q4_ple_open_reader(const Q4PleHost& h, std::string*
   auto rd = std::make_unique<Q4PleReader>(h);
   std::vector<uint64_t> ids;
   uint64_t x = 0x9E3779B97F4A7C15ull;
-  for (uint32_t p = 0; p < 64; ++p)
+  constexpr uint32_t kProbe = 512;   // 8,192 rows: enough reads for the drive's pace
+  for (uint32_t p = 0; p < kProbe; ++p)
     for (uint32_t i = 0; i < h.heads(); ++i) {
       x = q4_splitmix64(x);
       ids.push_back(h.offsets[i] + x % h.rows(i));
     }
   std::vector<uint8_t> dst(ids.size() * h.dim());
   const auto t0 = std::chrono::steady_clock::now();
-  rd->collect(rd->issue(ids.data(), 64, dst.data()));
+  rd->collect(rd->issue(ids.data(), kProbe, dst.data()));
   const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  rd->landed(ids.size(), s);
   rd->reset_counters();
   if (line)
     *line = std::format("n-gram table: on the drive ({}, {}): its q rows read on demand by {} threads, a row cache of {} rows "
@@ -113,7 +115,7 @@ bool Q4PleReader::cache_get(uint64_t id, uint8_t* dst) {
   for (uint32_t w = 0; w < kWays; ++w)
     if (tag_[set * kWays + w] == id + 1) {
       age_[set * kWays + w] = ++clock_;
-      std::memcpy(dst, &data_[(set * kWays + w) * dim_], dim_);
+      if (dst) std::memcpy(dst, &data_[(set * kWays + w) * dim_], dim_);
       return true;
     }
   return false;
@@ -136,8 +138,8 @@ uint64_t Q4PleReader::issue(const uint64_t* ids, size_t n, uint8_t* dst) {
   const uint32_t H = heads();
   auto t = std::make_shared<Ticket>();
   // the missed rows, each with its read's key (head, page, two pages); the rows of one key share its read. Keys into
-  // job indices by a flat table (linear probing, at least twice the rows): a 4,096-position chunk's 65,536 rows took
-  // issue() 27 ms with a map and a vector a read, 7 ms so.
+  // job indices by a flat table (linear probing, at least twice the rows): a 4,096-position chunk has
+  // 65,536 rows, too many for a map and a vector a read.
   struct Miss {
     uint64_t key;
     uint32_t j, at;
@@ -152,7 +154,7 @@ uint64_t Q4PleReader::issue(const uint64_t* ids, size_t n, uint8_t* dst) {
       throw std::out_of_range("Q4PleReader::issue: row id " + std::to_string(id) + " is outside head " +
                               std::to_string(h) + "'s rows [" + std::to_string(offsets_[h]) + ", " +
                               std::to_string(offsets_[h] + rows_[h]) + ")");
-    if (cache_get(id, dst + j * dim_)) {
+    if (cache_get(id, dst ? dst + j * dim_ : nullptr)) {
       ++hits;
       continue;
     }
@@ -189,7 +191,7 @@ uint64_t Q4PleReader::issue(const uint64_t* ids, size_t n, uint8_t* dst) {
   t->to.resize(miss.size());
   for (size_t i = 0; i < miss.size(); ++i) {
     Job& jb = t->jobs[job_of[i]];
-    t->to[jb.t0 + jb.tn++] = {dst + size_t(miss[i].j) * dim_, miss[i].at, ids[miss[i].j]};
+    t->to[jb.t0 + jb.tn++] = {dst ? dst + size_t(miss[i].j) * dim_ : nullptr, miss[i].at, ids[miss[i].j]};
   }
   rows_n_ += n * H;
   hits_ += hits;
@@ -199,23 +201,36 @@ uint64_t Q4PleReader::issue(const uint64_t* ids, size_t n, uint8_t* dst) {
   {
     const std::lock_guard l(mu_);
     ticket = next_ticket_++;
-    live_[ticket] = t;
+    if (dst) live_[ticket] = t;
     if (jobs == 0) {
       t->done = true;
       return ticket;
     }
     q_.push_back(t);
   }
-  // The wake-ups outside the lock (a woken thread takes mu_ at once). A prompt chunk's reads wake the pool; a decode
-  // list's wake at most kWakeFirst threads and every thread that takes a read while more wait wakes one more (run):
-  // the issuing thread waits on the 8-row verify's submit (Qwen4-35B-A3B, the 7 draft rows' ~56 reads: a wake call
-  // each, under the lock, took it 147 us; one ticket and 8 wakes 22 us).
+  if (together_ == 0) {
+    wake(jobs);
+  } else {
+    unwoken_ += jobs;
+    if (together_ == 0) wake_first(unwoken_.exchange(0));   // the scope ended in between, on another thread
+  }
+  return ticket;
+}
+
+// Outside the lock (a woken thread takes mu_ at once). A prompt chunk's reads wake the pool; a decode step's wake at
+// most kWakeFirst threads and every thread that takes a read while more wait wakes one more (run): the issuing thread
+// waits on the 8-row verify's submit (Qwen4-35B-A3B, the 7 draft rows' ~56 reads: a wake call each, under the lock,
+// took it 147 us; one ticket and 8 wakes 22 us).
+void Q4PleReader::wake(size_t jobs) {
   if (jobs >= pool_.size()) {
     cv_.notify_all();
   } else {
-    for (size_t i = 0; i < std::min(jobs, kWakeFirst); ++i) cv_.notify_one();
+    wake_first(jobs);
   }
-  return ticket;
+}
+
+void Q4PleReader::wake_first(size_t jobs) {
+  for (size_t i = 0; i < std::min(jobs, kWakeFirst); ++i) cv_.notify_one();
 }
 
 void Q4PleReader::collect(uint64_t ticket) {
@@ -227,11 +242,38 @@ void Q4PleReader::collect(uint64_t ticket) {
     t = it->second;
     live_.erase(it);
   }
+  if (const size_t n = unwoken_.exchange(0)) wake_first(n);   // inside a Together scope: its reads may be this ticket's
   const auto t0 = std::chrono::steady_clock::now();
   std::unique_lock l(t->mu);
   t->cv.wait(l, [&] { return t->done; });
   wait_ns_ += uint64_t(std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count());
   if (t->err) std::rethrow_exception(t->err);
+}
+
+bool Q4PleReader::ended(uint64_t ticket, std::chrono::steady_clock::time_point until) {
+  std::shared_ptr<Ticket> t;
+  {
+    const std::lock_guard l(mu_);
+    const auto it = live_.find(ticket);
+    if (it == live_.end()) throw std::logic_error("Q4PleReader::ended: ticket " + std::to_string(ticket) + " is not live");
+    t = it->second;
+  }
+  if (const size_t n = unwoken_.exchange(0)) wake_first(n);   // as collect
+  const auto t0 = std::chrono::steady_clock::now();
+  std::unique_lock l(t->mu);
+  const bool done = t->cv.wait_until(l, until, [&] { return t->done; });
+  wait_ns_ += uint64_t(std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count());
+  return done;
+}
+
+void Q4PleReader::landed(size_t reads, double s) {
+  for (double was = chunk_max_s_; s > was && !chunk_max_s_.compare_exchange_weak(was, s);) {}
+  if (reads >= kPaceReads) read_s_ = s / double(reads);
+}
+
+size_t Q4PleReader::reads(uint64_t ticket) {
+  const std::lock_guard l(mu_);
+  return live_.at(ticket)->jobs.size();
 }
 
 void Q4PleReader::run() {
@@ -291,7 +333,7 @@ void Q4PleReader::read(Ticket& t, const Job& j, uint8_t* buf) {
     return;
   }
   for (uint32_t k = 0; k < j.tn; ++k) {
-    std::memcpy(to[k].dst, buf + to[k].at, dim_);
+    if (to[k].dst) std::memcpy(to[k].dst, buf + to[k].at, dim_);
     cache_put(to[k].id, buf + to[k].at);
   }
 }
@@ -303,6 +345,7 @@ Q4PleReader::Counters Q4PleReader::counters() const {
   c.reads = reads_;
   c.bytes = bytes_;
   c.collect_wait_s = double(wait_ns_) / 1e9;
+  c.chunk_max_s = chunk_max_s_;
   uint64_t total = 0;
   for (const auto& b : lat_) total += b;
   const auto pct = [&](double f) {
@@ -322,15 +365,16 @@ Q4PleReader::Counters Q4PleReader::counters() const {
 
 void Q4PleReader::reset_counters() {
   rows_n_ = hits_ = reads_ = bytes_ = wait_ns_ = 0;
+  chunk_max_s_ = 0;
   for (auto& b : lat_) b = 0;
 }
 
 std::string Q4PleReader::line() const {
   const Counters c = counters();
   return std::format("n-gram table reads: {} rows, {:.1f} % from the row cache, {} reads ({:.1f} MB), read p50 / p99 / "
-                     "p99.9 {:.0f} / {:.0f} / {:.0f} us, waited {:.3f} s",
+                     "p99.9 {:.0f} / {:.0f} / {:.0f} us, waited {:.3f} s, the longest prompt chunk {:.1f} ms",
                      c.rows, c.rows ? 100.0 * double(c.hits) / double(c.rows) : 0.0, c.reads, double(c.bytes) / 1e6,
-                     c.p50_us, c.p99_us, c.p999_us, c.collect_wait_s);
+                     c.p50_us, c.p99_us, c.p999_us, c.collect_wait_s, c.chunk_max_s * 1e3);
 }
 
 }  // namespace loader

@@ -26,9 +26,11 @@
 #include "runtime/buffer_sizes.h"   // KvCache (device-free)
 #include "runtime/capture.h"
 #include "runtime/control.h"
+#include "runtime/held_draft.h"
 #include "runtime/kv_pool.h"
 #include "runtime/memory_plan.h"
 #include "runtime/pipeline_link.h"   // PipelineOptions
+#include "runtime/prompt_call.h"
 #include "runtime/prompt_media.h"
 #include "runtime/qwen4exp/qwen4exp_buffers.h"
 #include "runtime/qwen4exp/qwen4exp_capture.h"   // ListSpec, MtpBinding
@@ -81,7 +83,7 @@ class Qwen4ExpEngine {
   // over PCIe.
   // model.desc.seqs (b70-serve --max-num-seqs, up to kMaxSeqsCard): that many requests' state - each its own buffers (the
   // persistent group and the decode scratch at max_len), head buffers, and captured lists;
-  // select() picks the one every call below acts on. 1: one request, today's engine. Above 1 their KV is one page pool
+  // select() picks the one every call below acts on. 1: one request. Above 1 their KV is one page pool
   // (the KV page pool below): each request reads and writes its positions through its page table.
   //
   // **The KV page pool** (several requests): the card holds one Qwen4ExpPool - its QSA layers' K / V, scales and
@@ -124,6 +126,9 @@ class Qwen4ExpEngine {
   // The bound / selected request's pages up to position `upto` (b70-serve's scheduler takes them before a prompt
   // chunk or a step writes there): false - nothing taken - when the free pages do not cover them.
   bool take_pages(uint32_t upto);
+  // The selected request's pages past those of positions [0, upto) go back to the pool, zeroed as reset() does; its rows
+  // below stay (a prompt that goes back to `upto`, its state loaded there).
+  void keep_pages(uint32_t upto);
   // The pool's growth into the expert cache (desc.pool_borrow segments of desc.pool_seg pages; Qwen4ExpPool's
   // `elastic`): borrow_pages moves the expert tier out of the next segment (its rows back to the host mirrors)
   // and adds its pages to the pool, zeroed - false at the ceiling; give_back_pages returns the last segment borrowed
@@ -146,7 +151,7 @@ class Qwen4ExpEngine {
   void reset_to_load();
   // Waits for the experts copied into the idle prefill scratch after a prompt (the fill: ~4.6 GB a Flash-Next tp card)
   // and points the table rows at them: the steady decode state at once. A cost measure runs after it - the steps
-  // during the fill read ~4x the host-memory experts (Flash-Next tp 4k: the one-row verify 23.8 ms against 12.0 after).
+  // during the fill read several times the host-memory experts.
   void settle_experts();
   // The host-memory experts' CPU route (--host-experts auto or cpu, where some layer has a host mirror) of the
   // selected request (each request has its own: two in flight hand off at once); null without.
@@ -259,23 +264,32 @@ class Qwen4ExpEngine {
   // prefill::kPfSmallMaxRows. `snap` (0: none), a position inside the run: the run goes in as two parts split there and
   // the request's state at `snap` is copied into its host shadow between them (the prompt's grid point, whose tail
   // then needs no pass of its own); snap_view(true) makes save_state read that shadow until snap_view(false).
+  // `reach` (0: the run's end): where the state is read next, at or past the run's end - the caller has more of the
+  // prompt to read up to there, so the drafter's taps are the rows inside the window of `reach`.
   struct PrefillRunIn {
     uint32_t slot = 0;
     const uint32_t* ids = nullptr;
     uint32_t n = 0;
     bool last = false;
     uint32_t snap = 0;
+    uint32_t reach = 0;
+    // the prompt's ids after the run's n that its next call reads (0: none, or not known): their n-gram rows are read
+    // from the drive while the cards run this call (--n-gram-location ssd), or the next call's second layer waits for them
+    uint32_t ahead = 0;
     std::array<uint32_t, kMaxRunSnaps> snaps{};
     uint32_t n_snaps = 0;
   };
   void prefill_runs(std::span<const PrefillRunIn> runs);
+  // What a call takes, of an engine of `slots` requests with passes of `rows` rows (runtime/prompt_call.h).
+  static constexpr CallRules call_rules(uint32_t slots, uint32_t rows) {
+    return {.slots = slots, .runs = slots, .rows = rows, .snap_rows = kSnapAnywhere};
+  }
   void snap_view(bool on);
   bool layer_sliced() const;
   void set_prefill_yield(std::function<bool()> fn) { pf_yield_ = std::move(fn); }
   void snap_view_at(uint32_t at);
   uint32_t df_staging_cap() const;
   uint32_t df_window() const;
-  uint32_t drafter_window() const { return drafter_ ? drafter_->window() : 0; }
   // The head of slot `slot`'s ending run of the last prefill_runs call: decode's final mixer, lm_head and the argmax
   // from its last row (pos = the prompt's end, the first id in cur_token, as after prefill()).
   void prefill_head(uint32_t slot);
@@ -339,6 +353,18 @@ class Qwen4ExpEngine {
   void load_state(const void* host, uint32_t pos)
     pre(pos <= max_len_);
   void save_kv(uint32_t begin, uint32_t end, void* host);
+  // Between snap_beside(true) and snap_beside(false) save_state and save_kv return with their device-to-host copies
+  // still running on the copy engine, beside whatever the engine is asked to run next; snap_beside_wait() waits for
+  // all of them, snap_beside_done() asks whether they ended. Until then the caller leaves the session they read (and the
+  // host memory) alone - but for its next prompt call or step, which rewrites the state and no saved K/V row: those wait
+  // for the state's copies alone (snap_state_wait).
+  void snap_beside(bool on) { snap_beside_ = on; }
+  void snap_beside_wait();
+  void snap_state_wait();
+  bool snap_beside_done();
+  // The n-gram reads started while the returned scope lives wake the reader's threads once, at its end (several
+  // requests' commits, --n-gram-location ssd).
+  loader::Q4PleReader::Together reads_together() { return loader::Q4PleReader::Together(model_.ple_reader.get()); }
   void load_kv(uint32_t begin, uint32_t end, const void* host);
 
   // --- the DFlash drafter (see the header) -------------------------------------------------
@@ -361,9 +387,20 @@ class Qwen4ExpEngine {
     uint64_t seed = 0;
   };
   void draft_tap_rows(const std::vector<DraftRun>& runs);
+  // The next round's draft behind the running verify (runtime/held_draft.h).
+  bool draft_behind(const std::vector<DraftRun>& runs);
+  bool draft_shut() const { return held_.at == HeldDraft::At::Shut; }
+  void draft_go() { release_draft(false); }
+  void draft_drop() {
+    release_draft(true);
+    draft_end();
+  }
+  void draft_end();
+  void recommit(uint32_t j, uint32_t next_token);
   const dflash::DFlashDraftOut& tap_readback(uint32_t slot) const { return drafter_->readback(slot); }
   bool tap_samples() const { return drafter_ && drafter_->samples(); }
   uint64_t drafter_key() const { return drafter_ ? drafter_->key() : 0; }
+  uint32_t drafter_window() const { return drafter_ ? drafter_->window() : 0; }   // prompt lookup inside the drafter
   // The Control block (the drafter's draft list binds it).
   const l0::Mem& control_block() const;
 
@@ -442,18 +479,24 @@ class Qwen4ExpEngine {
                       group_of(slot));
   }
   double host_expert_fraction() const { return model_.tier.host_fraction(); }
+  // whether rows_price alone deals a step's drafts (RowsPrice::deals_alone)
+  bool rows_price_deals_alone() const { return kRowsPriceOneCard.deals_alone; }
   // what a step over these requests (`slots`) at these drafts (call order) beside the drafter costs: each row group's
   // batched draft passes and list, one group after the other (rows_step_price, ms at kRowsPriceOneCard; a step over
   // both groups the 32-row list, rows_list32_price); infinity where a group's list does not take its runs
-  double rows_price(const std::vector<uint32_t>& slots, const std::vector<uint32_t>& ks) const {
+  // (`made`: the drafts the passes made, where the step verifies fewer).
+  double rows_price(const std::vector<uint32_t>& slots, const std::vector<uint32_t>& ks,
+                    const std::vector<uint32_t>& made = {}) const {
     const RowsPrice price =
         rows_price_for_tier(kRowsPriceOneCard, host_expert_fraction(), model_.desc.experts, model_.desc.top_k);
-    if (spans(slots)) return rows_list32_price(price, ks, drafter_->draft_rows_max());
+    if (spans(slots))
+      return rows_list32_price(price, ks, drafter_->draft_rows_max(), narrow_stride(ks, narrow_ && narrow_on_),
+                               made);
     std::vector<uint32_t> group;
     for (uint32_t s : slots) group.push_back(group_of(s));
     return rows_step_price(price, group, ks,
                            {!groups_[0].lists8.empty(), !groups_[1].lists8.empty()},
-                           {!groups_[0].lists84.empty(), !groups_[1].lists84.empty()}, drafter_->draft_rows_max());
+                           {!groups_[0].lists84.empty(), !groups_[1].lists84.empty()}, drafter_->draft_rows_max(), made);
   }
   // the row group request `slot`'s steps verify in (rows_group1)
   uint32_t group_of(uint32_t slot) const { return group1_ != 0 && slot >= group1_ ? 1 : 0; }
@@ -461,6 +504,13 @@ class Qwen4ExpEngine {
   bool spans(const std::vector<uint32_t>& slots) const {
     return all_.st && std::ranges::any_of(slots, [&](uint32_t s) { return group_of(s) != group_of(slots[0]); });
   }
+  // probes and tests: whether a step over both groups takes the narrow lists where they are built (on: their price
+  // and their lists; off: the 32-row list at every K)
+  void use_narrow(bool on) { narrow_on_ = on; }
+  bool narrow_built() const { return narrow_; }
+  // tests: every list over several requests captured again at its next step, `positions` the least reach (rows_reach)
+  void set_rows_reach(uint32_t positions);
+  uint32_t rows_reached() const { return rows_reach_; }
   // Several requests' MTP drafts (each `k` steps; 2..draft_rows_most() requests): draft step s of every request still
   // drafting in one list a row group - each request's head step on its own buffers, the head GEMV once over their rows
   // - then each request's draft id from pick(the request's index in `runs`, s, its argmax) (the argmax for greedy).
@@ -481,6 +531,9 @@ class Qwen4ExpEngine {
   // cli::SlotsEngineT's names for the requests (the engine's sequence slots)
   static constexpr uint32_t kMaxRows = kWideRows;
   uint32_t slots() const { return seqs(); }
+  // Whether request `slot` has no valid state: a step's or a prompt chunk's n-gram rows came too late from the drive, or
+  // its prompt pass stopped part way. Its reset() or load_state() starts it again.
+  bool state_lost(uint32_t slot) const { return seqs_.at(slot)->broken; }
   uint32_t slot_len(uint32_t) const { return max_len_; }
   uint32_t max_rows() const { return (group1_ ? 2 : 1) * kWideRows; }   // two row groups past 4 requests
   bool share_page(uint32_t, uint32_t, uint32_t) { return false; }   // no prefix pages shared between requests
@@ -531,6 +584,10 @@ class Qwen4ExpEngine {
   // list's rows; false (nothing read) where a request verified on its own list or the rows do not fit the scratch -
   // the caller reads each request's own.
   bool read_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t r0, uint32_t n);
+  // Whether the next verify_rows also reads its rows' candidates, in its own submission: read_rows_top_logits_into
+  // then finds them in host memory.
+  void rows_top(bool on) { rows_top_ = on; }
+  bool rows_top_read() const { return rows_top_read_; }   // whether the last verify_rows did, for every row
   // draft step i's head row (read_draft_logits_into's) as candidates, the same layout at one row.
   void read_draft_top_logits_into(uint32_t* ids, float* logits, uint32_t i);
   // Pinned host rows for the sampled path (EngineAdapter's): `floats` fp32, allocated once (grown on demand).
@@ -564,6 +621,14 @@ class Qwen4ExpEngine {
   Qwen4ExpBuffers& stage_buffers() const;
   Control* stage_control() const;
   l0::CmdList& stage_imm() const;
+  l0::CmdList& snap_copy();   // the bound request's (Seq::snap_copy)
+  l0::CmdList& snap_rows();   // and Seq::snap_rows
+  // before the shadow of a point inside a pass is written: the copies of the last point's image (snap_view) have read it
+  void image_saved() {
+    if (image_saving_) snap_beside_wait();
+  }
+  bool image_saving_ = false;
+  bool snap_beside_ = false;
   void step_once();
   bool settle();
   [[noreturn]] void fail(const std::string& what);
@@ -595,12 +660,16 @@ class Qwen4ExpEngine {
   void drafter_project(const void* staging, uint32_t pos, uint32_t n);
   // a deferred commit's projection, now, and (`rows`) every request's commits of the row lists in one rows projection
   void flush_projection(bool rows = true);
+  void empty_ring();   // the request's drafter ring, before a prompt call that leaves rows out of it (tap_staging.h)
   void flush_commit();       // a deferred commit's list, now
   Control* hctl() const;
   // Several requests: the selected request's pages up to position `upto` (exclusive) taken from the pool, their table
   // entries written to the card's pool; throws naming `what` when the pool cannot cover them. Nothing with one
   // request.
   void need_pages(uint32_t upto, const char* what);
+  // The positions the bound / selected request's rows may reach: the context, with a pool no further than the pages it
+  // holds and the free ones (max_verify_k, max_wide_k).
+  uint32_t rows_room() const;
   // The snapshot runs of [begin, end): kv_runs', or with several requests through the selected request's table.
   std::vector<SnapRun> kv_runs_of(uint32_t begin, uint32_t end) const;
   // Elements [first, first + count) of a per-position allocation (element i: `bytes` B at base + i bytes; a page holds
@@ -613,6 +682,8 @@ class Qwen4ExpEngine {
   uint32_t max_len_;
   PipelineOptions opt_;
   CaptureOptions cap_;   // the verify lists' override (tests only)
+  bool rows_top_read_ = false;   // rows_top_read
+  bool rows_top_ = false;     // rows_top
   std::string top_variant_;   // read_top_logits_into's binary ("": none built at the model's vocabulary)
   static constexpr uint32_t kNoVerify = ~0u;
   // A request's state: its stage (buffers, lists), the MTP head's buffers (null without it) and their binding into the
@@ -636,6 +707,18 @@ class Qwen4ExpEngine {
     std::array<uint32_t, kMaxRunSnaps> snap_at{};
     uint32_t snap_count = 0;
     uint32_t snap_view_idx = UINT32_MAX;
+    // the ids its prompt's next call reads: `ahead` of them after the call's `n` (ids[0] at position base)
+    struct Next {
+      const uint32_t* ids = nullptr;
+      uint32_t base = 0, n = 0, ahead = 0;
+    } next;
+    void warm_next() {   // their n-gram rows into the reader's row cache
+      const Next x = std::exchange(next, {});
+      if (ple && x.ahead) ple->warm(x.base, x.ids, x.base + x.n, x.ahead);
+    }
+    // the copy engine's lists: its snapshots' copies (lazy), those that read what no later call rewrites - the K/V rows,
+    // the state's image at snap_at - on one of their own, so that a call waits for the state's alone
+    std::unique_ptr<l0::CmdList> snap_copy, snap_rows;
     uint32_t wide_x0 = 0;     // the 16-row list's row 0 id (the commit list's PLE ring reads wide_cur[0])
     bool rings = false;       // the last verify was a wide-form list: its commit runs the commit list
     uint32_t rows_at = kNoRows;   // its first row in the last verify_rows' list while its logits are read from there
@@ -686,6 +769,10 @@ class Qwen4ExpEngine {
     uint32_t slot, row, end;
   };
   std::vector<PassHead> pass_heads_;
+  // the bound request starts anew: a head it never read is not its own any more
+  void forget_head() {
+    std::erase_if(pass_heads_, [&](const PassHead& h) { return h.slot == q().index; });
+  }
   [[=gs::Outside("the debug tap: memory_use and the plan's debug_tap term count it")]]
   std::unique_ptr<l0::Mem> tap_;
   [[=gs::Outside("the injected selection rows: host memory, outside the device plan")]]
@@ -697,6 +784,7 @@ class Qwen4ExpEngine {
   // --n-gram-location ssd: the prompt chunks' staged PLE rows, a slot each (host [C][16][160]; lazy)
   [[=gs::Outside("--n-gram-location ssd: the prompt chunks' staged PLE rows, host memory outside the device plan")]]
   std::vector<std::unique_ptr<l0::Mem>> ple_chunks_;
+  std::unique_ptr<l0::SyncEventPool> ple_landed_;   // an event a slot (a pass: a part) for its gather (Q4PleChunks)
   double last_tok_per_s_ = 0.0, last_gen_ms_ = 0.0, last_fence_ms_ = 0.0;
   BlockHook block_hook_;           // empty = no hook (uniform chunks)
   PrefillInjector pf_inject_;      // the injected run's lists on prefill
@@ -705,20 +793,32 @@ class Qwen4ExpEngine {
   // order; lists8: beside the drafter two requests at 8 rows each; lists84 by the set and its request at 8 rows: three
   // requests, the other two at 4; lists2: beside the drafter two requests at 4 rows each in an 8-row list) - and its 16
   // rows of the drafter's row taps.
+  // narrow (all_'s): the narrow lists by their rows a request.
   struct RowSet {
     std::unique_ptr<Stage> st;
     std::map<std::vector<uint32_t>, CapturedStep> lists, lists8, lists2;
     std::map<std::pair<std::vector<uint32_t>, uint32_t>, CapturedStep> lists84;
     std::map<std::vector<uint32_t>, CapturedStep> cpu_lists, cpu_lists8, cpu_lists2;
     std::map<std::pair<std::vector<uint32_t>, uint32_t>, CapturedStep> cpu_lists84;
+    std::map<uint32_t, CapturedStep> narrow;
   };
   // up to 4 requests one group; past 4 two, requests group1_.. the second's; past 4 beside the drafter all_: the 32-row
-  // list's stage and its one list under every request (request r's rows at r x 4)
+  // list's stage and its one list under every request (request r's rows at r x 4), and beside it on the same stage the
+  // narrow lists under every request at 1 or 2 rows a request (narrow_stride: a step whose deepest K is 0 or 1;
+  // narrow_width's 8 or 16 rows; request r's rows at r x 1 or r x 2)
   std::array<RowSet, 2> groups_;
   RowSet all_;
+  bool narrow_ = false, narrow_on_ = true;
+  // the reach a list over several requests is captured to (list_reach): the last one, a new list's; the least
+  uint32_t rows_reach_ = kRowsReach, rows_least_ = kRowsReach;
   uint32_t group1_ = 0;   // the second group's first request (0: one group)
   static constexpr uint32_t kAllRows = 2;   // the row group of all_
   RowSet& row_set(uint32_t g) { return g == kAllRows ? all_ : groups_[g]; }
+  // row group g's list of M shared rows over the requests `order` at `rows` rows each, `wide` (when among them) at
+  // kDfRows, captured to rows_reach_; beside the drafter every row's taps into the drafter's row taps from the group's
+  // first row (kWideRows g, the 32-row list's 0)
+  CapturedStep rows_list(uint32_t g, const std::vector<uint32_t>& order, uint32_t rows, uint32_t wide = ~0u,
+                         uint32_t M = kWideRows, CpuExperts* list_cpu = nullptr);
   std::vector<uint32_t> every_slot() const {   // all_'s list's key
     std::vector<uint32_t> v(seqs_.size());
     for (uint32_t i = 0; i < v.size(); ++i) v[i] = i;
@@ -739,12 +839,15 @@ class Qwen4ExpEngine {
     // nothing replayed), put back after it
     std::vector<uint32_t> idle;
     std::vector<std::pair<uint32_t, uint32_t>> held;
+    std::vector<uint32_t> commits;   // the requests whose deferred commit list runs ahead of the list
   };
-  // runs of one row group (kAllRows: the 32-row list) in their list; each run's argmaxes into ids
-  void verify_group(const std::vector<Run>& runs, uint32_t g, std::map<uint32_t, std::vector<uint32_t>>& ids);
-  // the runs of row group g (kAllRows: the 32-row list) in one list
+  // runs of one row group (kAllRows: the 32-row list; `stride` 1 or 2 a narrow list) in their list; each run's argmaxes
+  // into ids
+  void verify_group(const std::vector<Run>& runs, uint32_t g, std::map<uint32_t, std::vector<uint32_t>>& ids,
+                    uint32_t stride = 0);
+  // the runs of row group g (kAllRows: the 32-row list, or at `stride` rows a request a narrow list) in one list
   RowVerify prepare_verify_rows(const std::vector<Run>& runs, std::map<uint32_t, std::vector<uint32_t>>& ids,
-                                uint32_t g);
+                                uint32_t g, uint32_t stride = 0);
   // draft_rows: draft step s of a set of requests (slot order), by (the set, s)
   std::map<std::pair<std::vector<uint32_t>, uint32_t>, CapturedStep> rows_drafts_;
   std::vector<Run> draft_runs_;         // the last draft_rows' runs and the step it is at (read_draft_row_logits_into)
@@ -767,6 +870,12 @@ class Qwen4ExpEngine {
   std::vector<TapDrafter::RowsCommit> rows_commits_;
   std::vector<ze_command_list_handle_t> take_rows_projection();
   void drop_rows_commits();
+  // the draft behind a verify: its gate and the stage whose queue holds it; submit_behind submits it on that stage's
+  HeldDraft held_;
+  std::unique_ptr<l0::Gate> gate_;
+  Stage* held_on_ = nullptr;
+  void submit_behind(Stage& s);
+  void release_draft(bool empty);
   // the prefill's tap staging: the drafter's window() rows of [taps][hidden] bf16
   [[=gs::Outside("the drafter's prompt tap staging: memory_use and the plan's drafter term count it")]]
   std::unique_ptr<l0::Mem> df_staging_;

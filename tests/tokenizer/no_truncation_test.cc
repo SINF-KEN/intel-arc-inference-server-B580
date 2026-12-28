@@ -1,9 +1,8 @@
 // tok::Tokenizer ignores a tokenizer.json's `truncation` and `padding` blocks: the engine
 // tokenises a whole prompt, always. The Rust `tokenizers` crate applies both on every encode
-// when the file sets them - and a quantised repo's tokenizer.json has shipped
+// when the file sets them - and a quantised repo's tokenizer.json can ship
 // `"truncation": {"max_length": 2048, "direction": "Right", ...}` (a calibration-time setting
-// saved with the export), so before this every prompt past 2048 ids lost its tail - the
-// question - with no error (a 2026-11-01 passkey report; the engine itself was never at fault).
+// saved with the export), which would cut every prompt past 2048 ids to its head, with no error.
 //
 // Device-free and data-free: a five-word WordLevel tokenizer.json written to a temp file,
 // with truncation at 4 ids and fixed padding to 16. Six words must come back as six ids.

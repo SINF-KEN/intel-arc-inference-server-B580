@@ -12,7 +12,7 @@
 // a row with the 2D block read is bitwise its plain-read twin at every M, where that twin is built; a row with another
 //       thread shape or load path (cols_sg, nt, wpf, xa2d) bitwise its plain form, where tools/probe builds that.
 // an int8 row at an output head's width reads the loader's k-major tiles (loader::int8_tiled_index):
-//       bitwise today's n-major order at every M the probe builds that order for (tools/probe/CMakeLists.txt
+//       bitwise the n-major order at every M the probe builds that order for (tools/probe/CMakeLists.txt
 //       PI8H_CELLS, pi8h_gemm_sm_i8w_*_NM) over the same weights tiled n-major.
 //   N3  property R: every row of every M bitwise equal (every slice) to the same row at the largest built M;
 // where the row binds gemm_sm_wide past 16 rows, rows G..M-1 also bitwise gemm_sm at G rows over
@@ -22,11 +22,16 @@
 //       at a random built M - row bitwise equal to its reference. The output buffer is filled with a NaN
 //       pattern before EVERY run (a stale result can never pass as a fresh one).
 //
-// usage: gemm_sm_test [--trials T] [--only <substring of the variant name>] [--levers]
-//   --levers  also the lever alternates (tests/kernels/gemm_sm_levers.h; tools/probe/CMakeLists.txt builds them):
+// usage: gemm_sm_test [--trials T] [--only <substring of the variant name>] [--levers] [--bench-own M]
+//   --bench-own M  every row built at M (--only narrows it): the variant's own binary (the kernel directory's) against
+//             the one the engine loads (kernels::path: a form where one is built), their raw outputs bitwise, then 15
+//             pairs A B / B A of a 40-launch list over weight copies past the L2 after a warm-up, medians and B / A
+//             (bench_own; with B70_EXTRA_KERNELS=0 both arms are one binary)
+//   --levers  also the alternate builds (tests/kernels/gemm_sm_levers.h; tools/probe/CMakeLists.txt builds them):
 //             the base form of each Qwen3.8 row, qkv||z without 256 GRF, gate||up with the in-work-group split-K.
 // Exit 1 on any failure; every config prints one line.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -100,6 +105,11 @@ Weights make_weights(const kernels::SmallMTuning& t, uint32_t seed) {
     for (size_t i = 0; i < w.words.size(); ++i)
       w.words[i] = i % 72 < 64 ? uint32_t(g()) : (uint32_t(common::kv8::f32_to_f16_rne(sd(g))) |
                                                   uint32_t(common::kv8::f32_to_f16_rne(sd(g))) << 16);
+  } else if (t.layout == 4) {   // random int8 codes [K/4][N], the int4 form's random f16 group scales
+    w.i4 = common::Int4Gptq::random(t.K, t.N, seed);
+    std::mt19937 g(seed ^ 0x8u);
+    w.words.resize(size_t(t.K / 4) * t.N);
+    for (uint32_t& v : w.words) v = uint32_t(g());
   } else {
     w.i4 = common::Int4Gptq::random(t.K, t.N, seed);
     w.words = t.layout == 1 ? w.i4.tiled() : w.i4.qweight;
@@ -176,7 +186,7 @@ Bound bind_gemv(Dev& d, const kernels::SmallMTuning& t, uint32_t M) {
 
 struct Buffers {
   std::unique_ptr<l0::Mem> w, sc, x, out;
-  std::unique_ptr<l0::Mem> w_nmajor;   // a head-width int8 row's weights in today's n-major order
+  std::unique_ptr<l0::Mem> w_nmajor;   // a head-width int8 row's weights in the n-major order
   size_t out_bytes = 0;
 };
 
@@ -254,8 +264,8 @@ gemm_sm::N2 n2_cols(const std::vector<float>& got, const std::vector<double>& re
   return gemm_sm::n2(g, r, b, M, C);
 }
 
-// A lever alternate is built at 2..8 and 16 (tools/probe/CMakeLists.txt); the 32 / 64 binaries exist only for the
-// deep rows, so a lever row is held to the M it is built at.
+// An alternate is built at 2..8 and 16 (tools/probe/CMakeLists.txt); the 32 / 64 binaries exist only for the
+// deep rows, so an alternate is held to the M it is built at.
 int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t seed, bool lever) {
   std::vector<unsigned> ms = kernels::gemm_sm_built_m(t);
   if (lever)
@@ -274,10 +284,11 @@ int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t s
   const size_t wb = t.layout == 2 ? w.q8.size() : w.words.size() * 4;
   bf.w = std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Device, wb);
   imm.copy(bf.w->ptr(), t.layout == 2 ? static_cast<const void*>(w.q8.data()) : w.words.data(), wb);
-  const size_t sb = t.layout == 2 ? w.cs.size() * 4 : t.layout == 0 ? w.i4.scales.size() * 2 : 64;
+  const bool own_scales = t.layout == 0 || t.layout == 4;   // GPTQ-native: the f16 group scales apart
+  const size_t sb = t.layout == 2 ? w.cs.size() * 4 : own_scales ? w.i4.scales.size() * 2 : 64;
   bf.sc = std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Device, sb);
   if (t.layout == 2) imm.copy(bf.sc->ptr(), w.cs.data(), sb);
-  if (t.layout == 0) imm.copy(bf.sc->ptr(), w.i4.scales.data(), sb);
+  if (own_scales) imm.copy(bf.sc->ptr(), w.i4.scales.data(), sb);
   bf.x = std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Device, size_t(Mmax) * t.K * 2);
   bf.out_bytes = size_t(std::max(t.S, 1u)) * Mmax * t.N * 4;
   bf.out = std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Device, bf.out_bytes);
@@ -373,7 +384,7 @@ int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t s
         std::printf("  %s M=%u: bitwise %s\n", name0.c_str(), M, l3p.c_str());
       }
     }
-    // today's n-major order, bitwise, where the probe builds it at this M
+    // the n-major order, bitwise, where the probe builds it at this M
     const std::string nmv = "pi8h_gemm_sm_i8w_M" + std::to_string(M) + "_K" + std::to_string(t.K) + "_N" +
                             std::to_string(t.N) + (t.wg ? "_wg" : "") + "_NM";
     if (t.layout == 2 && loader::int8_k_major(t.N) && exists(nmv)) {
@@ -474,19 +485,82 @@ int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t s
   return fails;
 }
 
+// --bench-own M: the row's variant at M, its own binary against the loaded one (the usage above).
+int bench_own(Dev& d, const kernels::SmallMTuning& t, uint32_t M, uint32_t seed) {
+  const std::string v = kernels::gemm_sm_variant(M, t), own = kernels::kernel_dir() + "/" + v + ".bin";
+  if (!std::ifstream(own, std::ios::binary) || t.layout == 2 || kernels::gemm_sm_rowsum(M, t)) return 0;
+  const Weights w = make_weights(t, seed);
+  const size_t wb = w.words.size() * 4, sb = t.layout == 1 ? 64 : w.i4.scales.size() * 2;
+  const uint32_t NC = uint32_t(std::max<size_t>(2, (size_t(96) << 20) / wb + 1)), R = 40, P = 15;
+  l0::CmdList imm = l0::CmdList::immediate(d.ctx);
+  std::vector<std::unique_ptr<l0::Mem>> ws, ss;
+  for (uint32_t i = 0; i < NC; ++i) {
+    ws.push_back(std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Device, wb));
+    imm.copy(ws.back()->ptr(), w.words.data(), wb);
+    ss.push_back(std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Device, sb));
+    if (t.layout != 1) imm.copy(ss.back()->ptr(), w.i4.scales.data(), sb);
+  }
+  Buffers bf;
+  bf.w = std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Device, wb);
+  imm.copy(bf.w->ptr(), w.words.data(), wb);
+  bf.sc = std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Device, sb);
+  if (t.layout != 1) imm.copy(bf.sc->ptr(), w.i4.scales.data(), sb);
+  bf.x = std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Device, size_t(M) * t.K * 2);
+  bf.out_bytes = size_t(std::max(t.S, 1u)) * M * t.N * 4;
+  bf.out = std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Device, bf.out_bytes);
+  Bound a = bind_module(d, v, t, M), b = bind_module(d, v, t, M);
+  a.mod = std::make_unique<l0::Module>(d.ctx, own);
+  a.k = std::make_unique<l0::Kernel>(*a.mod, kernels::gemm_sm_entry(M, t));
+  a.k->group_size(kernels::gemm_sm_wg_size(M, t));
+  const std::vector<uint16_t> x = random_bf16(size_t(M) * t.K, seed * 7 + 1);
+  const bool same = bitwise(run(d, bf, a, x, t.N), run(d, bf, b, x, t.N));
+  const auto list = [&](Bound& k) {
+    l0::CmdList l = l0::CmdList::regular(d.ctx);
+    for (uint32_t r = 0; r < R; ++r) {
+      k.k->arg_ptr(0, ws[r % NC]->ptr());
+      k.k->arg_ptr(1, ss[r % NC]->ptr());
+      k.k->arg_ptr(2, bf.x->ptr());
+      k.k->arg_ptr(3, bf.out->ptr());
+      l.launch(*k.k, k.gx, k.gy);
+    }
+    l.close();
+    return l;
+  };
+  l0::CmdList la = list(a), lb = list(b);
+  const auto us = [&](l0::CmdList& l) {
+    const auto t0 = std::chrono::steady_clock::now();
+    d.q.execute(l, &d.f);
+    d.f.wait();
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / R;
+  };
+  us(la), us(lb);   // the warm-up
+  std::vector<double> ta, tb;
+  for (uint32_t p = 0; p < P; ++p) {
+    if (p % 2) tb.push_back(us(lb)), ta.push_back(us(la));
+    else ta.push_back(us(la)), tb.push_back(us(lb));
+  }
+  std::sort(ta.begin(), ta.end());
+  std::sort(tb.begin(), tb.end());
+  std::printf("bench-own %s: own %.2f us, loaded %.2f us a launch (B / A %.3f), %s\n", v.c_str(), ta[P / 2], tb[P / 2],
+              tb[P / 2] / ta[P / 2], same ? "bitwise" : "**DIFFER**");
+  return same ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   uint32_t trials = 1000;
   std::string only;
   bool levers = false;
+  uint32_t bench_m = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--trials" && i + 1 < argc) trials = uint32_t(std::stoul(argv[++i]));
     else if (a == "--only" && i + 1 < argc) only = argv[++i];
     else if (a == "--levers") levers = true;
+    else if (a == "--bench-own" && i + 1 < argc) bench_m = uint32_t(std::stoul(argv[++i]));
     else {
-      std::fprintf(stderr, "usage: gemm_sm_test [--trials T] [--only <substring>] [--levers]\n");
+      std::fprintf(stderr, "usage: gemm_sm_test [--trials T] [--only <substring>] [--levers] [--bench-own M]\n");
       return 2;
     }
   }
@@ -503,9 +577,9 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i < rows.size(); ++i) {
     const kernels::SmallMTuning& t = rows[i];
     ++seed;
-    if (!only.empty() && kernels::gemm_sm_variant(8, t).find(only) == std::string::npos) continue;
+    if (!only.empty() && kernels::gemm_sm_variant(bench_m ? bench_m : 8, t).find(only) == std::string::npos) continue;
     ++ran;
-    fails += test_row(d, t, trials, seed, i >= production);
+    fails += bench_m ? bench_own(d, t, bench_m, seed) : test_row(d, t, trials, seed, i >= production);
   }
   CHECK(ran > 0);
   if (fails) {

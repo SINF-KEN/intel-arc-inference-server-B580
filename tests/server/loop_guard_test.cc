@@ -1,5 +1,5 @@
 // The repetition-loop guard and the thinking budget (server/loop_guard.h), host only: the detector on id sequences and
-// on repeated sentences in the reasoning, then the server over a scripted engine (the serial path, with and without a speculative burst) and over the batched mock
+// on repeated sentences in the reasoning, then the server over a scripted engine (one request, with and without a speculative burst) and over the batched mock
 // engine (the scheduler): a loop inside the reasoning gets the model's close text fed through the decode replay and
 // the answer follows; a loop in the answer stops the request with "length"; a tool call, a code fence and a request
 // with ignore_eos are never touched; the budget ends the reasoning after N ids, at once with 0, a request's field over
@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <thread>
@@ -18,6 +19,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "server/engine_slots.h"
 #include "server/loop_guard.h"
 #include "server/mock.h"
 #include "server/normalise.h"
@@ -477,7 +479,8 @@ Reply chat(server::Server& s, json extra = json::object(), bool stream = false, 
 }
 
 struct Serial {
-  Serial(server::Options o, bool think_tag) : server({tok, tmpl, engine}, std::move(o)) {
+  Serial(server::Options o, bool think_tag, uint32_t mtp = 0)
+      : server({tok, tmpl, engine.with_mtp(mtp)}, std::move(o), &slots) {
     tmpl.think_tag = think_tag;
     CHECK(server.start());
   }
@@ -485,14 +488,14 @@ struct Serial {
   MockTok tok;
   MockTemplate tmpl;
   MockEngine engine;
+  EngineSlots slots{engine};
   server::Server server;
   std::vector<uint32_t> close() { return tok.encode("\n</think>\n\n"); }
 };
 
 // A loop in the reasoning: the close goes through ingest(), the answer follows, the response says so.
 void loop_in_thinking(uint32_t mtp, bool stream) {
-  Serial f(options(), /*think_tag=*/true);
-  f.engine.mtp = mtp;
+  Serial f(options(), /*think_tag=*/true, mtp);
   const std::vector<uint32_t> pre = cycle(f.tok, 5, "t"), c = cycle(f.tok, 16, "c"), answer = cycle(f.tok, 4, "answer");
   f.engine.script = cat(pre, repeat(c, 10));
   f.engine.after_ingest = answer;
@@ -622,8 +625,7 @@ void budgets() {
 void budget_in_a_burst() {
   std::string text;
   for (const uint32_t mtp : {0U, 3U}) {
-    Serial f(options(), true);
-    f.engine.mtp = mtp;
+    Serial f(options(), true, mtp);
     f.engine.bursts = {4, 2, 3};
     f.engine.script = thinking_script(f.tok, 40);
     f.engine.after_ingest = cycle(f.tok, 3, "answer");
@@ -635,6 +637,52 @@ void budget_in_a_burst() {
     if (!mtp) CHECK_EQ(f.engine.pos(), uint32_t(f.engine.last_prompt.size() + 5 + 4 + 3));
   }
   std::printf("budget in a burst: the same text and position as one id a step\n");
+}
+
+// The reasoning goes round five sentences while the drafts are kept whole, or not: an engine that says its pending id
+// (sent with the round that made it) gets the cut at the same id, for the same reason, as one that cannot.
+std::vector<uint32_t> stuck_script(MockTok& t) {
+  uint64_t x = 7;
+  std::string text = fresh_sentences(x, 60);
+  const std::vector<std::string> stuck = {"Sending the request now. ", "But precision counts here a lot. ",
+                                          "Right, final answer: read the summary file, then reply. ",
+                                          "Wait, maybe I should double-check whether the cache is stale. ",
+                                          "Hmm, I keep going around in circles, let me just send it. "};
+  for (uint32_t round = 0; round < 20; ++round)
+    for (uint32_t i = 0; i < 5; ++i) text += stuck[(i * (1 + round % 4) + round) % 5] + (i == round % 5 ? "Hmm. " : "");
+  std::vector<uint32_t> out;
+  for (size_t at = 0; at < text.size();) {
+    size_t end = text.find_first_of(" \n", at);
+    end = end == std::string::npos ? text.size() : std::min(text.find_first_not_of(" \n", end), text.size());
+    out.push_back(piece(t, text.substr(at, end - at)));
+    at = end;
+  }
+  return out;
+}
+
+void same_cut_sent_ahead() {
+  std::set<size_t> cuts;
+  for (const std::vector<uint32_t>& bursts : {std::vector<uint32_t>{4}, {1}, {4, 4, 4, 4, 4, 1}, {4, 3, 4, 4, 2}, {2, 4}}) {
+    std::vector<uint32_t> ids[2];
+    std::string text[2];
+    for (const bool peek : {false, true}) {
+      Serial f(options(), true, /*mtp=*/3);
+      f.engine.peek = peek;
+      f.engine.bursts = bursts;
+      f.engine.script = stuck_script(f.tok);
+      f.engine.after_ingest = cycle(f.tok, 3, "answer");
+      const Reply r = chat(f.server, json::object(), false, 4000);
+      CHECK_EQ(f.engine.ingested.size(), size_t(1));
+      ids[peek] = r.ids;
+      text[peek] = r.reasoning + "|" + r.content + "|" + r.finish;
+    }
+    CHECK(ids[0] == ids[1]);
+    CHECK(text[0] == text[1]);
+    cuts.insert(ids[0].size());
+  }
+  CHECK(cuts.size() > 1);   // the acceptance moves the cut
+  std::printf("a loop in the reasoning cut at the same id with the ids sent ahead, at %zu places by the acceptance\n",
+              cuts.size());
 }
 
 // ---- the server over the batched mock engine ----------------------------------------------------------------------
@@ -670,9 +718,10 @@ json prompt_of(const std::string& key, int n = 20) {
 // The close takes the positions of 4 ids in the script (the engine consumes them whatever they are).
 std::vector<uint32_t> pad(MockTok& t) { return cycle(t, 4, "pad"); }
 
-void batched(bool spec) {
+void batched(bool spec, bool peek) {
   Batched f(options(), /*think_tag=*/true);
   if (spec) f.eng.spec = 3;
+  f.eng.peek = peek;
   const std::vector<uint32_t> pre = cycle(f.tok, 5, "t"), c = cycle(f.tok, 16, "c"), answer = cycle(f.tok, 4, "answer");
   f.script("loop", cat(cat(cat(pre, repeat(c, 3)), pad(f.tok)), answer));
   const Reply r = chat(*f.server, prompt_of("loop"));
@@ -683,12 +732,13 @@ void batched(bool spec) {
   CHECK(r.reasoning.find("</think>") == std::string::npos);
   CHECK(r.content.find("answer0 ") != std::string::npos);
   CHECK_EQ(f.replays(), size_t(1));
-  std::printf("batched%s: the close fed as a replay of 4 ids after %zu ids, the answer in content\n",
-              spec ? " (speculative)" : "", pre.size() + 3 * c.size());
+  std::printf("batched%s%s: the close fed as a replay of 4 ids after %zu ids, the answer in content\n",
+              spec ? " (speculative)" : "", peek ? ", ids sent ahead" : "", pre.size() + 3 * c.size());
 }
 
-void batched_answer_and_ignore_eos() {
+void batched_answer_and_ignore_eos(bool peek) {
   Batched f(options(), /*think_tag=*/false);
+  f.eng.peek = peek;
   const std::vector<uint32_t> pre = cycle(f.tok, 3, "p"), c = cycle(f.tok, 20, "c");
   f.script("loop", cat(pre, repeat(c, 10)));
   Reply r = chat(*f.server, prompt_of("loop"));
@@ -701,8 +751,9 @@ void batched_answer_and_ignore_eos() {
   std::printf("batched answer: stopped after %zu of 203 ids; with ignore_eos 150 of 150 written\n", pre.size() + 3 * c.size());
 }
 
-void batched_budget() {
+void batched_budget(bool peek) {
   Batched f(options(), true);
+  f.eng.peek = peek;
   const std::vector<uint32_t> th = thinking_script(f.tok, 40), answer = cycle(f.tok, 3, "answer");
   f.script("five", cat(cat(std::vector<uint32_t>(th.begin(), th.begin() + 5), pad(f.tok)), answer));
   f.script("zero", cat(pad(f.tok), answer));
@@ -757,10 +808,13 @@ int main() {
   ignore_eos_runs_on();
   budgets();
   budget_in_a_burst();
-  batched(false);
-  batched(true);
-  batched_answer_and_ignore_eos();
-  batched_budget();
+  same_cut_sent_ahead();
+  for (const bool peek : {false, true}) {
+    batched(false, peek);
+    batched(true, peek);
+    batched_answer_and_ignore_eos(peek);
+    batched_budget(peek);
+  }
   batched_neighbour();
   std::printf("loop_guard_test: ok\n");
   return 0;

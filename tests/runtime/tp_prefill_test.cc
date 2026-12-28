@@ -21,6 +21,8 @@
 //                    held to one card walking the same two chunk lists (prefill_split_test's rule: cuts on the 64-grid
 //                    are bitwise; the lists also differ in their last chunk's rows): bitwise where one card is, KV
 //                    and first id where only one card's KV is;
+//                    and 6000 ids at chunk 4096 (3008 + 2992 rows: the attention in several launches) against chunk
+//                    2048, KV and first id;
 //                replay  reset() and the first prompt again, bitwise the first run.
 //
 // argv: [1] the checkpoint. B70_KV_CACHE selects the KV form (tp_prefill_kv8_test). The int8 head (b70-decode's).
@@ -53,7 +55,7 @@
 #include "spec_judge.h"
 
 namespace {
-constexpr uint32_t kMaxLen = 16384;
+constexpr uint32_t kMaxLen = 16384, kChunk = 2048, kWideChunk = 4096;
 constexpr uint32_t kGen = 64;
 constexpr loader::LmHeadForm kHead = loader::LmHeadForm::Int8;
 
@@ -97,10 +99,10 @@ template <class E, class Logits>
 Record run(E& e, const Case& c, const Logits& logits, const std::function<void()>& after_prefill = {}) {
   Record r;
   e.reset();
-  e.prefill(c.first);
+  e.prefill(c.first, kChunk);
   if (!c.second.empty()) {
     r.mid = e.generate(8);
-    e.prefill(c.second);
+    e.prefill(c.second, kChunk);
   }
   if (after_prefill) after_prefill();
   r.pos = e.pos();
@@ -223,6 +225,7 @@ int main(int argc, char** argv) {
   // every mixer linear's bf16 slabs held for the session (the CLI holds as many as the plan leaves room for): the walk
   // reads them in place of its dequant, every printed byte count as main's
   e.set_prefill_resident_budget({SIZE_MAX, SIZE_MAX});
+  e.set_prefill_chunk_cap(kWideChunk);
   e.prepare_prefill();
   std::printf("tp: crossing %s, crossings %s\n", model::tp_crossing_name(e.crossing()),
               e.prefill_overlaps() ? "on the copy engines (the wavefront)" : "on the compute lists");
@@ -325,7 +328,7 @@ int main(int argc, char** argv) {
                       row, b, a, double(jrow[b]) - jrow[a], double(r.rows[row][b]) - r.rows[row][a],
                       double(g.rows[row][b]) - g.rows[row][a], b, a);
         }
-        // A rejected id passes as an operator-reviewed row (spec_judge.h kReviewedRows: this key, row and ids).
+        // A rejected id passes as a reviewed row (spec_judge.h kReviewedRows: this key, row and ids).
         bool reviewed = false;
         if (!tp_ok) {
           const uint32_t V = model::Qwen35::kVocab;
@@ -356,6 +359,19 @@ int main(int argc, char** argv) {
     // Held to one card's own property over the same two chunk lists: bitwise where one card is bitwise, and the KV
     // (every FA layer's input rows) and the first id where only one card's KV is.
     ok &= one_card_invariant ? same : (!one_card_kv_invariant || (k == got[2].kv && first == got[2].ids[0]));
+  }
+  // The same past 2,048 rows a chunk, where the attention runs in several launches: long32k[:6000] at chunk 4096 (3008
+  // + 2992 rows) against its chunk-2048 run above.
+  {
+    e.reset();
+    e.prefill(six, kWideChunk);
+    const std::vector<uint8_t> k = bytes_of(e.kv_bytes(e.pos()), [&](void* h) { e.save_kv(0, e.pos(), h); });
+    const uint32_t first = e.control(0).cur_token[0];
+    const bool same = k == got[3].kv && first == got[3].ids[0];
+    std::printf("chunk invariance (long32k[:6000], chunks of %u vs of %u): %s (KV %zu bytes differ, first id %s)\n",
+                kWideChunk, kChunk, same ? "bitwise" : "DIFFERS", differing(k, got[3].kv),
+                first == got[3].ids[0] ? "equal" : "differs");
+    ok &= !one_card_kv_invariant || same;
   }
   // Replay: the first case again after reset(), bitwise.
   {

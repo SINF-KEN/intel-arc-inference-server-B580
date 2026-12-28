@@ -1,4 +1,4 @@
-# transformers 5.19.0 for the quantize scripts' AutoRound site (tools/quantize/quantize_*.sh install it with
+# transformers 5.19.0 for the quantize scripts' AutoRound site (the quantizer repo's tools/quantize/quantize_*.sh install it with
 #   uv pip install --no-deps --target <site> -r this file); the CPU reference runs on the oracle image's own transformers.
 # Pins read from transformers-5.19.0.dist-info/METADATA (Requires-Dist), not guessed:
 #   huggingface-hub<3.0,>=1.31.0  tokenizers<0.24.0,>=0.23.1  safetensors>=0.8.0

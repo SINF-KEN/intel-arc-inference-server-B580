@@ -2,7 +2,7 @@
 
 image:
   repository: urakozz/intel-arc-inference-server
-  tag: ""   # empty: the chart's appVersion
+  tag: ""   # empty: the chart's appVersion, for the B70 and B65; nodes with B60 cards take "<version>-bmg-g21"
   pullPolicy: IfNotPresent
 
 # The model: a Hugging Face repo id in the mounted cache, or a snapshot directory in the pod. The engine never downloads:
@@ -13,8 +13,8 @@ servedModelName: ""   # empty: the model's own name
 # The cards a pod takes: 1, or 2 (run with --parallel `parallel`, tp by default). Each pod has its cards to itself.
 cards: 1
 parallel: tp
-# The Intel GPU device plugin's resource: gpu.intel.com/xe for cards on the xe kernel driver (the B70 and B65);
-# gpu.intel.com/i915 only for a node that still runs the i915 driver.
+# The Intel GPU device plugin's resource: gpu.intel.com/xe for cards on the xe kernel driver, which the B70, B65 and
+# B60 use.
 gpuResource: gpu.intel.com/xe
 
 # --max-queued-requests: the most requests that may wait beyond the running ones; one more gets 429 with Retry-After,
@@ -25,11 +25,25 @@ maxQueuedRequests: null
 # 0: no limit.
 requestTimeout: 0
 # The API key (--api-key) from a Kubernetes Secret, passed as B70_API_KEY so it stays out of the process list: a request
-# that sends another key gets 401, one that sends none is served; /health, /ready and /metrics are never checked.
+# that sends another key or none gets 401; /health, /ready and /metrics are never checked.
 # Empty name: no key.
 apiKeySecret:
   name: ""
   key: api-key
+# Named API keys (--api-keys) from a Kubernetes Secret: its `key` holds the keys file (one key a line: a name, the
+# key's sha256, optional max_concurrent=N and tokens_per_minute=N), mounted as a directory and passed as
+# B70_API_KEYS_FILE; the server reads the file again when the Secret changes, no restart. Every request then needs a
+# key, /metrics too: `scrapeKey` names a key of the same Secret holding one of the keys in plain, which the
+# ServiceMonitor's scrape sends. Not with apiKeySecret. Empty name: no named keys.
+apiKeysSecret:
+  name: ""
+  key: api-keys
+  scrapeKey: ""
+# A Prometheus Operator ServiceMonitor for /metrics (the chart passes --metrics then), with the scrape key above when
+# apiKeysSecret names one.
+serviceMonitor:
+  enabled: false
+  interval: 30s
 # Any other b70-serve flags, e.g. ["--prefix-split-last", "--metrics"].
 extraArgs: []
 
@@ -53,8 +67,8 @@ probes:
     failureThreshold: 1
 
 # CPU and memory requests and limits ({requests: {...}, limits: {...}}); the chart adds the cards to the limits. The
-# prefix cache's auto size reads the node's memory, not the pod's limit: with a memory limit, also pass
-# --prefix-cache-gb below it in extraArgs.
+# prefix cache's auto size counts the node's free memory and the pod's memory limit, and leaves 8 GiB of the smaller
+# one free.
 resources: {}
 
 service:

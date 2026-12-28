@@ -2,19 +2,16 @@
 // and S = 1. Grid (48 v-heads, M), work-group 128, so lane `i` owns channel `i`
 // and the variance tree is exactly the 128 lanes.
 //
-// `src/kernels/prep.cl:355-385` transcribed with two edits and nothing else:
-// `#ifndef M / #define M 1` is gone, and `uint m_count` is appended to the
-// argument list and used in the `z` load's stride. All five RNE points
+// `src/kernels/prep.cl:355-385` at runtime `M`: `uint m_count` is the last
+// argument and the `z` load's stride. All five RNE points
 // (`o_b`, `z_b`, `n_b`, `t_b`, the final product), the 128-lane variance tree,
 // `1.0f / sqrt(var + 1e-6f)` and the `silu` factor LAST are the numerics
-// contract and are untouched -- `tests/prefill/pf_attn_test.cc` holds the M = 1
+// contract -- `tests/prefill/pf_attn_test.cc` holds the M = 1
 // output bit-identical to `prep_gated_head_M1`, which is only available because
 // this is the same text.
 //
-// **The S = 1 correction does not reach this kernel**, and that is worth
-// stating rather than discovering: decode's `GATED_S` is ALREADY 1 (qkv||z runs
-// unsplit, model::Qwen35's table), so its widened cost at M = C is what it is.
-// What this file buys over `prep_gated_head_M2048` is only the runtime `M`.
+// Decode's `GATED_S` is 1 too (qkv||z runs unsplit, model::Qwen35's table): this
+// file differs from `prep_gated_head_M<M>` only in the runtime `M`.
 //
 //   o_b = rne_bf16(gdn_o[m][h][i])                    (recurrence output -> bf16)
 //   z_b = rne_bf16(qkvz_partials[m][Z_OFF + h.128 + i])
@@ -27,7 +24,7 @@
 #if GATED_S != 1
 #error "pf_gated_head: the prefill path folds ONE slice"
 #endif
-// Unset GDN_K_HEADS / GDN_V_HEADS: Qwen3.8's, token for token. another
+// Unset GDN_K_HEADS / GDN_V_HEADS: Qwen3.8's. Another
 // model's heads (prep.cl's prep_gated_head pair), named `_GK<k>V<v>`.
 #ifndef GDN_V_HEADS
 #define GATED_HEADS 48
@@ -53,9 +50,8 @@ inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
 // Qwen3.8-Flash-Next's gated norm multiplies by sigmoid(z) (`output_gate_type: sigmoid`) where Qwen3.5 /
 // Qwen3.8 multiply by silu(z): -DGDN_GATE_SIGMOID=1 builds pf_gated_head_SIG with the sigmoid as
 // 1 / (1 + exp_torch(-z)) (Sleef's expf u10 step for step - prep.cl's _SIG twin; the host twin is
-// tests/kernels/qwen4exp_ref.h gated_head_sig) and FP_CONTRACT off from here on in that binary only. Unset (every
-// other binary), GATED_ACT(z) is `silu_f32(z)`: the preprocessed source of every existing binary is token for token
-// what it was (commit 6499948's rule).
+// tests/kernels/qwen4exp_ref.h gated_head_sig) and FP_CONTRACT off from here on in that binary only. Unset,
+// GATED_ACT(z) is `silu_f32(z)`.
 #ifdef GDN_GATE_SIGMOID
 #pragma OPENCL FP_CONTRACT OFF
 inline float exp_torch(float d) {

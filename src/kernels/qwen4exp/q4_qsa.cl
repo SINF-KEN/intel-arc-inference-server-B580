@@ -41,7 +41,7 @@
 // **RUNS** (with KV_PAGED and QSA_I4H, the decode form at IDX_DIM 128; undefined on every other command line): the list
 // over several requests' runs of at most 4 rows in one launch of the build at the list's rows (M) - q4_qsa_prep,
 // q4_qsa_score, q4_qsa_cand and q4_qsa_select_cand. The segment table is two words after the other arguments: byte z of
-// `run_r0` is request z's first row in the list and byte z of `run_n` its rows (the runs back to back, RUNS 4 or 8 of
+// `run_r0` is request z's first row in the list and byte z of `run_n` its rows (the runs back to back, RUNS 4, 8 or 16 of
 // them: src/kernels/runs_table.h); row g is the last run's whose first row is at or below it. Its Control and (prep,
 // score) page table are that request's - request 0's the plain arguments, 1.. the RUNS - 1 after them (q4_qsa_prep:
 // ctrl1.., tail1.., pages1..; q4_qsa_score: ctrl1.., pages1..; the select's: ctrl1..) - and the row's buffers (idx_f32, idx_q, scores, cand, list, diag) are
@@ -52,8 +52,7 @@
 // sub-group scans (sel_scan) in place of one lane's serial walks - integer counts, the same results.
 //
 // -DQSA_I4H=1 (`_I4H`, the engine's form) scores in int4 x int4 on DPAS after the 128-point Hadamard; the selection rule and
-// the exact attention after it are unchanged. Unset, the bf16 form (the kernel test's and bench's reference), the source
-// below is token for token what it was.
+// the exact attention after it are the same. Unset: the bf16 form (the kernel test's and bench's reference).
 //   q4_qsa_prep quantises each query head and each compressed key once: the bf16-valued vector, its plain 128-point
 //     Hadamard first (FWHT stages h = 1 .. 64 ascending, (i, i + h) -> (a + c, a - c), unscaled - kv8.cl's butterfly
 //     without the signs, DeepSeek-V3.2's indexer rotation), in two groups of 64 (one k64 DPAS each): amax =
@@ -158,8 +157,7 @@ inline uint key_slot(__global const uint* restrict pages, uint b) {
 #include "bf16.h"
 // -DMROPE (Qwen4's M-RoPE, mrope.h): the decode, verify and wide forms rope row p at p + Control::rope_shift; the
 // prompt pass's (MROPE_ROWS) reads each frequency's position from the last argument `rpos`, u32 [pos % BLK + C][3]
-// from the group start before the chunk. Unset, ROPE_ARG is the table row of position p and the source below is byte
-// for byte what it was.
+// from the group start before the chunk. Unset, ROPE_ARG is the table row of position p.
 #ifdef MROPE
 #include "mrope.h"
 #if MROPE_BLK != BLK
@@ -754,13 +752,10 @@ __kernel void q4_qsa_select(__global const uint* restrict ctrl, __global const f
 // **The deep select in two launches** (decode and verify rows; the prompt pass keeps q4_qsa_select):
 //   q4_qsa_cand(ctrl, scores, stride, cand)                    grid (SEL_G, M), WG SEL_WG
 //   q4_qsa_select_cand(ctrl, scores, stride, cand, list, diag) grid (1, M),     WG SEL_WG
-// One work-group reading a row's n scores ~8 times is the decode cost deep in the cache: 127 us at 131072 positions,
-// 809 us at 1048576 a layer (kernels test --bench-qsa-i4 deep), the card's other cores idle. q4_qsa_cand cuts the row
+// One work-group reading a row's n scores ~8 times is slow deep in the cache. q4_qsa_cand cuts the row
 // into G = sel_groups(n) slices [g n / G, (g + 1) n / G) (each >= 2 SEL_K blocks; G = SEL_G from 2 SEL_G SEL_K blocks,
 // fewer below) and keeps each slice's SEL_K = TOPB + 1 largest by (score desc, block asc), written in ascending block
-// order: cand [M][SEL_G x SEL_K] keys, then [M][SEL_G x SEL_K] their blocks (the first G slices' used). One row at 32k
-// positions (G 8): q4_qsa_cand + q4_qsa_select_cand 43.5 -> 35.2 us a layer, the plain decode step 7.04 -> 6.93 ms
-// (Qwen4-35B-A3B one card).
+// order: cand [M][SEL_G x SEL_K] keys, then [M][SEL_G x SEL_K] their blocks (the first G slices' used).
 // q4_qsa_select_cand runs q4_qsa_select's rule over those G x SEL_K candidates - ascending in block, so "the
 // lowest-index ties" is the same rule - and writes the blocks
 // they name. The same lists and diag: the row's top TOPB by (score desc, block asc) are in the union of the slices' top
@@ -773,8 +768,7 @@ __kernel void q4_qsa_select(__global const uint* restrict ctrl, __global const f
 #define SEL_CAND_ROW (2 * SEL_G * SEL_K)   // a row's cand words: the keys, then their blocks
 // The slices a row of n blocks is cut into. One row: as many as leave each slice 2 x SEL_K blocks, at most SEL_G - the
 // deep form from two slices (n >= 4 x SEL_K blocks). Several rows (verify, prompt pass): SEL_G from 2 x SEL_G x SEL_K
-// blocks, none below - their rows' select work-groups already run side by side (8 rows at 32k positions: 0.44 ms of
-// selects a step either way, the two launches 0.46).
+// blocks, none below - their rows' select work-groups already run side by side.
 inline uint sel_groups(uint n) {
 #if M == 1
   return min((uint)SEL_G, n / (2u * SEL_K));

@@ -46,10 +46,12 @@
 #include <utility>
 #include <vector>
 
+#include "cli/bench_prompt.h"
 #include "cli/flags.h"
 #include "cli/hardware_gate.h"
 #include "cli/ids_before_bench.h"
 #include "cli/max_len.h"
+#include "cli/parallel_auto.h"
 #include "cli/pipeline_args.h"
 #include "cli/tap_dump.h"
 #include "common/bf16.h"
@@ -78,7 +80,6 @@ inline constexpr uint32_t kQwen4ExpBenchPrompt[] = {
     760,   72103, 506,   37119, 557,  11012, 3213, 310,   6512, 279,   61789, 272,  1072, 2272,
     279,   197616, 2271, 13,    469,  68042, 29123, 7247, 383,  279,   1387,  12615, 1345, 279,
     49813, 78911, 1141,  20459, 13,   3113,  7840, 279,  2981, 1000,  381,   16850, 1495, 13};
-inline constexpr size_t kQwen4ExpBenchPromptLen = sizeof(kQwen4ExpBenchPrompt) / sizeof(kQwen4ExpBenchPrompt[0]);
 
 
 // True when `path` resolves to a snapshot whose config.json says model_type qwen4_exp (or qwen4_exp_text). A path
@@ -169,6 +170,17 @@ struct DecodeArgs {
 
 inline uint32_t devices_of(const DecodeArgs& a) { return a.pipe.tp() ? 2u : 1u; }
 
+// --parallel auto's inputs (cli/parallel_auto.h): the family's models, and what runs on one card alone.
+inline const ParallelModel& parallel_model(const std::string& path) {
+  return is_flash_next(path) ? kParallelFlashNext : kParallelQwen4;
+}
+inline std::string one_card_only(const DecodeArgs& a) {
+  if (a.layers != 0 || a.layers_auto) return "--layers loads a part of the model on one card";
+  if (!a.dump_taps.empty()) return "--dump-taps reads one card's rows";
+  if (!a.int8_head()) return "two cards split the int8 head only";
+  return "";
+}
+
 // Every refusal that needs no device and no tensor - in this order, each by name (tests/CMakeLists.txt's
 // cli_reject_qwen4exp_*).
 // --host-experts auto|gpu|cpu; anything else refused.
@@ -176,19 +188,19 @@ inline uint32_t devices_of(const DecodeArgs& a) { return a.pipe.tp() ? 2u : 1u; 
 inline runtime::qwen4exp::CpuExperts::Mode host_experts_mode(const std::string& v) {
   return flags::parse_enum<runtime::qwen4exp::CpuExperts::Mode>("--host-experts", v);
 }
-// --n-gram-location, or --ple-table (its name in 1.3.0) when only that is given.
+// --n-gram-location, or --ple-table (its other spelling) when only that is given.
 inline const flags::Arg<DecodeArgs::PleTable>& n_gram_location(const flags::Arg<DecodeArgs::PleTable>& loc,
                                                                const flags::Arg<DecodeArgs::PleTable>& old) {
   return old.given && !loc.given ? old : loc;
 }
 inline std::string ple_table_refusal(const std::string& v) {
-  return "--n-gram-location " + v + " is for Qwen3.8-Flash-Next, whose per-layer n-gram table is 51.8 GB; this model has "
-         "none - drop --n-gram-location";
+  return "--n-gram-location " + v + " is for Qwen3.8-Flash-Next and Qwen4-35B-A3B, which have a per-layer n-gram "
+         "table; this model has none - drop --n-gram-location";
 }
 // An explicit --host-experts gpu / cpu on any other model: refused before the device (auto is silent there).
 inline std::string host_experts_refusal(const std::string& v) {
-  return "--host-experts " + v + " is for Qwen3.8-Flash-Next, whose experts that do not fit the cards sit in host "
-         "memory; this model keeps every weight on the cards - drop --host-experts";
+  return "--host-experts " + v + " is for Qwen3.8-Flash-Next and Qwen4-35B-A3B, whose experts that do not fit "
+         "the cards sit in host memory; this model keeps every weight on the cards - drop --host-experts";
 }
 inline void check_args(const DecodeArgs& a) {
   if (is_flash_next(a.path)) {
@@ -196,7 +208,7 @@ inline void check_args(const DecodeArgs& a) {
       throw std::runtime_error(std::string("--parallel ") + common::enum_name(a.pipe.mode) + " puts the model on one "
                                "card - " + kFlashNextTwoCards);
     if (!a.dump_taps.empty())
-      throw std::runtime_error(std::string("--dump-taps runs on one card - ") + kFlashNextTwoCards);
+      throw std::runtime_error(std::string("--dump-taps needs a model on one card - ") + kFlashNextTwoCards);
     if (a.layers_auto)
       throw std::runtime_error(std::string("--layers auto plans one card - ") + kFlashNextTwoCards + " --layers N");
   }
@@ -262,7 +274,7 @@ struct Settled {
   bool ple_ssd = false;                                // --n-gram-location resolved: the q rows read from the SSD
 };
 
-// The whole model's --max-len auto (speed first with a 65536 floor, owner 2026-11-27): each GB of
+// The whole model's --max-len auto (speed first with a 65536 floor): each GB of
 // context is a GB of experts out of VRAM, so the largest of 65536 / 131072 / 262144 whose projected decode stays within
 // 1 % of 65536's (runtime::qwen4exp::tier_decode_ms, derived), never below 65536.
 inline constexpr uint32_t kWholeMinLen = 65536;
@@ -304,8 +316,7 @@ inline void print_pf_rows(const runtime::qwen4exp::PfChunkChoice& c) {
 // the context the plan starts from (--max-len auto's floor 65536, or the explicit --max-len; slabs_kept). Then the
 // experts, the context and the pool are planned on what they leave (auto's context may come out shorter); otherwise
 // the slabs are kept only where the plan leaves room after everything else, and every prompt call dequantises them.
-// Several requests' KV pool used to grow into that room first: Qwen4-35B-A3B tp served with 2 requests, a prompt
-// sent beside a decoding request, first id 5,971 ids 939 -> 892 ms and 34,149 ids 5,255 -> 4,407 ms with them held.
+// (Without them held, several requests' KV pool would grow into that room and slow every prompt sent beside decode.)
 inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a,
                       const std::array<size_t, model::kQ4TpCards>& card_bytes, const std::string& snapshot,
                       const loader::Q4PleHost* ple_host,   // nullptr: a model without a PLE layer
@@ -315,7 +326,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
   const std::array<size_t, model::kQ4TpCards> dev = runtime::less_vision(card_bytes, a.vision_bytes);
   // One card past 4 requests at a --max-len whose bf16 KV cache leaves the card short of every routed expert runs with
   // the int8 KV cache only (the trained 1M: with the MTP head it does not fit at all - 32.0 GB of the card's 32.5 before
-  // the 1 GB reserve - and with the drafter it moves experts to host memory): the refusal names it
+  // the reserve - and with the drafter it moves experts to host memory): the refusal names it
   const bool kv_bound = !a.pipe.tp() && !a.kv8 && !a.max_len.is_auto && a.seqs > rq::kWideRows / rq::kVerifyRows;
   const auto kv_refusal = [&](const std::string& why) {
     return std::runtime_error(std::format("--max-len {:d} with {:d} requests on one card does not fit with the bf16 KV "
@@ -493,10 +504,8 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
       s.max_len = kWholeMinLen;
       std::string tried;
       // and, when every routed expert fits the cards at 65536, no longer than keeps them all there while decoding at
-      // the chunk the plan prefers (rq::auto_resident_len)
-      const uint32_t resident = forced ? 0 : rq::auto_resident_len(d, kWholeMinLen, cap, [&](uint32_t len) {
-        return budget(len, pref);
-      }, true);
+      // the chunk the plan prefers, or 65536 where only the narrow chunk does (rq::auto_resident_len)
+      const uint32_t resident = forced ? 0 : rq::auto_resident_len(d, kWholeMinLen, cap, pref, budget, true);
       for (uint32_t len = kWholeMinLen; len <= cap; len *= 2) {
         if (resident && len > resident) {
           tried += std::format("{}{:d}: experts off the cards", tried.empty() ? "" : ", ", len);
@@ -554,6 +563,13 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
       s.tier = tier(b, 0);
       s.tier1 = tier(b, 1);
     }
+    // the int8 export's experts: every one resident at decode (the CPU route computes int4 only; a test placement may
+    // still force some into host memory, read through the table)
+    if (s.tier && !forced && d.forms.int8() && !(s.tier->all() && s.tier1->all()))
+      throw std::runtime_error(std::format(
+          "max_len {:d}: not every int8 routed expert half fits the cards beside the rest of the plan (resident f "
+          "{:.4f} / {:.4f}), and int8 experts stay in VRAM at decode - use a shorter --max-len or --max-len auto",
+          s.max_len, rq::tp_card_f(b, 0), rq::tp_card_f(b, 1)));
     std::vector<rq::DevicePlan> pl = rq::tp_plan(d, s.placement, s.max_len, int8, hd, false, pf, s.pf_rows, df, dff);
     for (rq::DevicePlan& dp : pl) dp.kv += b.elastic[dp.device];   // the pool's segments, in the expert cache at rest
     if (s.tier) {   // each card's plan with its tier must fit what the tower leaves: an explicit --max-len or more
@@ -599,8 +615,8 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     };
     const bool cpu = a.host_experts != runtime::qwen4exp::CpuExperts::Mode::Off;   // the CPU takes a share of the misses
     const uint32_t pref = pf && widest >= rq::kPfCWide ? rq::kPfCWide : rq::kPfC;   // the chunk the plan prefers
-    const auto resident_at = [&](uint32_t len) {
-      return rq::expert_budget(d, place(len), len, int8, hd, pf, plan_dev, a.reserve, pref, df, dff);
+    const auto resident_at = [&](uint32_t len, uint32_t rows) {
+      return rq::expert_budget(d, place(len), len, int8, hd, pf, plan_dev, a.reserve, rows, df, dff);
     };
     // the slabs resident at `len` (settle's rule): with them off the card every routed expert still fits it at len
     // beside the scratch of the chunk the plan prefers (rq::all_resident)
@@ -609,7 +625,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
       hold_slabs(rq::plan(d, place(len), len, int8, hd, false, pf, rq::kPfC, df, dff), place(len));
       bool kept = false;
       try {
-        kept = rq::all_resident(d, resident_at(len), false);
+        kept = rq::all_resident(d, resident_at(len, pref), false);
       } catch (const std::exception&) {   // the plan does not fit with them
       }
       if (!kept) drop_slabs();
@@ -623,8 +639,8 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
       s.max_len = kWholeMinLen;
       std::string tried;
       // and, when every routed expert fits the cards at 65536, no longer than keeps them all there while decoding at
-      // the chunk the plan prefers (rq::auto_resident_len)
-      const uint32_t resident = forced ? 0 : rq::auto_resident_len(d, kWholeMinLen, cap, resident_at, false);
+      // the chunk the plan prefers, or 65536 where only the narrow chunk does (rq::auto_resident_len)
+      const uint32_t resident = forced ? 0 : rq::auto_resident_len(d, kWholeMinLen, cap, pref, resident_at, false);
       for (uint32_t len = kWholeMinLen; len <= cap; len *= 2) {
         if (resident && len > resident) {
           tried += std::format("{}{:d}: experts off the cards", tried.empty() ? "" : ", ", len);
@@ -867,19 +883,27 @@ int run_decode(DecodeArgs a) {
   check_args(a);   // before any tensor is read
   const model::Qwen4ExpDesc full = checkpoint_desc(a.path, a.kv8, a.pf_int8());
   check_checkpoint_args(a, full);
-  // --parallel auto: tp on two visible cards for the whole model (the int8 head split by vocabulary); the --layers
-  // development mode and --dump-taps stay on one card.
   bool gated = false;
   const bool flash_next = is_flash_next(a.path);
-  if (!a.parallel_given && (flash_next || (a.layers == 0 && !a.layers_auto && a.dump_taps.empty() && a.int8_head()))) {
-    a.cards = hardware_gate().cards;
-    gated = true;
-    if (flash_next && a.cards < 2) throw std::runtime_error(std::string(kFlashNextTwoCards) + " (one card visible)");
-    if (a.cards == 2 || flash_next) {
-      a.pipe.mode = Parallel::Tp;
-      std::print(stderr, "parallel: auto -> tp (the whole model on two cards: every layer split over both)\n");
+  if (!a.parallel_given) {
+    const std::string one_card = one_card_only(a);
+    std::string no_peer;
+    if (flash_next || one_card.empty()) {
+      const Hardware hw = hardware_gate(Parallel::Auto);
+      a.cards = hw.cards;
+      no_peer = hw.no_peer;
+      gated = true;
     }
+    if (flash_next && a.cards < 2)
+      throw std::runtime_error(std::string(kFlashNextTwoCards) + " (" + (no_peer.empty() ? "one card visible" : no_peer) + ")");
+    a.pipe.mode = resolve_parallel(Parallel::Auto, parallel_model(a.path), a.cards, 1, no_peer, one_card);
   }
+  if (full.forms.int8() && !a.pipe.tp())   // (the loader's refusal, before any device)
+    throw std::runtime_error(std::format("{}: the int8 (W8A16) export's weights are {:.1f} GB, more than one 32 GB card "
+                                         "holds - run it on two cards (--parallel tp) or four (--parallel replica-tp)",
+                                         model::q4_model_name(full),
+                                         loader::q4_device_weight_bytes(full, model::Q4Placement::one(full), 0, true,
+                                                                        false) / 1e9));
   if (full.forms.any_int3() && !a.pipe.tp())
     throw std::runtime_error(model::q4_model_name(full) + "'s routed experts are int3: they run under --parallel tp only "
                              "(the int3 export does not fit one 32 GB card with every expert resident, and the CPU "
@@ -902,8 +926,7 @@ int run_decode(DecodeArgs a) {
   } else if (!a.bench) {
     ids = read_ids(a.ids_path, full.vocab, model::q4_model_name(full));
   } else {
-    ids.resize(a.depth);
-    for (uint32_t i = 0; i < a.depth; ++i) ids[i] = kQwen4ExpBenchPrompt[i % kQwen4ExpBenchPromptLen];
+    ids = cli::bench_ids(a.depth, kQwen4ExpBenchPrompt, full.vocab);
     if (!a.ids_path.empty()) first = read_ids(a.ids_path, full.vocab, model::q4_model_name(full));
   }
   const uint32_t after = a.bench ? a.tg : a.n;
@@ -913,7 +936,7 @@ int run_decode(DecodeArgs a) {
                              std::to_string(a.max_len.value));
   std::optional<loader::Q4PleHost> ple;   // the n-gram table's files (a model with a PLE layer)
   if (full.has_ple()) ple.emplace(loader::q4_ple_dir(loader::resolve_snapshot(a.path)));
-  if (!gated) a.cards = hardware_gate().cards;
+  if (!gated) a.cards = hardware_gate(a.pipe.mode).cards;
   std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(cli::active_pair[0]);
   std::vector<l0::Context*> ctx = {c0.get()};
   std::array<size_t, model::kQ4TpCards> dev{c0->memory_bytes(), c0->memory_bytes()};
@@ -954,11 +977,12 @@ int run_decode(DecodeArgs a) {
                                                                false, false, /*fold_moe=*/true);
     for (const loader::Q4DevicePart& part : eng.model().parts)
       if (part.mixer_slab)
-        launches -= runtime::qwen4exp::mixer_slab_plan(eng.model().desc, part.first, part.end).launches;
+        launches -= runtime::qwen4exp::mixer_slab_plan(eng.model().desc, part.first, part.end, chunk).launches;
     for (const loader::Q4DevicePart& part : eng.model().parts)
       if (part.hc_slab)
         launches -= runtime::qwen4exp::hc_resident_launches(eng.model().desc, part.first, part.end,
-                                                            chunk > runtime::prefill::kPfSmallMaxRows, part.hc_slabs_int8);
+                                                            chunk > runtime::prefill::kPfSmallMaxRows, part.hc_slabs_int8,
+                                                            chunk <= runtime::qwen4exp::kPfShortRows);
     std::print(stderr, "prefill: {} backend, chunk {:d}, flash attention, {:d} launches for a chunk of {:d} at "
                "pos 0 (one card; they depend on its dense / sparse rows) + {:d} for the head\n",
                a.pf_int8() ? "l0-int8" : "l0", chunk, launches, chunk, runtime::qwen4exp::kPrefillHeadLaunches);
@@ -967,7 +991,7 @@ int run_decode(DecodeArgs a) {
   if (!a.dump_taps.empty()) return dump_taps(eng, a, chunk);
   if (!first.empty()) {   // the ids with the PLE id check on, as --ids runs them
     eng.check_ple_ids(true);
-    ids_before_bench(eng, first, a.n, a.prefill, a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(first.size()));
+    ids_before_bench(eng, first, a.n, a.prefill, a.pp, a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(first.size()));
     eng.check_ple_ids(false);
   }
   const bool prefill = a.bench ? a.pp : a.prefill;   // the run's own prompt
@@ -1061,7 +1085,7 @@ int run_decode(DecodeArgs a) {
                a.int8_head() ? " int8-head" : "",
                eng.model().desc.forms.dense == model::Q4Form::Bf16 ? " bf16-dense" : "",
                "flash", "", len, a.tg, eng.last_tok_per_s(), ms_per_token);
-    // the pp row, a second line as the Kolibri / Qwen paths print it (depth, chunk, ms, t/s).
+    // the prompt pass's row, a second line as the Kolibri / Qwen paths print it (depth, chunk, ms, t/s).
     if (a.pp)
       std::print("| b70-decode {} qwen4exp L{:d}{}{} {}{} l0 pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha, eng.model().desc.layers,
                  a.int8_head() ? " int8-head" : "", eng.model().desc.forms.dense == model::Q4Form::Bf16 ? " bf16-dense" : "",
@@ -1083,8 +1107,7 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full, bool gat
   if (!a.bench) {
     ids = read_ids(a.ids_path, full.vocab, model::q4_model_name(full));
   } else {
-    ids.resize(a.depth);
-    for (uint32_t i = 0; i < a.depth; ++i) ids[i] = kQwen4ExpBenchPrompt[i % kQwen4ExpBenchPromptLen];
+    ids = cli::bench_ids(a.depth, kQwen4ExpBenchPrompt, full.vocab);
     if (!a.ids_path.empty()) first = read_ids(a.ids_path, full.vocab, model::q4_model_name(full));
   }
   const uint32_t after = a.bench ? a.tg : a.n;
@@ -1094,7 +1117,7 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full, bool gat
                              std::to_string(a.max_len.value));
   std::optional<loader::Q4PleHost> ple;   // the n-gram table's files (a model with a PLE layer)
   if (full.has_ple()) ple.emplace(loader::q4_ple_dir(loader::resolve_snapshot(a.path)));
-  const uint32_t tp_cards = gated ? a.cards : hardware_gate().cards;
+  const uint32_t tp_cards = gated ? a.cards : hardware_gate(a.pipe.mode).cards;
   require_two_devices_for_tp(tp_cards);
   require_not_four_for_tp(tp_cards);
   std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(cli::active_pair[0]);
@@ -1129,7 +1152,7 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full, bool gat
   }
   if (!first.empty()) {   // the ids with the PLE id check on, as --ids runs them
     eng.check_ple_ids(true);
-    ids_before_bench(eng, first, a.n, a.prefill, a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(first.size()));
+    ids_before_bench(eng, first, a.n, a.prefill, a.pp, a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(first.size()));
     eng.check_ple_ids(false);
   }
   const bool prefill = a.bench ? a.pp : a.prefill;   // the run's own prompt

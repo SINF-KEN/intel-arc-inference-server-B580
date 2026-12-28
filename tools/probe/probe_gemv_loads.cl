@@ -2,7 +2,7 @@
 // One tag = one `-D` set = one binary = one row of the
 // battery's table, exactly as `probe_attn.cl` works.
 //
-// **`src/kernels/gemv.cl` is not touched by any of this.** The `PGL_*` knobs
+// The `PGL_*` knobs
 // below all default to 0, and with every knob at 0 this file is that kernel
 // verbatim - same entry point `gemv`, same four arguments, same grid, same
 // `reqd_work_group_size`, same accumulation order - so `base` is a *control*
@@ -10,7 +10,7 @@
 // variant here with no change beyond the module name.
 //
 // -------------------------------------------------------------------------
-// The message-count model this file exists to falsify
+// The message-count model
 // -------------------------------------------------------------------------
 // Per subgroup (16 lanes, 16 consecutive `n`) per k-group (64 K elements,
 // 544 weight bytes), counting the LSC messages the kernel issues:
@@ -36,16 +36,9 @@
 //     = 2 messages / 256 DRAM bytes = 128 DRAM B per message.
 //
 // So the int4 GEMV issues 2.35x the messages per weight byte that the shape at
-// 97% of peak does. If message ISSUE is what holds the int4 shapes at
-// 533-559 GB/s, removing messages must pay. Each knob below removes a
-// countable number of them and changes nothing else.
-//
-// The standing matrix already argues the other way and this file is how that
-// argument gets tested rather than asserted: layout 0 issues **1.70x** layout
-// 1's messages for byte-identical traffic and identical arithmetic, and
-// the earlier probe has layout 0 *ahead* at three of the five
-// shapes (577 vs 540 at q||k||v, 567 vs 531 at down, 549 vs 533 at out/o_proj).
-// A message-issue-bound GEMV cannot produce that table.
+// 97% of peak does. Each knob below removes a
+// countable number of messages and changes nothing else, which shows how much of the
+// gap message issue explains.
 //
 // -------------------------------------------------------------------------
 // The knobs
@@ -61,10 +54,7 @@
 //                    R/8 k-groups. Messages 17 -> 10 (R = 8) or 34 -> 19
 //                    (R = 16). Layout 0 ONLY -- see the note below.
 //   PGL_PREFETCH  D: OpenCL `prefetch()` of the weight tile D k-groups ahead.
-//                    A prefetch returns no data, so it costs NO registers --
-//                    which is the whole point: the attention probe's prefetch
-//                    row was confounded by +32 floats per lane (docs/15, "What `attn_decode`'s launch buys, named by subtraction"),
-//                    and this form cannot be.
+//                    A prefetch returns no data, so it costs NO registers.
 //   PGL_PFBUF     1: the register form -- next group's `block_read8` issued
 //                    before this group's arithmetic. +8 u32 per lane live.
 //   PGL_BALLAST   1: the register-pressure CONTROL for PGL_PFBUF. Carries the
@@ -73,55 +63,29 @@
 //                    costs 8 integer mads per k-group that PGL_PFBUF does not,
 //                    so it is a CONSERVATIVE control: it can only make
 //                    `pfbuf - ballast` look better than the truth, never worse.
-//   PGL_CACHECTL  **MEASURED BROKEN 2026-08-26 - do not read its GB/s.** The
-//                    builtin below compiles and runs, but under the signature
-//                    declared here it does NOT reproduce
-//                    `intel_sub_group_block_read8`'s data mapping: all three
-//                    policies differed from `base` in EVERY cell (max abs err
-//                    52-94 against a 0.005 bar) and timed at 129-136% of the
-//                    measured 590 GB/s, which is what reading the wrong,
-//                    cache-resident bytes looks like. The rows were removed
-//                    from the battery rather than reported. Reviving this needs
-//                    IGC's actual declaration, not a plausible one -- and
-//                    whatever replaces it must be byte-checked before its GB/s
-//                    is quoted, which is how this was caught.
 //   PGL_CACHECTL  1..7: the 512 B weight read becomes
 //                    `__builtin_IB_simd_block_read_8_global_cacheopts` at that
-//                    LSC cache policy -- same message, same data mapping, same
-//                    bytes, different cache behaviour. The weight stream is
-//                    read exactly once per token, so caching it is pure
-//                    pollution of an L1 the activation vector wants; 1 is
-//                    L1UC_L3UC (bypass both), 2 is L1UC_L3C, 5 is L1S_L3UC.
+//                    LSC cache policy (1 is
+//                    L1UC_L3UC (bypass both), 2 is L1UC_L3C, 5 is L1S_L3UC).
+//                    Under the signature declared here the builtin does NOT reproduce
+//                    `intel_sub_group_block_read8`'s data mapping, so its output is
+//                    wrong and its GB/s means nothing; no variant of it is built.
 //   PGL_DEQ_SHIFT 1: dequant by `w ^ 0x88888888` then a 4-bit arithmetic shift
 //                    per nibble, instead of mask-and-subtract-8. Identical
 //                    VALUES -- signext(q ^ 8) == q - 8 for every q in [0,16) --
 //                    and identical accumulation order, so bit-identical
-//                    outputs. ALU only, zero message change: it is here to ask
-//                    whether the plateau shapes have any ALU term at all. It
-//                    turned out to be worth +1.5% mean, positive at six shapes
-//                    of six (2026-08-26), so the answer is "yes, a small one".
-//
-//                    **Note for whoever promotes this into src/kernels/gemv.cl.**
+//                    outputs. ALU only, zero message change; +1.5% on average.
 //                    It leans on `>>` over a NEGATIVE `int` being an ARITHMETIC
-//                    shift. OpenCL C requires that (it is not C's
-//                    implementation-defined behaviour: OpenCL fixes the sign
-//                    fill), and it is verified empirically here -- every cell of
-//                    every `deq` row came back bit-identical to `base` on this
-//                    driver. A future compiler that disagreed would produce
-//                    wrong logits at every token, which the golden gate catches
-//                    immediately and loudly. Keep the gate in that lever's
-//                    acceptance; do not promote it on a unit test alone.
+//                    shift, which OpenCL C requires (OpenCL fixes the sign
+//                    fill).
 //
 // **Why there is no layout-1 2D-block variant.** The canonical tile is 136
 // u32 = **544 bytes**, and 544 is not a multiple of 64, so consecutive tiles
 // alternate 64 B / 32 B alignment. `intel_sub_group_2d_block_read_*` requires
-// a 64-byte-aligned base. Beyond that there would be nothing to win if it did
-// fit: layout 1's weight load is ALREADY one 512 B message per k-group, which
+// a 64-byte-aligned base. Layout 1's weight load is ALREADY one 512 B message per k-group, which
 // is the widest an untyped block read gets. The 2D builtin's only GEMV
 // application here is layout 0's strided [K/8][N] matrix, where it collapses
-// eight 64 B loads into one message -- and that is the variant this file
-// builds. Recorded here because "try 2D block loads on the canonical layout"
-// is the obvious next idea and it is arithmetically dead.
+// eight 64 B loads into one message.
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
@@ -154,8 +118,8 @@
 #endif
 
 #if PGL_BLK2D
-// No `#pragma OPENCL EXTENSION cl_intel_subgroup_2d_block_io` here: measured
-// 2026-08-26, our ocloc answers that pragma with "unknown or does not require
+// No `#pragma OPENCL EXTENSION cl_intel_subgroup_2d_block_io` here:
+// ocloc answers that pragma with "unknown or does not require
 // pragma - ignoring" and declares the builtins unconditionally from CTHeader.h.
 // `base_address` is a NON-const `__global void*` there, so the cast below drops
 // the const rather than keeping it.
@@ -181,10 +145,9 @@
 #endif
 // IGC's LSC cache-control enum, and the one block-read builtin that takes it.
 // Declared rather than included: ocloc has no header for these, but it does
-// have the builtins (probed 2026-08-26 -- this form compiles, and the
-// per-operand form for the ACTIVATIONS does not: 16-bit LSC loads answer
+// have the builtins. 16-bit LSC loads answer
 // "__builtin_IB_lsc_load_global_ushort8: 8b and 16b not supported", so only the
-// weight operand of the coordinator's per-operand idea is expressible here).
+// weight operand can carry a cache policy.
 enum LSC_LDCC {
   LSC_LDCC_DEFAULT = 0, LSC_LDCC_L1UC_L3UC = 1, LSC_LDCC_L1UC_L3C = 2,
   LSC_LDCC_L1C_L3UC = 3, LSC_LDCC_L1C_L3C = 4, LSC_LDCC_L1S_L3UC = 5,

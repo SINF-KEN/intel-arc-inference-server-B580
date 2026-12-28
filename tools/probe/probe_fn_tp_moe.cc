@@ -54,8 +54,7 @@ struct Arm {
 };
 const Arm kArms[] = {
     {"prod", 64, 128, 256},
-    // the work-group's columns (2026-12-02 at 4096 / 8192 rows: 1.12-1.13x prod; rows a work item above 64 and the
-    // int4 shared decode measured 1.13-1.96x on WIP 6d1ce196, not kept)
+    // the work-group's columns
     {"w2", 64, 64, 128}, {"w5", 64, 160, 320}, {"w10", 64, 320, 512},
 };
 

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -16,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/beside_wait.h"
 #include "runtime/prefill_chunks.h"
 #include "server/batch_engine.h"
 #include "server/deps.h"
@@ -97,8 +99,22 @@ struct MockTok : server::TokIface {
 
 struct MockTemplate : server::TemplateIface {
   bool think_tag = false;  // end a thinking prompt in "<think>\n" as the real template does
-  std::string render(const nlohmann::ordered_json& messages, const nlohmann::ordered_json&, bool think) override {
+  // ChatML turns, the tools in the system turn before the system text, each marker a word of its own (one MockTok id)
+  bool chatml = false;
+  std::string render(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools, bool think) override {
     std::string text;
+    if (chatml) {
+      const auto turn = [&text](const std::string& role, const std::string& body) {
+        text += "<|im_start|> " + role + " \n " + body + " <|im_end|> \n ";
+      };
+      const auto said = [&messages](size_t i) { return messages[i].at("content").get<std::string>(); };
+      const bool system = !messages.empty() && messages[0].at("role") == "system";
+      if (system || !tools.empty())
+        turn("system", (tools.empty() ? std::string() : tools.dump() + " \n ") + (system ? said(0) : std::string()));
+      for (size_t i = system ? 1 : 0; i < messages.size(); ++i)
+        turn(messages[i].at("role").get<std::string>(), said(i));
+      return text + "<|im_start|> assistant \n" + (think ? " <think> \n" : "");
+    }
     for (const auto& message : messages) {
       text += message.at("role").get<std::string>() + ": " +
               message.at("content").get<std::string>() + "\n";
@@ -192,6 +208,10 @@ struct MockEngine : server::EngineIface {
   // 1..k + 1: the burst is how many drafts the "head" would get right), and
   // truncate_to() rewinds `at`; every truncation and every requested k is recorded.
   uint32_t mtp = 0;
+  MockEngine& with_mtp(uint32_t k) {   // for a member initializer: a server reads mtp_k() as it starts
+    mtp = k;
+    return *this;
+  }
   std::vector<uint32_t> bursts{4};
   size_t burst_calls = 0;
   std::vector<uint32_t> truncations;
@@ -257,6 +277,15 @@ struct MockEngine : server::EngineIface {
   // step_chosen asks choose(j, 0.9) after each scripted draft (up to k) and returns step_many at the K it answered.
   bool mtp_lookup_on = false, chooses = false;
   size_t chosen_iterations = 0;
+  // The engine's bar and prices for lookup inside MTP: the match that enters lookup (0: the policy's own), the head's
+  // round and a lookup verify in plain steps (0: unpriced).
+  uint32_t first_match = 0;
+  double head_price = 0, verify_price = 0;
+  void lookup_policy(server::LookupInDFlashOptions& o) override {
+    if (first_match != 0) o.first_match = first_match;
+  }
+  double round_cost(uint32_t, uint32_t) override { return head_price; }
+  double verify_cost(uint32_t, uint32_t) override { return verify_price; }
   bool mtp_lookup() override { return mtp_lookup_on; }
   bool chooses_drafts() override { return chooses; }
   std::vector<uint32_t> step_chosen(const server::Sampling& s, uint32_t k, const DraftChoice& choose) override {
@@ -303,8 +332,7 @@ struct MockEngine : server::EngineIface {
 // id is a function of BOTH (the state and a hash over KV [0, pos)), so a wrong state or a
 // stale KV position after a restore generates different ids. It follows runtime::Engine's
 // protocol: prefill leaves the first generated id pending, step() returns the pending id
-// and consumes it (its KV is written, pos advances), the block hook fires at every block
-// end inside a prefill and at its end.
+// and consumes it (its KV is written, pos advances).
 // What a mock engine writes for `id` at position p of a request with images (set_media): an image token its feature
 // row's first value, a token off the plain positions (p, p, p) its positions mixed in - so a wrong row, position or
 // shift changes what it writes, and so what it generates. Without images: the id.
@@ -324,30 +352,34 @@ struct StateMockEngine : server::EngineIface {
   uint32_t blk = 4;
   // restore_grid(); above 1 the prompt pass mixes each id's place in its call's grid into the state (as the gated
   // delta rule's 64-position sub-chunks, counted from the call's first id, round), so a prefill that continues a
-  // restore off the grid computes another state than a cold run, and it hooks at its grid point as the engines do
+  // restore off the grid computes another state than a cold run
   uint32_t grid = 1;
   uint32_t maxlen = 1024;
   std::vector<uint32_t> words;   // what it generates: ids the MockTok knows
   uint32_t bad_id = 0xFFFFFFFFu; // prefill throws when it meets it (after writing the ids before)
   std::vector<uint32_t> kv = std::vector<uint32_t>(1024, 0);
   uint64_t state = 0;
+  size_t state_extra = 0;   // bytes a saved state takes beside `state` (the engines' are as large as thousands of rows)
   uint32_t p = 0, cur = 0;
-  BlockHook hook;
   uint64_t rng = 0;
   size_t prefilled = 0, ingested = 0, resets = 0, state_loads = 0, kv_loaded = 0;
   std::shared_ptr<const runtime::PromptMedia> media;   // set_media's (reset() keeps it)
   std::shared_ptr<const runtime::PromptMedia> seen;    // the last set_media's that was not null
   size_t media_sets = 0;
-  // save_kv inside a block hook lands its copy only as prefill() returns, as Qwen4ExpEngine's do (on the prefill's own
-  // lists, which it waits for before returning); until then the host bytes are 0xA5
-  bool late_kv = false;
-  bool in_prefill = false;
-  struct LateCopy {
-    uint32_t b, e;
-    void* host;
-  };
-  std::vector<LateCopy> late;
-  // called inside prefill() after each id is written, before its hook (a test's slow or paused prompt pass)
+  // The numbers of the calls (prefill, step, ingest; from 1) whose second card came too late: the call writes wrong
+  // rows and throws; the state is then lost until a reset or a restore.
+  std::set<uint32_t> late_calls;
+  uint32_t calls = 0;
+  bool lost = false;
+  bool state_lost() override { return lost; }
+  bool late_call() {
+    if (lost) throw std::logic_error("mock: a call on a lost state");
+    if (!late_calls.contains(++calls)) return false;
+    state = ~state;
+    return lost = true;
+  }
+  static void throw_late() { throw std::runtime_error("mock: card 0 waited for card 1's part"); }
+  // called inside prefill() after each id is written (a test's slow or paused prompt pass)
   std::function<void(uint32_t pos)> on_prefill_id;
 
   static uint64_t mix(uint64_t h, uint64_t v) {
@@ -372,34 +404,24 @@ struct StateMockEngine : server::EngineIface {
     state = 0;
     p = 0;
     cur = 0;
+    lost = false;
   }
   void prefill(const std::vector<uint32_t>& ids) override {
     if (ids.empty()) throw std::runtime_error("mock: empty prefill");
-    in_prefill = true;
-    const uint32_t start = p, grid_point = uint32_t(runtime::restore_grid_point(p + ids.size(), grid));
-    try {
-      for (size_t i = 0; i < ids.size(); ++i) {
-        if (ids[i] == bad_id) throw std::runtime_error("mock: id out of vocabulary");
-        consume(ids[i]);
-        if (grid > 1) state = mix(state, (p - 1 - start) % grid);
-        ++prefilled;
-        if (on_prefill_id) on_prefill_id(p);
-        const bool last = i + 1 == ids.size();
-        if (last) cur = next();
-        if (hook && (last || p % blk == 0 || (grid > 1 && p == grid_point))) hook(p, p % blk == 0);
-      }
-    } catch (...) {
-      in_prefill = false;
-      late.clear();
-      throw;
+    const bool too_late = late_call();
+    const uint32_t start = p;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      if (ids[i] == bad_id) throw std::runtime_error("mock: id out of vocabulary");
+      consume(ids[i]);
+      if (grid > 1) state = mix(state, (p - 1 - start) % grid);
+      ++prefilled;
+      if (on_prefill_id) on_prefill_id(p);
     }
-    in_prefill = false;
-    if (late.empty()) return;
-    // the time a disk writer that did not wait would take to read the 0xA5 bytes
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    for (const LateCopy& c : std::exchange(late, {})) std::memcpy(c.host, kv.data() + c.b, size_t(c.e - c.b) * 4);
+    cur = next();
+    if (too_late) throw_late();
   }
   uint32_t step(const server::Sampling& s) override {
+    if (late_call()) throw_late();
     const uint32_t id = cur;
     consume(id);
     cur = next();
@@ -416,33 +438,34 @@ struct StateMockEngine : server::EngineIface {
 
   uint32_t block() override { return blk; }
   uint32_t restore_grid() override { return grid; }
-  size_t state_bytes() override { return sizeof(uint64_t); }
+  size_t state_bytes() override { return sizeof state + state_extra; }
   size_t kv_bytes(uint32_t n) override { return size_t(n) * sizeof(uint32_t); }
   void save_state(void* host) override { std::memcpy(host, &state, sizeof state); }
   void load_state(const void* host, uint32_t at) override {
     std::memcpy(&state, host, sizeof state);
     p = at;
+    lost = false;
     ++state_loads;
   }
   void save_kv(uint32_t b, uint32_t e, void* host) override {
-    if (late_kv && in_prefill) {
-      std::memset(host, 0xA5, size_t(e - b) * 4);
-      late.push_back({b, e, host});
-      return;
-    }
     std::memcpy(host, kv.data() + b, size_t(e - b) * 4);
   }
   void load_kv(uint32_t b, uint32_t e, const void* host) override {
     std::memcpy(kv.data() + b, host, size_t(e - b) * 4);
     kv_loaded += e - b;
   }
-  void set_block_hook(BlockHook h) override { hook = std::move(h); }
+  // The prompt's head image: the id its last row gave, the first generated one.
+  bool heads = false;
+  size_t head_bytes() override { return heads ? sizeof cur : 0; }
+  void save_head(void* host) override { std::memcpy(host, &cur, sizeof cur); }
+  void load_head(const void* host) override { std::memcpy(&cur, host, sizeof cur); }
   void set_media(std::shared_ptr<const runtime::PromptMedia> m) override {
     if (m) seen = m;
     media = std::move(m);
     ++media_sets;
   }
   void ingest(const std::vector<uint32_t>& ids) override {
+    if (late_call()) throw_late();
     for (uint32_t id : ids) {
       if (id == bad_id) throw std::runtime_error("mock: id out of vocabulary");
       consume(id);
@@ -456,8 +479,8 @@ struct StateMockEngine : server::EngineIface {
 // "projection" (a hash of the ids up to and including p, as the real projection is a function of position p's taps).
 // It fills the ring as runtime::Engine does: a prefill call projects only the positions inside the window of the
 // call's end (so a mid-call block end's snapshot may hold unprojected positions), every decode step and ingested id
-// projects its own position, reset() zeroes it. With `ring_in_state` (the current engine) save_state / load_state
-// carry the ring after the target's state; without it (the older engine, the mutant) a restore leaves the ring as it was.
+// projects its own position, reset() zeroes it. With `ring_in_state` (the engine's form) save_state / load_state
+// carry the ring after the target's state; without it (the mutant) a restore leaves the ring as it was.
 struct DrafterMockEngine : StateMockEngine {
   uint32_t window = 4;
   bool ring_in_state = true;
@@ -486,7 +509,6 @@ struct DrafterMockEngine : StateMockEngine {
       if (p - 1 >= from) project(p - 1);
       const bool last = i + 1 == ids.size();
       if (last) cur = next();
-      if (hook && (last || p % blk == 0)) hook(p, p % blk == 0);
     }
   }
   uint32_t step(const server::Sampling& s) override {
@@ -520,7 +542,8 @@ struct DrafterMockEngine : StateMockEngine {
 // wrong restore or a row mixed up with another slot's generates different ids. Sampled rows
 // draw from the row's own generator only. `clock` counts cost in mock ticks: a decode step
 // costs `step_cost` whatever its row count (decode is bandwidth-bound), a
-// prefill call costs `prefill_fixed` + its ids / `prefill_rate`. `events` logs the calls for ordering checks.
+// prefill call costs `prefill_fixed` + its ids / `prefill_rate` + `prefill_run` for every chunk behind the first;
+// `step_costs`, where set, holds a step's cost by its rows (1 at [0]). `events` logs the calls for ordering checks.
 //
 // with `spec` > 0 it is a speculative batched engine with a DFlash-like drafter: one ring per slot
 // (`window` slots, filled as runtime::Engine fills its drafter's: a prefill chunk projects the positions inside the
@@ -582,6 +605,9 @@ struct MockBatchEngine : server::BatchEngineIface {
   uint32_t bad_id = 0xFFFFFFFFu;   // prefill throws when it meets it
   double clock = 0, step_cost = 1, prefill_rate = 32;
   double prefill_fixed = 0;        // a prefill call's own cost beside its ids' (a pass's launches)
+  double prefill_run = 0;
+  std::function<double(uint32_t rows, size_t chunks)> prefill_cost;   // where set, a prefill call's whole cost
+  std::vector<double> step_costs;
   int step_us = 0;                 // wall-clock sleep per step (threaded tests)
   std::vector<std::string> events;
   std::atomic<uint64_t> steps{0};
@@ -596,6 +622,63 @@ struct MockBatchEngine : server::BatchEngineIface {
   // an engine that commits a step's runs together (Inkling's): a snapshot commits every slot's last run, which no
   // truncate_to can shorten after
   bool commit_together = false;
+  // snapshot copies that run on beside the engine's next work (snap_beside): taken only when they are waited for, from the
+  // slot as it is then, so a call that changed it first without waiting shows in the stored bytes. The next prompt call or
+  // step of the slot waits for its state's copy alone; the rows' run on until somebody waits, or
+  // asks the copy_asks-th time
+  static inline bool besides = false;   // every engine built from here on has them
+  // the prompt pass rounds its own way: a row it wrote leaves another state than the decode step's row of the same id
+  static inline bool pass_rounds = false;
+  bool has_beside = besides, beside = false;
+  struct Copy {
+    uint32_t slot;
+    bool state;   // the live state: the next call rewrites it
+    std::function<void()> take;
+  };
+  std::vector<Copy> copies;
+  uint32_t asked = 0, copy_asks = 3;   // snap_beside_done calls since copies were last taken
+  std::mutex copies_mu;   // under cli::ReplicaEngine the wait comes from the scheduler's thread while the card steps
+  size_t steps_beside = 0;               // steps that ran while copies did
+  bool snap_beside(bool on) override {
+    beside = has_beside && on;
+    return has_beside;
+  }
+  bool stuck_copies = false;             // the wait gives up on the copies, which still land later
+  void snap_beside_wait() override {
+    const std::lock_guard lock(copies_mu);
+    if (stuck_copies && !copies.empty()) throw std::runtime_error("mock: the copies did not end");
+    take_copies();
+  }
+  bool snap_beside_done() override {
+    const std::lock_guard lock(copies_mu);
+    if (!copies.empty() && ++asked < copy_asks) return false;
+    take_copies();
+    return true;
+  }
+  void take_copies() {   // under copies_mu
+    asked = 0;
+    for (const Copy& c : std::exchange(copies, {})) c.take();
+  }
+  bool copying() {
+    const std::lock_guard lock(copies_mu);
+    return !copies.empty();
+  }
+  void copied(uint32_t i, bool state, std::function<void()> copy) {
+    if (!beside) return copy();
+    const std::lock_guard lock(copies_mu);
+    copies.push_back({i, state, std::move(copy)});
+  }
+  void saved(uint32_t i) {   // the engine's own wait before a call that changes slot i
+    const std::lock_guard lock(copies_mu);
+    if (std::ranges::any_of(copies, [i](const Copy& c) { return c.slot == i; })) take_copies();
+  }
+  void state_saved(uint32_t i) {   // before a prompt call or a step of slot i
+    const std::lock_guard lock(copies_mu);
+    std::erase_if(copies, [&](const Copy& c) {
+      if (c.slot == i && c.state) c.take();
+      return c.slot == i && c.state;
+    });
+  }
 
   static uint64_t projection(const Slot& s, uint32_t at) {
     uint64_t h = 0x51ED27;
@@ -631,7 +714,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     for (uint32_t i = 0; i < s.p; ++i) h = StateMockEngine::mix(h, s.kv[i]);
     return words[h % words.size()];
   }
-  void consume(Slot& s, uint32_t id) {
+  void consume(Slot& s, uint32_t id, bool pass = false) {
     if (s.p >= maxlen) throw std::runtime_error("mock: past max_len");
     if (pool != 0) {   // a write goes to a page the slot holds, and never into a shared one
       const std::vector<uint32_t>& t = tab[uint32_t(&s - slot.data())];
@@ -640,7 +723,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     }
     const uint32_t v = media_value(s.media.get(), s.p, id);
     s.kv[s.p++] = v;
-    s.state = StateMockEngine::mix(s.state, v);
+    s.state = StateMockEngine::mix(s.state, pass && pass_rounds ? v ^ 0x40000000u : v);
   }
   static std::string ev(const std::string& what, uint32_t i, uint32_t at) {
     return what + " " + std::to_string(i) + " @" + std::to_string(at);
@@ -699,6 +782,7 @@ struct MockBatchEngine : server::BatchEngineIface {
   uint32_t staging_cap = 0;
   uint32_t staging_win = 0;
   bool pass_snaps() override { return snaps; }
+  uint32_t snap_limit() override { return snaps ? Chunk::kMaxSnaps : 0; }
   uint32_t df_staging_cap() override { return staging_cap; }
   uint32_t df_window() override { return staging_win; }
   void snap_view(uint32_t i, bool on) override {
@@ -730,8 +814,16 @@ struct MockBatchEngine : server::BatchEngineIface {
   uint32_t pass = 0, n_passes = 1;
   uint32_t pass_rows() override { return pass; }
   uint32_t passes() override { return n_passes; }
+  double factor = server::kStallFixedFactor;   // stall_factor
+  double stall_factor() override { return factor; }
+  bool equal = false;   // equal_calls
+  bool equal_calls() override { return equal; }
+  uint32_t one_pass_rows = 0;   // one_pass: calls of up to so many rows
+  bool one_pass(uint32_t rows) override { return rows <= one_pass_rows; }
   uint32_t min_pass = 0;   // min_pass_rows
   uint32_t min_pass_rows() override { return min_pass; }
+  uint32_t beside_rows = 0;   // cut_rows
+  uint32_t cut_rows() override { return beside_rows; }
   uint32_t next_cap = 0;            // set_pass_cap's, for the next prefill
   std::vector<uint32_t> pass_caps;  // each pass engine prefill call's
   void set_pass_cap(uint32_t, uint32_t rows) override { next_cap = rows; }
@@ -850,6 +942,17 @@ struct MockBatchEngine : server::BatchEngineIface {
     }
     return true;
   }
+  bool keeps = true;   // keep_pages
+  bool keep_pages(uint32_t i, uint32_t upto) override {
+    if (pool == 0 || !keeps) return false;
+    saved(i);
+    const uint32_t keep = (upto + blk - 1) / blk;
+    if (keep >= tab[i].size()) return true;
+    release(i, keep);
+    std::fill(slot.at(i).kv.begin() + size_t(keep) * blk, slot.at(i).kv.end(), 0);
+    events.push_back(ev("keep", i, upto));
+    return true;
+  }
   bool share_page(uint32_t i, uint32_t index, uint32_t from) override {
     if (pool == 0 || i == from || tab[i].size() != index || tab[from].size() <= index) return false;
     const uint32_t p = tab[from][index];
@@ -860,14 +963,14 @@ struct MockBatchEngine : server::BatchEngineIface {
               slot.at(i).kv.begin() + index * blk);   // the page's content, which the mock keeps per slot
     return true;
   }
-  void release(uint32_t i) {
-    for (uint32_t p : tab[i])
-      if (--refs[p] == 0) {
+  void release(uint32_t i, uint32_t keep = 0) {   // the pages behind the first `keep`
+    for (size_t k = keep; k < tab[i].size(); ++k)
+      if (const uint32_t p = tab[i][k]; --refs[p] == 0) {
         refs.erase(p);
         if (p < pool) spare.push_back(p);
         else grown.insert(p);
       }
-    tab[i].clear();
+    tab[i].resize(std::min<size_t>(keep, tab[i].size()));
   }
 
   uint32_t slots() override { return static_cast<uint32_t>(slot.size()); }
@@ -882,6 +985,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     slot.at(i).media = std::move(m);
   }
   void reset(uint32_t i) override {
+    saved(i);
     Slot& s = slot.at(i);
     std::fill(s.kv.begin(), s.kv.end(), 0);
     s.state = 0;
@@ -889,10 +993,47 @@ struct MockBatchEngine : server::BatchEngineIface {
     s.pending = false;
     s.ring.assign(window, 0);
     run_of(i).clear();
+    lost.erase(i);
     if (pool != 0) release(i);
     events.push_back(ev("reset", i, 0));
   }
+  // The numbers of the calls (prefill, step; from 1) whose second card came too late: each throws, its requests' states
+  // are lost until a reset or a restore, and with `late_beside` those of every other request too (their commits ran with
+  // the call). A call that names a lost request throws before it runs.
+  std::set<uint32_t> late_calls, lost;
+  uint32_t calls = 0;
+  bool late_beside = false;
+  std::string late_error = "mock: card 0 waited for card 1's part";
+  bool state_lost(uint32_t i) override { return lost.contains(i); }
+  template <class Rows>
+  void call(const Rows& rows) {
+    for (const auto& r : rows)
+      if (lost.contains(r.slot)) throw std::runtime_error("mock: a request without a valid state; reset() first");
+    if (!late_calls.contains(++calls)) return;
+    for (const auto& r : rows) lost.insert(r.slot);
+    for (uint32_t i = 0; i < slot.size() && late_beside; ++i)
+      if (slot[i].p != 0) lost.insert(i);
+    for (uint32_t i : lost) slot[i].state = ~slot[i].state;
+    throw std::runtime_error(late_error);
+  }
+  std::function<void()> at_prefill;   // called as a prompt call starts
+  // Chunk::walk: a chunk read on over its cuts (prefill_cut's), its state at each one shown to the walk, which is asked
+  // there whether to go on. `late_at`: the position inside a walk where the second card comes too late, once (0: never).
+  bool walks = false;
+  uint32_t late_at = 0;
+  bool walks_on() override { return walks; }
+  std::function<void(uint32_t at)> on_walk;   // called at each cut inside a walk, before it is asked whether to go on
+  // the next cut of a walk behind `from`, the walk's end `end`
+  uint32_t walk_cut(uint32_t slot, uint32_t from, uint32_t end) {
+    const uint32_t r = prefill_cut(slot, from, end - from);
+    return from + (r == 0 ? end - from : r);
+  }
   void prefill(const std::vector<Chunk>& chunks) override {
+    if (at_prefill) at_prefill();
+    call(chunks);
+    for (const Chunk& c : chunks)
+      if (c.snap) saved(c.slot);   // the last point's image is still copied from
+      else state_saved(c.slot);
     if (pass != 0) pass_caps.push_back(std::exchange(next_cap, 0u));
     std::string e = chunks.size() == 1 && chunks[0].replay ? "replay" : "prefill";
     uint32_t total = 0;
@@ -925,7 +1066,26 @@ struct MockBatchEngine : server::BatchEngineIface {
       s.snap_at = 0;
       s.snap_states.clear();
       const uint32_t end = s.p + c.n, from = end > window ? std::max(s.p, end - window) : s.p;
+      if (c.walk && (!walks || chunks.size() != 1 || c.snap != 0)) throw std::logic_error("mock: a walk it does not take");
+      uint32_t cut_at = c.walk ? walk_cut(c.slot, s.p, end) : 0;
+      bool whole = true;
       for (uint32_t k = 0; k < c.n; ++k) {
+        if (c.walk && late_at != 0 && s.p >= late_at) {
+          late_at = 0;
+          lost.insert(c.slot);
+          s.state = ~s.state;
+          throw std::runtime_error(late_error);
+        }
+        if (c.walk && s.p == cut_at) {
+          if (c.walk->at) c.walk->at(s.p);
+          if (on_walk) on_walk(s.p);
+          if (c.walk->stop()) {
+            events.push_back(ev("walk ends", c.slot, s.p));
+            whole = false;
+            break;
+          }
+          cut_at = walk_cut(c.slot, s.p, end);
+        }
         if (c.ids[k] == bad_id) throw std::runtime_error("mock: id out of vocabulary");
         for (uint32_t sp : chunk_snaps)
           if (s.p == sp) {
@@ -933,14 +1093,15 @@ struct MockBatchEngine : server::BatchEngineIface {
             s.snap_at = s.p;
             s.snap_states[s.p] = s.state;
           }
-        consume(s, c.ids[k]);
+        consume(s, c.ids[k], !c.replay);
         if (s.p - 1 >= from) project(s, s.p - 1);
       }
-      total += c.n;
-      if (c.last) {
+      total += whole ? c.n : c.n - (end - s.p);
+      if (c.last && whole) {
         if (!(c.replay && c.n > 1)) s.prompt_end = s.p;   // a replay of several ids is the guard's close: the request goes on
         s.cur = next(s);
         s.pending = true;
+        if (c.head != nullptr) std::memcpy(c.head, &s.cur, sizeof(uint32_t));
         if (sample_first && c.sampling != nullptr && !c.sampling->greedy && s.cur != eos) s.cur = first_draw(*c.sampling);
       }
     }
@@ -963,12 +1124,28 @@ struct MockBatchEngine : server::BatchEngineIface {
       }
       clock += slice_dt;
     } else {
-      clock += prefill_fixed + total / prefill_rate;
+      clock += prefill_cost ? prefill_cost(uint32_t(total), chunks.size())
+                          : prefill_fixed + total / prefill_rate + prefill_run * double(chunks.size() - 1);
     }
     events.push_back(e);
     if (any_failed) throw server::SlotsFailed(errors, {});
   }
+  // the engine's wait for a card: the work its thread put off runs, then `at_wait` (a test's look at what it did)
+  bool waits = true;
+  std::function<void()> at_wait;
+  void wait_card() {
+    if (!waits) return;
+    common::beside_wait();
+    if (at_wait) at_wait();
+  }
+  // called for every row of a step, before it runs: the row's sampling and its slot
+  std::function<void(const server::Sampling&, const Slot&)> on_row;
   std::vector<uint32_t> step_batch(const std::vector<Row>& rows) override {
+    for (const Row& r : rows) state_saved(r.slot);
+    call(rows);
+    for (const Row& r : rows)
+      if (on_row) on_row(*r.sampling, slot.at(r.slot));
+    wait_card();
     if (step_us != 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us));
     std::vector<uint32_t> out;
     std::string e = "step";
@@ -995,9 +1172,10 @@ struct MockBatchEngine : server::BatchEngineIface {
       out.push_back(id);
       runs[ri] = {id};
     }
-    clock += step_cost;
+    clock += step_costs.empty() ? step_cost : step_costs.at(rows.size() - 1);
     events.push_back(e);
     ++steps;
+    steps_beside += copying();
     if (any_failed) throw server::SlotsFailed(errors, runs);
     return out;
   }
@@ -1005,7 +1183,12 @@ struct MockBatchEngine : server::BatchEngineIface {
   // one draft / verify / accept iteration per row (see the struct's comment).
   uint32_t spec_k() override { return spec; }
   std::vector<std::vector<uint32_t>> step_spec(const std::vector<SpecRow>& rows) override {
+    for (const SpecRow& r : rows) state_saved(r.slot);
     if (spec == 0 && lookup == 0) throw std::logic_error("mock: step_spec with spec_k 0");
+    call(rows);
+    for (const SpecRow& r : rows)
+      if (on_row) on_row(*r.sampling, slot.at(r.slot));
+    wait_card();
     if (step_us != 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us));
     std::vector<std::vector<uint32_t>> out;
     std::string e = "spec";
@@ -1058,9 +1241,10 @@ struct MockBatchEngine : server::BatchEngineIface {
       spec_log[r.slot].push_back({n, uint32_t(ids.size() - 1)});
       out.push_back(ids);
     }
-    clock += step_cost;
+    clock += step_costs.empty() ? step_cost : step_costs.at(rows.size() - 1);
     events.push_back(e);
     ++steps;
+    steps_beside += copying();
     return out;
   }
   void truncate_to(uint32_t i, uint32_t at) override {
@@ -1070,6 +1254,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     for (const Slot& h : run_of(i))
       if (h.p == at) {
         s = h;
+        run_of(i).clear();   // committed, as the engines': a run is cut once
         events.push_back(ev("truncate", i, at));
         return;
       }
@@ -1077,6 +1262,18 @@ struct MockBatchEngine : server::BatchEngineIface {
                            "'s last run");
   }
   uint64_t drafter_key() override { return spec ? dkey : 0; }
+  // a prompt's head image (the argmax of its last row), what a prompt restored to its end starts from
+  bool heads = false;
+  size_t head_bytes() override { return heads ? sizeof(uint32_t) : 0; }
+  void load_head(uint32_t i, const void* host, const server::Sampling& sampling, const server::Sampling* masked) override {
+    Slot& s = slot.at(i);
+    std::memcpy(&s.cur, host, sizeof(uint32_t));
+    s.pending = true;
+    s.prompt_end = s.p;
+    if (masked) redraw_banned(i, *masked);
+    if (sample_first && !sampling.greedy && s.cur != eos) s.cur = first_draw(sampling);
+    events.push_back(ev("load_head", i, s.p));
+  }
   // redraws_banned: a slot's banned pending id becomes `masked_alt` (the masked argmax the test names);
   // `masked_last` counts the prompts' last chunks that carried the request's mask (Chunk::masked)
   bool redraws = false;
@@ -1099,27 +1296,36 @@ struct MockBatchEngine : server::BatchEngineIface {
     if (commit_together)
       for (uint32_t x = 0; x < slot.size(); ++x) run_of(x).clear();
     const Slot& sl = slot.at(i);
-    std::memcpy(host, sl.snap_view ? &sl.snap_state : &sl.state, sizeof(uint64_t));
-    if (spec && ring_in_state) {
-      if (sl.snap_view) throw std::logic_error("mock: no ring at a snapshot point");
-      std::memcpy(static_cast<uint8_t*>(host) + 8, slot[i].ring.data(), window * sizeof(uint64_t));
-    }
+    if (spec && ring_in_state && sl.snap_view) throw std::logic_error("mock: no ring at a snapshot point");
+    const auto copy = [this, i, host, at = sl.snap_view ? sl.snap_at : 0u] {
+      const Slot& s = slot.at(i);
+      std::memcpy(host, at ? &s.snap_states.at(at) : &s.state, sizeof(uint64_t));
+      if (spec && ring_in_state)
+        std::memcpy(static_cast<uint8_t*>(host) + 8, s.ring.data(), window * sizeof(uint64_t));
+    };
+    copied(i, !sl.snap_view, copy);   // a snapshot point's comes from its image
     events.push_back(ev("save_state", i, sl.snap_view ? sl.snap_at : sl.p));
   }
   void load_state(uint32_t i, const void* host, uint32_t at) override {
+    saved(i);
     Slot& s = slot.at(i);
     std::memcpy(&s.state, host, sizeof(uint64_t));
     if (spec && ring_in_state)
       std::memcpy(s.ring.data(), static_cast<const uint8_t*>(host) + 8, window * sizeof(uint64_t));
     s.p = at;
     s.pending = false;
+    lost.erase(i);
     run_of(i).clear();
     events.push_back(ev("load_state", i, at));
   }
   void save_kv(uint32_t i, uint32_t b, uint32_t e, void* host) override {
-    std::memcpy(host, slot.at(i).kv.data() + b, size_t(e - b) * 4);
+    const auto copy = [this, i, b, e, host] { std::memcpy(host, slot.at(i).kv.data() + b, size_t(e - b) * 4); };
+    copied(i, false, copy);
   }
+  size_t kv_loaded = 0;   // positions copied in from the prefix cache
   void load_kv(uint32_t i, uint32_t b, uint32_t e, const void* host) override {
+    saved(i);
+    kv_loaded += e - b;
     if (pool != 0) {   // a restore takes the pages it fills (the engine's load_kv), the write starting at b
       const uint32_t at = slot.at(i).p;
       slot.at(i).p = b;

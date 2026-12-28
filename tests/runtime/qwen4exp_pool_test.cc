@@ -78,6 +78,7 @@
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 #include "runtime/qwen4exp/qwen4exp_tp_engine.h"
 #include "runtime/qwen4exp_rig.h"
+#include "runtime/refuse_launch.h"
 
 namespace {
 namespace rq = runtime::qwen4exp;
@@ -479,6 +480,97 @@ int rows_cost(const std::function<std::unique_ptr<rq::Qwen4ExpEngine>(uint32_t s
   return 0;
 }
 
+// A crossing of a two-request pass that timed out on `card`: the pass throws and neither request goes on before its
+// reset; after it both run.
+template <class E>
+int failed_crossing(E& e, const Ids& p0, const Ids& p1, uint32_t card) {
+  using In = typename E::PrefillRunIn;
+  const std::vector<In> runs = {{0, p0.data(), uint32_t(p0.size()), true}, {1, p1.data(), uint32_t(p1.size()), true}};
+  const auto reset = [&] {
+    for (uint32_t r : {1u, 0u}) {
+      e.select(r);
+      e.reset();
+    }
+  };
+  const auto error = [](const auto& f) {
+    try {
+      f();
+    } catch (const std::exception& ex) {
+      return std::string(ex.what());
+    }
+    return std::string();
+  };
+  reset();
+  e.fail_crossing(card);
+  const std::string pass = error([&] { e.prefill_runs(runs); });
+  int bad = pass.find("all-reduce timed out in the prompt pass") == std::string::npos;
+  for (uint32_t r : {0u, 1u}) {
+    e.select(r);
+    bad += error([&] { e.generate(1); }).find("reset() first") == std::string::npos;
+  }
+  reset();
+  bad += !error([&] { e.prefill_runs(runs); }).empty();
+  e.select(0);
+  e.fail_crossing(card);
+  bad += error([&] { e.prefill_head(0); }).find("all-reduce timed out in the prompt head") == std::string::npos;
+  bad += !error([&] { e.prefill_head(1); }).empty();   // the other request's head is its own
+  reset();
+  bad += !error([&] {
+    e.prefill_runs(runs);
+    for (uint32_t r : {0u, 1u}) e.prefill_head(r);
+  }).empty();
+  std::printf("a failed crossing on card %u in a pass of two requests: %s%s\n", card, pass.empty() ? "NO ERROR" : pass.c_str(),
+              bad ? " - FAILED" : "; both wait for their reset, then run");
+  return bad;
+}
+
+// A pass of two requests of which one head is never read (its caller failed before it): the next call runs, the unread
+// request goes on only after its reset, and one that starts anew first is not refused for it.
+template <class E>
+int unread_head(E& e, const Ids& p0, const Ids& p1) {
+  using In = typename E::PrefillRunIn;
+  const std::vector<In> both = {{0, p0.data(), uint32_t(p0.size()), true}, {1, p1.data(), uint32_t(p1.size()), true}};
+  const auto lone = [&](uint32_t r) {
+    e.select(r);
+    e.reset();
+    e.prefill_runs(std::span(&both[r], 1));
+    e.prefill_head(r);
+    return e.generate(8);
+  };
+  const auto refused = [&](uint32_t r) {
+    e.select(r);
+    try {
+      e.generate(1);
+    } catch (const std::exception& ex) {
+      return std::string(ex.what()).find("reset() first") != std::string::npos;
+    }
+    return false;
+  };
+  const Ids want0 = lone(0), want1 = lone(1);
+  int bad = 0;
+  for (const bool anew : {false, true}) {   // the unread request untouched, or reset, before the next call
+    for (uint32_t r : {1u, 0u}) {
+      e.select(r);
+      e.reset();
+    }
+    e.prefill_runs(both);
+    e.prefill_head(0);
+    if (anew) {
+      e.select(1);
+      e.reset();
+    }
+    bad += lone(0) != want0;
+    bad += refused(1) == anew;
+    bad += lone(1) != want1;
+  }
+  std::printf("a prompt head never read: the next call runs, its request waits for a reset%s\n", bad ? " - FAILED" : "");
+  for (uint32_t r : {1u, 0u}) {
+    e.select(r);
+    e.reset();
+  }
+  return bad;
+}
+
 // B8 (the file comment): request 0's p0 with its point at s, request 1's p1 beside it (first when `first1`).
 template <class E>
 int snap_case(E& e, const Ids& p0, const Ids& p1, uint32_t s, bool first1) {
@@ -617,7 +709,47 @@ int run_passes(const std::function<std::unique_ptr<E>(uint32_t seqs)>& build, co
     }
   }
   const auto head = [&](uint32_t r, size_t len) { return Ids(prompts[r].begin(), prompts[r].begin() + len); };
+  if (n >= 2 && !two) {   // a pass whose 40th launch the driver refuses: that error at once, then the requests as before
+    const Case& c = cases[1];
+    std::vector<Ids> ps;
+    std::vector<typename E::PrefillRunIn> runs;
+    for (uint32_t r : c.reqs) ps.push_back(prompt(c, r));
+    for (size_t i = 0; i < ps.size(); ++i) runs.push_back({c.reqs[i], ps[i].data(), uint32_t(c.cut), false});
+    refuse_after = 40;
+    refuse_armed = true;
+    std::string what;
+    const auto t0 = std::chrono::steady_clock::now();
+    try {
+      e->prefill_runs(runs);
+    } catch (const std::exception& x) {
+      what = x.what();
+    }
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const bool threw = refuse_after == 0 && what.find("0x70000003") != std::string::npos && s < 10.0;
+    bool held = false;   // its requests take nothing before a reset
+    try {
+      e->select(c.reqs[0]);
+      e->prefill(Ids(ps[0].begin(), ps[0].begin() + 8));
+    } catch (const std::exception& x) {
+      held = std::string(x.what()).find("reset() first") != std::string::npos;
+    }
+    std::printf("a pass's launch 40 refused: %s after %.2f s; the next piece %s\n",
+                what.empty() ? "NO ERROR" : what.c_str(), s, held ? "refused until a reset" : "RAN");
+    bad += !threw + !held;
+    refuse_after = 0;
+    refuse_armed = false;
+    const std::vector<Trace> t = in_passes(*e, c.reqs, ps, c.cut, bad);
+    for (size_t i = 0; i < t.size(); ++i)
+      bad += report(("request " + std::to_string(c.reqs[i]) + " after the refused pass").c_str(), t[i], alone[1][i]);
+    for (uint32_t r : c.reqs) {
+      e->select(r);
+      e->reset();
+    }
+  }
   if (n >= 2) {
+    if constexpr (requires { e->fail_crossing(0u); })
+      for (uint32_t card : {0u, 1u}) bad += failed_crossing(*e, head(0, 200), head(1, 300), card);
+    bad += unread_head(*e, head(0, 200), head(1, 300));
     bad += snap_case(*e, head(0, 200), head(1, 300), 192, false);
     bad += snap_case(*e, head(0, 2100), head(1, 300), 2048, false);
     bad += snap_alone(*e, head(0, 200), 192);

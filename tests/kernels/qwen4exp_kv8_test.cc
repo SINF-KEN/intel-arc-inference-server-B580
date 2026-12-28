@@ -14,7 +14,7 @@
 //      rne(rne(unrotate(o)) x sigmoid(gate)) (kv8.h's unrotate: the device's op order).
 //   4. the M-RoPE writers (_MR, what an engine loaded with the vision tower binds): every one built at every head form
 //      (24 / 4, 12 / 2, 24 / 2, 12 / 1, 16 / 2, 8 / 1) - decode at M 1..8, 16, 32 (bf16 and int8 KV, paged), the prompt
-//      pass's (bf16, int8, int8 q in either name order, own rows, paged) - against its plain twin on the same inputs,
+//      pass's (bf16, int8, int8 q in either name order, paged) - against its plain twin on the same inputs,
 //      every output byte: at identity positions the plain binary's bits; at shifted positions (decode's
 //      Control::rope_shift -37, the prompt pass's rpos p - 37 on every axis) and the prompt pass's 3D positions (an
 //      8 x 8 grid's (t, h, w) over 64 of 80 rows, the text after it at p + shift) the plain binary's bits over a rope
@@ -25,7 +25,7 @@
 // at p 131072, 2049 listed; prompt: the sparse flash over 64 rows of 2048..2051 listed at pos 131072) - lists of 50
 // launches, a warm-up, then 3 rounds A / B interleaved; the median round in us a launch.
 // qwen4exp_kv8_test --prep-against <kernel dir>: the prompt pass's writers over the int8 cache (pf_attn_prep_kv8_<form>,
-// its int8-q, own-rows and paged builds) and the bf16 cache (pf_attn_prep_q16_<form>, paged) and the gate
+// its int8-q and paged builds) and the bf16 cache (pf_attn_prep_q16_<form>, paged) and the gate
 // (pf_attn_gate_kv8_<form>) at every head form built (Qwen3.8's 24 / 4 and its tp card's 12 / 2, 24 / 2, 12 / 1, 16 / 2,
 // 8 / 1), 4096 rows at pos 0 (the paged builds over the two pages swapped), BITWISE the same-named binary of that
 // directory (another tree's) on every output byte, then timed interleaved with it (lists of 20 launches, a warm-up,
@@ -776,8 +776,8 @@ void mrope_writers(Dev& dv, const std::set<std::string>& mr_built) {
         }
     // the prompt pass's writers: C rows at pos, the positions a last argument
     const std::string w8 = kernels::pf_attn_prep_kv8_variant(qh, kvh),
-                      w8mr = kernels::pf_attn_prep_kv8_variant(qh, kvh, false, true);
-    enum Kind { kQ16, kKv8, kI8s, kOwn };
+                      w8mr = kernels::pf_attn_prep_kv8_variant(qh, kvh, true);
+    enum Kind { kQ16, kKv8, kI8s };
     struct Pf {
       Kind kind;
       std::string plain, mr;
@@ -786,20 +786,17 @@ void mrope_writers(Dev& dv, const std::set<std::string>& mr_built) {
         {kQ16, kernels::pf_attn_prep_q16_variant(qh, kvh), kernels::pf_attn_prep_q16_variant(qh, kvh, true)},
         {kKv8, w8, w8mr},
         {kI8s, w8 + "_I8S", w8mr + "_I8S"},   // either name order of the int8-q builds
-        {kI8s, kernels::pf_attn_prep_kv8_i8s_variant(qh, kvh), kernels::pf_attn_prep_kv8_i8s_variant(qh, kvh, true)},
-        {kOwn, kernels::pf_attn_prep_kv8_variant(qh, kvh, true),
-         kernels::pf_attn_prep_kv8_variant(qh, kvh, true, true)}};
-    const size_t qb = size_t(C) * qh * HD * 4, qs = size_t(C) * qh * 4, own = size_t(C) * kvh * HD * 2;
+        {kI8s, kernels::pf_attn_prep_kv8_i8s_variant(qh, kvh), kernels::pf_attn_prep_kv8_i8s_variant(qh, kvh, true)}};
+    const size_t qb = size_t(C) * qh * HD * 4, qs = size_t(C) * qh * 4;
     for (const Pf& w : pf)
       for (bool paged : {false, true}) {
         const std::string plain = paged ? kernels::kv_paged(w.plain) : w.plain,
                           mr = paged ? kernels::kv_paged(w.mr) : w.mr;
         if (!built_twin(plain, mr)) continue;
-        // q, then K / V (and their scales, q's scales, the own rows)
+        // q, then K / V (and their scales, q's scales)
         const std::vector<size_t> outs = w.kind == kQ16   ? std::vector<size_t>{qb, kv16, kv16}
                                          : w.kind == kKv8 ? std::vector<size_t>{qb, kv16, kv16, sc, sc}
-                                         : w.kind == kI8s ? std::vector<size_t>{qb, kv16, kv16, sc, sc, qs}
-                                                          : std::vector<size_t>{qb, kv16, kv16, sc, sc, own, own};
+                                                          : std::vector<size_t>{qb, kv16, kv16, sc, sc, qs};
         ctl.at(pos, C);
         for (const auto& [rp, prb, what] : {std::tuple{&rp_ident, &rb, "identity"},
                                             std::tuple{&rp_shift, &rb_shift, "shift -37"},
@@ -836,12 +833,12 @@ int prep_against(Dev& dv, const std::string& dir) {
     l0::Mem pb = dv.up(rnd(size_t(C) * qkvn, -3.f, 3.f, 61)), sb = dv.up(rnd(2 * HD, -0.5f, 0.5f, 62)),
             rb = dv.up(rope), ob = dv.up(rnd(size_t(qh) * C * HD, -2.f, 2.f, 63));
     const std::string w8 = kernels::pf_attn_prep_kv8_variant(qh, kvh), w16 = kernels::pf_attn_prep_q16_variant(qh, kvh);
-    // the writers over the int8 cache (plain, int8 q in either name order, the split chunk's own rows, paged), over the
+    // the writers over the int8 cache (plain, int8 q in either name order, paged), over the
     // bf16 cache (plain, paged), and the gate
-    enum Kind { kKv8, kI8s, kOwn, kKv8Pg, kI8sPg, kQ16, kQ16Pg, kGate };
+    enum Kind { kKv8, kI8s, kKv8Pg, kI8sPg, kQ16, kQ16Pg, kGate };
     const std::vector<std::pair<Kind, std::string>> bins{
         {kKv8, w8}, {kI8s, w8 + "_I8S"}, {kI8s, kernels::pf_attn_prep_kv8_i8s_variant(qh, kvh)},
-        {kOwn, kernels::pf_attn_prep_kv8_variant(qh, kvh, true)}, {kKv8Pg, kernels::kv_paged(w8)},
+        {kKv8Pg, kernels::kv_paged(w8)},
         {kI8sPg, kernels::kv_paged(w8 + "_I8S")},
         {kI8sPg, kernels::kv_paged(kernels::pf_attn_prep_kv8_i8s_variant(qh, kvh))}, {kQ16, w16},
         {kQ16Pg, kernels::kv_paged(w16)}, {kGate, kernels::pf_attn_gate_kv8_variant(qh, kvh)}};
@@ -851,14 +848,13 @@ int prep_against(Dev& dv, const std::string& dir) {
         continue;
       }
       ++ran;
-      // one output set an arm: q (bf16, int8) or the gate's out, K, V (bf16 or int8), their scales, q's scales, the
-      // own rows' K and V
+      // one output set an arm: q (bf16, int8) or the gate's out, K, V (bf16 or int8), their scales, q's scales
       const size_t qb = size_t(C) * qh * HD * 2, kb = size_t(C) * kvh * HD * 2, sc = size_t(C) * kvh * 2,
                    qs = size_t(C) * qh * 4;
-      constexpr size_t kOut = 8;
+      constexpr size_t kOut = 6;
       std::vector<l0::Mem> o;
       for (int a = 0; a < 2; ++a)
-        for (size_t n : {qb, kb, kb, sc, sc, qs, kb, kb}) o.push_back(dv.zeros(n));
+        for (size_t n : {qb, kb, kb, sc, sc, qs}) o.push_back(dv.zeros(n));
       l0::Module ma(dv.ctx, dir + "/" + v + ".bin"), mb(dv.ctx, kernels::path(v));
       std::vector<l0::Kernel> ks;
       for (int a = 0; a < 2; ++a) {
@@ -870,10 +866,6 @@ int prep_against(Dev& dv, const std::string& dir) {
           case kKv8: ks.push_back(bound(m, "attn_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4]})); break;
           case kI8s:
             ks.push_back(bound(m, "attn_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4], x[5]}));
-            break;
-          case kOwn:
-            ks.push_back(
-                bound(m, "attn_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4], x[6], x[7]}));
             break;
           case kKv8Pg:
             ks.push_back(bound(m, "attn_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4], pg}));

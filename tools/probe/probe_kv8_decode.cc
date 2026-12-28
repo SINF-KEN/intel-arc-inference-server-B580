@@ -22,7 +22,7 @@
 // (q hi / lo against K, P hi / lo against V) over its rows' keys.
 //
 // Depth is Control::pos (row 0 reads pos + 1 keys).
-// (why this probe's DPAS times ran 1.4-2x the records), environment, bf16 only:
+// Environment, bf16 only:
 //   PKD_KV_DUMP=<dir>  every layer's K / V rows (and q, its 8 rows repeated) from probe_decode_attn capture's dump
 //                      (kv_k.bin / kv_v.bin, q_<depth>.bin of the first depth) instead of the random fill
 //   PKD_ONE_CACHE=1    all 16 layers read layer 0's cache

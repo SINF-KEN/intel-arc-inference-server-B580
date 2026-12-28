@@ -284,8 +284,9 @@ ThinkingSigner::Restored ThinkingSigner::restore(const std::string& fingerprint,
         std::vector<uint32_t> ids(n);
         for (uint32_t i = 0; i < n; ++i)
           for (int b = 0; b < 4; ++b) ids[i] |= uint32_t(uint8_t(bytes[4 + 4 * i + b])) << (8 * b);
-        // the file is the one the signature names (a damaged file is read as gone)
-        if (same(ids_hash(ids), ids_h)) {
+        // the file is the one the signature names (a damaged file is read as gone), and its text the one the
+        // signature covers: a file that holds another block's text under the same ids is not this block's
+        if (same(ids_hash(ids), ids_h) && same(text_hash(bytes.substr(4 + 4ull * n)), text_h)) {
           r.kind = Restored::FromIds;
           r.ids = std::move(ids);
           r.text = bytes.substr(4 + 4ull * n);

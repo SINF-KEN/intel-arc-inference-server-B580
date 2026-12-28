@@ -70,8 +70,8 @@ enum class DFlashLinear { Qkv, O, GateUp, Down, AttnKproj, MlpKproj };
 // (sel_rank -> hidden), and the one packed gate || predecessor_gate || prev (code_size -> 3 sel_rank)
 enum class BridgeLinear { Read, Write, Packed };
 inline constexpr const char* kDSpineBridge = "selected_prefix_bridge.";
-// DSpine's serial refinement tables, mapped from serial_tables.safetensors beside the checkpoint (tools/quantize/dflash/
-// finalize.py builds them from the target's bf16 lm_head and the bridge): TG bf16 [vocab][sel_rank] = bf16((head x
+// DSpine's serial refinement tables, mapped from serial_tables.safetensors beside the checkpoint (the quantizer
+// repo's tools/quantize/dflash/finalize.py builds them from the target's bf16 lm_head and the bridge): TG bf16 [vocab][sel_rank] = bf16((head x
 // norm_w) x feature_write_weights[last]), TSV bf16 [vocab][2 sel_rank] = bf16((sqrt(code_size) codebook) x
 // [predecessor_gate; prev]^T)
 struct DSpineTables {

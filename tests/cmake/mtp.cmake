@@ -44,8 +44,7 @@ if(B70_MTP)
   # The judge by prefill form: the tests that prefill with l0-int8 (every mtp_gpu_test
   # registration) are judged by references whose prompt pass applies the same int8 rounding - f32_refs.sh
   # forced-qwen-pfi8 (qwen_forced.py --pfi8-re), both head forms in one dir (the keys carry the form). int8
-  # on every prompt linear, so a new dir and variable name - the old ones hold the MLP-only form's references, and a
-  # build tree's cache would keep the old path.
+  # on every prompt linear.
   set(B70_QWEN_FORCED_JUDGE_PFI8ALL "${B70_ORACLE}/qwen38/f32-pfi8all-forced" CACHE PATH
     "Qwen3.8's f32 judges of the forced contexts with the l0-int8 prompt pass (the mtp_gpu_test registrations)")
   # The judge by KV form: the int8 KV cache's twins (mtp_gpu_kv8_test, the DFlash *_kv8_test) are judged by references
@@ -55,7 +54,7 @@ if(B70_MTP)
     "Qwen3.8's f32 judges with the l0-int8 prompt pass and the int8 KV cache (mtp_gpu_kv8_test)")
   set(B70_QWEN_FORCED_JUDGE_I8HEAD_KV8 "${B70_ORACLE}/qwen38/f32-i8head-kv8-forced" CACHE PATH
     "Qwen3.8's f32 judges with the int8 head and the int8 KV cache (the DFlash *_kv8_test)")
-  # The bf16-unstable rule (2026-11-04, spec_judge.h): standard transformers bf16 references, top-k only
+  # The bf16-unstable rule (spec_judge.h): standard transformers bf16 references, top-k only
   # (tools/oracle/qwen_bf16_top.py: <key>.bf16top.safetensors, both head forms in one dir), read as B70_FORCED_BF16.
   set(B70_QWEN_FORCED_BF16TOP "${B70_ORACLE}/qwen38/bf16top-forced" CACHE PATH
     "Qwen3.8's standard-bf16 top-k references of the forced contexts (spec_judge.h's bf16-unstable rule)")
@@ -72,14 +71,17 @@ if(B70_MTP)
   add_test(NAME mtp_verify_deep_test COMMAND mtp_verify_test ${B70_TEST_SNAPSHOT} 16384 rule deep)
   set_tests_properties(mtp_verify_deep_test PROPERTIES LABELS "checkpoint;mtp" SKIP_RETURN_CODE 77
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 1800)
-  # runtime::Engine's sequence slots on the KV page pool - S1 a slot alone is today's
+  # runtime::Engine's sequence slots on the KV page pool - S1 a slot alone is the one-request
   # engine, S2 the slots' isolation (prefill, decode, reset, snapshots), S3 B1 / B3 for the row kernels (bitwise, mixed K and depth), S4 B1
   # by the f32 judge (the int8 head's references; a divergence without one AWAITS it: 77), S5 determinism. Both KV forms.
   if(B70_VERIFY_M8 AND B70_KV8)   # the row builds (src/kernels: B70_MTP, B70_VERIFY_M8, B70_KV8)
     add_executable(pool_test runtime/pool_test.cc)
     target_include_directories(pool_test PRIVATE ${CMAKE_SOURCE_DIR}/src
       ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/golden ${CMAKE_SOURCE_DIR}/tests/server)
-    target_link_libraries(pool_test PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
+    target_link_libraries(pool_test PRIVATE b70_server b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
+    if(TARGET b70_dflash_runtime)   # cli::SlotsEngine's
+      target_link_libraries(pool_test PRIVATE b70_dflash_runtime)
+    endif()
     add_dependencies(pool_test ${_b70_mtp_kernels} ${_b70_mtp_pf_kernels})
     add_test(NAME pool_test COMMAND pool_test ${B70_TEST_SNAPSHOT})
     add_test(NAME pool_kv8_test COMMAND pool_test ${B70_TEST_SNAPSHOT})
@@ -88,6 +90,10 @@ if(B70_MTP)
     # a full pool, shared prefix pages).
     add_test(NAME pool_pages_test COMMAND pool_test ${B70_TEST_SNAPSHOT} --pool)
     add_test(NAME pool_pages_kv8_test COMMAND pool_test ${B70_TEST_SNAPSHOT} --pool)
+    # a request paused in its answer and resumed: the ids it writes without the pause
+    add_test(NAME pool_pause_test COMMAND pool_test ${B70_TEST_SNAPSHOT} --pause)
+    set_tests_properties(pool_pause_test PROPERTIES LABELS "checkpoint;mtp;pool" SKIP_RETURN_CODE 77
+      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 900)
     set_tests_properties(pool_pages_test PROPERTIES LABELS "checkpoint;mtp;pool" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
       TIMEOUT 3600)
     set_tests_properties(pool_pages_kv8_test PROPERTIES LABELS "checkpoint;mtp;pool;kv8" SKIP_RETURN_CODE 77 ENVIRONMENT "B70_KV_CACHE=int8"
@@ -181,7 +187,7 @@ exec "$@"
       add_test(NAME mtp_gpu_${_tag}_test COMMAND sh -c "${_b70_longctx_gate}" b70_longctx
         $<TARGET_FILE:mtp_gpu_test> ${B70_TEST_SNAPSHOT} l0-int8 --max-len ${_len})
       # The bf16-unstable rule's references as for mtp_gpu_test (the same prompts and positions;
-      # their own contexts' bf16 top-k files come from f32_refs.sh bf16top-qwen over r69.forced_dumps' longctx dumps).
+      # their own contexts' bf16 top-k files come from the longctx runs' own dumps).
       set_tests_properties(mtp_gpu_${_tag}_test PROPERTIES LABELS "checkpoint;mtp;longctx"
         SKIP_RETURN_CODE 77
         ENVIRONMENT "B70_FORCED_JUDGE=${B70_QWEN_FORCED_JUDGE_PFI8ALL};B70_FORCED_BF16=${B70_QWEN_FORCED_BF16TOP}"
@@ -192,7 +198,7 @@ endif()
 
 # max_len auto: the memory plan against the card - every planned component
 # and every buffer equal to what the engine allocated, at max_len 16384 and at `auto`
-# (the largest the plan fits with the default 1 GB reserve, reached as the CLIs reach
+# (the largest the plan fits with the default reserve, reached as the CLIs reach
 # it). At `auto` the engine fills the card to the reserve, so this is also where a
 # too-small reserve shows up as an allocation failure. Depends on the whole kernel set,
 # like the CLIs: the MTP variant captures the draft and verify lists.
@@ -214,4 +220,8 @@ set_tests_properties(${_b70_plan_box_tests} PROPERTIES LABELS checkpoint
 
 # The prompt pass's split rule on the host (runtime/prefill/attn.h): the span count, the span taken at Qwen3.8's heads
 # and a tp card's by depth and width, the int8 forms, and where the passes cut at the grid. Host only.
-b70_unit_test(flash_split_rule_test prefill/flash_split_rule_test.cc b70_prefill_host b70_model)
+add_executable(flash_split_rule_test prefill/flash_split_rule_test.cc)
+target_include_directories(flash_split_rule_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(flash_split_rule_test PRIVATE b70_prefill_host b70_model)
+b70_target_kernel_dir(flash_split_rule_test)
+add_test(NAME flash_split_rule_test COMMAND flash_split_rule_test)

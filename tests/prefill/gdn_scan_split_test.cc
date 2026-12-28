@@ -5,7 +5,7 @@
 //
 // The walk's entry reads A2 as the packed hi / lo words
 // (runtime/prefill/gdn_a2_pack.h), so every fixture's fp32 A2 is packed on the
-// host for it, and the same fixture is run through the earlier entry
+// host for it, and the same fixture is run through the staged entry
 // (`pf_gdn_scan_dpas_split_staged`, fp32 A2) as well: state and o bitwise equal.
 #include <cmath>
 #include <cstdint>
@@ -125,14 +125,13 @@ void check_split_s_residual(Dev& d) {
 }
 
 void check_split_a2_residual(Dev& d) {
-  // The 2026-09-23 fix's own discriminator, in the two fixtures above's style.
+  // The A2 residual's discriminator, in the two fixtures above's style.
   // Same scalar recurrence - S=1+2^-8, W=U=Q=1, K=0, g=0, so vn=-2^-8 - but A2
-  // now carries a BF16 residual of its own: 22.65625 = 22.625 + 2^-5, whose
+  // carries a BF16 residual of its own: 22.65625 = 22.625 + 2^-5, whose
   // high limb is 22.625 and low limb 2^-5, both BF16-exact.
   //   o = (1+2^-8)/sqrt(128) - (22.625 + 2^-5)*2^-8 = 0.000232638
   // A high-only A2 chain drops the 2^-5 limb and produces 0.000354708 instead,
-  // 1.221e-04 away - 24x this bar. That single-BF16 A2 is what failed
-  // `prefill_gate_l0_test` on 2026-09-23 (code L60 cosine 0.996344994).
+  // 1.221e-04 away - 24x this bar.
   Input in(1);
   in.state[sk(0, 0, 0)] = 1.0f + 0x1p-8f;
   in.w[cv(0, 0, 0)] = G::rne(1.0f);

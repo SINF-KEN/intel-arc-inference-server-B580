@@ -24,7 +24,8 @@
 //   8. the MTP head's bf16 experts equal rtn_int4_g64 of the source, block for block;
 //   9. skip_layers_from(2) consumes layers 2..3, skip_prefix the tower and the head; 0 unconsumed;
 //  10. the derived bytes: every host layer = q4_layer_bytes field by field; the real descriptor's formulas
-//      (experts a layer, HC a layer, the final mixer, the int8 head, a GDN / QSA layer, the MTP head) printed.
+//      (experts a layer, HC a layer, the final mixer, the int8 head, a GDN / QSA layer, the MTP head) printed;
+//  11. a tensor-parallel card's a||b (loader::q4_tp_layer): both cards' heads, card 0's a and b columns, then card 1's.
 #include <unistd.h>
 
 #include <cmath>
@@ -45,6 +46,7 @@
 #include "loader/lm_head_int8.h"
 #include "loader/qwen4exp_layout.h"
 #include "loader/qwen4exp_repack.h"
+#include "loader/qwen4exp_tp_split.h"
 #include "loader/quant.h"
 #include "loader/rtn.h"
 #include "loader/safetensors.h"
@@ -405,9 +407,9 @@ void check_dense_bf16(const loader::Q4HostWeight& w, const Tensors& ts, const st
     for (uint32_t k = 0; k < K; k += 37) CHECK(tiled(w.tiles.data(), K, k, c) == 0);
 }
 
-// Names-only checkpoints for q4_forms' refusals: every tensor 8 bytes, the experts' shapes real.
+// Names-only checkpoints for q4_forms' refusals: every tensor 8 bytes, the shapes q4_forms reads real.
 void check_forms_refusals() {
-  const Qwen4ExpDesc d = test_desc({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16, {}});
+  const Qwen4ExpDesc d = test_desc({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16, 4, {}});
   const auto names_ckpt = [&](const std::string& tag, const std::vector<std::string>& names,
                               const std::map<std::string, std::vector<uint64_t>>& shapes) {
     Tensors ts;
@@ -431,6 +433,8 @@ void check_forms_refusals() {
       if (n.find(".qweight") != std::string::npos) shapes[n] = {K / 8, N};
       if (n.find(".scales") != std::string::npos) shapes[n] = {K / 64, N};
     }
+  // the export's width is read from the first dense projection's rows
+  shapes[Qwen4ExpDesc::layer_prefix(0) + "linear_attn.in_proj_qkv.qweight"] = {d.hidden / 8, 1};
   {   // the base passes
     const fs::path dir = names_ckpt("ok", base, shapes);
     loader::SafetensorsSet set(dir.string() + "/");
@@ -569,6 +573,18 @@ void check_form(const Q4Forms& want, bool mtp) {
         CHECK(h.gdn_qkvz.shape.N == 16384 && h.gdn_qkvz.shape.S == 1);
         check_dense_bf16(h.gdn_ab, ts, lp, {{"linear_attn.in_proj_a", 48}, {"linear_attn.in_proj_b", 48}});
         CHECK(h.qsa_qkvg.bytes() == 0 && h.qsa_small.empty());
+        // 11. a tp card's a||b: both cards' heads, card 0's a and b, then card 1's; the padding zero
+        const uint32_t vc = d.gdn_v_heads / model::kQ4TpCards;
+        const uint16_t* ab[2] = {view<uint16_t>(ts, lp + "linear_attn.in_proj_a.weight"),
+                                 view<uint16_t>(ts, lp + "linear_attn.in_proj_b.weight")};
+        for (uint32_t r = 0; r < model::kQ4TpCards; ++r) {
+          const loader::Q4HostWeight w = loader::q4_tp_layer(d, l, h, r).gdn_ab;
+          CHECK(w.shape.K == H && w.shape.N == h.gdn_ab.shape.N && w.tiles.size() == h.gdn_ab.tiles.size());
+          for (uint32_t c = 0; c < w.shape.N; ++c)
+            for (uint32_t k = 0; k < H; k += 37)
+              CHECK(tiled(w.tiles.data(), H, k, c) ==
+                    (c < 4 * vc ? ab[c / vc % 2][size_t(c / (2 * vc) * vc + c % vc) * H + k] : 0));
+        }
       } else {
         const loader::Q4QsaSmall s = loader::q4_qsa_small(d);
         CHECK_EQ(h.qsa_small.size(), s.total);
@@ -684,7 +700,7 @@ void check_form(const Q4Forms& want, bool mtp) {
 
 int main() {
   check_forms_refusals();
-  check_form({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16, {}}, true);   // ours, with the MTP head
+  check_form({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16, 4, {}}, true);   // ours, with the MTP head
 
   // 10. the real descriptor's derived bytes (the formulas the planner and the loader share).
   const Qwen4ExpDesc& d = model::qwen4exp();

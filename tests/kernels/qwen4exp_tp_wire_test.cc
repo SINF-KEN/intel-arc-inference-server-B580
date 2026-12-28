@@ -1,5 +1,5 @@
 // Qwen3.8-Flash-Next tp decode's out_proj / o_proj crossing with the send folded into the gemv
-// (gemv_M<M>_K3072_N2560_S4_L0_TP + tp_cross_..._S4_..._sum_W64) is BITWISE today's unfused path (the plain gemv, tp_send,
+// (gemv_M<M>_K3072_N2560_S4_L0_TP + tp_cross_..._S4_..._sum_W64) is BITWISE the unfused path (the plain gemv, tp_send,
 // tp_cross_..._sum) on one card: two "cards" A (rank 0) and B (rank 1) on the same device, each its own random int4
 // weights and rows, each sending into the other's landing buffer (the fake peer). Per side, after each of two replays
 // (call 1 slot 1, call 2 slot 0): the buffer [4][M][2560] byte-identical fused against unfused (slice 0 the sum, slices
@@ -7,8 +7,8 @@
 // byte-identical to B's (card 0's part first on both), the landing's data words
 // identical, the state words clear and every fused counter at the call number (rows M .. 7 kept level). The fused
 // landing is sized by the host's tp::Layout at kTpOutFoldG, as Qwen4ExpTpEngine sizes it.
-// S2 -> S4 a card, one card's S8: the sum is judged against the old split's - the S2 plain gemv's slices
-// summed on the host in tp_sum's order (card 0's two, then card 1's two: the old tp_sum's fp32 chain) - both against
+// At S4 a card (S8 on one card) the sum is judged against the S2 split's - the S2 plain gemv's slices
+// summed on the host in tp_sum's order (card 0's two, then card 1's two) - both against
 // the fp64 sum of the two cards' products, held to gemv_test's tolerance.
 // `--bench` (M 1): the fused step (both sides' send-folded gemv and wired tp_sum) at S2 against S4, and one card's
 // out_proj gemv at S4 (Kolibri's build, when present) against S8, interleaved pairs after a warm-up pair.
@@ -118,7 +118,7 @@ void set_sum(l0::Kernel& k, const Side& me) {
   k.arg<uint32_t>(5, kSpin);
 }
 
-// the new split's sum (`sum`, slice 0 of A's buffer as bits) and the old S2 split's against the fp64 sum.
+// the S4 split's sum (`sum`, slice 0 of A's buffer as bits) and the S2 split's against the fp64 sum.
 void judge_split(Dev& d, uint32_t M, const std::vector<Weights>& W, const std::vector<common::Int4Gptq>& G,
                  const std::vector<std::vector<uint16_t>>& X, const std::vector<uint32_t>& sum) {
   constexpr uint32_t kOldS = 2;

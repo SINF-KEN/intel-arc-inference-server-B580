@@ -1,6 +1,7 @@
 // load_qwen4exp on the card (GPU only; label `checkpoint;qwen4exp`), one device.
 //   qwen4exp_load_checkpoint_test <snapshot> [layers] [mtp]       (the PLE file: <snapshot>-ple-int8/)
-// Loads the checkpoint (a synthetic one from tools/quantize/qwen4exp/make_synth.py + ple_int8.py, or our export
+// Loads the checkpoint (a synthetic one from the quantizer repo's tools/quantize/qwen4exp/make_synth.py +
+// ple_int8.py, or our export
 // truncated to its first `layers` - development mode), prints the report (one line per device and one for
 // the pinned PLE table: its bytes, the time to pin it, MemAvailable before / after.5's starting
 // numbers), and asserts: zero unconsumed tensors; the part's bytes equal to q4_device_weight_bytes (the
@@ -35,7 +36,7 @@ std::vector<uint8_t> readback(l0::CmdList& imm, const l0::Mem& m, size_t off, si
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::string arg = argc > 1 ? argv[1] : "urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ";
+  const std::string arg = argc > 1 ? argv[1] : "urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ";
   const uint32_t layers = argc > 2 ? uint32_t(std::stoul(argv[2])) : 0;
   const bool mtp = argc > 3 && std::string(argv[3]) == "mtp";
   std::string snap, ple;

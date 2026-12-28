@@ -12,7 +12,6 @@
 // (loader::tp_columns) at this family's widths; the card's shapes are model::q4_tp_card's:
 //
 //   column-parallel  qkv||z       the card's q, k (k-heads 8r..), v and z (v-heads 24r..) columns     2560 x 8192
-//                    a||b         the card's v-heads' a and b columns (24 each), zero to 128 (bf16)    2560 x 128
 //                    q||gate||k||v  its q-heads' q||gate (12 x 512), its kv head's k and v (256 each)  2560 x 6656
 //   row-parallel     out_proj     K rows [3072r, + 3072) (its v-heads' outputs)                        3072 x 2560
 //                    o_proj       K rows [3072r, + 3072) (its q-heads' outputs)                        3072 x 2560
@@ -22,14 +21,16 @@
 //                                 (an int3 layer's routed experts: the same cuts of their 104-word tiles)
 //                    shared       the same two cuts (int4 layout-1 blocks)
 //   the GDN small    conv taps of its q, k, v channels (5120), -exp(A_log) / dt_bias of its v-heads; the gated norm
-//   whole            both hyper-connections, the router, the indexer, the QSA small block, the PLE block
+//   whole            both hyper-connections, the router, the indexer, the QSA small block, the PLE block; a||b with its
+//                    columns by card: card 0's v-heads' a and b (24 each), card 1's, zero to 128 (bf16), so a card can
+//                    run its rows of a prompt chunk for both cards' heads
 //
 // int4 layout 0 cuts by column (words [K/8][N], scales [K/64][N]) or by K rows (a contiguous range of both); bf16
 // tiles ([n_tile][k_octet][8][16]) are untiled, cut and retiled. No value is re-quantised.
 namespace loader {
 
-// The one-card column indices card `rank` takes of a column-parallel linear (GdnQkvz, GdnAb's real 96, QsaQkvg), in
-// the card's column order.
+// The one-card column indices card `rank` takes of a column-parallel linear (GdnQkvz, QsaQkvg), in the card's column
+// order; of GdnAb all the real 96 on both cards, card 0's a and b then card 1's.
 std::vector<uint32_t> q4_tp_columns(const model::Qwen4ExpDesc& one, model::Q4LinearId id, uint32_t rank);
 // The one-card conv channels card `rank` takes (q, k, v), in order.
 std::vector<uint32_t> q4_tp_conv_channels(const model::Qwen4ExpDesc& one, uint32_t rank);

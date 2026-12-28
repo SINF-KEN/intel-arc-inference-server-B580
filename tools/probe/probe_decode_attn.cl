@@ -1,11 +1,10 @@
-// probe_decode_attn.cl - decode attention at depth, the lever probe.
+// probe_decode_attn.cl - decode attention at depth, with switchable parts.
 //
-//
-// PROBE kernels. No runtime path binds them; src/kernels/attn.cl is untouched. The
+// PROBE kernels: no runtime path binds them. The
 // control (arm 0) is attn.cl itself, compiled at the probe's M (tools/probe/CMakeLists.txt).
 //
 // The same maths, buffers and orders as attn.cl's attn_decode + attn_reduce (read its
-// header first), with the levers as -D knobs:
+// header first), with the settings as -D knobs:
 //
 //   PPW       positions per work-group: 64, 256, 512, 1024, 2048 - or 0: derived ON THE
 //             DEVICE from pos, ppw = max(64, roundup64(ceil((pos + n_act) / tgt))), with

@@ -22,10 +22,16 @@ add_library(b70_plan STATIC buffer_sizes.cc memory_plan.cc pipeline_plan.cc
 target_include_directories(b70_plan PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_plan PUBLIC b70_model)
 
+# The moves of a draft tree's kept path, for every model's engine.
+add_library(b70_row_moves STATIC row_moves.cc)
+target_include_directories(b70_row_moves PUBLIC ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(b70_row_moves PUBLIC b70_l0)
+b70_target_kernel_dir(b70_row_moves)
+
 add_library(b70_runtime STATIC buffers.cc capture.cc engine.cc
-            tp_engine.cc tp_names.cc)   # tensor parallel decode
+            kept_paths.cc tp_engine.cc tp_names.cc)   # tensor parallel decode
 target_include_directories(b70_runtime PUBLIC ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(b70_runtime PUBLIC b70_l0 b70_model b70_loader b70_plan)
+target_link_libraries(b70_runtime PUBLIC b70_l0 b70_row_moves b70_model b70_loader b70_plan)
 b70_target_kernel_dir(b70_runtime)
 
 # The prefill path's host half - its own archive, so a decode-only target that links
@@ -46,6 +52,9 @@ add_subdirectory(mistral5)
 
 # Qwen3.8-Flash-Next's planner (its engine is in this directory too) - its own directory.
 add_subdirectory(qwen4exp)
+
+# Muse Glimmer 1.5's decode on one card (runtime::muse::MuseEngine) - its own directory.
+add_subdirectory(muse)
 
 # the DFlash drafter's buffers, planner term and its two captured lists (draft, projection) - its own
 # directory, beside the engines it serves (runtime::Engine wires it in).

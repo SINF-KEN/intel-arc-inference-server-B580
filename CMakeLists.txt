@@ -9,7 +9,7 @@ if(NOT CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
   endif()
   set(CMAKE_CXX_COMPILER ${B70_GXX})
 endif()
-project(b70_inference_server VERSION 1.12.0 LANGUAGES CXX)
+project(b70_inference_server VERSION 1.15.0 LANGUAGES CXX)
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
   message(FATAL_ERROR "${CMAKE_CXX_COMPILER} is ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}: this build "
                       "needs GCC 16 (C++26 with -freflection), e.g. ${B70_GXX}")
@@ -128,3 +128,9 @@ add_custom_target(prune_stale_kernels ALL
   COMMAND ${CMAKE_COMMAND} -DDIR=${B70_KERNEL_DIR} -DMANIFEST=${CMAKE_BINARY_DIR}/kernel_manifest.txt
           -P ${CMAKE_SOURCE_DIR}/cmake/prune_kernels.cmake
   VERBATIM)
+# What the Docker image and the tarball hold: the three programs and every device binary, no tests and no probes.
+add_custom_target(release_files)
+add_dependencies(release_files b70-serve b70-decode b70-visiond prune_stale_kernels)
+foreach(_name IN LISTS _kernel_names)
+  add_dependencies(release_files "kernel_${_name}")
+endforeach()

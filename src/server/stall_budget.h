@@ -17,8 +17,8 @@ namespace server {
 // asks for more (kStallFixedFactor).
 inline constexpr double kStallBudgetMs = 200;
 // A cut call's budget is at least this many times the call's fitted fixed cost, so that cost stays at or under a
-// quarter of each call: Qwen4-35B-A3B tp's calls cost ~130 ms whatever their rows, and calls of a 200 ms budget spent
-// half their time on it (a 32k prompt beside 4 decoding requests 2.46 -> 5.13 s to its first id).
+// quarter of each call: Qwen4-35B-A3B tp's calls cost ~130 ms whatever their rows, over half of a 200 ms budget. An
+// engine may set its own (BatchEngineIface::stall_factor).
 inline constexpr double kStallFixedFactor = 4;
 inline constexpr uint32_t kStallGrid = 64;   // runtime::kRestoreGrid
 inline constexpr double kPassCostDecay = 0.75;
@@ -61,9 +61,11 @@ class PassCost {
     if (r >= double(UINT32_MAX - kStallGrid)) return UINT32_MAX;
     return std::max<uint32_t>(kStallGrid, uint32_t(r) / kStallGrid * kStallGrid);
   }
-  // The rows a call beside decode takes: rows_within the stall budget, or kStallFixedFactor x the fixed time where
-  // that is longer.
-  uint32_t rows_beside(double stall_ms) const { return rows_within(std::max(stall_ms, kStallFixedFactor * fixed_)); }
+  // The rows a call beside decode takes: rows_within the stall budget, or `factor` x the fixed time where that is
+  // longer.
+  uint32_t rows_beside(double stall_ms, double factor = kStallFixedFactor) const {
+    return rows_within(std::max(stall_ms, factor * fixed_));
+  }
 
  private:
   double w_ = 0, r_ = 0, t_ = 0, rr_ = 0, rt_ = 0;   // the decayed sums: weight, rows, ms, rows^2, rows x ms

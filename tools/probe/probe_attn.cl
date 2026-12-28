@@ -1,15 +1,11 @@
 // probe_attn.cl - ONE kernel, `probe_attn`, which is `attn_decode` with one
-// term removed at a time. It exists to answer the question the
-// re-assessment ranked above every design: **what does
-// `attn_decode`'s 224.046 µs/launch actually buy?** Four pre-registered cost
-// models have died on that kernel (docs/15 part 2) and this file is the
-// project's answer to "stop fitting, start subtracting".
+// term removed at a time, so what `attn_decode`'s 224.046 µs/launch spends is a
+// subtraction between two builds.
 //
-// **It is a copy, not an include.** `src/kernels/attn.cl` is production and
-// stays byte-for-byte untouched; this file duplicates `attn_decode`'s body so
+// **It is a copy, not an include**: this file duplicates `attn_decode`'s body so
 // that a probe can gut it. `PB_MODE_BASE` (every switch at its default) is the
-// faithful replica and its FIRST job is to reproduce the in-situ 224.046 µs.
-// If it does not, no ablation below means anything and the report says so.
+// faithful replica and must reproduce the in-situ 224.046 µs;
+// if it does not, no ablation below means anything and the report says so.
 //
 // Every ablation deliberately breaks the arithmetic. Nothing here is ever
 // compared against `attn_ref.h`, nothing here is ever bound by the runtime, and
@@ -18,7 +14,7 @@
 // ---------------------------------------------------------------------------
 // The switches (all default to the base kernel's behaviour)
 // ---------------------------------------------------------------------------
-//   PB_BLOCK      KV positions per work-group      (64 = what ships)
+//   PB_BLOCK      KV positions per work-group      (64 = production)
 //   PB_MAXLEN     grid extent                      (16384 = the loader default)
 //   PB_GQA        q-head passes per work-group     (6 = GQA 6:1; 1 isolates the reread)
 //   PB_GPACK      0 base q-head-outer walk | 2/3/6 heads share one staged K/V walk
@@ -53,7 +49,7 @@
 //                   `..._8r16x2c` - the whole 512 B K row in 2 or 1 messages
 //                   instead of 16, SAME values in the SAME fma order, so this
 //                   one is bit-identical to the base rather than deliberately
-//                   wrong. P3-prep transfer check.
+//                   wrong.
 //
 // The one thing NO switch may do is let the compiler delete work: every
 // ablation that removes a load replaces it with arithmetic over `p`/`lid` so
@@ -213,7 +209,7 @@
 
 inline float bf16f(ushort h) { return as_float(((uint)h) << 16); }
 
-// The barrier, switchable. `PB_NO_BARRIER` produces a wrong answer on purpose:
+// The barrier, switchable. `PB_NO_BARRIER` produces a wrong answer by design:
 // the question it prices is what six work-group barriers per wave cost, and the
 // only way to price them is to run the identical instruction stream without
 // them.
@@ -223,10 +219,8 @@ inline float bf16f(ushort h) { return as_float(((uint)h) << 16); }
 #define PB_BARRIER() barrier(CLK_LOCAL_MEM_FENCE)
 #endif
 
-// The transcendental, switchable. `exp` is what ships (never `native_exp` -
-// docs/12's rounding discipline forbids it in a production kernel because the
-// host reference cannot follow it); PB_EXP 1 and 2 exist to price it, not to
-// propose it.
+// The transcendental, switchable. Production uses `exp`, never `native_exp`: the
+// host reference cannot follow it. PB_EXP 1 and 2 only price it.
 #if PB_EXP == 1
 #define PB_EXPF(x) native_exp(x)
 #elif PB_EXP == 2
@@ -558,9 +552,8 @@ __kernel void probe_attn(__global const uint* restrict ctrl,
           // Every read and every write in this loop is inside ONE subgroup, so
           // three of the four steps need only a subgroup fence. The LAST one
           // must stay work-group wide: `dot_red[s*SG]` is then read by all 256
-          // work-items across all 16 subgroups. docs/12 ("Decode attention" -> Rejected) lists this as "not
-          // used, not measured - worth trying with a probe in hand"; PB_SG_TREE
-          // is the probe. The arithmetic and its order do not move at all.
+          // work-items across all 16 subgroups. PB_SG_TREE narrows the other three;
+          // the arithmetic and its order do not move at all.
 #if PB_SG_TREE
           if (stride > 1) {
             sub_group_barrier(CLK_LOCAL_MEM_FENCE);

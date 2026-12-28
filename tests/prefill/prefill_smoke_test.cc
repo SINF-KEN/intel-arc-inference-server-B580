@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
       argc > 1 ? argv[1] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ";
 
   using runtime::prefill::AttnMode;
-  // The process's mode (flash: B70_PREFILL_ATTN is gone since the zero-config cleanup); the
+  // The process's mode (flash); the
   // sections below that set the composed reference put it back.
   const AttnMode env_mode = runtime::prefill::attn_mode();
   std::printf("attention mode: %s\n", runtime::prefill::attn_mode_name(env_mode));
@@ -158,7 +158,7 @@ int main(int argc, char** argv) {
   // attention's two GEMMs per kv group are pf_gemm launches -- a chunk waits on the host
   // nowhere.
   //
-  // The parity program's S3 splits the QK^T GEMM into ROW BLOCKS of 256, so the count is
+  // The composed attention splits the QK^T GEMM into ROW BLOCKS of 256, so the count is
   // a function of C for the first time; S2a then fuses `pf_silu_mul` into the gate||up slab
   // GEMM's epilogue and every layer loses one launch. 8753 at the C = 2048 the bench and the server run
   // (1 + 48 x 129 + 16 x (120 + 4 x 10), derived from src/runtime/prefill/step.cc's closing
@@ -323,7 +323,7 @@ int main(int argc, char** argv) {
                 "more ids than max_len");
 
   // ---- 8. the L0 backend's launch arithmetic, MEASURED --------
-  // Section 2 measured one chunk from a fresh engine; this one measures it again after
+  // Section 2 measures one chunk from a fresh engine; this one measures it again after
   // sections 3-7 have used the engine. One chunk on L0 from a reset must advance the SAME
   // counter by `step_chunk_launches(model::qwen38(), L0, C) + kStepHeadLaunches` (769 + 5 = 774
   // at this C in Flash mode, 945 + 5 composed, derived from src/runtime/prefill/step.cc's closing block). The delta

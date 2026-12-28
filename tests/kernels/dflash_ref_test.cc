@@ -11,23 +11,27 @@
 //   3. Engine numerics (bf16 GEMV inputs, a bf16 ring, the GEMVs' device forms): bf16 drafter + bf16 head gated on
 //      the rows (cosine >= 0.9999) and the scores (cosine >= 0.99); the top-16 order / sets and the walk printed. The
 //      int8 drafter + int8 head arm is reported only. The tiny random drafter's score margins are not the real
-//      checkpoint's (measured here: rows 0.99996, scores 0.9989-0.99999, walks 7 / 9): the reference gate gates the real drafter on
+//      checkpoint's: the reference gate gates the real drafter on
 //      the test machine (tools/oracle/dflash_d1.py).
 //   4. The pieces: the window bound per row (a key at p + r - WIN is invisible, at p + r - WIN + 1 visible), the conv's
 //      look-back (row 0 never reads row -1; row r reads r - 1 only), top-k's tie / NaN / mask rules, murmur3 against
 //      dflash_ref's values, the walk's tie rule, the attention's exp (attn_exp = df_exp: within 2 fp32 ulps).
+//   5. The walk on the host (runtime/dflash/pair_scores.h), which a drafter over two cards takes beside draft trees.
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
 #include "check.h"
 #include "kernels/dflash_fixture_io.h"
 #include "kernels/dflash_ref.h"
+#include "runtime/dflash/pair_scores.h"
 
 namespace {
 
@@ -203,10 +207,49 @@ void test_pieces() {
   std::printf("pieces: window per row, conv look-back, top-k ties / NaN / mask, murmur3 keying, walk ties\n");
 }
 
+// runtime::dflash::walk_rows against the reference's walk: the ids, their places and the scores, greedy and with noise.
+void test_host_walk() {
+  constexpr uint32_t kVocab = 600, kRank = 64, kK = 7, C = runtime::dflash::DFlashDraftOut::kTopK;
+  std::mt19937 rng(3);
+  std::normal_distribution<float> x;
+  const auto bf16 = [](float v) { return uint16_t(std::bit_cast<uint32_t>(v) >> 16); };
+  std::vector<uint16_t> pred(kVocab * kRank), succ(kVocab * kRank);
+  for (auto* m : {&pred, &succ})
+    for (uint16_t& v : *m) v = bf16(0.3f * x(rng));
+  uint32_t moved = 0;   // drafts that are not the head's best id
+  for (uint32_t round = 0; round < 400; ++round) {
+    std::vector<float> hid((kK + 1) * kRank), unary(kK * C);
+    std::vector<uint32_t> cand(kK * C);
+    for (float& v : hid) v = x(rng);
+    for (float& v : unary) v = x(rng);
+    for (uint32_t& id : cand) id = uint32_t(rng() % kVocab);
+    const uint32_t k = 1 + round % kK, anchor = uint32_t(rng() % kVocab), pos = 5000 + round;
+    const float T = round % 2 ? 0.8f : 0.0f;
+    const uint64_t seed = uint64_t(rng()) << 32 | rng();
+    runtime::dflash::DFlashDraftOut o{};
+    runtime::dflash::walk_rows({pred.data(), succ.data(), hid.data(), kVocab, kRank, 0.0f}, cand.data(), unary.data(), k,
+                               pos, anchor, T, seed, o);
+    CHECK(o.k == k && o.anchor == anchor && o.pos == pos);
+    uint32_t from = anchor;
+    for (uint32_t j = 0; j < k; ++j) {
+      float s[C];
+      dfref::edge_scores(pred.data(), succ.data(), kRank, 16, from, &hid[(j + 1) * kRank], &cand[j * C], &unary[j * C], C, s);
+      const uint32_t pick = dfref::choose(s, &cand[j * C], C, T, seed, pos + j);
+      for (uint32_t c = 0; c < C; ++c) CHECK(std::fabs(o.scores[j][c] - s[c]) < 1e-4f && o.cand[j][c] == cand[j * C + c]);
+      CHECK(o.chosen[j] == pick && o.ids[j] == cand[j * C + pick]);
+      moved += pick != uint32_t(std::max_element(&unary[j * C], &unary[j * C] + C) - &unary[j * C]);
+      from = o.ids[j];
+    }
+  }
+  CHECK(moved > 200);
+  std::printf("the walk on the host: the reference's ids in 400 blocks, greedy and sampled\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc > 1) g_fixture = argv[1];
+  test_host_walk();
   test_pieces();
   test_projection();
   const dffix::Fixture fx(g_fixture);

@@ -1,9 +1,13 @@
 #include "server/chat_qwen4.h"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <stdexcept>
 #include <tuple>
+
+#include "server/json_exact.h"
+#include "server/toolcall.h"
 
 namespace server {
 namespace {
@@ -33,6 +37,9 @@ std::string py_dumps(const ojson& v) {
     for (size_t i = 0; i < v.size(); ++i) out += (i ? ", " : "") + py_dumps(v[i]);
     return out + "]";
   }
+  // a number as Python writes it: an integer of any length digit by digit, a float as its repr
+  if (is_big_integer(v)) return big_integer_digits(v);
+  if (v.is_number_float() && std::isfinite(v.get<double>())) return python_float_repr(v.get<double>());
   return v.dump(-1, ' ', false);
 }
 
@@ -201,6 +208,8 @@ void tool_call(Pieces& p, const ojson& tc) {
   ojson args = src.value("arguments", ojson());
   if (args.is_string()) {   // a JSON text (the request path parsed those under "function" already)
     const std::string text = rstrip(lstrip(args.get<std::string>()));
+    if (json_nests_past(text))
+      throw std::invalid_argument("tool call arguments nest more than " + std::to_string(kMaxJsonDepth) + " levels deep");
     args = text.empty() ? ojson() : ojson::parse(text, nullptr, false);
     if (args.is_discarded()) throw std::invalid_argument("tool arguments not valid JSON: " + text);
   }

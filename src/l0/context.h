@@ -2,12 +2,16 @@
 #include <level_zero/ze_api.h>
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
 #include "l0/gpu_info.h"
 
 namespace l0 {
+class Module;
 // A copy-only engine: its queue group (COPY without COMPUTE) and the engine's index in the group.
 struct CopyEngine {
   uint32_t ordinal;
@@ -17,13 +21,12 @@ struct CopyEngine {
 // Driver init + one GPU device + one context. `device_index` counts GPU
 // devices of the first driver, in enumeration order (default 0).
 //
-// Device selection (the zero-config cleanup): the CLIs run on
+// Device selection: the CLIs run on
 // the supported cards they find - device 0, or devices 0 and 1 under --parallel tp;
 // probes and tests pass their index. `ZE_AFFINITY_MASK` sits underneath: it is a
 // driver-level filter deciding which devices are enumerated at all. We never set
 // it and nothing here reads it; under a mask the index refers to the masked
 // (visible) view - the same renumbering the driver gives everyone.
-// (ONEAPI_DEVICE_SELECTOR and --device were removed with the cleanup.)
 class Context {
  public:
   explicit Context(uint32_t device_index = 0);
@@ -45,7 +48,7 @@ class Context {
   // device can read and write `other`'s device memory (P4: refused, never assumed).
   bool can_access_peer(const Context& other) const;
 
-  // The zero-config hardware gate's view (cli/hardware_check.h): every GPU the first driver shows -
+  // The hardware gate's view (cli/hardware_check.h): every GPU the first driver shows -
   // what ZE_AFFINITY_MASK leaves visible - read without creating a context.
   static std::vector<GpuInfo> gpu_infos();
   // Intel compute-runtime's build number, the third field of its version (26.44.40734.11 -> 40734): the first
@@ -79,6 +82,17 @@ class Context {
   // Every copy-only engine of the device: the copy-only queue groups in ordinal order, each group's engines in index
   // order (empty: none). The copy-engine lists run on the first (a B70 has one).
   std::vector<CopyEngine> copy_engines() const;
+  // Brings the scratch buffer of the card, which all its lists and queues share, to its final size: scratch_reserve
+  // (src/kernels/scratch_reserve.cl, in `kernel_dir`) launched once a context, before any other kernel can be (Module's
+  // constructor calls it). Works around a compute-runtime defect: when a kernel that needs more scratch replaces the
+  // buffer, kernels already submitted read the new address or the freed buffer (page faults, the device lost, or wrong
+  // results). Fixed in 26.48; drop this when that is the runtime the engine asks for.
+  void reserve_scratch(const std::string& kernel_dir);
+  static constexpr uint32_t kScratchReserve = 16384;   // bytes a thread: no built kernel needs more (scratch_size_test)
+  // The device binary at `bin_path` on this device, loaded once and shared by everything that holds it: the kernels of a
+  // command list are its own, the code they run is not. Freed with its last holder, which the context outlives. Any
+  // thread.
+  std::shared_ptr<Module> module(const std::string& bin_path);
 
  private:
   ze_driver_handle_t driver_ = nullptr;
@@ -87,5 +101,8 @@ class Context {
   ze_device_properties_t props_{};
   ze_device_compute_properties_t compute_{};
   bool owns_ = true;   // false for a view: the primary destroys the context
+  std::once_flag scratch_reserved_;
+  std::mutex modules_mu_;
+  std::map<std::string, std::weak_ptr<Module>> modules_;   // by path
 };
 }  // namespace l0

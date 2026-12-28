@@ -56,10 +56,10 @@ int main() {
   CHECK_EQ(qc.extra_excluded, size_t(0));
 
   // The SECOND spelling: auto-round's `auto_round:auto_gptq`, as written by
-  // tools/quantize_qwen38_rtn.sh (2026-08-26). No `desc_act` key, no `dynamic`
+  // the quantizer repo's tools/quantize_qwen38_rtn.sh. No `desc_act` key, no `dynamic`
   // key, an `extra_config` object instead - and an `lm_head` entry that says
-  // the head itself was packed. Every field below is copied from the real
-  // config.json of models/qwen38-27b-w4g64-rtn/Qwen3.8-27B-w4g64.
+  // the head itself was packed. Every field below is copied from a real
+  // config.json of such an export.
   auto ar = parse(R"({"quantization_config":{"bits":4,"group_size":64,"sym":true,
       "data_type":"int","autoround_version":"0.14.2","quant_method":"auto-round",
       "packing_format":"auto_round:auto_gptq",
@@ -230,7 +230,7 @@ int main() {
     // The scan also COUNTS the g_idx tensors it walked. That count is what
     // `loader::load` uses to prove an auto-round checkpoint's undeclared
     // `desc_act` really is false: no g_idx anywhere means no mechanism for an
-    // activation-order permutation to exist (docs/13).
+    // activation-order permutation to exist (docs/13-loader.md).
     loader::QuantScan gs = loader::assert_quant_invariants(loader::SafetensorsSet(dir + "/"));
     CHECK_EQ(gs.g_idx_tensors, size_t(1));
     // ...and this is the pair the loader refuses: a config that never declared
@@ -264,9 +264,7 @@ int main() {
   }
   CHECK(threw);
 
-  // The g_idx branch: element 70 is 3 where the identity says 1. Until now the
-  // only exercised failure was qzeros, so this half of the invariant was
-  // asserted by inspection only.
+  // The g_idx branch: element 70 is 3 where the identity says 1.
   {
     std::string badg_ix = ix;
     badg_ix.replace(badg_ix.find("FILE"), 4, "badg.safetensors");

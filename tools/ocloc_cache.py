@@ -215,7 +215,7 @@ def main() -> int:
         open(os.path.join(CACHE, "stats"), "w").close()
         return 0
     if sys.argv[1:2] == ["--prune"]:
-        # Nothing is deleted: evicted entries and stale temp folders move to the trash, which the owner empties.
+        # Nothing is deleted: evicted entries and stale temp folders move to the trash, which is emptied by hand.
         cap = float(sys.argv[2]) if len(sys.argv) > 2 else 10.0
         trash = os.environ.get("B70_TRASH_DIR") or os.path.join(
             DATA or os.path.expanduser("~/.cache/b70-ocloc-trash"), "trash", time.strftime('%Y-%m-%d'))

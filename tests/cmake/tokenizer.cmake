@@ -57,8 +57,8 @@ if(B70_TOKENIZER_ENABLED)
     b70_model b70_l0 b70_prefill_host)
   add_dependencies(prefix_gpu_test ${B70_DECODE_LIST_KERNELS} ${B70_PREFILL_KERNELS})
   # l0 takes the near-tie allowance of 1 too: sequence e's
-  # row 30 flip (0.108 bf16 ulp) is the GDN chunk-boundary rounding class of
-  # docs/08-decode-vs-prefill.md ("How prefill got here"), not a cache fault.
+  # row 30 flip (0.108 bf16 ulp) is rounding at a GDN chunk boundary,
+  # not a cache fault.
   add_test(NAME prefix_gpu_l0_test COMMAND prefix_gpu_test ${B70_TEST_SNAPSHOT}
     ${CMAKE_SOURCE_DIR}/tests/golden/prompts l0 1)
   # int8 takes 2: sequence e (the side request restored at 5064 of 5764) flips two sub-ulp near-ties against cold,

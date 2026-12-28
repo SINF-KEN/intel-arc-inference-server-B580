@@ -92,8 +92,8 @@ void Buffers::upload(l0::Context& ctx, const loader::Inkling2Checkpoint& checkpo
   const std::pair<l0::Context*, Buffers*> card{&ctx, this};
   std::vector<l0::CmdList> lists;
   lists.push_back(l0::CmdList::immediate(ctx));
-  // the copies through pinned buffers on their own thread (loader::Uploader): the stream's pieces copied from
-  // pageable memory on the immediate list ran at the rate of Flash-Next's (~4 GB/s a card)
+  // the copies through pinned buffers on their own thread (loader::Uploader): copies from pageable memory
+  // on the immediate list are several times slower
   loader::Uploader up(ctx);
   checkpoint.stream([&](uint32_t a, size_t offset, std::span<const std::byte> bytes) {
     if (a == L::kDraft && !weights.draft) return;
@@ -161,6 +161,10 @@ void Buffers::zero(l0::Context& ctx, uint32_t written, uint32_t max_len, uint32_
   };
   gs::zero<Mem, PersistentSizes>(persistent, clear);
   gs::zero<Mem, DraftSizes>(draft, clear);
+  zero_crossings(list);
+}
+
+void Buffers::zero_crossings(l0::CmdList& list) {
   gs::zero<Mem, TpSizes>(tp, [&](Mem& mem) {
     if (mem.kind() == MemKind::Shared) std::memset(mem.ptr(), 0, mem.size());
     else list.fill(mem.ptr(), 0, mem.size());

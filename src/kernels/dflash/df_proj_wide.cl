@@ -10,7 +10,7 @@
 //   df_w_slab_q4    grid (NS / 256, K / 64), WG 256: the same of an int4 g64 linear in layout 1 ([N/16][K/64] tiles of
 //                   136 u32, common/repack.h) as TWO bf16 slabs, hi [K][NS] then lo [K][NS]: w = scale x (q - 8) (exact
 //                   in fp32: an f16 times |q - 8| <= 8 holds at most 15 significant bits), hi = bf16(w), lo = bf16(w -
-//                   hi), so hi + lo = w exactly - one bf16 slab (the target's prefill dequant) measured 4.3e-3 off the
+//                   hi), so hi + lo = w exactly - one bf16 slab (the target's prefill dequant) is up to 4.3e-3 off the
 //                   8-row path's exact weights; the GEMM runs against each, df_w_add sums them
 //   df_w_add        grid (NS / 256, rows), WG 256: c [rows][N] (pitch N, from column n0) = t [rows][NS] (the hi
 //                   slab's GEMM) + t [T + ...] (the lo slab's)

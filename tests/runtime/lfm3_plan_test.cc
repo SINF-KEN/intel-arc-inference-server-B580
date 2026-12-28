@@ -159,32 +159,29 @@ int main() {
     (void)runtime::lfm3::question_spans(b);
   }
   {   // the media runs' checks: a run over <|audio|> ids only, inside the sequence, in order, covering every one
-    constexpr uint32_t kAudio = 125031, Hd = 8;
+    constexpr uint32_t kAudio = 125031;
     runtime::lfm3::Sequence s;
     s.ids = {1, 2, kAudio, kAudio, kAudio, 3, kAudio, kAudio, 4};
     s.question.assign(s.ids.size(), -1);
     s.state_len = uint32_t(s.ids.size());
-    auto rows = [](uint32_t at, size_t n) {
-      return runtime::PromptMedia::Rows(at, std::make_shared<const std::vector<uint16_t>>(n * Hd, uint16_t(0x3F80)));
-    };
-    auto refused = [&](std::vector<runtime::PromptMedia::Rows> media, const char* why) {
+    auto rows = [](uint32_t at, uint32_t n) { return runtime::lfm3::MediaRows{at, n, nullptr}; };
+    auto refused = [&](std::vector<runtime::lfm3::MediaRows> media, const char* why) {
       s.media = std::move(media);
       try {
-        runtime::lfm3::check_media(s, kAudio, Hd);
+        runtime::lfm3::check_media(s, kAudio);
       } catch (const std::invalid_argument& e) {
         return std::string(e.what()).find(why) != std::string::npos;
       }
       return false;
     };
     s.media = {rows(2, 3), rows(6, 2)};
-    runtime::lfm3::check_media(s, kAudio, Hd);
+    runtime::lfm3::check_media(s, kAudio);
     CHECK(refused({rows(1, 3), rows(6, 2)}, "row 1 is not an <|audio|> id"));
     CHECK(refused({rows(2, 4), rows(6, 2)}, "row 5 is not an <|audio|> id"));
     CHECK(refused({rows(6, 2), rows(2, 3)}, "overlap or are out of order"));
     CHECK(refused({rows(2, 3)}, "5 <|audio|> ids and 3 media rows"));
     CHECK(refused({rows(2, 3), rows(7, 3)}, "past the sequence"));
-    CHECK(refused({runtime::PromptMedia::Rows(2, std::make_shared<const std::vector<uint16_t>>(Hd + 1, 0))},
-                  "not whole 8-wide rows"));
+    CHECK(refused({rows(2, 0)}, "of no rows"));
   }
   std::printf("3. question spans (state rows see all, a question its own run; a split question refused), the media "
               "runs' checks and the bench's layouts\n");
@@ -198,10 +195,12 @@ int main() {
       const double scratch = double(runtime::lfm3::Pass::scratch_bytes(d, rows, 64, w8a8));
       for (uint32_t clip : {1u, 7500u}) {   // the audio encoder at a clip of one row and at the 600 s cap
         const double enc = double(AudioEncoder::scratch_bytes(clip));
+        // the rows of every live clip: 2048 bf16 a 1,280 samples, at the server's bound on live audio
+        const double held = double(cli::d1::kLiveAudioBytes) / sizeof(float) / 1280 * AudioEncoder::kOutHidden * 2;
         std::printf("   %s %5u rows, a %4u-row clip: weights %.2f GB + pass %.2f GB + encoder %.2f GB + its scratch "
-                    "%.3f GB\n", w8a8 ? "W8A8" : "bf16", rows, clip, weights / 1e9, scratch / 1e9, enc_weights / 1e9,
-                    enc / 1e9);
-        CHECK(weights + scratch + enc_weights + enc < card);
+                    "%.3f GB + live clips %.2f GB\n", w8a8 ? "W8A8" : "bf16", rows, clip, weights / 1e9, scratch / 1e9, enc_weights / 1e9,
+                    enc / 1e9, held / 1e9);
+        CHECK(weights + scratch + enc_weights + enc + held < card);
       }
     }
   }

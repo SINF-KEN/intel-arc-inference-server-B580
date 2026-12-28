@@ -28,9 +28,13 @@ void* at(const l0::Mem& mem, size_t offset = 0) { return static_cast<std::byte*>
 
 void Engine::report_profile(const std::string& what, double wall) {
   std::map<std::string, std::pair<uint32_t, double>> each;
-  double busy = 0;
+  std::map<std::string, double> idle;   // the card's idle time ahead of each kernel (under tp: waiting for a crossing)
+  double busy = 0, end = 0;
   for (size_t i = 0; i < profile_events_.size(); ++i) {
     const double ms = profile_events_[i].duration_us() / 1000;
+    const double done = profile_events_[i].elapsed_us(profile_events_.front()) / 1000;
+    idle[profile_names_[i]] += std::max(0.0, done - ms - end);
+    end = std::max(end, done);
     auto& [launches, total] = each[profile_names_[i]];
     ++launches;
     total += ms;
@@ -42,13 +46,13 @@ void Engine::report_profile(const std::string& what, double wall) {
   std::vector<std::pair<std::string, std::pair<uint32_t, double>>> rows(each.begin(), each.end());
   std::ranges::sort(rows, [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
   for (const auto& [name, value] : rows)
-    std::print(stderr, "  {:9.3f} ms {:6} launches  {}\n", value.second, value.first, name);
+    std::print(stderr, "  {:9.3f} ms {:6} launches {:9.3f} ms idle before  {}\n", value.second, value.first, idle[name], name);
   profile_events_.clear();
   profile_names_.clear();
   profile_pool_.reset();
 }
 
-uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
+uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap, bool head, uint32_t reach) {
   auto* staging = static_cast<uint32_t*>(buffers_.prefill.ids->ptr());
   // TODO(gcc17): GCC 16.2 drops a lone contract_assert in a loop body; recheck and go back to the plain form
   contract_assert(std::ranges::all_of(ids, [](uint32_t id) { return id < D::vocab; }));
@@ -72,14 +76,16 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   const auto start = std::chrono::steady_clock::now();
   const uint32_t base = committed_;
   written_ = std::max(written_, end);
-  prefill_end_ = end;
+  prefill_end_ = std::max(end, reach);
+  empty_rings(base, prefill_end_);
   // With the prefix cache's hook every chunk ends at a snapshot point or the prompt's end (runtime::prefill_chunk_rows,
   // the wide stride: a 4096-row chunk over 2048-position blocks), and the chunks up to a mid-prompt block end run
   // before the hook stores them.
   std::vector<PrefillChunk> chunks;
   if (block_hook_) {
     for (uint32_t pos = base; pos < end;) {
-      const uint32_t rows = prefill_chunk_rows(pos, end - pos, cap, true, kBlock, /*wide_stride=*/true);
+      const uint32_t rows = prefill_chunk_rows(pos, end - pos, cap, true, kBlock, /*wide_stride=*/true,
+                                               /*tail=*/0, /*grid=*/true);
       chunks.push_back({pos, rows, desc_.visits});
       pos += rows;
     }
@@ -108,7 +114,7 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     uint32_t hooked = 0;   // the snapshot point whose hook waits for the next chunk (0: none)
     for (const auto& chunk : chunks) {
       const uint32_t chunk_end = chunk.position + chunk.rows;
-      record_prefill_chunk(list, chunk, staging + (chunk.position - base), chunk_end == end);
+      record_prefill_chunk(list, chunk, staging + (chunk.position - base), head && chunk_end == end);
       if (hooked) {
         shadowed_->host_wait(UINT64_MAX);
         store(std::exchange(hooked, 0u), true);
@@ -134,19 +140,25 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
   while (kernels_.size() > first) kernels_.pop_back();
   committed_ = ctrl_->pos = end;
-  prefill_logits_ = true;
+  prefill_logits_ = head;
+  if (!head) return 0;
   if (block_hook_) block_hook_(end, end % kBlock == 0);   // the prompt's end: its first id chosen
   return ctrl_->out_token[0];
 }
 
 void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
   auto bad = [](const std::string& what) { throw std::runtime_error("inkling2::Engine::prefill_runs: " + what); };
-  if (runs.empty() || runs.size() > slots()) bad(std::to_string(runs.size()) + " runs");
+  std::vector<CallRun> in;
+  for (const PrefillRunIn& r : runs) {
+    if (r.slot < slots()) select(r.slot);
+    in.push_back({r.slot, committed_, r.n, 0});
+  }
+  if (const std::string why = call_error(in, call_rules(slots(), prefill_rows_), max_len_); !why.empty()) bad(why);
   if (pass_heads_.size() != slots()) pass_heads_.assign(slots(), PassHead{});
   if (runs.size() == 1) {   // one request: prefill() of its ids (its head in the walk)
     const PrefillRunIn& r = runs[0];
     select(r.slot);
-    const uint32_t first = prefill({r.ids, r.n}, prefill_rows_);
+    const uint32_t first = prefill({r.ids, r.n}, prefill_rows_, r.last, r.reach);
     pass_heads_[r.slot] = r.last ? PassHead{committed_, UINT32_MAX, first, true} : PassHead{};
     return;
   }
@@ -158,14 +170,9 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
   // every run checked before any takes pages, so a refused call holds none
   for (size_t k = 0; k < runs.size(); ++k) {
     const PrefillRunIn& r = runs[k];
-    if (r.n == 0 || r.ids == nullptr || r.slot >= slots()) bad("a run without ids, or of no slot");
-    for (size_t j = 0; j < k; ++j)
-      if (runs[j].slot == r.slot) bad("slot " + std::to_string(r.slot) + " has two runs");
     select(r.slot);
-    if (pending_ != 0 || size_t(r.n) > max_len_ - committed_) bad("slot " + std::to_string(r.slot) + " has no room");
-    rows += r.n;
+    if (pending_ != 0) bad("request " + std::to_string(r.slot) + "'s last step is not committed");
   }
-  if (rows > prefill_rows_) bad(std::to_string(rows) + " rows exceed the pass's " + std::to_string(prefill_rows_));
   rows = 0;
   for (const PrefillRunIn& r : runs) {
     select(r.slot);
@@ -175,7 +182,8 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
     const uint32_t end = committed_ + r.n;
     need_pages(end, "prefill");
     written_ = std::max(written_, end);
-    pass.push_back({rows, r.n, committed_, end, view_, media_.get()});
+    empty_rings(committed_, std::max(end, r.reach));
+    pass.push_back({rows, r.n, committed_, std::max(end, r.reach), view_, media_.get()});
     std::copy(r.ids, r.ids + r.n, staging + rows);
     rows += r.n;
   }
@@ -196,10 +204,11 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
   while (kernels_.size() > first) kernels_.pop_back();
   for (size_t k = 0; k < runs.size(); ++k) {
     select(runs[k].slot);
-    committed_ = ctrl_->pos = pass[k].end;
+    const uint32_t end = pass[k].position + pass[k].rows;   // behind the rows read; PassRun::end can lie past them
+    committed_ = ctrl_->pos = end;
     prefill_logits_ = false;
     pass_heads_[runs[k].slot] =
-        runs[k].last ? PassHead{pass[k].end, pass[k].row0 + pass[k].rows - 1, 0, false} : PassHead{};
+        runs[k].last ? PassHead{end, pass[k].row0 + pass[k].rows - 1, 0, false} : PassHead{};
   }
 }
 
@@ -297,9 +306,13 @@ void Engine::prefill_linear(l0::CmdList& list, const std::string& name, uint32_t
   const size_t bytes_per_col = 2 * (size_t(w.K) * bf16 + size_t(rows) * f32);
   // a linear's whole N in one slab where the slab holds it (one unpack and one GEMM, not one a 1,024 columns) and,
   // with a tail, the tail's padded output holds a tile of its rows (256 x 1,024 fp32: past it a 3,924-row chunk's
-  // 84-row tail wrote past the buffer, DEVICE_LOST on a 12,116-id prompt under tp). On tp only on large chunks: its
-  // half-width linears lost with it at 256 / 1,000 ids (2.4-2.7 %) and won at 4,096 (1.5 %).
-  const bool whole_n = (!tp_.on() || large) && s.linear_slab->size() >= size_t(w.K) * w.N * bf16 &&
+  // 84-row tail wrote past the buffer, DEVICE_LOST on a 12,116-id prompt under tp). Between kWholeSmallRows and 1,024
+  // rows pf_gemm_small is slower over a whole N than over 1,024 columns a launch: a pass of 1,024 rows 30k deep takes
+  // 307 ms with the whole N and 281 without, of 256 rows 170 and 163, of 59 rows 131 and 135. On tp only on large
+  // chunks: its half-width linears lost with it at 256 / 1,000 ids (2.4-2.7 %) and won at 4,096 (1.5 %).
+  constexpr uint32_t kWholeSmallRows = 128;
+  const bool whole_n = (large || (!tp_.on() && rows <= kWholeSmallRows)) &&
+                       s.linear_slab->size() >= size_t(w.K) * w.N * bf16 &&
                        (!tail || size_t(tile) * w.N * f32 <= s.linear_tail_output->size());
   const uint32_t slab_width = int4 ? std::min<size_t>(kPrefillSlab, s.linear_slab->size() / bytes_per_col /
                                                                      kDraftInt4Slab * kDraftInt4Slab)
@@ -357,6 +370,14 @@ void Engine::prefill_linear(l0::CmdList& list, const std::string& name, uint32_t
     }
   }
   profile_stage_ = stage;
+}
+
+void Engine::empty_rings(uint32_t base, uint32_t to) {
+  const auto& d = buffers_.draft;
+  if (!buffers_.weights.draft || !dflash() || to <= kDraftRing || to - kDraftRing <= base) return;
+  auto list = l0::CmdList::immediate(ctx_);
+  for (const l0::Mem* m : {d.draft_ring_k.get(), d.draft_ring_v.get()})
+    list.fill(at(*m, view_.draft_ring), 0, m->size() / slots());
 }
 
 void Engine::record_dflash_prompt_context(l0::CmdList& list, const PrefillChunk& chunk, const PrefillBuffers& s,
@@ -462,12 +483,15 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
   const bool wo_f32 = int8_pass_ && fp32_op(prefill::kInkWo, tp_);
   constexpr uint32_t glue_q_group = 144;   // the `_Q` row kernels' nine sub-groups (ink_glue.cl WG_Q)
   constexpr uint32_t g64 = D::hidden / 64;
-  // stream `slot`'s int8 rows and scales (`per` a row: 1, or a 64-k group's), at the chunk's row `r`
+  // stream `slot`'s int8 rows and scales (`per` a row: 1, or a 64-k group's), at the chunk's row `r`; tp's rows behind
+  // the four bf16 messages (half of `messages`, which holds them at 8 bytes a value): three streams' at once, 0 bytes more
   const auto glue_xq = [&](uint32_t slot, uint32_t r = 0) {
-    return static_cast<std::byte*>(s.int8_rows->ptr()) + (size_t(slot) * m + r) * D::hidden;
+    void* streams = tp_.on() ? at(*s.messages, 4 * message) : s.int8_rows->ptr();
+    return static_cast<std::byte*>(streams) + (size_t(slot) * m + r) * D::hidden;
   };
+  // (tp: the attention streams' scales from the chunk's rows on, past the ones wo's quantiser writes)
   const auto glue_xs = [&](uint32_t slot, uint32_t per, uint32_t r = 0) {
-    return static_cast<std::byte*>(s.int8_scales->ptr()) + (size_t(slot) * m + r) * per * f32;
+    return static_cast<std::byte*>(s.int8_scales->ptr()) + (size_t(slot + (tp_.on() && per == 1)) * m + r) * per * f32;
   };
   const auto glue_wrote = [&](uint32_t streams, uint32_t per) {
     quantized_ = nullptr;
@@ -478,17 +502,27 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
   // each part's glue output gathered onto both before the column-split linears read it (one card: every row).
   const uint32_t half = tp_.on() && w.runs.empty() ? tp_split_rows(m) : 0;   // prefill_runs' chunks: every row
   const uint32_t row0 = half && tp_.rank ? half : 0, own = half ? (tp_.rank ? m - half : half) : m;
-  const auto gather = [&](std::initializer_list<uint32_t> slots) {
-    Crossing x;
+  // The int8 pass: this card's rows of `streams` streams rotated and quantised here (unless the glue wrote them), so
+  // that they cross as int8 rows and scales, 2,308 bytes a row for the bf16 rows' 4,608, and each card quantises half.
+  const auto quantize_own = [&](uint32_t streams, uint32_t per) {
+    if (glue_q_[0].input == activ(0)) return;
+    for (uint32_t i = 0; i < streams; ++i)
+      launch(list, "ink_int8_K" + std::to_string(D::hidden), per == 1 ? "ink_quant_rot" : "ink_quant_rot_g64",
+             16 * D::hidden / 256, own, 1, static_cast<const std::byte*>(activ(i)) + size_t(row0) * D::hidden * bf16,
+             glue_xq(i, row0), glue_xs(i, per, row0));
+    glue_wrote(streams, per);
+  };
+  const auto gather = [&](Crossing& x, std::initializer_list<uint32_t> slots) {
     for (const auto slot : slots) {
-      x.gather[x.ranges++] = {at(*s.inputs, slot * arow + size_t(row0) * D::hidden * bf16), size_t(own) * D::hidden * bf16};
-      if (glue_q_[slot].input == activ(slot)) {   // and the glue's int8 rows of the stream, their scales
+      if (glue_q_[slot].input != activ(slot)) {
+        x.gather[x.ranges++] = {at(*s.inputs, slot * arow + size_t(row0) * D::hidden * bf16),
+                                size_t(own) * D::hidden * bf16};
+      } else {   // every reader of the stream's other rows reads them as int8
         const uint32_t per = glue_q_[slot].per;
         x.gather[x.ranges++] = {glue_xq(slot, row0), size_t(own) * D::hidden};
         x.gather[x.ranges++] = {glue_xs(slot, per, row0), size_t(own) * per * f32};
       }
     }
-    return x;
   };
   void*& current = w.current;
   void*& next = w.next;
@@ -596,6 +630,17 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       for (uint32_t t = 0; t + 1 < desc_.draft.taps.size(); ++t)
         if (v.conv_slot + 1 == desc_.draft.taps[t]) draft_tap = at(*s.draft_taps, size_t(t) * D::hidden * bf16);
 
+    // the attention's bf16 linears, 64 columns of every head's a row: the sinks', on a full visit k's and v's taps
+    // (by the stream they read: q's, k's and v's)
+    struct SmallLinear {
+      const char* name;
+      void* out;
+    };
+    const std::array<SmallLinear, 3> small{{{"attn_sink_proj.weight", at(*s.projections, 2 * qn + rn)},
+                                            {"k_sconv.weight_proj", at(*s.full_taps)},
+                                            {"v_sconv.weight_proj", at(*s.full_taps, size_t(m) * 64 * f32)}}};
+    const std::span<const SmallLinear> small_linears(small.data(), v.window ? 1 : 3);
+
     if (w.phase == 0 && !w.gathered) {
       quantized_ = nullptr;   // this visit rewrites the linears' inputs
       glue_q_ = {};
@@ -635,7 +680,21 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
         }
         if (half) {   // the attention's inputs (q || gate || relative || sinks, then k and v unless one row serves)
           w.gathered = true;
-          return v.window && !v.controller ? gather({0}) : gather({0, 1, 2});
+          const bool one = v.window && !v.controller;
+          if (int8_pass_) quantize_own(one ? 1 : 3, 1);
+          Crossing x;
+          for (uint32_t i = 0; i < (one ? 1 : 3); ++i) {
+            gather(x, {i});
+            if (int8_pass_ && i < small_linears.size()) {   // the bf16 linear's rows in place of the bf16 rows it reads
+              const SmallLinear& o = small_linears[i];
+              auto* rows = static_cast<std::byte*>(o.out) + size_t(row0) * 64 * f32;
+              prefill_linear(list, a + o.name, own,
+                             static_cast<const std::byte*>(activ(i)) + size_t(row0) * D::hidden * bf16, rows);
+              x.gather[x.ranges++] = {rows, size_t(own) * 64 * f32};
+            }
+            if (i == 0) x.late = x.ranges;
+          }
+          return x;
         }
       }
     }
@@ -646,22 +705,24 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       auto* q = at(*s.projections);
       auto* gate = at(*s.projections, qn);
       auto* relative = at(*s.projections, 2 * qn);
-      auto* sinks = at(*s.projections, 2 * qn + rn);
+      auto* sinks = small[0].out;
       prefill_linear(list, a + "wq_du.weight", m, activ(0), q);
       prefill_linear(list, a + "gate_attn.weight", m, activ(0), gate);
       prefill_linear(list, a + "wr_du.weight", m, activ(0), relative);   // the int8 pass: q's rows, before k / v's
+      const bool small_here = !half || !int8_pass_ || l == 0;   // (else each card ran them before the crossing)
+      if (small_here) prefill_linear(list, a + small[0].name, m, activ(0), small[0].out);
+      if (w.late_rows) l0::wait_rows(list, *std::exchange(w.late_rows, nullptr), w.card, w.late);   // k's and v's rows crossed behind q's
       prefill_linear(list, a + "wk_dv.weight", m, ak, raw_k);
       prefill_linear(list, a + "wv_dv.weight", m, av, raw_v);
-      prefill_linear(list, a + "attn_sink_proj.weight", m, activ(0), sinks);
+      if (small_here && !v.window) {
+        prefill_linear(list, a + small[1].name, m, ak, small[1].out);
+        prefill_linear(list, a + small[2].name, m, av, small[2].out);
+      }
       void *kt = nullptr, *vt = nullptr;
       if (!v.window) {
-        kt = at(*s.full_taps);
-        vt = at(*s.full_taps, size_t(m) * 64 * f32);
-        prefill_linear(list, a + "k_sconv.weight_proj", m, ak, kt);
-        prefill_linear(list, a + "v_sconv.weight_proj", m, av, vt);
         // tp: every head's taps are projected (64 columns a row); this card's kv heads read theirs, 4 a head
-        kt = static_cast<std::byte*>(kt) + kv0 * D::conv_taps * f32;
-        vt = static_cast<std::byte*>(vt) + kv0 * D::conv_taps * f32;
+        kt = static_cast<std::byte*>(small[1].out) + kv0 * D::conv_taps * f32;
+        vt = static_cast<std::byte*>(small[2].out) + kv0 * D::conv_taps * f32;
       }
 
       const uint32_t ring = v.window ? kRing : 0;
@@ -706,9 +767,8 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
         auto* attn_out = wo_f32 ? row(s.int8_f32->ptr(), tp_.q_n()) : row(s.attention->ptr(), tp_.q_n(), bf16);
         const uint32_t at_pos = run.position + r0;
         // Every part walks its keys in one span, at every row count: a short part split into key spans and merged
-        // rounded its rows apart from the same rows inside a longer part, so a prefix cache walk's short chunk at the
-        // grid point parted from the cold run (9,076 ids cut at 9,024: last logits differ). One span costs a 52-row
-        // part at 30,016 positions 110.7 ms against 102.2 split; 163 and 512 rows, and every part at 9,024, level.
+        // rounds its rows apart from the same rows inside a longer part, and a prefix cache walk's short chunk at the
+        // grid point must hold the cold run's bits.
         if (kv8 && pool_) {   // several requests: the request's pages
           launch(list, prep_variant + "_KV8_PAGED", "ink_qkv_prep", k::kPrefillPrepGroup, heads, n, part_q, part_rel, q_scale, r_scale,
                  part_k, part_v, part_hk, part_hv, k_taps, v_taps, row(kt, 64), row(vt, 64), ck, cv, ks, vs,
@@ -769,7 +829,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       w.phase = 1;
     }
 
-    if (w.phase == 1 && !w.gathered) {
+    if (w.phase == 1 && !w.gathered && !w.sent_first) {
       if (v.block_boundary) list.copy(bank(finished++), current, hidden);
       const auto* mlp_query = weight(root + "attn_res.mlp_queries." + std::to_string(l));
       const auto* mlp_norm = weight(layer + "mlp_norm.weight");
@@ -812,10 +872,32 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
         auto* routes = at(*s.routes, size_t(row0) * route_row);
         prefill_linear(list, layer + "mlp.gate.weight", own, at(*s.inputs, size_t(row0) * D::hidden * bf16), logits);
         launch(list, k::route_select(), "kol_route", 128, 1, own, logits, weight(layer + "mlp.gate.bias"), routes);
-        auto x = gather({0});
+        if (s4_experts_[l]) quantize_own(1, g64);
+        Crossing x;
+        gather(x, {0});
         x.gather[x.ranges++] = {routes, size_t(own) * route_row};
         return x;
       }
+    }
+    // tp: rows [first, end) of this card's part of the experts' sum (the combine stops there), whole tiles
+    const auto combine_part = [&](uint32_t first, uint32_t end) {
+      if (first >= end) return;
+      launch(list, std::string(k::kTpPrefillMoe), "ink_prefill_moe_combine", 256, D::hidden / 256,
+             (end - first + kPrefillExpertTile - 1) / kPrefillExpertTile,
+             at(*s.routes, size_t(first) * kernels::kolibri::route::kWords * sizeof(uint32_t)),
+             at(*s.expert_pairs, size_t(first) * D::top_k * sizeof(uint32_t)), s.expert_output->ptr(),
+             weight(layer + "mlp_sconv.weight"), hist_mlp, at(*s.tp_part, size_t(first) * D::hidden * f32), next,
+             nullptr, end - first);
+    };
+    // the tiles of the rows the other card sums, and the ones between or before them
+    const uint32_t tile = kPrefillExpertTile;
+    const uint32_t first_end = tp_.rank ? (half + tile - 1) / tile * tile : half ? (half - 3) / tile * tile : 0;
+    const uint32_t last_tile = std::max(first_end, tp_.rank ? (m - 3) / tile * tile : m);
+    if (w.phase == 1 && w.sent_first) {   // the rest of the part, while the other card's rows cross
+      w.sent_first = false;
+      combine_part(tp_.rank ? first_end : 0, tp_.rank ? last_tile : first_end);
+      w.phase = 2;
+      return Crossing{s.tp_part->ptr(), raw_mlp, m, half, int32_t(w.visit)};
     }
     if (w.phase == 1) {
       w.gathered = false;
@@ -843,12 +925,9 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       // Two cards' int8 pass on an NVFP4 layer: the rows rotated and quantised a 64-k group, read in place through
       // the sort's row table by the gate||up on the layer's rotated s4 copy, its epilogue the SwiGLU into expert_hidden.
       const auto* s4 = s4_experts_[l];
-      if (s4 && glue_q_[0].input != activ(0)) {   // (else the glue wrote the experts' rows: `_Q64`)
-        launch(list, "ink_int8_K" + std::to_string(D::hidden), "ink_quant_rot_g64", 16 * D::hidden / 256, m, 1,
-               activ(0), s.int8_rows->ptr(), s.int8_scales->ptr());
-        quantized_ = nullptr;   // int8_rows holds the experts' rows now
-        glue_q_ = {};
-      } else if (!s4) {
+      if (s4) {
+        quantize_own(1, g64);   // a chunk without the row split: every row here (own = m)
+      } else {
         launch(list, moe, "kol_pf_gather", 64, tiles * kPrefillExpertTile, 1, activ(0), hdr, row_tok,
                s.expert_inputs->ptr());
       }
@@ -859,7 +938,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       if (s4)
         launch(list, std::string(k::kTpPrefillExpertI8), "pf_moe_i8_gu",
                16 * k::kTpPrefillExpertI8WgN / 32 * k::kTpPrefillExpertI8Wgr,
-               2 * tp_.inter() / k::kTpPrefillExpertI8WgN, 4 * items, work, s.int8_rows->ptr(), s.int8_scales->ptr(), s4,
+               2 * tp_.inter() / k::kTpPrefillExpertI8WgN, 4 * items, work, glue_q_[0].xq, glue_q_[0].xs, s4,
                nullptr, s.expert_hidden->ptr(), nullptr, nullptr, row_tok, 2u);
       else
         launch(list, expert(true), "pf_moe_q4gemm", k::kPrefillExpertGroup, 2 * tp_.inter() / 128, items,
@@ -872,10 +951,16 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       launch(list, expert(false), "pf_moe_q4gemm", k::kPrefillExpertGroup, D::hidden / 128, items,
              work, s.expert_hidden->ptr(), weight(layer + "mlp.experts.w2_weight"), nullptr, s.expert_output->ptr());
       profile_stage_.clear();
-      if (tp_.on()) {   // this card's part of the experts' sum (the combine stops there); both cards' into raw_mlp
-        launch(list, moe, "ink_prefill_moe_combine", 256, D::hidden / 256, groups, s.routes->ptr(), pair_row,
-               s.expert_output->ptr(), weight(layer + "mlp_sconv.weight"), hist_mlp, s.tp_part->ptr(), next,
-               nullptr, m);
+      if (half) {   // both cards' parts of the experts' sum into raw_mlp: the rows the other card sums first
+        combine_part(tp_.rank ? 0 : first_end, tp_.rank ? first_end : m);
+        if (tp_.rank) combine_part(last_tile, m);
+        w.sent_first = true;
+        Crossing x{s.tp_part->ptr(), raw_mlp, m, half, int32_t(w.visit)};
+        x.more = true;
+        return x;
+      }
+      if (tp_.on()) {
+        combine_part(0, m);
         w.phase = 2;
         return Crossing{s.tp_part->ptr(), raw_mlp, m, half, int32_t(w.visit)};
       }
@@ -931,7 +1016,9 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       launch(list, glue, "ink_tap", 128, D::hidden / 128, own, nullptr, activ(0), s.draft_taps->ptr(), 3u, row0);
     if (half && (w.head || taps)) {   // the head's row and the drafter's taps
       w.gathered = true;
-      Crossing x = gather({0});
+      glue_q_ = {};   // the head reads the bf16 rows
+      Crossing x;
+      gather(x, {0});
       if (taps) x.gather[x.ranges++] = {at(*s.draft_taps, size_t(row0) * tap_row), size_t(own) * tap_row};
       return x;
     }

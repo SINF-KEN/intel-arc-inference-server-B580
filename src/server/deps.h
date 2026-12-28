@@ -1,10 +1,13 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -42,14 +45,14 @@ struct PromptPiece {
 struct TokIface {
   virtual ~TokIface() = default;
   virtual std::vector<uint32_t> encode(std::string_view text) = 0;
-  // A prompt in pieces: each piece encoded on its own and the ids joined. `reuse`: the serial server's prompts, one at
+  // A prompt in pieces: each piece encoded on its own and the ids joined. `reuse`: a request's prompts, one at
   // a time - the ids of the previous prompt's leading pieces that are unchanged are kept.
   virtual std::vector<uint32_t> encode_pieces(const std::vector<PromptPiece>& pieces, bool reuse) {
     (void)pieces;
     (void)reuse;
     throw std::logic_error("this tokenizer cannot encode a prompt in pieces");
   }
-  // The serial server's prompts, one at a time: encode(text), which may reuse the ids of the previous prompt's shared
+  // The requests' prompts, one at a time: encode(text), which may reuse the ids of the previous prompt's shared
   // start (tok::Tokenizer::encode_extending).
   virtual std::vector<uint32_t> encode_prompt(std::string_view text) { return encode(text); }
   virtual std::string decode(const std::vector<uint32_t>& ids) = 0;
@@ -96,7 +99,7 @@ class SeenIds {
   void add_output(uint32_t id) {
     add(id);
     ++counts_[id];
-    if (calls_exempt_ && !call_step(id, in_call_)) ++outside_[id];
+    if (calls_exempt_ && !call_step(id, call_)) ++outside_[id];
   }
   // The server-side penalties (Sampling::presence_exempt / frequency_exempt): they count the ids outside a tool-call
   // block (`open` .. `close`, the markers included) and leave a row inside one alone - a call's JSON or XML
@@ -106,20 +109,66 @@ class SeenIds {
     call_open_ = open;
     call_close_ = close;
   }
+  // The same for a format whose call is a message to a tool with no marker of its own (Muse Glimmer 1.5): a message's
+  // header - the ids from `start` to `message`, both included - is exempt whoever it names, and so is the body up to
+  // the id that ends it (`ends`, included) unless the header's ids are one of `plain` (the headers of the reasoning,
+  // the commentary and the answer, with and without the role the prompt may have written already). The markers of a
+  // call are plain text there, written again in every call. `header_open`: the output starts inside a header.
+  struct CallMessages {
+    uint32_t start = 0, message = 0;
+    std::vector<uint32_t> ends;
+    std::vector<std::vector<uint32_t>> plain;
+  };
+  void exempt_call_messages(const CallMessages* marks, bool header_open) {
+    calls_exempt_ = true;
+    messages_ = marks;
+    call_.header = header_open;
+  }
+  bool reads_messages() const { return messages_ != nullptr; }
   bool calls_exempt() const { return calls_exempt_; }
-  bool in_call() const { return in_call_; }
-  // One id after the ones before it (`in_call`: inside a block before it, updated): true when the id is exempt - a
+  // Where the ids so far end: inside a block, and (messages) inside a header with its ids.
+  struct CallState {
+    bool in_call = false, header = false;
+    bool called = false;   // (messages) a message to a tool has ended
+    bool opened = false;   // (messages) the header was opened by an id of the output, so its role is still to come
+    std::vector<uint32_t> ids;
+    bool exempt() const { return in_call || header; }   // the row after them is not penalised
+  };
+  const CallState& call_state() const { return call_; }
+  // One id after the ones before it (`at`: where those end, updated): true when the id is exempt - a
   // marker or inside a block.
-  bool call_step(uint32_t id, bool& in_call) const {
+  bool call_step(uint32_t id, CallState& at) const {
+    if (messages_) {
+      if (id == messages_->start) {
+        at.header = at.opened = true;
+        at.in_call = false;
+        at.ids.clear();
+        return true;
+      }
+      if (at.header) {
+        if (id == messages_->message) {
+          at.header = false;
+          at.in_call = std::ranges::find(messages_->plain, at.ids) == messages_->plain.end();
+          at.ids.clear();
+        } else if (at.ids.size() < kHeaderIds) {
+          at.ids.push_back(id);
+        }
+        return true;
+      }
+      if (std::ranges::find(messages_->ends, id) == messages_->ends.end()) return at.in_call;
+      at.called = at.called || at.in_call;
+      at.in_call = false;
+      return true;
+    }
     if (id == call_open_) {
-      in_call = true;
+      at.in_call = true;
       return true;
     }
     if (id == call_close_) {
-      in_call = false;
+      at.in_call = false;
       return true;
     }
-    return in_call;
+    return at.in_call;
   }
   uint32_t output_count(uint32_t id) const {
     const auto it = counts_.find(id);
@@ -133,8 +182,82 @@ class SeenIds {
   std::vector<uint64_t> bits_;
   std::vector<uint32_t> list_;
   std::unordered_map<uint32_t, uint32_t> counts_, outside_;
-  bool calls_exempt_ = false, in_call_ = false;
+  bool calls_exempt_ = false;
+  CallState call_;
   uint32_t call_open_ = 0, call_close_ = 0;
+  const CallMessages* messages_ = nullptr;
+
+ public:
+  static constexpr size_t kHeaderIds = 64;   // a header longer than any plain one names a tool
+};
+
+// Muse Glimmer 1.5: what a row may write by where it stands among the messages (SeenIds::CallState after the
+// request's ids and the row's tail), so nothing is refused inside a message's body, a tool call's arguments included.
+//   no_self       no reasoning message: thinking off with tools to call, or the server closed the reasoning.
+//   call_first    tool_choice required: until a message to a tool has ended, no id that ends the turn outside such
+//                 a message and no message to the user.
+// Under either, a header holds only what the template writes there: the role where the prompt did not write it, then
+// " to=" and a recipient the case allows - a tool of the request, commentary, self unless no_self, user unless a call
+// must come first - and <|message|> after a whole one. `nodes` is that list as a tree over ids, every way the
+// tokenizer writes each header in whole tokens: a row inside a header may write only an id that stays on a branch
+// to an allowed recipient, so no other separator, spelling or recipient can be written, and a header that is not on
+// the tree cannot close. A tool whose name begins with a recipient's ("self_check") shares its branch: the id stays
+// and only the close after the bare recipient is refused. Without either flag a header is free.
+// The server sets no_self where it writes ids itself (a close of the reasoning), so every row of one speculative
+// step reads the same rules.
+struct HeaderRules {
+  enum : uint8_t { kTool = 1, kCommentary = 2, kSelf = 4, kUser = 8 };
+  struct Node {
+    uint8_t leads = 0;    // the recipients a header through this node may name
+    uint8_t closes = 0;   // the recipients whose header ends here
+    std::vector<std::pair<uint32_t, uint32_t>> next;   // an id, and the node after it
+  };
+  std::vector<Node> nodes;   // nodes[0]: a header after its role
+  // a text's one id, where one id writes exactly it: what the tree is built from, kept by the server across requests
+  // and read under the tokenizer's lock
+  std::shared_ptr<std::map<std::string, std::optional<uint32_t>>> tokens;
+  bool no_self = false;
+  bool call_first = false;
+  std::vector<uint32_t> role;   // the ids of "assistant", which open a header the prompt did not open
+  uint32_t message = 0;         // <|message|>
+  std::vector<uint32_t> ends;   // the ids that end the turn
+
+  // The row after the ids of `seen` and `tail`: true when it may write only the ids of `only`; the ids it may not
+  // write are appended to `banned` either way.
+  bool row(const SeenIds& seen, std::span<const uint32_t> tail, std::vector<uint32_t>& banned,
+           std::vector<uint32_t>& only) const {
+    SeenIds::CallState at = seen.call_state();
+    for (uint32_t id : tail) seen.call_step(id, at);
+    const bool first = call_first && !at.called;
+    if (first && !at.in_call) banned.insert(banned.end(), ends.begin(), ends.end());
+    if (!at.header || !(first || no_self)) return false;
+    const uint8_t allowed = kTool | kCommentary | (no_self ? 0 : kSelf) | (first ? 0 : kUser);
+    std::span<const uint32_t> h(at.ids);
+    bool on = !nodes.empty() && h.size() < SeenIds::kHeaderIds;
+    if (at.opened) {   // the role first
+      const size_t n = std::min(h.size(), role.size());
+      on = on && std::equal(h.begin(), h.begin() + n, role.begin());
+      if (on && n < role.size()) {
+        only.push_back(role[n]);
+        return true;
+      }
+      h = h.subspan(n);
+    }
+    uint32_t node = 0;
+    for (size_t i = 0; on && i < h.size(); ++i) {
+      const auto it = std::ranges::find(nodes[node].next, h[i], &std::pair<uint32_t, uint32_t>::first);
+      on = it != nodes[node].next.end();
+      if (on) node = it->second;
+    }
+    if (on) {
+      for (const auto& [id, to] : nodes[node].next)
+        if (nodes[to].leads & allowed) only.push_back(id);
+      if (nodes[node].closes & allowed) only.push_back(message);
+    }
+    if (!only.empty()) return true;
+    banned.push_back(message);   // a header that is not the template's does not close
+    return false;
+  }
 };
 
 struct Sampling {
@@ -147,7 +270,7 @@ struct Sampling {
   // a model's logit transform before temperature / top-k / top-p, applied on the host
   // inside server::filter_probs (so sampling and every acceptance path see the same p): z' = logit_mult x z, then
   // with softcap > 0, softcap x tanh(z' / softcap) - fp32, monotone (greedy, the device argmax over the raw row, is
-  // unchanged). No served model sets it today (1 and 0: filter_probs untransformed).
+  // unchanged). No served model sets it (1 and 0: filter_probs untransformed).
   // Model properties, set with the server's sampling defaults - never request fields.
   float logit_mult = 1.0f;
   float softcap = 0.0f;
@@ -177,7 +300,18 @@ struct Sampling {
   // serves the redraw. The list grows only where the server
   // writes ids itself, so every row of one speculative step sees the same list.
   const std::vector<uint32_t>* banned = nullptr;
-  bool banning() const { return banned && !banned->empty(); }
+  // Muse's rules by a row's place among the messages (null: none); they read `seen`, which then holds every id the
+  // request consumed whether or not a penalty counts them.
+  const HeaderRules* header_rules = nullptr;
+  bool banning() const { return (banned && !banned->empty()) || header_rules; }
+  void rule(const HeaderRules& rules, const SeenIds& ids) {
+    header_rules = &rules;
+    seen = &ids;
+    if (greedy) {
+      greedy = false;
+      top_k = 1;
+    }
+  }
   void ban(const std::vector<uint32_t>& ids) {
     banned = &ids;
     if (greedy) {
@@ -221,9 +355,16 @@ struct EngineIface {
   virtual uint32_t step(const Sampling& s) = 0;
   virtual uint32_t max_len() = 0;
   virtual uint32_t pos() = 0;
+  // A call that threw left the session without a valid state although the cards are well (one card's part came too late, or a
+  // step's n-gram rows from the drive):
+  // reset() or load_state() starts it again, and the request may be computed again. false (the default): the error is
+  // the request's.
+  virtual bool state_lost() { return false; }
   // the pending id - what the next step(), step_many() or proposer iteration returns first - read without
-  // running a decode step. After a prefill or ingest it is the first generated id, which the server then sends before
-  // that call runs; a request that samples draws it here from the prompt's last logits row, as that call would.
+  // running a decode step. After a prefill or ingest it is the first generated id, after a step or a speculative run
+  // the id the run's last row gave; the server sends it before the next call runs. A request that samples draws its
+  // first one here from the prompt's last logits row, as that call would. truncate_to() and redraw_banned() may replace
+  // it, a second call without them returns the same id.
   // std::nullopt (the default) where the engine cannot say: the server learns it from the call.
   virtual std::optional<uint32_t> pending_id(const Sampling&) { return std::nullopt; }
   // A request's images (runtime/prompt_media.h): its tokens' rotary positions and the embedding rows its prompt pass
@@ -235,7 +376,6 @@ struct EngineIface {
 
   // the prefix cache's engine calls, runtime::Engine's behind
   // EngineAdapter. Defaults throw, so an engine without them runs with the cache off only.
-  using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   virtual uint32_t block() { return 2048; }                  // runtime::Engine::kBlock
   // the positions a prompt-pass snapshot is restored at to continue with a prefill: multiples of it
   // (runtime::kRestoreGrid: the linear attention's sub-chunk), so the rest of the prompt is computed as a cold run
@@ -253,10 +393,17 @@ struct EngineIface {
   virtual void load_state(const void*, uint32_t) { unsupported<int>(); }
   virtual void save_kv(uint32_t, uint32_t, void*) { unsupported<int>(); }
   virtual void load_kv(uint32_t, uint32_t, const void*) { unsupported<int>(); }
-  virtual void set_block_hook(BlockHook) { unsupported<int>(); }
+  // BatchEngineIface::snap_beside's twin, for one request of several behind cli::ReplicaEngine: between
+  // snap_beside(true) and snap_beside(false) save_state and save_kv return with their copies to the host still running;
+  // from any thread, snap_beside_wait() waits for them and snap_beside_done() asks whether they ended. The caller waits
+  // before a call that changes the session.
+  // False: it copies within each call.
+  virtual bool snap_beside(bool) { return false; }
+  virtual void snap_beside_wait() {}
+  virtual bool snap_beside_done() { return true; }
   // what the first decode call reads beyond the state and the KV once a prefill has ended - the last
   // prompt row's logits (a sampled first id draws from them) and the pending id. head_bytes() == 0 (the default):
-  // none kept, a prompt is never restored whole. save_head runs in the prompt-end hook after save_state and save_kv;
+  // none kept, a prompt is never restored whole. save_head runs once the prefill that ends the prompt has;
   // load_head after load_state and load_kv at that same pos, and then leaves the engine as that prefill did - the
   // first generated id pending, a new request begun - with nothing to prefill.
   virtual size_t head_bytes() { return 0; }
@@ -267,7 +414,7 @@ struct EngineIface {
   virtual void ingest(const std::vector<uint32_t>&) { unsupported<int>(); }
 
   // speculative decoding. mtp_k() == 0 (the default) means the
-  // server calls step() only, exactly as before. Otherwise step_many(s, k) runs one
+  // server calls step() only. Otherwise step_many(s, k) runs one
   // draft/verify/accept iteration with k drafts (k <= mtp_k(); `--spec mtp`
   // chooses k per iteration, k = 0 is one plain step) and returns 1 .. k + 1 ids in
   // order, the first being what step() would have returned; pos() then counts all of
@@ -295,8 +442,7 @@ struct EngineIface {
   // unsure of (Inkling's DFlash 2: the walk's confidence). The policy learns from the drafts that were verified.
   virtual uint32_t drafted(uint32_t k) { return k; }
   // True when the engine drafts its deepest block (mtp_k()) whenever step_many asks for any drafts and verifies the
-  // count it picks itself (Flash-Next's DFlash 2 with the draft stop): the scheduler then asks each row for mtp_k(), as
-  // the one-request server does.
+  // count it picks itself (Flash-Next's DFlash 2 with the draft stop): the scheduler then asks each row for mtp_k().
   virtual bool drafts_deepest() { return false; }
 
   // `--spec mtp` with auto K, greedy requests: the drafts chosen as they are made (server::StepK).
@@ -340,6 +486,8 @@ struct EngineIface {
   //   - no drafts: step_many(s, k) - one DFlash iteration at k (k = 0: one plain step).
   // It returns x and the kept drafts; truncate_to() shortens the run as after step_many().
   virtual uint32_t dflash_window() { return 0; }
+  // The positions a tap drafter's ring holds (0: no such drafter), also where no lookup runs inside it.
+  virtual uint32_t drafter_ring() { return 0; }
   virtual std::vector<uint32_t> step_drafts_or_many(const Sampling& s, uint32_t k, const Proposer& propose) {
     (void)propose;
     return step_many(s, k);

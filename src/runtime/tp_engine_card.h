@@ -55,8 +55,13 @@ struct TpEngine::Card {
         gdn_pend(pend_seqs ? std::make_unique<l0::Mem>(c, l0::MemKind::Device,
                                                        sizes(L, folded, tap_on, wide_seqs, pend_seqs).gdn_pend)
                            : nullptr),
+        far_rows(sizes(L, folded, tap_on).far_rows
+                     ? std::make_unique<l0::Mem>(c, l0::MemKind::Device, sizes(L, folded, tap_on).far_rows)
+                     : nullptr),
         ctl_in(l0::CmdList::regular(c)),
-        ctl_out(l0::CmdList::regular(c)) {
+        ctl_out(l0::CmdList::regular(c)),
+        held_in(l0::CmdList::regular(c)),
+        held_out(l0::CmdList::regular(c)) {
     // every list runs between these two: the host's Control in, then the device's Control and crossing state out
     std::memset(ctl_host.ptr(), 0, ctl_host.size());
     std::memset(state_host.ptr(), 0, state_host.size());
@@ -65,10 +70,14 @@ struct TpEngine::Card {
     ctl_out.copy(ctl_host.ptr(), persist.control.ptr(), sizeof(Control));
     ctl_out.copy(state_host.ptr(), state.ptr(), state.size());
     ctl_out.close();
+    held_in.copy(persist.control.ptr(), ctl_host.ptr(), sizeof(Control));
+    held_in.close();
+    held_out.copy(state_host.ptr(), state.ptr(), state.size());
+    held_out.close();
   }
   // the card's own allocations' sizes (TpCardSizes, runtime/tp_plan.h).
   TpCardSizes sizes(const tp::Layout& L, bool folded, bool tap_on, uint32_t wide_seqs = 0, uint32_t pend_seqs = 0) const {
-    return tp_card_sizes(*model.desc, L, folded, tap_on, wide_seqs, pend_seqs);
+    return tp_card_sizes(*model.desc, L, folded, tap_on, wide_seqs, pend_seqs, persist.kv_k.size());
   }
   l0::Context& ctx;
   loader::LoadedModel model;
@@ -81,7 +90,7 @@ struct TpEngine::Card {
   mutable l0::CmdList imm;
   // The Control the host reads and writes: host memory, copied into persist.control (device memory) at the start of
   // every list the card runs and back at its end (run()) - no Shared page migrates between a step's lists (Flash-Next
-  // tp's form; Qwen3.8 tp spent ~0.49 ms of host time a 18.4 ms step). The prompt pass's head writes it directly.
+  // tp's form). The prompt pass's head writes it directly.
   [[=gs::Outside("host memory: the host's copy of the card's Control")]] l0::Mem ctl_host;
   Control* ctl;
   l0::Mem land;                    // written by the OTHER card's tp_send, read by this card's tp_res_fold
@@ -93,8 +102,15 @@ struct TpEngine::Card {
   // the 16- and 32-row lists' landing (the other card's tp_send writes it) and counters, null without those lists;
   // every sequence's pending delta-net rows (sequence q at q x two parities), null without a proposer.
   std::unique_ptr<l0::Mem> land_w, send_ctr_w, fold_ctr_w, gdn_pend;
+  // The step between the host and KV rows past kCopyRowsReach (TpEngine::copy_in, copy_out); null below it.
+  std::unique_ptr<l0::Mem> far_rows;
   l0::CmdList ctl_in, ctl_out;     // the two copies run() puts around a submission
+  // the same around the draft submitted behind a row step, whose own two are still in flight then: the Control in (one
+  // request's draft lists read it, no list over several does), the crossing state out; and that submission's fence
+  l0::CmdList held_in, held_out;
+  std::optional<l0::Fence> held_fence;
   std::unique_ptr<TopLogits> top;  // read_top_logits_into's kernels (made and warmed at load)
+  StepTopLogits step_top;   // TpEngine::rows_top
   std::optional<l0::CmdList> top_list;   // their verify rows' reads, asynchronous: both cards' started, then waited
   // the link every list is captured with (kept for deep lists) and the 16- and 32-row lists' (their landing and
   // counters), the MTP head's buffers (null without the head; with several slots every slot's head states and hh

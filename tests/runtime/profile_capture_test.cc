@@ -1,6 +1,6 @@
 // profile_capture_test - the captured decode step, instrumented.
 //
-// The event machinery was first proved on a two-noop list. This proves it on the
+// This proves the event machinery on the
 // real 774-launch step, and it proves the one property that lets the profiler
 // be trusted at all: **an instrumented list computes the same tokens as a
 // plain one.** A profiler that changed what it measures would price a fiction.
@@ -20,11 +20,10 @@
 //      of launch i+1 is at or after the global end of launch i. The list is
 //      in-order, so its 774 kernels tile the step end to end in walk order;
 //      an overlap would mean the driver had reordered them and every per-kernel
-//      share in docs/15 would be wrong.
+//      share would be wrong.
 //   C. **Σ ≤ wall, and the gap.** The per-kernel durations sum to no more than
 //      1.001 x the host-measured fence wall of that same replay, and the
-//      difference - the first in-situ dispatch+gap measurement this project
-//      has - is printed. Plus the structure CLI indexes by:
+//      difference - the in-situ dispatch+gap time - is printed. Plus the structure CLI indexes by:
 //      `labels.size() == kernel_count == 774` and `labels[0]` naming the
 //      token-boundary `embed_gather`.
 //
@@ -101,11 +100,8 @@ int main(int argc, char** argv) {
 
   // --- C (structure half): what CLI indexes by --------------------
   // 48 GDN layers x 12 + 16 FA layers x 12 + 6
-  // token-boundary kernels (576 + 192 + 6) - 645 plus the 129 launches L1
-  // added by splitting every `prep_res_norm` site into `prep_res_fold` +
-  // `prep_norm_finish`. replay_determinism_test pins the same 774 (and the
-  // module count, which this test does not); if a lever changes the launch
-  // count, BOTH move together.
+  // token-boundary kernels (576 + 192 + 6). replay_determinism_test pins the same 774 (and the
+  // module count, which this test does not): BOTH move together.
   // The 16 full-attention layers' input norm finish folded into q||k||v (gemm_sm.cl NORM_X) leaves 16 of them out.
   CHECK_EQ(plain.kernel_count + plain.folded_launches, size_t(774));
   CHECK_EQ(instr.kernel_count + instr.folded_launches, size_t(774));
@@ -125,10 +121,8 @@ int main(int argc, char** argv) {
   }
   // Launch 0 is the token boundary's embed_gather - no layer, hence "--".
   CHECK(instr.labels[0].rfind("-- embed_gather", 0) == 0);
-  // The last label is printed by INDEX-FROM-THE-END, not by a literal: 644 was
-  // the last index of the 645-launch walk and is now an arbitrary mid-walk
-  // launch, and a hard-coded index would silently stop showing the tail the
-  // next time a lever moves the count.
+  // The last label is printed by INDEX-FROM-THE-END, not by a literal: a hard-coded index would
+  // silently stop showing the tail when the launch count changes.
   std::printf("labels[0]   = \"%s\"\nlabels[1]   = \"%s\"\nlabels[%zu] = \"%s\"\n",
               instr.labels[0].c_str(), instr.labels[1].c_str(), instr.labels.size() - 1,
               instr.labels.back().c_str());
@@ -254,11 +248,9 @@ int main(int argc, char** argv) {
               prof.events.size(), sum_us, wall_us, sum_us / wall_us);
   std::printf("slowest launch: %s  %.3f us\n", instr.labels[slowest].c_str(), slowest_us);
   CHECK(sum_us <= 1.001 * wall_us);
-  // The first in-situ dispatch measurement this project has. It is NOT a
-  // dispatch cost an unprofiled list pays: every signal here carries
-  // ZE_EVENT_SCOPE_FLAG_HOST, a per-launch flush after kernelEnd, measured at
-  // 1.771 us of inter-kernel gap on a two-noop list against ~1.15 us for the
-  // same list unprofiled. Read this number as an upper bound.
+  // An upper bound, NOT a dispatch cost an unprofiled list pays: every signal here carries
+  // ZE_EVENT_SCOPE_FLAG_HOST, a per-launch flush after kernelEnd (1.771 us of inter-kernel gap on a two-noop list
+  // against ~1.15 us for the same list unprofiled).
   std::printf("dispatch+gap: %.3f us\n", wall_us - sum_us);
   std::printf("  (upper bound: each profiled launch signals with "
               "ZE_EVENT_SCOPE_FLAG_HOST, a per-launch flush an unprofiled list never pays - "

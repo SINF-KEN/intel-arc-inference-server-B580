@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """The oracle: layer-by-layer golden tensors for one prompt, from transformers on CPU.
 
-This is the reference the C++ engine is tested against (doc 14, doc 10).
+This is the reference the C++ engine is tested against (docs/14-golden-gate.md).
 The model is built from the config and loaded from a state dict we dequantise
 ourselves with tools/oracle/dequant.py - the SAME function the C++ loader is
 bit-compared against - so the oracle and the engine start from identical bf16
 weights. No `fla` is installed in the reference image on purpose: the pure-torch
-gated-delta-rule in modeling_qwen3_5.py IS the contract (doc 03).
+gated-delta-rule in modeling_qwen3_5.py IS the contract (docs/03-models.md).
 
     dump.py <snapshot> --prompt <ids-file> --out <out.safetensors> [--gen 32] [--max-prompt 64]
 
@@ -57,8 +57,8 @@ _dequant = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_dequant)
 dequant_gptq = _dequant.dequant_gptq
 # tools/oracle/cpu_bf16.py: fp32 GEMMs rounded once to bf16 - the test machine's CPU has no bf16 units, and torch's own bf16
-# GEMM runs single-threaded ~1000x slower. On by default for new references; the goldens made
-# before 2026-11-12 used torch's bf16 GEMM and are reproduced with --no-exact-bf16-gemm.
+# GEMM runs single-threaded ~1000x slower. On by default; the goldens made with torch's bf16 GEMM are reproduced with
+# --no-exact-bf16-gemm.
 _spec = importlib.util.spec_from_file_location("cpu_bf16", os.path.join(_HERE, "cpu_bf16.py"))
 cpu_bf16 = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cpu_bf16)
@@ -94,20 +94,13 @@ def map_name(name: str) -> str:
 def shard_paths(snapshot: str) -> list[str]:
     """The shards this checkpoint's index names - NOT every *.safetensors present.
 
-    A snapshot may carry more than one complete shard set. `urakozz/
-    Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ@84575a1` (the gate checkpoint since
-    2026-09-09) holds a stale 4-shard set of 1,986 tensors beside the live
-    7-shard set of 2,384, overlapping in 1,983 names; its index names the
-    7-shard set plus `model_extra_tensors.safetensors`, 2,399 tensors in 8
-    files. Globbing opened both, which the duplicate check below caught -- but
-    the danger the check cannot see is the other order: had the sets not
-    overlapped, the oracle would have dequantised weights the ENGINE never
-    loads, since src/loader reads the index. The index is the authority for
-    both sides or the golden set means nothing.
+    A snapshot may carry more than one complete shard set (a stale one beside the live one, overlapping in most
+    names). Globbing would open both, and the duplicate check below only sees an overlap: with none, the oracle would
+    dequantise weights the ENGINE never loads, since src/loader reads the index. The index is the authority for both
+    sides.
 
-    No index (a locally produced checkpoint, e.g. tools/quantize_qwen38_rtn.sh's
-    output) falls back to the glob, which is what every set before 2026-09-09
-    was dumped with.
+    No index (a locally produced checkpoint, e.g. the quantizer repo's tools/quantize_qwen38_rtn.sh's
+    output) falls back to the glob.
     """
     index = os.path.join(snapshot, "model.safetensors.index.json")
     if not os.path.exists(index):
@@ -159,7 +152,7 @@ def convert(where: dict, keys, group_size: int, sd: dict, fast: bool = False) ->
         # header read, and nothing in it is ever materialised. The duplicate
         # check above still covers it, which is the point of doing it before
         # the skip: an extra-tensors shard that overlapped a numbered one is
-        # the failure this whole loop is shaped around (doc 03, the 9B).
+        # the failure this whole loop is shaped around.
         if key.startswith(SKIP_PREFIXES) or key.endswith(QUANT_SUFFIXES):
             continue
         if key.endswith(".qweight"):
@@ -360,7 +353,7 @@ def main() -> None:
     tc = cfg.get_text_config()
     if tc.tie_word_embeddings:
         die("tie_word_embeddings is true; this checkpoint ships a separate lm_head (doc 03)")
-    tc._attn_implementation = "eager"  # fp32 softmax, the contract in doc 03
+    tc._attn_implementation = "eager"  # fp32 softmax, the contract
     with torch.device("meta"):
         model = Qwen3_5ForCausalLM(tc)
     n_layers = tc.num_hidden_layers

@@ -6,8 +6,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <random>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -262,7 +265,7 @@ void check_s4(l0::Context& ctx, l0::CmdList& list, const S4Gemm& g) {
 }
 
 // --bench: a 4k chunk's gate||up at one layer (4,096 tokens x 8 routes = 256 rows on each of the 128 experts; and a
-// 2,048-row chunk's 128), today's NVFP4 form (kol_pf_gather + pf_moe_q4gemm) against the s4 copy's (ink_quant_rot +
+// 2,048-row chunk's 128), the NVFP4 form (kol_pf_gather + pf_moe_q4gemm) against the s4 copy's (ink_quant_rot +
 // pf_moe_gather_i8g + pf_moe_w4a8), each also the GEMM alone; 10 launch sets a list, 3 warm-up replays, 3 rounds of 5
 // replays interleaved, the median round.
 double median3(std::vector<double> v) {
@@ -547,12 +550,273 @@ int bench_i8(l0::Context& ctx) {
   }
   return 0;
 }
+// ---- --against <dir> [--rows 2048,4096,8192] [--formats nvfp4,mxfp8] [--cards 1,2] [--a-dir D] --------------------
+// The expert GEMMs of two kernel directories, A this build's unless --a-dir names one, B's <dir>/<variant>.bin: the bf16
+// gate||up and down, one card's shapes and a card of two's, on random blocks of every code and scale byte, and (cards 2,
+// nvfp4) the int8 pass's gate||up of a card of two (i8_gate_up_against). First items of 256, 224, .. 32 rows and of 8 to
+// 40 rows that end inside a 32-row tile, then a chunk's items of random top-8 routes at each --rows (the sort's layout:
+// an expert's rows in whole 32-row tiles, items of up to 256 rows). Every byte of the output buffer is equal, the rows
+// between the items included; the chunks' launches are timed in turn (time_pairs). A variant B does not have is left
+// out; exit 77 where it has none.
+std::vector<uint32_t> random_fp_blocks(ExpertFpFormat f, uint32_t K, uint32_t N, uint32_t experts, std::mt19937& rng) {
+  const bool fp4 = f == ExpertFpFormat::Nvfp4;
+  const size_t tile = common::expert_fp_tile_words(f), codes = 32 * common::expert_fp_code_bits(f);
+  const size_t block = size_t(N / 16) * (K / 64) * tile + fp4;
+  std::vector<uint32_t> w(block * experts);
+  for (uint32_t e = 0; e < experts; ++e) {
+    uint32_t* b = w.data() + e * block;
+    // The first block has every scale byte, the others the range real weights have (their sums stay finite).
+    const auto scale = [&] { return e == 0 ? rng() & 255u : fp4 ? 0x28u + rng() % 0x29u : 112u + rng() % 24u; };
+    for (size_t t = 0; t < size_t(N / 16) * (K / 64); ++t)
+      for (size_t i = 0; i < tile; ++i)
+        b[t * tile + i] = i < codes ? uint32_t(rng()) : scale() | scale() << 8 | scale() << 16 | scale() << 24;
+    if (fp4) b[block - 1] = std::bit_cast<uint32_t>(.375f + float(e) / 8.f);
+  }
+  return w;
+}
+// Two lists in turn (A B, B A, ..) after three warm-up pairs: the medians in us a launch and the median B / A.
+std::array<double, 3> time_pairs(l0::Queue& queue, l0::Fence& fence, l0::CmdList& a, l0::CmdList& b, uint32_t L) {
+  const auto one = [&](l0::CmdList& l) {
+    const auto t0 = std::chrono::steady_clock::now();
+    queue.execute(l, &fence);
+    fence.wait();
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / L;
+  };
+  std::vector<double> ta, tb, tr;
+  for (int p = 0; p < 3 + 21; ++p) {
+    double x, y;
+    if (p % 2 == 0) {
+      x = one(a);
+      y = one(b);
+    } else {
+      y = one(b);
+      x = one(a);
+    }
+    if (p < 3) continue;
+    ta.push_back(x);
+    tb.push_back(y);
+    tr.push_back(y / x);
+  }
+  return {median3(ta), median3(tb), median3(tr)};
+}
+// A chunk's items of random top-8 routes over C tokens, and each row's token (0xFFFFFFFF: a tile's padding).
+struct Routed {
+  std::vector<uint32_t> items, row_tok;
+};
+Routed route_items(uint32_t C, std::mt19937& rng) {
+  constexpr uint32_t E = D::experts;
+  std::vector<uint32_t> ids(E);
+  std::vector<std::vector<uint32_t>> mine(E);
+  for (uint32_t e = 0; e < E; ++e) ids[e] = e;
+  for (uint32_t t = 0; t < C; ++t)
+    for (uint32_t j = 0; j < D::top_k; ++j) {
+      std::swap(ids[j], ids[j + rng() % (E - j)]);
+      mine[ids[j]].push_back(t);
+    }
+  Routed o;
+  for (uint32_t e = 0; e < E; ++e) {
+    const uint32_t first = uint32_t(o.row_tok.size()), padded = (uint32_t(mine[e].size()) + 31) / 32 * 32;
+    o.row_tok.insert(o.row_tok.end(), mine[e].begin(), mine[e].end());
+    o.row_tok.resize(first + padded, 0xFFFFFFFFu);
+    for (uint32_t r = 0; r < padded; r += 256)
+      o.items.insert(o.items.end(), {e, first + r, std::min(256u, padded - r), 0u});
+  }
+  return o;
+}
+// The int8 pass's gate||up of a card of two (kTpPrefillExpertI8: the s4 copies, the rows read in place through the
+// sort's row table) of the two directories: items of 8 to 256 rows, whole tiles and not, each with rows without a token
+// at its end (none, a few, whole blocks of 8, all), then a chunk's items; every word of h is equal and the chunks are timed.
+int i8_gate_up_against(l0::Context& ctx, const std::string& b_dir, const std::string& a_dir,
+                       const std::vector<uint32_t>& chunks) {
+  constexpr uint32_t K = D::hidden, N = D::inter, HN = N / 2, E = D::experts, L = 10, kNone = 0xFFFFFFFFu;
+  const std::string v(ink::kTpPrefillExpertI8), pa = a_dir + "/" + v + ".bin", pb = b_dir + "/" + v + ".bin";
+  if (!std::ifstream(pb).good()) return 0;
+  auto list = l0::CmdList::immediate(ctx);
+  l0::Queue queue(ctx);
+  l0::Fence fence(queue);
+  l0::Module ma(ctx, pa), mb(ctx, pb);
+  l0::Kernel ks[2] = {ma.kernel("pf_moe_i8_gu"), mb.kernel("pf_moe_i8_gu")};
+  l0::Module rot(ctx, kernels::path("ink_int8_K2304"));
+  auto quant = rot.kernel("ink_quant_rot_g64");
+  quant.group_size(16 * K / 256);
+  std::mt19937 rng(29);
+  const auto w = random_nvfp4(N, E, rng);
+  const auto wd = upload_to(ctx, list, w.data(), w.size() * 4);
+  l0::Mem sd(ctx, l0::MemKind::Device, s4_block(N) * E * 4);
+  make_s4(ctx, list, wd, sd, N, E, ink::kPrefillExpertS4Step);
+  const auto check = [&](const Routed& o, uint32_t C, const char* what, bool timed) {
+    const uint32_t I = uint32_t(o.items.size() / 4), S = uint32_t(o.row_tok.size());
+    std::vector<uint16_t> x(size_t(C) * K);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (auto& f : x) f = common::f32_to_bf16(nd(rng) * (rng() % 50 == 0 ? 8.f : 1.f));
+    const auto xd = upload_to(ctx, list, x.data(), x.size() * 2), id = upload_to(ctx, list, o.items.data(), o.items.size() * 4),
+               td = upload_to(ctx, list, o.row_tok.data(), o.row_tok.size() * 4);
+    l0::Mem xq(ctx, l0::MemKind::Device, size_t(C) * K), xs(ctx, l0::MemKind::Device, size_t(C) * (K / 64) * 4);
+    quant.arg_ptr(0, xd.ptr());
+    quant.arg_ptr(1, xq.ptr());
+    quant.arg_ptr(2, xs.ptr());
+    list.launch(quant, C);
+    const size_t bytes = size_t(S) * HN * 2;
+    l0::Mem out[2] = {{ctx, l0::MemKind::Device, bytes}, {ctx, l0::MemKind::Device, bytes}};
+    std::vector<uint16_t> y[2];
+    for (int j = 0; j < 2; ++j) {
+      list.fill(out[j].ptr(), 0x5A5A5A5Au, bytes);
+      ze_kernel_properties_t kp{};   // the binary's own work-group size
+      kp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+      zeKernelGetProperties(ks[j].handle(), &kp);
+      ks[j].group_size(kp.requiredGroupSizeX);
+      const void* arg[9] = {id.ptr(), xq.ptr(), xs.ptr(), sd.ptr(), nullptr, out[j].ptr(), nullptr, nullptr, td.ptr()};
+      for (uint32_t i = 0; i < 9; ++i) ks[j].arg_ptr(i, arg[i]);
+      ks[j].arg(9, 2u);
+      list.launch(ks[j], N / ink::kTpPrefillExpertI8WgN, 4 * I);
+      y[j].resize(bytes / 2);
+      list.copy(y[j].data(), out[j].ptr(), bytes);
+    }
+    size_t differ = 0, written = 0, zero = 0, none = 0;
+    for (size_t i = 0; i < y[0].size(); ++i) {
+      differ += y[0][i] != y[1][i];
+      written += y[0][i] != 0x5A5A;
+      zero += y[0][i] == 0;
+    }
+    for (const uint32_t t : o.row_tok) none += t == kNone;
+    CHECK(written > y[0].size() / 4);
+    CHECK(zero < written);
+    std::printf("%s %s: %u items, %u rows, %zu without a token: %zu of %zu words differ", v.c_str(), what, I, S, none, differ,
+                y[0].size());
+    if (timed) {
+      l0::CmdList l[2] = {l0::CmdList::regular(ctx), l0::CmdList::regular(ctx)};
+      for (int j = 0; j < 2; ++j) {
+        for (uint32_t i = 0; i < L; ++i) l[j].launch(ks[j], N / ink::kTpPrefillExpertI8WgN, 4 * I);
+        l[j].close();
+      }
+      const auto t = time_pairs(queue, fence, l[0], l[1], L);
+      std::printf("; %.1f -> %.1f us (%.4fx)", t[0], t[1], t[2]);
+    }
+    std::printf("\n");
+    std::fflush(stdout);
+    CHECK_EQ(differ, size_t(0));
+  };
+  Routed o;
+  uint32_t e = 0;
+  constexpr uint32_t C = 256;
+  for (const uint32_t rows : {256u, 224u, 192u, 160u, 128u, 96u, 64u, 32u, 8u, 15u, 24u, 33u, 40u, 63u, 100u, 255u})
+    for (const uint32_t none : {0u, 3u, 8u, 21u, rows}) {   // rows without a token at the item's end
+      const uint32_t first = uint32_t(o.row_tok.size());
+      o.items.insert(o.items.end(), {e++ % E, first, rows, 0u});
+      for (uint32_t i = 0; i < rows; ++i) o.row_tok.push_back(i + std::min(none, rows) < rows ? rng() % C : kNone);
+      o.row_tok.resize(first + (rows + 31) / 32 * 32, kNone);
+    }
+  o.items.insert(o.items.end(), {kNone, 0u, 0u, 0u});
+  check(o, C, "short items", false);
+  for (const uint32_t c : chunks) check(route_items(c, rng), c, ("a chunk of " + std::to_string(c)).c_str(), true);
+  return 1;
+}
+int gemms_against(l0::Context& ctx, const std::string& b_dir, const std::string& a_dir, const std::vector<uint32_t>& chunks,
+                 const std::string& formats, const std::string& cards) {
+  constexpr uint32_t E = D::experts, L = 10;
+  auto list = l0::CmdList::immediate(ctx);
+  l0::Queue queue(ctx);
+  l0::Fence fence(queue);
+  int ran = 0;
+  for (const bool two : {false, true})
+    for (int i = 0; i < 4; ++i) {
+      const bool gate_up = i < 2;
+      const auto format = i % 2 == 0 ? ExpertFpFormat::Nvfp4 : ExpertFpFormat::Mxfp8;
+      if (cards.find(two ? '2' : '1') == std::string::npos ||
+          formats.find(format == ExpertFpFormat::Nvfp4 ? "nvfp4" : "mxfp8") == std::string::npos)
+        continue;
+      const uint32_t inter = two ? D::inter / 2 : D::inter;
+      const uint32_t K = gate_up ? D::hidden : inter, N = gate_up ? 2 * inter : D::hidden;
+      const std::string v = two ? ink::tp_prefill_expert(format, gate_up) : ink::prefill_expert(format, gate_up);
+      const std::string pa = a_dir + "/" + v + ".bin", pb = b_dir + "/" + v + ".bin";
+      if (!std::ifstream(pb).good()) continue;
+      l0::Module ma(ctx, pa), mb(ctx, pb);
+      l0::Kernel ks[2] = {ma.kernel("pf_moe_q4gemm"), mb.kernel("pf_moe_q4gemm")};
+      std::mt19937 rng(K + unsigned(format));
+      const auto w = random_fp_blocks(format, K, N, E, rng);
+      const auto wd = upload_to(ctx, list, w.data(), w.size() * 4);
+      const auto check = [&](const std::vector<uint32_t>& items, uint32_t S, const char* what, bool timed) {
+        const uint32_t I = uint32_t(items.size() / 4);
+        std::vector<uint16_t> x(size_t(S) * K);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        for (auto& f : x) f = common::f32_to_bf16(nd(rng));
+        const auto xd = upload_to(ctx, list, x.data(), x.size() * 2), id = upload_to(ctx, list, items.data(), items.size() * 4);
+        const size_t bytes = size_t(S) * N * 2;
+        l0::Mem out[2] = {{ctx, l0::MemKind::Device, bytes}, {ctx, l0::MemKind::Device, bytes}};
+        std::vector<uint16_t> y[2];
+        for (int j = 0; j < 2; ++j) {
+          list.fill(out[j].ptr(), 0x5A5A5A5Au, bytes);
+          ks[j].group_size(ink::kPrefillExpertGroup);
+          ks[j].arg_ptr(0, id.ptr());
+          ks[j].arg_ptr(1, xd.ptr());
+          ks[j].arg_ptr(2, wd.ptr());
+          ks[j].arg_ptr(3, nullptr);
+          ks[j].arg_ptr(4, out[j].ptr());
+          list.launch(ks[j], N / 128, I);
+          y[j].resize(bytes / 2);
+          list.copy(y[j].data(), out[j].ptr(), bytes);
+        }
+        size_t differ = 0, written = 0;
+        for (size_t i = 0; i < y[0].size(); ++i) {
+          differ += y[0][i] != y[1][i];
+          written += y[0][i] != 0x5A5A;
+        }
+        CHECK(written > y[0].size() / 4);
+        std::printf("%s %s: %u items, %u rows: %zu of %zu words differ", v.c_str(), what, I, S, differ, y[0].size());
+        if (timed) {
+          l0::CmdList l[2] = {l0::CmdList::regular(ctx), l0::CmdList::regular(ctx)};
+          for (int j = 0; j < 2; ++j) {
+            for (uint32_t i = 0; i < L; ++i) l[j].launch(ks[j], N / 128, I);
+            l[j].close();
+          }
+          const auto t = time_pairs(queue, fence, l[0], l[1], L);
+          std::printf("; %.1f -> %.1f us (%.4fx)", t[0], t[1], t[2]);
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+        CHECK_EQ(differ, size_t(0));
+      };
+      std::vector<uint32_t> items;
+      uint32_t S = 0, e = 0;
+      for (const uint32_t r : {256u, 224u, 192u, 160u, 128u, 96u, 64u, 32u, 8u, 15u, 24u, 33u, 40u, 100u, 255u}) {
+        items.insert(items.end(), {e++, S, r, 0u});
+        S += (r + 31) / 32 * 32;
+      }
+      items.insert(items.end(), {0xFFFFFFFFu, 0u, 0u, 0u});
+      check(items, S, "short items", false);
+      for (const uint32_t C : chunks) {
+        const Routed o = route_items(C, rng);
+        check(o.items, uint32_t(o.row_tok.size()), ("a chunk of " + std::to_string(C)).c_str(), true);
+      }
+      ++ran;
+    }
+  if (cards.find('2') != std::string::npos && formats.find("nvfp4") != std::string::npos)
+    ran += i8_gate_up_against(ctx, b_dir, a_dir, chunks);
+  if (!ran) std::printf("SKIP: %s has none of the expert GEMMs\n", b_dir.c_str());
+  return ran ? 0 : 77;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
   l0::Context ctx(0);
   if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench(ctx);
   if (argc > 1 && std::strcmp(argv[1], "--bench-i8") == 0) return bench_i8(ctx);
+  if (argc > 2 && std::strcmp(argv[1], "--against") == 0) {
+    std::string a_dir = kernels::kernel_dir(), formats = "nvfp4,mxfp8", cards = "1,2";
+    std::vector<uint32_t> chunks = {2048, 4096, 8192};
+    for (int i = 3; i + 1 < argc; i += 2) {
+      const std::string k = argv[i], v = argv[i + 1];
+      if (k == "--a-dir") a_dir = v;
+      else if (k == "--formats") formats = v;
+      else if (k == "--cards") cards = v;
+      else if (k == "--rows") {
+        chunks.clear();
+        std::stringstream in(v);
+        for (std::string r; std::getline(in, r, ',');) chunks.push_back(uint32_t(std::stoul(r)));
+      }
+    }
+    return gemms_against(ctx, argv[2], a_dir, chunks, formats, cards);
+  }
   auto list = l0::CmdList::immediate(ctx);
   const auto upload = [&](const auto& v) {
     l0::Mem mem(ctx, l0::MemKind::Device, v.size() * sizeof(v[0]));

@@ -10,7 +10,7 @@
 // host, into the GPTQ v1 form the loader reads from a checkpoint (loader::LinearSrc's
 // int4 path): qweight [K/8][N] u32 - word (r, n) holds k = 8r..8r+7 of column n, k = 8r
 // in the lowest nibble - and f16 scales [K/64][N], zero point 8 (qzeros 0x77777777), so
-// the dequant is the kernels' w = scale x (q - 8) (docs/02, common/int4.h).
+// the dequant is the kernels' w = scale x (q - 8) (docs/02-formats.md, common/int4.h).
 //
 // Used for an MTP head or drafter that ships its experts or linears in bf16 (an AutoRound export of the main
 // model leaves `mtp.*` as it found it) while the kernels read int4 g64. The head only DRAFTS - the verify list

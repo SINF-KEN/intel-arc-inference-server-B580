@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 
+#include "kernels/kernels.h"
 #include "kernels/prefill/pf_kernels.h"
 #include "runtime/prefill/gemm.h"
 #include "runtime/prefill/profile.h"
@@ -29,21 +30,15 @@ std::atomic<int> g_mode{int(AttnMode::Flash)};   // the flash attention unless a
 std::atomic<int> g_split{int(FlashSplit::Auto)};  // the rule unless a test sets Off / On
 std::atomic<bool> g_row_invariant{false};   // set_prefill_row_invariant
 
-// The split-K rule, from flash_split_test --time (16 FA layers, interleaved, card 1). The one-pass grid is ceil(C / 8)
+// The split-K rule. The one-pass grid is ceil(C / 8)
 // x kv-heads work-groups, each walking every key; the card keeps ~5 of these 96-lane 256-GRF work-groups per Xe core
 // resident (32 cores), so a short chunk deep in the cache leaves most of the card idle. The split runs a work-group a
 // span of kFoldSpan keys over [0, pos + C) - the walk's own spans (attn.h), so the split changes no bit of a row - and
-// pf_flash_merge folds them. It is taken for C <= kSplitMaxRows (attn.h) at pos >= kSplitMinPos (at 512 keys a 64-row
-// split was slower: 1.19 -> 1.42 ms for 16 layers), its partials in PrefillScratch::pf_split_buffer at any depth;
-// larger chunks keep the one-pass walk (C = 256 deep in the cache would gain too - 0.88 x at 8192, 0.73 x at 131072).
-// A short turn's whole chunk, walk -> split (probe_turn_chunks, card 0, ms): bf16 KV at 8192 / 32768 keys 16 rows
-// 74.5 / 116.3 -> 65.5 / 72.5, 64 rows 93.0 / 137.5 -> 90.8 / 104.3, 128 rows 149.0 / 240.8 -> 129.6 / 157.4; int8 KV
-// 128 rows at 32768 192.2 -> 174.7. The fixed span costs a short turn its work-groups: 16 rows at 8192 keys are 5
-// spans x 2 row blocks x 4 kv heads = 40 work-groups of the ~128 the card holds, each walking 2048 keys, where an
-// adaptive span count (32 spans of 256 keys) ran 61.3 ms - more spans need a smaller kFoldSpan for every walk.
+// pf_flash_merge folds them. It is taken for C <= kSplitMaxRows (attn.h) at pos >= kSplitMinPos (shallower the split
+// is slower), its partials in PrefillScratch::pf_split_buffer at any depth; larger chunks take the one-pass walk.
 constexpr uint32_t kSplitMinPos = 1024;
-// int8 KV: up to this many rows the split reads the int8 rows in place (no kv8_widen of pos + C rows - the
-// widening alone is ~1 ms a layer at 32k); above it, kv8_widen + the raw split (its tiles convert nothing).
+// int8 KV: up to this many rows the split reads the int8 rows in place (no kv8_widen of pos + C rows); above it,
+// kv8_widen + the raw split (its tiles convert nothing).
 constexpr uint32_t kSplitInPlaceMaxRows = 64;
 
 // Where a split chunk's spans go - PrefillScratch::pf_split_buffer: the unnormalised O [n][q-heads][c8][256], then m
@@ -80,6 +75,17 @@ float* kv8_q_scales(PrefillScratch& s) {
 }
 
 }  // namespace
+
+uint32_t attn_wave_from(const model::ModelDesc& d, KvCache kv, uint32_t C) {
+  if (d.fa_q_heads != 24 || d.fa_kv_heads != 4) return attn_wave_from(false, C);   // Qwen3.8's walk on one card
+  const auto built = [&](const std::string& walk) {
+    const std::string v = kernels::span_fold(kernels::kv_paged(walk));
+    return kernels::variant_for("wave", v) != v;
+  };
+  static const bool bf16 = built(kernels::pf_flash_attn_variant(d.fa_q_heads, d.fa_kv_heads)),
+                    int8 = built(kernels::pf_flash_attn_kv8_raw_variant(d.fa_q_heads, d.fa_kv_heads));
+  return attn_wave_from(kv == KvCache::Int8 ? int8 : bf16, C);
+}
 
 bool kv8_int8_scores(const model::ModelDesc& d, PrefillBackend b, uint32_t, uint32_t) {
   return b == PrefillBackend::L0Int8 && flash_fold_heads(d);
@@ -204,11 +210,12 @@ void attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
     const bool pair = !pages && q_heads == 24 && kv_heads == 4;
     if (pages) {   // a slot's paged KV
       require(fold, "a paged KV (sequence slots) is Qwen3.8's or a tp card's of it: no other paged flash is built");
-      for (uint32_t r = 0; r < C; r += kPairLaunchRows) {   // launched as the pair form is (attn_chunk_launches)
-        const uint32_t c = std::min(kPairLaunchRows, C - r);
-        cx.launch(kc(kernels::span_fold(kernels::kv_paged(kernels::pf_flash_attn_variant(q_heads, kv_heads))),
-                     "pf_flash_attn"),
-                  (c + 7u) / 8u, kv_heads, 1,
+      const std::string v = kernels::span_fold(kernels::kv_paged(kernels::pf_flash_attn_variant(q_heads, kv_heads)));
+      const std::string wave = kernels::variant_for("wave", v);
+      const uint32_t wave_from = attn_wave_from(s.desc(), KvCache::Bf16, C);
+      for (uint32_t r = 0, c; r < C; r += c) {
+        c = attn_launch_rows(s.desc(), pos + r, C - r, KvCache::Bf16, false, true, wave_from);
+        cx.launch(kc(pos + r >= wave_from ? wave : v, "pf_flash_attn"), (c + 7u) / 8u, kv_heads, 1,
                   {PtrArg(q + r * q_row), PtrArg(kv_k), PtrArg(kv_v), PtrArg(s.pf_o.as<float>() + size_t(r) * kHeadDim),
                    arg_val(pos + r), arg_val(c), arg_val(rows), arg_val(kFoldSpan), PtrArg(pages)});
       }
@@ -229,8 +236,8 @@ void attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
       return;
     }
     const uint32_t gz = q_heads / kv_heads / kernels::kPfFlashPairHeads;
-    for (uint32_t r = 0; r < C; r += kPairLaunchRows) {
-      const uint32_t c = std::min(kPairLaunchRows, C - r);
+    for (uint32_t r = 0, c; r < C; r += c) {
+      c = attn_launch_rows(s.desc(), pos + r, C - r, KvCache::Bf16, false, false);
       const uint32_t gx = (c + kernels::kPfFlashPairRows - 1u) / kernels::kPfFlashPairRows;
       float* const o = s.pf_o.as<float>() + size_t(r) * kHeadDim;
       cx.launch(kc(kernels::span_fold(kernels::pf_flash_attn_pair_variant(q_heads, kv_heads)), "pf_flash_attn"), gx,
@@ -277,18 +284,12 @@ void attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
   // covering [r0, r1) with `N_b = pad256(pos + r1)` -- the causal limit of its
   // LAST row, rounded up to the tile pf_gemm already works in.
   //
-  // **QK^T only, and P·V deliberately whole -- that is a MEASUREMENT, not an
-  // oversight.** The stage as designed blocked both. Profiled at 4096 ids in two
-  // 2048 chunks (device 1, B70_PREFILL_PROFILE=1, one run each, diagnostic):
-  // QK^T 59.0 -> 44.3 ms of L0 GPU time, but P·V 31.9 -> 66.3 ms, a net loss of
-  // 19.7 ms on the two rows. The asymmetry is occupancy. P·V's N axis is ONE
+  // **QK^T only; P·V stays whole.** P·V's N axis is ONE
   // 256-wide tile (`kHeadDim`), so its whole grid is (M/256, 1, 6) = 48
-  // workgroups; blocking M to 256 leaves (1, 1, 6) = 6 workgroups per launch and
-  // the card idles through eight serialized launches to save 29% of the MACs.
+  // workgroups; blocking M to 256 would leave (1, 1, 6) = 6 workgroups per launch and
+  // most of the card idle.
   // QK^T's N axis is `npad`/256 = 8..16 tiles, so a blocked launch still carries
-  // 48-96 workgroups and keeps the saving. Blocking P·V is therefore recorded as
-  // rejected on measurement; re-opening it needs a kernel that splits P·V's N or
-  // its K, which is not this stage (runtime only).
+  // 48-96 workgroups.
   //
   // **Bitwise identity, and where it comes from.** Each QK^T output column is an
   // independent dot product, so dropping columns changes no surviving one, and
@@ -296,10 +297,9 @@ void attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
   // 2 (sum) both scan `j < nvalid = pos + m + 1` and nothing past it, and its
   // pass 3 stores an exact +0.0 in [nvalid, npad) without reading `s` there.
   // Every row of block b has `nvalid <= pos + r1 <= N_b`, so the columns the
-  // block no longer computes are exactly the columns no pass touches -- they now
-  // hold a stale `pf_s` value instead of a score computed from unwritten cache
-  // rows, and neither is reachable. `p` is still written over all of [0, npad),
-  // so P·V below contracts the identical operands it always did.
+  // block does not compute are exactly the columns no pass touches -- they
+  // hold a stale `pf_s` value, which is not reachable. `p` is still written over all of [0, npad),
+  // so P·V below contracts the same operands as an unblocked walk.
   const uint32_t blocks = attn_row_blocks(C, backend);
   for (uint32_t j = 0; j < kv_heads; ++j) {
     // S[l][m][n] = q_l[m] . k[n], the `group` q-heads of kv group j against its K cache rows,
@@ -390,7 +390,7 @@ void attn_prep_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32
   // kv8.cl's attn_prep_kv8 at PF = 1: grid (q-heads + kv-heads, C), no gate (null, as for
   // pf_attn_prep_q16), bf16 rotated q into pf_q, the int8 rows and scales.
   if (pages) {   // a slot's paged KV
-    launch_writer(cx, kc(kernels::kv_paged(kernels::pf_attn_prep_kv8_variant(q_heads, kv_heads, false, mr)),
+    launch_writer(cx, kc(kernels::kv_paged(kernels::pf_attn_prep_kv8_variant(q_heads, kv_heads, mr)),
                          "attn_prep_kv8"),
                   q_heads + kv_heads, C,
                   {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
@@ -398,7 +398,7 @@ void attn_prep_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32
                   rpos);
     return;
   }
-  launch_writer(cx, kc(kernels::pf_attn_prep_kv8_variant(q_heads, kv_heads, false, mr), "attn_prep_kv8"),
+  launch_writer(cx, kc(kernels::pf_attn_prep_kv8_variant(q_heads, kv_heads, mr), "attn_prep_kv8"),
                 q_heads + kv_heads, C,
                 {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
                  PtrArg(nullptr), PtrArg(kv.k), PtrArg(kv.v), PtrArg(kv.ks), PtrArg(kv.vs)},
@@ -468,8 +468,9 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
     // a whole chunk: kv8_widen keeping K int8, then the int8-score pair
     const auto i8s = kernels::span_fold(pg(kernels::pf_flash_attn_kv8_raw_pair_i8s_variant(q_heads, kv_heads)));
     widen(kc(i8s, "kv8_widen"));
-    for (uint32_t r = 0; r < C; r += kPairLaunchRows) {
-      const uint32_t c = std::min(kPairLaunchRows, C - r), pr = pos + r;
+    for (uint32_t r = 0, c; r < C; r += c) {
+      const uint32_t pr = pos + r;
+      c = attn_launch_rows(s.desc(), pr, C - r, KvCache::Int8, true, pages != nullptr);
       const uint32_t gx = (c + kernels::kPfFlashPairRows - 1u) / kernels::kPfFlashPairRows,
                      gz = q_heads / kv_heads / kernels::kPfFlashPairHeads;
       if (pages)
@@ -525,9 +526,11 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
   if (pages) {
     require(fold, "a paged int8 KV (sequence slots) is Qwen3.8's or a tp card's of it: no other paged flash is built");
     widen(kc(fvariant, "kv8_widen"));
-    for (uint32_t r = 0; r < C; r += kPairLaunchRows) {   // launched as the pair form is (attn_chunk_launches)
-      const uint32_t c = std::min(kPairLaunchRows, C - r);
-      cx.launch(kc(fvariant, "pf_flash_attn_kv8"), (c + 7u) / 8u, kv_heads, 1,
+    const std::string wave = kernels::variant_for("wave", fvariant);
+    const uint32_t wave_from = attn_wave_from(s.desc(), KvCache::Int8, C);
+    for (uint32_t r = 0, c; r < C; r += c) {
+      c = attn_launch_rows(s.desc(), pos + r, C - r, KvCache::Int8, false, true, wave_from);
+      cx.launch(kc(pos + r >= wave_from ? wave : fvariant, "pf_flash_attn_kv8"), (c + 7u) / 8u, kv_heads, 1,
                 {PtrArg(q + size_t(r) * q_heads * kHeadDim), PtrArg(k), PtrArg(kv.ks), PtrArg(v), PtrArg(kv.vs),
                  PtrArg(s.pf_o.as<float>() + size_t(r) * kHeadDim), arg_val(pos + r), arg_val(c), arg_val(rows),
                  arg_val(kFoldSpan), PtrArg(pages)});
@@ -535,8 +538,8 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
   } else if (q_heads == 24 && kv_heads == 4) {   // the pair form (bitwise the raw binary), as attn_chunk's
     const auto pv = kernels::span_fold(kernels::pf_flash_attn_kv8_raw_pair_variant(q_heads, kv_heads));
     widen(kc(pv, "kv8_widen"));
-    for (uint32_t r = 0; r < C; r += kPairLaunchRows) {   // whole chunks and launched as it: kPairLaunchRows at a time
-      const uint32_t c = std::min(kPairLaunchRows, C - r);
+    for (uint32_t r = 0, c; r < C; r += c) {   // whole chunks, launched as it
+      c = attn_launch_rows(s.desc(), pos + r, C - r, KvCache::Int8, false, false);
       const uint32_t gx = (c + kernels::kPfFlashPairRows - 1u) / kernels::kPfFlashPairRows,
                      gz = q_heads / kv_heads / kernels::kPfFlashPairHeads;
       cx.launch(kc(pv, "pf_flash_attn_kv8"), gx, kv_heads, gz,

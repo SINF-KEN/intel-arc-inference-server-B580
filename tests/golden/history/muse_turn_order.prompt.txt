@@ -1,0 +1,13 @@
+<|start|>user<|message|>Read both files.<|eot|><|start|>assistant to=self<|message|>The source first.<|eom|><|start|>assistant to=commentary<|message|>Looking.<|eom|><|start|>assistant to=self<|message|>Then its header.<|eom|><|start|>assistant to=read<|message|><atem:function_calls>
+<atem:invoke name="read">
+<atem:parameter name="path">a.cc</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eom|><|start|>assistant to=commentary<|message|>And the header.<|eom|><|start|>assistant to=read<|message|><atem:function_calls>
+<atem:invoke name="read">
+<atem:parameter name="path">a.h</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eot|><|start|>tool read<|message|><tool_output name="read">
+H
+</tool_output><|eot|><|start|>tool read<|message|><tool_output name="read">
+C
+</tool_output><|eot|><|start|>user<|message|><system-reminder>ok</system-reminder><|eot|><|start|>assistant

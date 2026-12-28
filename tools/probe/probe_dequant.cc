@@ -1,5 +1,5 @@
 // Probe the OpenCL C int4 -> bf16 expansion used before a prefill GEMM.
-// It deliberately times both scratch geometries: [K][N] is the settled native
+// It deliberately times both scratch geometries: [K][N] is the native
 // GEMM input (ldb = N); [N][K] is a store-geometry control only.
 #include <algorithm>
 #include <chrono>

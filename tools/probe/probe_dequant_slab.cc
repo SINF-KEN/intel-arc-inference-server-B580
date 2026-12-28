@@ -1,26 +1,11 @@
-// Can the 210 ms dequant be AVOIDED rather than hidden? (the last
-// unpriced lever on the bf16 scratch.)
+// If the dequant writes an
+// N-slab small enough to sit in the 24 MB L2 and the next kernel reads it back
+// immediately, does the write reach DRAM at all? A full-width dequant's scratch write costs DRAM
+// write-allocate (`r + 2w` of traffic for `r + w` of data).
 //
-// P3 measured the whole-chunk dequant at 210.116 ms and identified the
-// mechanism as DRAM write-allocate: `r + 2w` reads 506-529 GB/s on a 590 GB/s
-// part while `r + w` reads only 283-296. The overlap probe then measured that
-// the write cannot be HIDDEN (recovery 0.11-0.14 against a 0.3 bar), and PROBE
-// B measured that the B70 has exactly one compute queue, which closed that
-// route. This probe asks the remaining question: if the dequant writes an
-// N-slab small enough to sit in the 24 MB L2 and the GEMM reads it back
-// immediately, does the write ever reach DRAM at all?
-//
-// The named risk is that Xe2's L2 need not retain a kernel's writes for the
-// next kernel. Control C6 measures that directly and needs no GEMM to do it.
-//
-// (dequant overhead
-// 210 -> <= 70 ms/chunk-equivalent; accept at >= 90 ms saved, priced at 30-90,
-// dead below 30), committed before this file.
-//
-// 2026-10-27: the sycl-tla GEMM is gone from the engine, and with it this
-// probe's GEMM arm - C2, C3, C4, C5a/b, R1 and the verdict table that priced the lever
-// against it. What stays is the dequant side: C1, C1', the slab kernel's bitwise check and
-// C6 (the L2-retention question, which needs no GEMM). The verdict is the recorded one.
+// Rows: C1, the production full-width dequant; C1', this probe's slab kernel at NS = N; the slab
+// kernel's bitwise check against production; and C6, whether Xe2's L2 retains a kernel's writes for the
+// next kernel.
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -43,8 +28,7 @@
 
 namespace {
 
-// gate‖up -- the largest prefill linear, the shape P3, P2 and the overlap probe
-// all measured, and the one N that 2048 divides exactly (34816 = 2048 x 17).
+// gate‖up -- the largest prefill linear, and the one N that 2048 divides exactly (34816 = 2048 x 17).
 constexpr uint32_t kK = 5120;
 constexpr uint32_t kN = 34816;
 constexpr size_t kScratchBytes = size_t(kK) * kN * sizeof(uint16_t);  // 356,515,840
@@ -109,9 +93,9 @@ int main() {
   l0::Mem dq(ctx, l0::MemKind::Device, w0.qweight.size() * sizeof(uint32_t));
   l0::Mem ds(ctx, l0::MemKind::Device, w0.scales.size() * sizeof(uint16_t));
   l0::Mem full(ctx, l0::MemKind::Device, kScratchBytes);
-  // One slab buffer, sized for the widest cell. The pre-registered lever uses
-  // ONE slab, not two: a second would double the working set to 42 MB and break
-  // the very L2 residency the lever is about.
+  // One slab buffer, sized for the widest cell. ONE slab, not two: a second
+  // would double the working set to 42 MB and break
+  // the L2 residency.
   const uint32_t kMaxNs = 4096;
   l0::Mem slab(ctx, l0::MemKind::Device, size_t(kK) * kMaxNs * sizeof(uint16_t));
   {
@@ -178,8 +162,7 @@ int main() {
               100.0 * (t_dq_full_slabk / t_dq_full - 1.0));
 
   // --- correctness: the slab kernel must agree with the production one -------
-  // Bitwise, over two slabs of the pre-registered width. A lever that changes a
-  // bit is not a lever.
+  // Bitwise, over two slabs of 2048 columns.
   {
     const uint32_t ns = 2048;
     full_dequant();
@@ -213,7 +196,7 @@ int main() {
   std::printf("|---:|---:|---:|---:|---:|---:|\n");
   for (uint32_t ns : {1024u, 2048u, 4096u}) {
     const std::vector<Slab> sl = plan_slabs(kN, ns);
-    // C6 -- the named risk, measured with NO consumer. Every slab of the source
+    // C6 -- the L2's retention, measured with NO consumer. Every slab of the source
     // is read exactly once (94.70 MB, cold), and every slab is written into the
     // SAME buffer. Nominal traffic is identical to C1's; if the L2 absorbs the
     // writes this is far faster, and if it does not this is C1.

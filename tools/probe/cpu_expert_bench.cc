@@ -1,8 +1,8 @@
-// time cpu::expert_forward on Flash-Next's expert shape (hidden 2560, inter 640, int4 g64, ~2.76 MB an
+// Times cpu::expert_forward on Flash-Next's expert shape (hidden 2560, inter 640, int4 g64, ~2.76 MB an
 // expert), cold in RAM: 64 distinct experts (~177 MB, over the L3), and a 192 MB read between repetitions. For each
 // M in {1, 4, 8} and thread count: one expert, then N experts back to back (N = 1, 8, 16, 64), microseconds an expert and
 // the weight bytes streamed per second. Usage: cpu_expert_bench [--isa avx2|avx512] [--reps R] [--pin: one thread per idle core] [--warm] [--m M] [--threads T]
-// CPU only; run under the box's CPU lock: flock /tmp/b70-cpu-model.lock build/tools/probe/cpu_expert_bench
+// CPU only: build/tools/probe/cpu_expert_bench
 #include <algorithm>
 #include <chrono>
 #include <cstdio>

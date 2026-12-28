@@ -85,7 +85,7 @@ def sfx(qh, kvh):
 
 def mr_of(name):
     """The M-RoPE twin's name: `_MR` after the shape suffix (kernels::attn_prep_variant's `mr`)."""
-    return re.sub(r"^(attn_prep_M\d+|pf_attn_prep_(?:q16|kv8)(?:_I8S|_own)?)(_Q\d+KV\d+)?(.*)$", r"\1\2_MR\3", name)
+    return re.sub(r"^(attn_prep_M\d+|pf_attn_prep_(?:q16|kv8)(?:_I8S)?)(_Q\d+KV\d+)?(.*)$", r"\1\2_MR\3", name)
 
 
 def ninja_options(ninja, name):
@@ -422,8 +422,6 @@ def kv8_run(c, variant, qh, kvh, rows_n, pos, qkv, small, table, rpos=None, shif
             np.zeros((max_len, kvh, 8), np.uint16), np.zeros((max_len, kvh, 8), np.uint16)]
     if int(defs.get("KV8_I8S", 0)):
         outs.append(np.zeros((rows_n, qh, 8), np.float32))
-    if int(defs.get("KV8_OWN", 0)):
-        outs += [np.zeros((max_len, kvh, hd), np.uint16)] * 2
     bufs = [c.buf(x) for x in (ctrl, qkv, small, table)] + [c.buf(x) for x in outs]
     if "KV_PAGED" in defs:   # the identity page table over the first page
         bufs.append(c.buf(np.zeros(1, np.uint32)))
@@ -604,8 +602,6 @@ def main():
         if (qh, kvh) != (16, 2):   # the 16 / 2 int8 KV prompt pass has no int8-q form
             kv8_case(c, rep, f"pf_attn_prep_kv8_I8S{sfx(qh, kvh)}", qh, kvh, 70, 258, rng, True)
             kv8_case(c, rep, f"pf_attn_prep_kv8_I8S{sfx(qh, kvh)}_PG2048", qh, kvh, 70, 258, rng, True)
-        if (qh, kvh) == (12, 2):   # the tensor-parallel card's own-rows writer
-            kv8_case(c, rep, f"pf_attn_prep_kv8_own{sfx(qh, kvh)}", qh, kvh, 70, 258, rng, True)
     kv8_case(c, rep, "pf_attn_prep_kv8_Q16KV2_I8S", 16, 2, 70, 258, rng, True)   # Qwen4-35B-A3B's int8-q form
     for qh, kvh in ((24, 2), (12, 1)):   # Flash-Next's, one card and a tp card
         kv8_case(c, rep, f"attn_prep_M1_Q{qh}KV{kvh}_KV8", qh, kvh, 1, 301, rng, False)

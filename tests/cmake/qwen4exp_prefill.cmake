@@ -1,5 +1,5 @@
 # ==== Qwen3.8-Flash-Next prefill (labels qwen4exp;prefill) ==== (begin) ====
-# One delimited block for every prefill registration, after the decode block's. Written blind on the Mac: host
+# One delimited block for every prefill registration, after the decode block's. Host
 # tests first (the host checks run them), then the card's (GPU only); the checkpoint ones SKIP (77) until the
 # synthetic golden sets (qwen4exp_oracle.sh synth) or our export and its fp32 judges exist.
 # the prefill kernels' host twin (tests/kernels/qwen4exp_pf_ref.h) - the 512-expert sort and its adversaries,
@@ -15,6 +15,7 @@ if(B70_Q4EXP)
     kernel_pf_embed_gather_D2560 kernel_q4_hc_combine_norm_M2048_E kernel_q4_hc_combine_norm_M2048_S1
     kernel_q4_hc_combine_norm_M2048_Y kernel_q4_hc_combine_norm_M2048_Y_MOE kernel_q4_hc_combine_norm_M2048_X kernel_q4_hc_combine_norm_M2048_Y_NN
     kernel_pf_gemm_T0 kernel_pf_gemm_small_A2_B2_S4 kernel_pf_gemm_small_A4_B2_S4 kernel_pf_ab_proj_D2560 kernel_q4_hc_up_gemm_M2048_D512
+    kernel_pf_gemm_q4_A4_B1_S1_L0 kernel_pf_gemm_q4_A8_B1_S2_L0   # chunks of at most 192 rows
     kernel_pf_gemm_T0_R_M64
     kernel_q4_hc_slab_i8_N336 kernel_pf_gdn_conv kernel_pf_gdn_intra kernel_pf_gdn_scan_OB kernel_pf_gdn_front_PL
     kernel_pf_gdn_front_PL_PB
@@ -79,6 +80,37 @@ if(B70_Q4EXP)
       endif()
     endforeach()
   endforeach()
+  # the int4 slabs past out / o, the combines, tp's folds and the n-gram kernels at every chunk width, the 1..8-row
+  # gathers, and the fin at every width (each where the build makes it)
+  set(_pf_widths pf_int4_slab_K2560_N6656 pf_int4_slab_K3072_N2560 pf_int4_slab_K2048_N4608
+      pf_gemm_i8_HCFIN_D5120 pf_gemm_i8_HCFIN_D5120_F32 pf_gemm_i8_HCFIN_D5120_F32_Q64
+      pf_gemm_T0_HCFIN_R_D5120L640 pf_gemm_T0_HCFIN_R_D5120L640_F32 pf_gemm_T0_HCFIN_R_D5120L640_F32_Q64)
+  foreach(_c 2048 4096 8192 16384)
+    foreach(_h "" _D2048L256 _D5120L640)
+      foreach(_f E S1 X Y S2 B2 Y_NN S2_NN B2_NN)
+        list(APPEND _pf_widths q4_hc_combine_norm_M${_c}_${_f}${_h} q4_hc_combine_norm_M${_c}_${_f}${_h}_RS)
+      endforeach()
+      foreach(_f "" _F32 _F32_Q64)
+        list(APPEND _pf_widths q4_hc_up_gemm_M${_c}_D512${_h}${_f} q4_hc_up_gemm_M${_c}_D768${_h}${_f})
+      endforeach()
+    endforeach()
+    foreach(_p "" _D2048P16x128)
+      list(APPEND _pf_widths q4_pf_ple_C${_c}${_p} q4_ple_gather_M${_c}_BF16_PF${_p} q4_ple_gather_M${_c}_BF16_PF_ST${_p})
+    endforeach()
+  endforeach()
+  foreach(_p "" _D2048P16x128)
+    foreach(_m 1 2 3 4)
+      list(APPEND _pf_widths q4_ple_gather_M${_m}_BF16${_p} q4_ple_gather_M${_m}_BF16_ST${_p})
+    endforeach()
+    foreach(_m 5 6 7 8)
+      list(APPEND _pf_widths q4_ple_gather_M${_m}_BF16_PF${_p} q4_ple_gather_M${_m}_BF16_PF_ST${_p})
+    endforeach()
+  endforeach()
+  foreach(_k IN LISTS _pf_widths)
+    if(TARGET kernel_${_k})
+      add_dependencies(qwen4exp_pf_kernels_test kernel_${_k})
+    endif()
+  endforeach()
   add_test(NAME qwen4exp_pf_kernels_test COMMAND qwen4exp_pf_kernels_test)
   add_test(NAME qwen4exp_pf_fp32_fin_test COMMAND qwen4exp_pf_kernels_test --fp32-fin)
   set_tests_properties(qwen4exp_pf_fp32_fin_test PROPERTIES LABELS "qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 1800)
@@ -95,14 +127,14 @@ if(B70_Q4EXP)
       kernel_q4_qsa_attn_M1_T32_KV8 kernel_pf_flash_attn_kv8_Q24KV2 kernel_q4_pf_sparse_attn_Q24KV2_KV8
       kernel_pf_attn_gate_kv8_Q24KV2 kernel_q4_qsa_attn_M1_T32_Q16KV2_KV8_DP kernel_q4_qsa_attn_M8_T32_Q16KV2_KV8_DP
       kernel_q4_qsa_attn_M8_T32_Q8KV1_KV8_DP)
-    # section 4: every M-RoPE KV writer (`_MR`) the build makes at the rows the test runs - decode (M 1..8, 16, 32; bf16,
-    # int8, paged) and the prompt pass (bf16, int8, int8 q, own rows, paged) - and its plain twin, named to the test
+    # every M-RoPE KV writer (`_MR`) the build makes at the rows the test runs - decode (M 1..8, 16, 32; bf16,
+    # int8, paged) and the prompt pass (bf16, int8, int8 q, paged) - and its plain twin, named to the test
     # (--mr): one of them not built, or not covered by a run, fails it
     get_property(_kv8_kernel_targets DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels PROPERTY BUILDSYSTEM_TARGETS)
     set(_kv8_mr "")
     foreach(_t IN LISTS _kv8_kernel_targets)
       if(_t MATCHES "^kernel_attn_prep_M([1-8]|16|32)(_Q[0-9]+KV[0-9]+)?_MR(_KV8)?(_PG[0-9]+)?$" OR
-         _t MATCHES "^kernel_pf_attn_prep_(q16|kv8)(_I8S|_own)?(_Q[0-9]+KV[0-9]+)?_MR(_I8S)?(_PG[0-9]+)?$")
+         _t MATCHES "^kernel_pf_attn_prep_(q16|kv8)(_I8S)?(_Q[0-9]+KV[0-9]+)?_MR(_I8S)?(_PG[0-9]+)?$")
         string(REPLACE "_MR" "" _plain ${_t})
         add_dependencies(qwen4exp_kv8_test ${_t})
         if(TARGET ${_plain})
@@ -141,7 +173,7 @@ if(B70_Q4EXP)
   #       2048 bitwise, 16 printed), (the state, routes and selections against decode's fill, tokens),
   #       the injected run chunked == whole; its `split` mode (multiples of 64 bitwise, the rest within bars), its `gdn` mode (gdn_chunk_q4 against decode's gdn_step, no
   #       checkpoint);
-  #   qwen4exp_golden_test's `prefill` mode: F3 on prefill (the synthetic; our export's --layers 18).
+  #   qwen4exp_golden_test's `prefill` mode: F3 on prefill (the synthetic set).
   add_executable(qwen4exp_prefill_test runtime/qwen4exp_prefill_test.cc)
   b70_target_kernel_dir(qwen4exp_prefill_test)
   target_include_directories(qwen4exp_prefill_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
@@ -172,20 +204,8 @@ if(B70_Q4EXP)
   add_test(NAME qwen4exp_prefill_wide_kv8_test COMMAND qwen4exp_prefill_test ${_q4s}/ours/ckpt ${_q4ids} wide kv8)
   set_tests_properties(qwen4exp_prefill_synth_kv8_test qwen4exp_prefill_wide_kv8_test
     PROPERTIES LABELS "checkpoint;qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 3600)
-  foreach(n 18)
-    set(_q4judge${n} "")
-    # Relative counts require both complete routing audits; legacy single-reference dumps lack them.
-    set(_q4ref "${B70_ORACLE}/flash-next/f32-aligned-L${n}/q4exp_4k.state.safetensors")
-    if(EXISTS "${_q4ref}")
-      set(_q4judge${n} "judge:${_q4ref}")
-    endif()
-  endforeach()
-  add_test(NAME qwen4exp_prefill_l18_test COMMAND qwen4exp_prefill_test ${B70_Q4EXP_SNAPSHOT} ${_q4ids} all
-    layers:18 int8 ${_q4judge18})
-  set_tests_properties(qwen4exp_prefill_l18_test
-    PROPERTIES LABELS "checkpoint;qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 3600)
   # F3 on prefill: golden test in its prefill mode (one chunk, chunks of 16, the int8 head, injected, eager) on
-  # the synthetic golden set; our export's --layers 18 against its truncated set.
+  # the synthetic golden set.
   target_link_libraries(qwen4exp_golden_test PRIVATE b70_qwen4exp_prefill)
   add_dependencies(qwen4exp_golden_test ${B70_Q4EXP_PREFILL_KERNELS})
   set(_q4g "")
@@ -200,17 +220,15 @@ if(B70_Q4EXP)
     list(APPEND _q4g qwen4exp_golden_prefill_synth_${f}_test qwen4exp_golden_prefill_synth_${f}_c16_test
       qwen4exp_golden_prefill_synth_${f}_i8head_test qwen4exp_golden_prefill_synth_${f}_inject_test)
   endforeach()
-  add_test(NAME qwen4exp_golden_prefill_layers_test COMMAND qwen4exp_golden_test ${B70_Q4EXP_SNAPSHOT}
-    ${B70_ORACLE}/flash-next/golden-ours-L18 layers:18 int8 prefill)
-  list(APPEND _q4g qwen4exp_golden_prefill_layers_test)
   set_tests_properties(${_q4g} PROPERTIES LABELS "checkpoint;golden;qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 3600)
 endif()
 # b70-decode's Qwen3.8-Flash-Next prefill backends and chunk, before the device (tests/model/qwen4exp: the
-# model_type stub). cli_reject_qwen4exp_prefill (the --prefill refusal) is gone: this family prefills now.
+# model_type stub).
 set(_q4_cfg ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4exp)
 # ==== Qwen3.8-Flash-Next prefill ==== (end) ====
 # the tensor-parallel prefill against one card at --layers 18 on our export, every expert resident: one card (`one`
-# mode) writes its prefill's rows, tp reads them (ctest -R qwen4exp_tp_prefill_, in this order).
+# mode) writes its prefill's rows, tp reads them (ctest -R qwen4exp_tp_prefill_, in this order). An export with int3
+# experts runs on two cards only: `one` skips, and tp runs without those rows.
 if(B70_Q4EXP AND B70_TP)
   set(B70_Q4EXP_TP_KERNELS kernel_gemm_sm_M1_K2560_N8192_S1_L0_ko_mg_b2d kernel_gemm_sm_M1_K2560_N6656_S2_L0_mg_g256
     kernel_gemm_sm_M1_K3072_N2560_S1_L0_wg_mg_tp kernel_gemm_sm_i8w_M1_K2560_N124160_wg kernel_gemv_i8w_M1_K2560_N124160
@@ -257,7 +275,7 @@ if(B70_Q4EXP AND B70_TP)
   set_tests_properties(same_cards_replica_q4_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;tp"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" SKIP_RETURN_CODE 77 TIMEOUT 3600)
   foreach(mode one tp)
-    add_test(NAME qwen4exp_tp_prefill_${mode}_test COMMAND qwen4exp_tp_prefill_test ${B70_Q4EXP_SNAPSHOT}
+    add_test(NAME qwen4exp_tp_prefill_${mode}_test COMMAND qwen4exp_tp_prefill_test ${B70_FLASH_NEXT_SNAPSHOT}
       ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} ${CMAKE_BINARY_DIR}/qwen4exp_tp_pf_rows.f32)
     set_tests_properties(qwen4exp_tp_prefill_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;tp" SKIP_RETURN_CODE 77
       TIMEOUT 3600)
@@ -266,7 +284,7 @@ if(B70_Q4EXP AND B70_TP)
   set_tests_properties(qwen4exp_tp_prefill_tp_test PROPERTIES FIXTURES_REQUIRED qwen4exp_tp_pf_rows)
   # the prefix cache's walk on tp, 18 layers: restores at the last block end and at the grid point bitwise the hooked
   # prefill, 4,500 and 6,000 ids
-  add_test(NAME qwen4exp_tp_prefill_tphook_test COMMAND qwen4exp_tp_prefill_test ${B70_Q4EXP_SNAPSHOT}
+  add_test(NAME qwen4exp_tp_prefill_tphook_test COMMAND qwen4exp_tp_prefill_test ${B70_FLASH_NEXT_SNAPSHOT}
     ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tphook x 18 4500,6000)
   set_tests_properties(qwen4exp_tp_prefill_tphook_test PROPERTIES LABELS "checkpoint;qwen4exp;tp" SKIP_RETURN_CODE 77
     TIMEOUT 3600)
@@ -299,6 +317,53 @@ if(B70_Q4EXP AND B70_TP)
     set_tests_properties(qwen4_moe_tp_prefill_one_test PROPERTIES FIXTURES_SETUP qwen4_moe_tp_pf_rows)
     set_tests_properties(qwen4_moe_tp_prefill_tp_test qwen4_moe_tp_prefill_tp_int8_test PROPERTIES FIXTURES_REQUIRED
       qwen4_moe_tp_pf_rows)
+    # tp's prompt pass against one card's on four layers, past each row count where tp takes another form: 160 ids (the
+    # short forms, up to 192 rows), 2048 (one chunk past 1024 rows: the gated residuals split by rows) and 40960 (chunks
+    # past 4096 rows, positions past 32768: the indexer split by rows too, several chunks in flight). Qwen4-35B-A3B's
+    # first layers, and the synthetic model at Qwen3.8-Flash-Next's widths (its int3 export does not run on one card).
+    # The bar is the largest distance of three one-card runs with a quarter of the hyper-connection norms' weights moved
+    # by one bf16 step (of twelve at 160 ids on the synthetic model's int8 pass: 0.0103-0.0126). a||b's rows taken from the card that holds the other heads' weights: 0.212 / 0.217 at 2048 / 40960
+    # ids and 0.055 / 0.047 on the synthetic model; right: 0.052 / 0.021 and 0.015 / 0.012. 2048 ids on l0 (x's rows
+    # cross) and with the int8 KV cache on both sides are held to the l0-int8 arm's bar
+    foreach(arm "qwen4_moe;160;2048;l0-int8;0.0184" "qwen4_moe;160;2048;l0;0.0097"
+                "qwen4_moe;2048;2048;l0-int8;0.0621" "qwen4_moe;40960;16384;l0-int8;0.0856"
+                "flash_next_synth;160;2048;l0-int8;0.0126" "flash_next_synth;160;2048;l0;0.0099"
+                "flash_next_synth;2048;2048;l0-int8;0.0169" "flash_next_synth;40960;8192;l0-int8;0.0150"
+                "qwen4_moe;2048;2048;l0;0.0621" "flash_next_synth;2048;2048;l0;0.0169"
+                "qwen4_moe;2048;2048;l0-int8;0.0621;kv8" "flash_next_synth;2048;2048;l0-int8;0.0169;kv8")
+      list(GET arm 0 name)
+      list(GET arm 1 n)
+      list(GET arm 2 rows)
+      list(GET arm 3 backend)
+      list(GET arm 4 bar)
+      set(kv "")   # the bf16 KV cache
+      if(arm MATCHES ";kv8$")
+        set(kv kv8)
+      endif()
+      set(ckpt "${B70_QWEN4_MOE_SNAPSHOT}")
+      if(name STREQUAL "flash_next_synth")
+        set(ckpt "${B70_Q4EXP_SYNTH_DIR}/ours/ckpt")
+      endif()
+      set(near ${name}_tp_prefill_near_${n}_${backend})
+      if(kv)
+        string(APPEND near _${kv})
+      endif()
+      add_test(NAME ${near}_one_test COMMAND qwen4exp_tp_prefill_test "${ckpt}"
+        ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids onedump ${CMAKE_BINARY_DIR}/${near}.f32 4 ${n} 0 ${backend}
+        ${rows} ${kv})
+      add_test(NAME ${near}_test COMMAND qwen4exp_tp_prefill_test "${ckpt}"
+        ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tpnear:${bar} ${CMAKE_BINARY_DIR}/${near}.f32 4 ${n} 0
+        ${backend} ${rows} ${kv})
+      set_tests_properties(${near}_one_test ${near}_test PROPERTIES LABELS "checkpoint;qwen4exp;tp" SKIP_RETURN_CODE 77
+        TIMEOUT 3600)
+      set_tests_properties(${near}_one_test PROPERTIES FIXTURES_SETUP ${near})
+      set_tests_properties(${near}_test PROPERTIES FIXTURES_REQUIRED ${near})
+    endforeach()
+    # the prefix cache's walk under l0-int8, whose split chunks send a||b's rows for a GDN layer's x: restores bitwise
+    add_test(NAME qwen4_moe_tp_prefill_tphook_int8_test COMMAND qwen4exp_tp_prefill_test "${B70_QWEN4_MOE_SNAPSHOT}"
+      ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tphook x 4 4500,6000 0 l0-int8)
+    set_tests_properties(qwen4_moe_tp_prefill_tphook_int8_test PROPERTIES LABELS "checkpoint;qwen4exp;tp"
+      SKIP_RETURN_CODE 77 TIMEOUT 3600)
     # 3072 ids on the 2048-row scratch: a 2048-row chunk and a 1024-row one in flight together, the 1024-row one on the
     # small GEMM path without the gated residuals' row split (such a pair was refused in prefill_chunk when the split
     # reached 1024 rows); the walk's launches against its plan and two prefills bitwise, l0 and l0-int8
@@ -409,16 +474,27 @@ if(B70_Q4EXP AND B70_TP)
   add_test(NAME qwen4exp_pf_glue_moe_i8_x3_test COMMAND qwen4exp_pf_glue_test --moe-i8-x3)
   set_tests_properties(qwen4exp_pf_glue_moe_i8_x3_test PROPERTIES LABELS "qwen4exp;prefill" SKIP_RETURN_CODE 77
                        TIMEOUT 1800)
-  # the extra forms of the _X3 experts against the public binaries, bitwise (SKIP where kernels-extra/ has none)
+  # the extra forms of the _X3 experts against the plain ones, bitwise (SKIP where kernels-extra/ has none)
   foreach(_f i8 q4gemm)
     add_test(NAME qwen4exp_pf_glue_x3_${_f}_against_test COMMAND qwen4exp_pf_glue_test --x3-against ${_f})
     set_tests_properties(qwen4exp_pf_glue_x3_${_f}_against_test PROPERTIES LABELS "qwen4exp;prefill"
                          SKIP_RETURN_CODE 77 TIMEOUT 1800)
   endforeach()
-  # the GDN walk (gdn_chunk_q4: front _PL, scan _OB, head _SIG_OB) against the plain forms it
-  # replaced, no checkpoint - state, ring and y bitwise at one card's 16 / 48 heads and a tp card's 8 / 24, and the
-  # walk on bf16 partials (_PB) against the old on fp32; `--time`
-  # adds the three kernels' times old against new at C 2048 and the builds' spills.
+  # the extra forms of the MoE glue (the sort's scatter, the routed gather, a tp card's combine) against the plain
+  # binaries, bitwise at a block's edges (SKIP where kernels-extra/ has none); without --rows also 2048 and 4096, timed
+  foreach(_k pf_moe_sort_mw_E512_T10 q4_pf_moe_E512_T10_D2560_I640_L256 q4_pf_moe_combine_tp_E512_T10_D2560
+             pf_moe_sort_mw_E256_T8 q4_pf_moe_E256_T8_D2048_I512_L128 q4_pf_moe_combine_tp_E256_T8_D2048)
+    if(TARGET kernel_${_k})
+      add_dependencies(qwen4exp_pf_glue_test kernel_${_k})
+    endif()
+  endforeach()
+  add_test(NAME qwen4exp_pf_glue_form_against_test COMMAND qwen4exp_pf_glue_test --glue-form-against --rows 1,37,63,64,65)
+  set_tests_properties(qwen4exp_pf_glue_form_against_test PROPERTIES LABELS "qwen4exp;prefill" SKIP_RETURN_CODE 77
+                       TIMEOUT 1800)
+  # the GDN walk (gdn_chunk_q4: front _PL, scan _OB, head _SIG_OB) against the plain forms, no checkpoint - state,
+  # ring and y bitwise at one card's 16 / 48 heads and a tp card's 8 / 24, and the
+  # walk on bf16 partials (_PB) against fp32 ones; `--time`
+  # adds both forms' times for the three kernels at C 2048 and the builds' spills.
   add_executable(qwen4exp_pf_gdn_bundle_test kernels/qwen4exp_pf_gdn_bundle_test.cc)
   target_include_directories(qwen4exp_pf_gdn_bundle_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(qwen4exp_pf_gdn_bundle_test PRIVATE b70_qwen4exp_prefill b70_l0)
@@ -496,7 +572,8 @@ if(B70_Q4EXP AND B70_TP)
     endforeach()
   endforeach()
   # the int3 rotation across the cut against the one-card rotation
-  foreach(_k q4_rot_h_M1_I640 q4_rot_h_M1_I320_TP q4_rot_h_M4_I320_TP q4_rot_h_M16_I320_TP q4_rot_h_I320_TP_P)
+  foreach(_k q4_rot_h_M1_I640 q4_rot_h_M1_I320_TP q4_rot_h_M4_I320_TP q4_rot_h_M16_I320_TP q4_rot_h_I320_TP_P
+             q4_rot_h_quant_I320_TP_P)
     if(TARGET kernel_${_k})
       add_dependencies(qwen4exp_tp_mail_test kernel_${_k})
     endif()

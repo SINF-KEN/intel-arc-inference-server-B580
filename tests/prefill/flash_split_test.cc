@@ -1,5 +1,5 @@
 // flash_split_test - the split-K prefill attention for short chunks deep in the cache
-// (pf_flash_attn_split / pf_flash_attn_kv8{,_raw}_split + pf_flash_merge) against today's
+// (pf_flash_attn_split / pf_flash_attn_kv8{,_raw}_split + pf_flash_merge) against the single-pass
 // kernels (pf_flash_attn, kv8_widen + pf_flash_attn_kv8 raw) and an fp64 host reference.
 //
 //   flash_split_test            the check: per shape (pos, C) and span count, both paths on the
@@ -7,13 +7,13 @@
 //                               word of rows < C finite; on sampled rows x 24 heads the fp64
 //                               reference's cosine (worst) and max abs error of each path. Bar:
 //                               the split's worst cosine >= 0.99999 and its max error <= 2 x
-//                               today's + 1e-6 (the merge re-associates the softmax; it may not
-//                               move further from the exact attention than today's rounding does).
+//                               the single pass's + 1e-6 (the merge re-associates the softmax; it may not
+//                               move further from the exact attention than the single pass's rounding does).
 //   flash_split_test --time <pos,...> [--rows 1,16,...] [--spans 0,512,...]
 //                               kernel times: one FA layer's attention as each path issues it,
 //                               16 times in one list (Qwen3.8's FA layers), arms interleaved in a
 //                               rotating order after a warm-up, 7 rounds, medians. A span of 0 is
-//                               today's path; int8 arms: today's widen + raw, widen + raw split,
+//                               the single pass; int8 arms: widen + raw, widen + raw split,
 //                               in-place split.
 //   flash_split_test --fold     the span-fold builds (prefill/pf_flash_fold.h, `_FOLD`), BITWISE: rows at
 //                               positions 1004 .. 131072 computed inside a 2048-row chunk by the walk a
@@ -26,7 +26,7 @@
 //                               widened). Qwen3.8's 24 / 4 heads and a tensor-parallel card's 12 / 2, the
 //                               cache contiguous and in pages behind a reversed table - the paged whole
 //                               chunk also BITWISE the contiguous one (on 24 / 4: the r8 walk against the
-//                               pair). Each whole chunk also stays within 1 % of today's kernel's largest
+//                               pair). Each whole chunk also stays within 1 % of the single-pass kernel's largest
 //                               output (the fold re-associates the softmax; a wrong fold does not).
 #include <algorithm>
 #include <chrono>
@@ -181,7 +181,7 @@ struct Shape {
 enum Form { kBf16, kRaw, kInPlace };
 const char* form_name(Form f) { return f == kBf16 ? "bf16" : f == kRaw ? "int8 raw" : "int8 in-place"; }
 
-// Appends one FA layer's attention: today's path at span 0, else the split at `span`.
+// Appends one FA layer's attention: the single pass at span 0, else the split at `span`.
 void append(Dev2& d, l0::CmdList& list, Shape& s, Form f, uint32_t span) {
   const uint32_t gx = (s.C + 7u) / 8u, count = (s.pos + s.C) * kKvH * kHD;
   if (f == kRaw) {

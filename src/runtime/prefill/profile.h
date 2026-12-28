@@ -25,11 +25,7 @@ enum class Phase : uint32_t {
   kNorm,        // pf_res_fold + pf_norm_finish
   kDequant,     // pf_dequant_tile
   kGemm,        // the four int4 linears' gemm_bf16
-  // L0 linear, itemised into its two kernels. Their sum is the row
-  // earlier records call `linear_l0`. Split because the GEMM's DPAS floor is
-  // derivable (2.M.SUM(K.N) / the measured rate) but the dequant round-trip's
-  // cost was not measured, and that residual is the largest unattributed block
-  // in the walk. Closing a phase per SLAB costs one wait per launch pair, so
+  // L0 linear, itemised into its two kernels. Closing a phase per SLAB costs one wait per launch pair, so
   // the wait column and the instrumented wall inflate heavily here; only the
   // L0_gpu_ms column of these two rows is meant to be read.
   kSlabDequant, // pf_dequant_slab, one 1024-column slab
@@ -41,10 +37,7 @@ enum class Phase : uint32_t {
   kI8Requant,   // pf_requant_rot, one 1024-column slab
   kI8Gemm,      // pf_gemm_i8 (plain or SiLU) over that slab
   kAbGdn,       // pf_ab_proj (gdn_chunk's ten launches are itemised below)
-  // `gdn_chunk`'s ten launches, one bucket each. Itemised rather than lumped
-  // because the ledger's GDN term (15.4 ms/chunk) predates `gdn_chunk` existing
-  // -- it was a Stage-0 projection of decode's widened `gdn_step` -- and a
-  // 66x miss against it has to be attributed to a kernel, not to a stage.
+  // `gdn_chunk`'s ten launches, one bucket each.
   kGdnSeed, kGdnConv, kGdnL2, kGdnGate, kGdnA, kGdnSolve, kGdnWu, kGdnA2,
   kGdnScan, kGdnHead,
   kSilu,        // pf_silu_mul
@@ -67,8 +60,7 @@ enum class Phase : uint32_t {
   kMtpKv,
   kDraftProj,
   // the one-time setup outside the measured call (l0-int8's pf_colmax_rot
-  // scale pass, Int8State::compute_scales). Closed by its own wait so it no longer lands in
-  // the walk's first bucket (it was 73 of the 114 ms "norm" row at 4k l0-int8).
+  // scale pass, Int8State::compute_scales). Closed by its own wait, so it is not in the walk's first bucket.
   kSetup,
   kCount
 };
@@ -88,5 +80,11 @@ void profile_reset();
 // Print residual waits, L0 GPU timestamps and L0 host submission separately.
 // `wall_ms` is the actual instrumented call wall time, or 0 if unavailable.
 void profile_report(const char* label, double wall_ms);
+
+// A tp prompt pass (two wavefronts, their phase waits off): each card's kernel time of the call against its wall. busy =
+// the sum of its kernels' device times over the wall, the rest is the card waiting (for the other card's rows, its copy
+// engine, the host experts' read ahead, the host). B70_PREFILL_PROFILE=2 adds the kernels by entry name, the largest
+// first, each card's launches and ms.
+void profile_report_tp(Context& card0, Context& card1, size_t ids, double wall_ms);
 
 }  // namespace runtime::prefill

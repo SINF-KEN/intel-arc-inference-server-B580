@@ -25,7 +25,7 @@
 //
 // **The MTP head's bf16 experts** (when `mtp.*` ships them bf16) are quantised at load to int4 g64 by
 // loader::rtn_int4_g64: the head only drafts, the verify decides
-// every token, so it moves acceptance, never output. The interim until the head is quantised too.
+// every token, so it moves acceptance, never output.
 //
 // **Refusals are by name.** check_names holds the checkpoint's tensor list to q4_expected_names both ways;
 // the skipped-by-design groups are named, never guessed: `model.visual.*` (the tower), the PLE table's bf16
@@ -36,7 +36,7 @@ namespace loader {
 // The repacked bytes' version in --weights-cache's key: bump it in the change that alters what the repack or the tp cut
 // writes (a layout, a scale form, a split). Any other change keeps the cached entry, so an upgrade does not repack and
 // rewrite ~67 GB on its first load.
-inline constexpr int kRepackVersion = 1;
+inline constexpr int kRepackVersion = 2;
 
 // The forms from the names (model::Q4Forms): the dense group from layer 0's linear_attn.in_proj_qkv (a dense model's
 // MLP rows are in it), the shared group from layer 0's mlp.shared_expert.gate_proj (a dense model: the dense group's) -

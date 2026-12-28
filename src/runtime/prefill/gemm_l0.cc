@@ -28,37 +28,11 @@ void launch_small(Context& cx, KernelCache& kc, const PfSmallTile& t, bool silu,
 }  // namespace
 
 const PfSmallTile* pf_small_tile(uint32_t M, uint32_t max_rows) {
-  // probe_small_chunk on the engine's walk (each slab's dequant, then its GEMM), one chunk's five
-  // Qwen3.8 linears with their dequants (ms, 2026-11-08, card 1): pf_gemm 680-770 at every M up
-  // to 1024 (the dequants ~100 of it); A2_B2_S4 205-228 up to 224 rows, 239 at 256, 333 at 512,
-  // 407 at 768, 460 at 896; A4_B2_S4 483 at 1024 (A2_B2_S4 513); above 1024 no tile beats pf_gemm
-  // (A4_B4_S4 792-830 against 805-823 at 1280-2048).
+  // The fastest tile by row count (each slab's dequant, then its GEMM): A2_B2_S4 to 896 rows, A4_B2_S4 to 1024;
+  // above 1024 no tile beats pf_gemm.
   static constexpr PfSmallTile kTo896{2, 2, 4}, kTo1024{4, 2, 4};
   if (M == 0 || M > max_rows) return nullptr;
   return M <= 896 ? &kTo896 : &kTo1024;
-}
-
-const PfSmallTile* pf_q4_tile(uint32_t M, bool silu) {
-  // probe_fused_small against the slab walk (2026-11-08, card 1; interleaved medians, the probe
-  // doc has every tile): the plain linears take A4_B1_S1 to 32 rows and A8_B1_S2 to 384 (a 64-row
-  // tile a sub-group: the conversion repeats once per 64 rows; past 384 out_proj and qkv||z lose),
-  // gate||up's SiLU form A1_B2_S4 to 8 rows and A4_B2_S1 to 192 (at 224 it is 4 % ahead, at 256
-  // behind). One chunk's five linears: 51 ms at 1-8 rows, 56 at 16, 59 at 32, 76 at 64, 112 at
-  // 128, 156 at 192, 247 at 384 (gate||up on the slab), against the slab walk's 236-297.
-  static constexpr PfSmallTile kPlainTo32{4, 1, 1}, kPlain{8, 1, 2}, kSiluTo8{1, 2, 4}, kSilu{4, 2, 1};
-  // (2026-11-09, both cards): paired A8_B1_S4 sub-groups exchange gate bf16 in
-  // SLM, then up folds SiLU into the output, all in one launch. Every row count 193-320 is
-  // bitwise and 16.03-26.81% below the interleaved slab control; 321 misses the fixed 5% bar.
-  // The earlier two-pass form gained in isolation but regressed on the real engine.
-  static constexpr PfSmallTile kSiluSlm{8, 1, 4};
-  if (M == 0) return nullptr;
-  if (silu) {
-    if (M > kPfQ4SiluMaxRows) return nullptr;
-    if (M > 192) return &kSiluSlm;
-    return M <= 8 ? &kSiluTo8 : &kSilu;
-  }
-  if (M > kPfQ4MaxRows) return nullptr;
-  return M <= 32 ? &kPlainTo32 : &kPlain;
 }
 
 void gemm_q4(Context& cx, KernelCache& kc, const PfSmallTile& t, uint32_t layout, bool silu, uint32_t M,

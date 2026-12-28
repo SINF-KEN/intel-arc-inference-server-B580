@@ -30,17 +30,19 @@ constexpr uint32_t kGroup = 64;
 constexpr uint32_t kTileU32 = 136;
 
 // The weights as the device holds them. kind: 0 = int4 layout 0, 1 = int4 layout 1,
-// 2 = int8 head (tiled, column scale), 3 = 2-bit tiles (72 u32 a tile and group).
+// 2 = int8 head (tiled, column scale), 3 = 2-bit tiles (72 u32 a tile and group), 4 = int8 g64 GPTQ-native (the W8A16
+// export: qweight [K/4][N], code k + 128 in byte k % 4, f16 scales [K/64][N] as layout 0's).
 struct WeightView {
   uint32_t K = 0, N = 0, kind = 0;
-  const uint32_t* words = nullptr;   // int4: qweight (L0) or tiles (L1)
-  const uint16_t* scales = nullptr;  // int4 L0: f16 [K/64][N]
+  const uint32_t* words = nullptr;   // int4: qweight (L0) or tiles (L1); int8 g64: qweight (L4)
+  const uint16_t* scales = nullptr;  // int4 L0, int8 L4: f16 [K/64][N]
   const int8_t* q8 = nullptr;        // int8 head: tiled bytes
   const float* colscale = nullptr;   // int8 head: fp32 [N]
 
   // The integer weight (q - 8 for int4, q for int8) and its multiplier.
   int q(uint32_t k, uint32_t n) const {
     if (kind == 0) return int((words[size_t(k / 8) * N + n] >> (4 * (k % 8))) & 0xFu) - 8;
+    if (kind == 4) return int((words[size_t(k / 4) * N + n] >> (8 * (k % 4))) & 0xFFu) - 128;
     if (kind == 1) {
       const uint32_t* tile = words + (size_t(n / 16) * (K / kGroup) + k / kGroup) * kTileU32;
       return int((tile[((k % kGroup) / 8) * 16 + n % 16] >> (4 * (k % 8))) & 0xFu) - 8;
@@ -53,7 +55,7 @@ struct WeightView {
   }
   // int4: the f16 group scale of (k, n); int8: the column scale.
   float scale(uint32_t k, uint32_t n) const {
-    if (kind == 0) return common::f16_to_f32(scales[size_t(k / kGroup) * N + n]);
+    if (kind == 0 || kind == 4) return common::f16_to_f32(scales[size_t(k / kGroup) * N + n]);
     if (kind == 1) {
       const uint32_t* tile = words + (size_t(n / 16) * (K / kGroup) + k / kGroup) * kTileU32;
       uint16_t h;

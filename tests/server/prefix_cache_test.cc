@@ -382,10 +382,10 @@ void test_stress() {
 
 }  // namespace
 
-// r34.serve (2026-11-04): an engine whose save_kv writes more than n x kv_bytes(1) for n positions -
+// An engine whose save_kv writes more than n x kv_bytes(1) for n positions -
 // Qwen3.8-Flash-Next's blocks carry one compressed indexer key every 4 positions - gets entries sized by
-// its own kv_bytes(n): a block kv_bytes(block), a snapshot its state and kv_bytes(end - base) (two allocations). Sized by
-// kv_bytes(1) x n every entry was short and save_kv overran it into the next allocation.
+// its own kv_bytes(n): a block kv_bytes(block), a snapshot its state and kv_bytes(end - base) (two allocations).
+// Entries sized by kv_bytes(1) x n would be short, and save_kv would overrun them.
 void test_kv_bytes_fn() {
   MallocAlloc m;
   const auto kv = [](uint32_t n) { return size_t(n) * 8 + size_t(n / 4) * 5; };   // 8 B a position + 5 a 4-block
@@ -609,55 +609,36 @@ void test_pinned_pieces() {
               "%.2f GB) OK\n", kEnd, c.entries(), c.bytes_used() / 1e9, c.budget() / 1e9);
 }
 
-// PrefixSession::begin's `cancelled` (a request whose client hung up, or a server stopping): asked at each snapshot
-// point once it is stored, it stops the prompt pass at the first one where it says so - the mock engine's pos stays
-// there - and begin() throws Cancelled. The same prompt then restores from that point, the deferred prompt-end snapshot of the
-// cancelled begin() left nothing pinned, and the first ids are a cold run's.
-void test_session_cancel() {
-  const auto engine = [] {
-    StateMockEngine e;
-    for (uint32_t i = 0; i < 24; ++i) e.words.push_back(1000 + i);
-    return e;
-  };
-  const Ids prompt = seq(30, 500);
-  StateMockEngine e = engine(), cold = engine();
+// Two snapshots of one session reserved before either is committed (a prompt call that stores its grid point and its
+// end, the copies of both beside the next work): the second hangs under the blocks the first reserved. Both are hits
+// once committed, every block is held once, and two that are never committed leave nothing.
+void test_reserved_together() {
   MallocAlloc m;
-  server::PrefixSession s(e, size_t(1) << 20, &m);
-  uint32_t asked = 0;   // the snapshot points it was asked at
-  const std::function<bool()> stop_past_10 = [&] {
-    ++asked;
-    return e.p >= 10;
-  };
-  bool thrown = false;
-  try {
-    (void)s.begin(prompt, false, /*defer_prompt_end=*/true, stop_past_10);
-  } catch (const server::PrefixSession::Cancelled& c) {
-    thrown = true;
-    CHECK_EQ(c.at, 12u);
-    CHECK_EQ(c.restart, 0u);
+  PrefixCache c(1 << 20, kState, kKv, kB, m);
+  const Ids a = seq(14, 100);
+  const auto fill = [](const PrefixCache::Slot& s) { std::memset(s.state, 0, kState); };
+  for (const bool commit : {false, true}) {
+    const PrefixCache::Slot grid = c.reserve(a, 9, false), end = c.reserve(a, 14, false);
+    CHECK_EQ(grid.kv.size(), size_t(3));   // [0, 4), [4, 8), its tail
+    CHECK_EQ(end.kv.size(), size_t(2));    // [8, 12), its tail
+    fill(grid);
+    fill(end);
+    if (commit) {
+      c.commit(grid);
+      c.commit(end);
+    }
+    c.release();
+    CHECK_EQ(c.entries(), size_t(commit ? 5 : 0));
   }
-  CHECK(thrown);
-  CHECK_EQ(asked, 3u);   // at 4, 8 and 12
-  CHECK_EQ(e.p, 12u);
-  CHECK_EQ(e.prefilled, size_t(12));
-  s.fail();   // what the server's request path does after any throw: nothing more to drop
-  // not asked at the prompt's end: a predicate that is always true stops nothing there
-  const Ids short_prompt = seq(4, 900);
-  const std::function<bool()> always = [] { return true; };
-  (void)s.begin(short_prompt, false, true, always);
-  (void)s.store_deferred();
-  CHECK_EQ(e.p, 4u);
-  // the cancelled prompt again: a restore from its stored point at 12, then the rest; the ids are a cold run's
-  const server::PrefixSession::Report r = s.begin(prompt, false, true);
-  (void)s.store_deferred();
-  CHECK(r.kind == PrefixCache::Plan::Restore);
-  CHECK_EQ(r.restart, 12u);
-  CHECK_EQ(e.prefilled, size_t(12 + 4 + 18));
-  cold.prefill(prompt);
-  const server::Sampling greedy;
-  for (int i = 0; i < 8; ++i) CHECK_EQ(e.step(greedy), cold.step(greedy));
-  std::printf("session cancel: the prompt pass stopped at the snapshot point 12 of 30, the retry restores there and "
-              "generates the cold run's ids OK\n");
+  for (const uint32_t at : {14u, 9u}) {
+    Ids p(a.begin(), a.begin() + at);
+    p.push_back(999);
+    const PrefixCache::Plan plan = c.plan(p, {}, false);
+    CHECK(plan.kind == PrefixCache::Plan::Restore);
+    CHECK_EQ(plan.restart, at);
+    c.release();
+  }
+  std::printf("two snapshots reserved together: both hits, their shared blocks held once OK\n");
 }
 
 // the grid (PrefixCache's `grid`: EngineIface::restore_grid, the engines' 64 under 2048-position blocks; kB here): a
@@ -735,42 +716,364 @@ void test_prompt_pass_only() {
               "stay on the card; without it the request end restores OK\n");
 }
 
-// PrefixSession::begin's `prefix_hint`: when a request's shared prefix ends off a block boundary, begin() splits the
-// prompt pass at the grid-aligned boundary so the very next request with a different suffix restores there instead of
-// falling back to the previous block end.
-void test_prefix_hint() {
-  StateMockEngine e;
-  for (uint32_t i = 0; i < 32; ++i) e.words.push_back(2000 + i);
+// used(): the snapshot at the end of a chat's system prompt (12 ids) outlives the chat's later one (at 20) when the
+// store is full and its last use is the newer; without the call it is the oldest leaf and goes first, and a new chat
+// with that system prompt starts cold.
+void test_used() {
+  const Ids system = seq(12, 100), a = cat(system, seq(8, 900)), b = seq(4, 5000);
+  const Ids next = cat(system, seq(6, 700));
+  for (const bool use : {true, false}) {
+    MallocAlloc m;
+    PrefixCache c(5 * kB * kKv + 2 * kState, kState, kKv, kB, m);   // a's five blocks and its two snapshots, no more
+    store(c, a, 12);
+    store(c, a, 20);
+    c.release();
+    CHECK(!c.used(a, 8) && !c.used(a, 0));   // no snapshot there: nothing
+    if (use) CHECK(!c.used(a, 12) && c.used(next, 12));   // the second call names the same twelve ids
+    store(c, b, 4);
+    c.release();
+    const PrefixCache::Plan pl = c.plan(next, {}, false);
+    CHECK_EQ(pl.restart, use ? 12u : 0u);
+    if (use) check_plan(pl, next);
+    c.release();
+  }
   MallocAlloc m;
-  server::PrefixSession s(e, size_t(1) << 20, &m);
-  const Ids shared = seq(18, 100);   // block = 4 -> off-block boundary at 18
-  const Ids pa = cat(shared, seq(7, 500));
-  const Ids pb = cat(shared, seq(6, 900));
+  PrefixCache c(5 * kB * kKv, kState, kKv, kB, m);
+  CHECK(!c.used(a, 12) && !c.used(a, 11) && !c.used(b, 4));
+  CHECK(c.used(a, 12) && c.used(a, 11) && c.used(b, 4));
+  for (uint32_t i = 1; i < PrefixCache::kSystems; ++i) CHECK(!c.used(seq(12, 10000 + 100 * i), 12));
+  CHECK(c.used(b, 4));      // the last kSystems are known
+  CHECK(!c.used(a, 12));
+  std::printf("used: a system prompt's snapshot in use outlives a chat's later one, a known one is told OK\n");
+}
 
-  const server::PrefixSession::Report ra = s.begin(pa, false, true, {}, nullptr, false, UINT32_MAX, 18);
-  (void)s.store_deferred();
-  CHECK(ra.kind == PrefixCache::Plan::Cold);
-  CHECK_EQ(ra.restart, 0u);
-  CHECK_EQ(e.p, uint32_t(pa.size()));
-  CHECK_EQ(e.prefilled, pa.size());
-  (void)s.end();
+// runtime::system_end_point / system_point at the engines' block (2048) and grid (64), and on a pass without a grid.
+void test_system_point() {
+  using runtime::system_end_point, runtime::system_point;
+  CHECK_EQ(system_end_point(4000, 2048, 64), 3968u);
+  CHECK_EQ(system_end_point(4000, 2048, 1), 2048u);
+  CHECK_EQ(system_end_point(0, 2048, 64), 0u);
+  CHECK_EQ(system_point(3968, 0, 4100, 2048, 64), 3968u);
+  CHECK_EQ(system_point(3968, 0, 3968, 2048, 64), 0u);      // nothing of the prompt after it
+  CHECK_EQ(system_point(512, 0, 9000, 2048, 64), 512u);     // a quarter of a block to read
+  CHECK_EQ(system_point(448, 0, 9000, 2048, 64), 0u);       // fewer
+  CHECK_EQ(system_point(3968, 3456, 9000, 2048, 64), 3968u);
+  CHECK_EQ(system_point(3968, 3520, 9000, 2048, 64), 0u);   // restored to within a quarter of a block of it
+  CHECK_EQ(system_point(3968, 5000, 9000, 2048, 64), 0u);   // restored past it
+  CHECK_EQ(system_point(2048, 0, 4096, 2048, 1), 2048u);    // no grid: a whole block after it too
+  CHECK_EQ(system_point(2048, 0, 4095, 2048, 1), 0u);
+  std::printf("system point: on the grid, from a quarter of a block on OK\n");
+}
 
-  const server::PrefixSession::Report rb = s.begin(pb, false, true, {}, nullptr, false, UINT32_MAX, 18);
-  (void)s.store_deferred();
-  CHECK(rb.kind == PrefixCache::Plan::Restore);
-  CHECK_EQ(rb.restart, 18u);   // restored the exact prefix_hint boundary, not block 16
-  CHECK_EQ(e.p, uint32_t(pb.size()));
-  CHECK_EQ(e.prefilled, pa.size() + 6u);
-  std::printf("prefix_hint: serial PrefixSession snapshots off-block boundary and restores there on first reuse OK\n");
+// Memory in regions of 940 B that go back to the system one at a time, as b70-serve's pinned pieces do.
+struct RegionAlloc : server::HostAlloc {
+  static constexpr size_t kRegion = 940;
+  struct Region {
+    size_t used = 0, live = 0;
+    bool held = true;
+  };
+  std::vector<Region> r;
+  std::map<const void*, std::pair<size_t, size_t>> at;   // allocation -> its region and size
+  explicit RegionAlloc(size_t n) : r(n) {}
+  ~RegionAlloc() override { CHECK(at.empty()); }
+  void* alloc(size_t n) override {
+    for (size_t i = 0; i < r.size(); ++i) {
+      if (!r[i].held || r[i].used + n > kRegion) continue;
+      r[i].used += n;
+      ++r[i].live;
+      void* p = std::malloc(n);
+      at[p] = {i, n};
+      return p;
+    }
+    return nullptr;
+  }
+  void free(void* p, size_t n) override {
+    const auto it = at.find(p);
+    CHECK(it != at.end() && it->second.second == n);
+    r[it->second.first].used -= n;
+    --r[it->second.first].live;
+    at.erase(it);
+    std::free(p);
+  }
+  size_t regions() const override { return r.size(); }
+  size_t held_bytes() const override { return size_t(std::ranges::count_if(r, &Region::held)) * kRegion; }
+  size_t region_of(const void* p) const override { return at.at(p).first; }
+  size_t region_live(size_t i) const override { return r[i].live; }
+  size_t region_bytes(size_t i) const override { return r[i].held ? kRegion : 0; }
+  void give_back(size_t i) override {
+    CHECK(r[i].held && r[i].live == 0);
+    r[i].held = false;
+  }
+  bool take_back() override {
+    const auto it = std::ranges::find(r, false, &Region::held);
+    if (it == r.end()) return false;
+    it->held = true;
+    return true;
+  }
+};
+
+// A machine short of memory gets the store's regions back one a look, the one used longest ago first; what is in use
+// stays; what is left restores as before; with room again the regions come back.
+void test_ease() {
+  constexpr uint64_t kGiB = uint64_t(1) << 30;
+  RegionAlloc m(6);
+  PrefixCache c(6 * RegionAlloc::kRegion, kState, kKv, kB, m);
+  uint64_t free_gib = 20;
+  c.set_host_memory([&] { return common::HostMemory{128 * kGiB, free_gib * kGiB, true}; });
+  std::vector<Ids> s;
+  for (uint32_t i = 0; i < 6; ++i) {   // a session of 109 ids: 27 blocks of 32 B and a snapshot of 64 + 8 B, 936 B
+    s.push_back(seq(109, 500 + i));
+    store(c, s.back(), 109, true);
+    c.release();
+  }
+  const auto held = [&](uint32_t i) {
+    bool snap = false;
+    return c.holds(s[i], 109, &snap) == 27 && snap;
+  };
+  CHECK(!c.ease());
+  for (uint32_t i = 0; i < 6; ++i) CHECK(held(i) && m.region_live(i) == 29);
+  Ids turn = s[0];
+  turn.push_back(7);
+  CHECK_EQ(c.plan(turn, {}, false).restart, 109u);   // the first session is used again: the second is now the oldest
+  c.release();
+  const uint64_t kept = c.keep(s[2], 109);
+  PrefixCache::Aside aside;
+  free_gib = 3;
+  CHECK(!c.ease());
+  CHECK(!held(1) && held(0) && held(2) && m.region_bytes(1) == 0);
+  CHECK_EQ(c.budget(), 5 * RegionAlloc::kRegion);
+  CHECK(!c.ease());   // the third is held: the fourth goes
+  CHECK(held(2) && !held(3));
+  free_gib = 7;       // enough, and the machine does not swap
+  CHECK(!c.ease());
+  CHECK_EQ(c.budget(), 4 * RegionAlloc::kRegion);
+  CHECK(c.set_aside(20, &aside));   // a paused request's session: it takes an evicted one's room and is never dropped
+  const size_t in = m.region_of(aside.state);
+  free_gib = 1;
+  while (!c.ease()) {
+  }
+  CHECK(held(2) && m.region_bytes(in) != 0);
+  CHECK(c.budget() <= 2 * RegionAlloc::kRegion);
+  turn = s[2];
+  turn.push_back(7);
+  CHECK_EQ(c.plan(turn, {}, false).restart, 109u);   // what stayed restores as before
+  c.release();
+  c.unkeep(kept);
+  c.free_aside(&aside);
+  CHECK(!c.ease());
+  free_gib = 12;
+  for (int i = 0; i < 8; ++i) CHECK(!c.ease());
+  CHECK_EQ(c.budget(), 6 * RegionAlloc::kRegion);
+  store(c, s[5], 109, true);
+  c.release();
+  CHECK(held(5));
+  std::printf("ease: a machine short of memory gets the oldest regions back, one a look, and none that is in use OK\n");
+}
+
+// Chats whose snapshots fill the store, on a grid of 2: a chat of 15 ids leaves one at the block ends 4, 8 and 12, at
+// the grid point 14 and at its request's end 15.
+constexpr size_t kChat = 3 * kB * kKv + 5 * kState + (2 + 3) * kKv;
+
+PrefixCache chats(size_t budget, server::HostAlloc& m) { return {budget, kState, kKv, kB, m, {}, 0, /*grid=*/2}; }
+
+void chat(PrefixCache& c, const Ids& ids, uint32_t from = 0) {
+  for (const uint32_t e : {4u, 8u, 12u, 14u, 15u}) {
+    if (e <= from) continue;
+    store(c, ids, e, /*anywhere=*/e == 15);
+    c.release();
+  }
+}
+
+void one_block(PrefixCache& c, uint32_t base) {   // a chat of one block and its snapshot: 96 B
+  store(c, seq(4, base), 4);
+  c.release();
+}
+
+bool has(const PrefixCache& c, const Ids& ids, uint32_t end) {
+  bool snap = false;
+  c.holds(ids, end, &snap);
+  return snap;
+}
+
+// Where a turn that keeps the first `n` ids of a chat starts.
+uint32_t starts(PrefixCache& c, const Ids& ids, uint32_t n) {
+  const Ids p = cat(head(ids, n), seq(3, 90000));
+  const PrefixCache::Plan pl = c.plan(p, {}, false);
+  check_plan(pl, p);
+  c.release();
+  return pl.restart;
+}
+
+// Two chats in a store that cannot hold every snapshot of both: each loses its earlier ones, the oldest first, and both
+// go on where they ended, or at the snapshot before it with the end rewritten. The one before the prompt's last points
+// goes when no earlier one is left. With room nothing goes; with only the last two of each left the order is the last
+// use's.
+void test_old_snapshots() {
+  const Ids a = seq(15, 100), b = seq(15, 1000);
+  MallocAlloc m;
+  {
+    PrefixCache c = chats(2 * kChat, m);
+    chat(c, a);
+    chat(c, b);
+    CHECK_EQ(c.bytes_used(), 2 * kChat);
+    CHECK_EQ(c.entries(), size_t(2 * (3 + 5)));
+    for (const Ids& s : {a, b})
+      for (const auto& [n, at] : {std::pair{15u, 15u}, std::pair{14u, 14u}, std::pair{13u, 12u}, std::pair{9u, 8u},
+                                   std::pair{5u, 4u}})
+        CHECK_EQ(starts(c, s, n), at);
+  }
+  {
+    PrefixCache c = chats(2 * (kChat - 2 * kState), m);   // three snapshots a chat
+    chat(c, a);
+    chat(c, b);
+    CHECK_EQ(c.bytes_used(), c.budget());
+    for (const Ids& s : {a, b})
+      for (const auto& [n, at] : {std::pair{15u, 15u}, std::pair{14u, 14u}, std::pair{13u, 12u}, std::pair{9u, 0u}})
+        CHECK_EQ(starts(c, s, n), at);
+  }
+  PrefixCache c = chats(2 * (kChat - 2 * kState) - kState, m);
+  chat(c, a);
+  chat(c, b);
+  CHECK(!has(c, a, 12) && has(c, a, 14) && has(c, a, 15));
+  CHECK(!has(c, b, 8) && has(c, b, 12) && has(c, b, 14) && has(c, b, 15));
+  one_block(c, 5000);   // b's at 12, the last earlier one, then the one unused for longest
+  CHECK(!has(c, b, 12) && !has(c, a, 14));
+  CHECK(has(c, a, 15) && has(c, b, 14) && has(c, b, 15));
+  one_block(c, 6000);
+  CHECK(!has(c, a, 15) && has(c, b, 14) && has(c, b, 15));
+  CHECK_EQ(starts(c, a, 15), 0u);
+  CHECK_EQ(starts(c, b, 15), 15u);
+  std::printf("earlier snapshots: a full store drops them first, a rewritten end starts at the one before; then the "
+              "last use's order OK\n");
+}
+
+// Snapshots other chats start from stay when earlier ones go: where two chats part, also before the second has stored
+// one of its own, and the end of a system prompt that a second chat brought. A prompt's end that only the same prompt
+// whole starts at is an earlier one once the request's end is stored, and takes no other's place.
+void test_shared_snapshots() {
+  const Ids a = seq(15, 100), f = cat(head(a, 9), seq(6, 7000));
+  MallocAlloc m;
+  for (const bool stored : {false, true}) {
+    PrefixCache c = chats(kChat + (stored ? kChat - 2 * (kB * kKv + kState) : 0), m);
+    chat(c, a);
+    CHECK_EQ(starts(c, f, 15), 8u);
+    if (stored) chat(c, f, 8);
+    one_block(c, 5000);
+    if (stored) one_block(c, 6000);
+    CHECK(!has(c, a, 4) && has(c, a, 8) && !has(c, a, 12) && !has(c, f, 12));
+    CHECK_EQ(starts(c, f, 9), 8u);
+    CHECK_EQ(starts(c, a, 15), 15u);
+    if (stored) CHECK_EQ(starts(c, f, 15), 15u);
+  }
+  enum { OneChat, SecondChat, SecondChatFirst };   // the system prompt's end is 8; when its second call comes
+  for (const int how : {OneChat, SecondChat, SecondChatFirst}) {
+    PrefixCache c = chats(kChat, m);
+    if (how == SecondChatFirst) CHECK(!c.used(a, 8) && c.used(f, 8));
+    chat(c, a);
+    if (how != SecondChatFirst) CHECK(!c.used(a, 8));
+    if (how == SecondChat) CHECK(c.used(f, 8));
+    chat(c, a);   // stored already: each used in turn
+    one_block(c, 5000);
+    CHECK(!has(c, a, 4) && has(c, a, 14) && has(c, a, 15));
+    CHECK_EQ(has(c, a, 8), how != OneChat);
+    CHECK_EQ(has(c, a, 12), how == OneChat);
+  }
+  constexpr size_t kHead = 8;
+  PrefixCache c(kChat, kState, PrefixCache::KvBytesFn([](uint32_t n) { return size_t(n) * kKv; }), kB, m, {}, 0, kHead,
+                /*grid=*/2);
+  for (const uint32_t e : {4u, 8u, 12u, 13u, 15u}) {   // the prompt's end 13 with its head image
+    c.commit(c.reserve(a, e, e % kB == 0, e == 13, e == 15));
+    c.release();
+  }
+  CHECK_EQ(c.bytes_used(), c.budget());
+  one_block(c, 5000);
+  CHECK(!has(c, a, 4) && !has(c, a, 13));
+  CHECK(has(c, a, 8) && has(c, a, 12) && has(c, a, 15));
+  std::printf("shared snapshots: where chats part and a system prompt's end stay when earlier ones go OK\n");
+}
+
+// Sixteen chats of 17,000 ids read one after the other at Qwen3.8's sizes on two cards (bf16 KV, the state with the
+// drafter's ring), in 32 GiB of pinned pieces: every next turn of every chat starts where the chat ended, though their
+// snapshots alone would take more.
+void test_sixteen_chats() {
+  constexpr uint32_t kBlk = 2048, kChats = 16, kTurns = 4;
+  constexpr size_t kPos = 65536, kSt = size_t(150994944) + 31457280 + 41943040, kBudget = size_t(32) << 30;
+  PieceAlloc m(kBudget);
+  PrefixCache c(kBudget, kSt, kPos, kBlk, m, {}, 0, runtime::kRestoreGrid);
+  std::vector<Ids> s;
+  for (uint32_t i = 0; i < kChats; ++i) s.push_back(seq(17000 + 37 * i, 1000000 * (i + 1)));
+  size_t snapshots = 0;
+  for (uint32_t turn = 0; turn < kTurns; ++turn)
+    for (Ids& ids : s) {
+      uint32_t at = 0;
+      if (turn != 0) {
+        const uint32_t end = uint32_t(ids.size());
+        ids = cat(ids, seq(200, ids[0] + 100000 * turn));
+        at = c.plan(ids, {}, false).restart;
+        c.release();
+        CHECK_EQ(at, end);
+      }
+      const auto put = [&](uint32_t end, bool anywhere) {
+        c.commit(c.reserve(ids, end, end % kBlk == 0, false, anywhere));
+        c.release();
+        CHECK(has(c, ids, end));
+        ++snapshots;
+      };
+      for (const uint32_t n = uint32_t(ids.size()); at < n;) {
+        at = uint32_t(runtime::prefill_snapshot_point(at, n, 2 * kBlk, kBlk, /*tail=*/1));
+        if (at < n) put(at, false);
+      }
+      ids = cat(ids, seq(300, ids[0] + 100000 * turn + 50000));   // the answer
+      put(uint32_t(ids.size()), true);
+    }
+  CHECK(snapshots * kSt > c.budget());
+  CHECK(c.bytes_used() <= c.budget());
+  std::printf("sixteen chats: %zu snapshots of %.1f MB stored over %u turns, every turn starts where its chat ended "
+              "(%.2f of %.2f GB) OK\n", snapshots, kSt / 1e6, kTurns, c.bytes_used() / 1e9, c.budget() / 1e9);
+}
+
+// A machine short of memory: a snapshot that later ones stand in for does not keep the region it lies in, however late
+// it was used. The region of the chat used longest ago goes, not the one of a chat used since.
+void test_ease_old_snapshots() {
+  constexpr uint64_t kGiB = uint64_t(1) << 30;
+  RegionAlloc m(3);
+  PrefixCache c(3 * RegionAlloc::kRegion, kState, kKv, kB, m);
+  uint64_t free_gib = 20;
+  c.set_host_memory([&] { return common::HostMemory{128 * kGiB, free_gib * kGiB, true}; });
+  const Ids n = seq(3, 100), o = seq(99, 1000), used_since = seq(108, 2000);
+  const auto put = [&](const Ids& ids, uint32_t end) {
+    store(c, ids, end);
+    c.release();
+  };
+  put(n, 1);              // 72 B, beside o's 856 in the first region
+  put(o, 99);
+  put(used_since, 108);   // 928 B: the second
+  CHECK_EQ(starts(c, n, 1), 1u);
+  put(n, 2);              // the third
+  put(n, 3);
+  CHECK(m.region_live(0) == 28 && m.region_live(1) == 28 && m.region_live(2) == 4);
+  free_gib = 3;
+  CHECK(!c.ease());
+  CHECK(m.region_bytes(0) == 0 && m.region_bytes(1) != 0 && m.region_bytes(2) != 0);
+  CHECK(!has(c, n, 1) && !has(c, o, 99));
+  CHECK_EQ(starts(c, used_since, 108), 108u);
+  CHECK_EQ(starts(c, n, 3), 3u);
+  std::printf("ease: an earlier snapshot does not hold its region OK\n");
 }
 
 int main() {
+  test_used();
+  test_old_snapshots();
+  test_shared_snapshots();
+  test_sixteen_chats();
+  test_ease_old_snapshots();
+  test_system_point();
+  test_reserved_together();
   test_grid();
   test_prompt_pass_only();
-  test_session_cancel();
-  test_prefix_hint();
   test_keep();
   test_pinned_pieces();
+  test_ease();
   test_tail();
   test_wide_chunks();
   test_plans();

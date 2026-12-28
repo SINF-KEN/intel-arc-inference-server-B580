@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tools/oracle/make_long_prompt.sh -- build the >= 2048-id long prompt
 # (`tests/golden/prompts/long.ids` and its readable twin `long.txt`) from the
-# three COMMITTED prompts, deterministically, on the Mac. No model, no
+# three COMMITTED prompts, deterministically. No model, no
 # tokenizer, no container: it is `cat` and `awk`.
 #
 # The long-context gate needs one prompt of >= 2048 ids so that a C = 1024 gate crosses a
@@ -10,25 +10,17 @@
 # is 2820 ids** -- comfortably over the bar, with the boundary landing inside a
 # repetition rather than on one.
 #
-# **This builds the ID stream, not the text, and that is deliberate.** The first
-# version of this script concatenated the three TEXTS and then
-# tokenized the result in the reference container. Two reasons it does not:
+# **This builds the ID stream, not the text**: `dump.py --prompt` and `b70-decode --ids` take an
+# ids file, and building it from the committed `.ids` files needs no
+# tokenizer, container or model.
 #
-#   1. `dump.py --prompt` takes an **ids file**, not text (`dump.py:220`), and
-#      so does `b70-decode --ids`. The text was only ever an intermediate.
-#   2. The tokenizer lives inside the oracle container and nowhere else on the
-#      machine, and the L1-engine stage is operationally barred from starting
-#      containers. Building the ids from the committed `.ids` files removes the
-#      dependency entirely and makes the artifact reproducible from a checkout
-#      with no model at all.
-#
-# The consequence, stated rather than glossed: **`long.ids` is the
+# **`long.ids` is the
 # CONCATENATION of the three id streams, which is not the same thing as the
 # tokenization of the concatenated text** -- a real tokenizer would merge
 # differently across each seam. That is irrelevant to what the artifact is for:
 # the gate compares the engine against the oracle on the SAME ids, and both
 # sides read this file. `long.txt` is written beside it as the decoded-by-hand
-# reading of what those ids spell, for review only; nothing consumes it.
+# reading of what those ids spell; nothing consumes it.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 reps="${REPS:-20}"

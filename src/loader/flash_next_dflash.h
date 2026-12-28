@@ -23,7 +23,7 @@ namespace loader::flash_next {
 DFlashCheckpoint open(const std::string& snapshot_or_repo, DraftFormat& format, bool require_packed_g64 = false);
 // Holds a descriptor to kernels::dflash::kFlashNext and to the Flash-Next target - or, beside Qwen4-35B-A3B (a target
 // of hidden 2048), to kernels::dflash::kQwen4Moe (model::check_qwen4_moe_dflash) - the engine / CLI call this before any
-// piece is built (the host test calls it against the published config and, on the box, the release).
+// piece is built (the host test calls it against the published config and the release).
 void check(const model::DFlashDesc& d, const model::DFlashTargetShape& target);
 // The same against an opened checkpoint, plus fc's K = taps x the target's hidden.
 void check(const DFlashCheckpoint& ck, const model::DFlashTargetShape& target);

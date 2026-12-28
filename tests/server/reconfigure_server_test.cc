@@ -25,6 +25,7 @@
 #include "check.h"
 #include "cli/flags.h"
 #include "cli/serve_reconfigure.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/normalise.h"
 #include "server/server.h"
@@ -86,7 +87,8 @@ void nothing_in_place() {
   MockTok tok;
   MockTemplate tmpl;
   MockEngine engine;
-  server::Server s({tok, tmpl, engine}, base());
+  EngineSlots s_slots(engine);
+  server::Server s({tok, tmpl, engine}, base(), &s_slots);
   CHECK(s.start());
   const auto bad = post(s, "/v1/control/reconfigure", "[1]");
   CHECK(bad);
@@ -120,7 +122,8 @@ void switch_spec() {
     engine.mtp = on ? k : 0;
   };
   o.reconfigure = cli::reconfigure<Flags>(in, o);
-  server::Server s({tok, tmpl, engine}, o);
+  EngineSlots s_slots(engine);
+  server::Server s({tok, tmpl, engine}, o, &s_slots);
   CHECK(s.start());
   const std::string mtp = complete(s);
   CHECK(engine.burst_calls > 0);
@@ -183,7 +186,7 @@ void fingerprint() {
     const json j = json::parse(r->body);
     return j.contains("system_fingerprint") ? j.at("system_fingerprint").get<std::string>() : std::string();
   };
-  const auto serve = [](MockTok& tok, MockTemplate& tmpl, MockEngine& engine, bool setup) {
+  const auto serve = [](MockTok& tok, MockTemplate& tmpl, MockEngine& engine, EngineSlots& slots, bool setup) {
     engine.script = tok.encode("w1 w2 w3 w4");
     engine.mtp = 3;
     server::Options o = base();
@@ -197,12 +200,13 @@ void fingerprint() {
     in.spec_max = 3;
     in.set_proposer = [&engine](uint32_t k, bool on) { engine.mtp = on ? k : 0; };
     o.reconfigure = cli::reconfigure<Flags>(in, o);
-    return std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, o);
+    return std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, o, &slots);
   };
   MockTok tok;
   MockTemplate tmpl;
   MockEngine e1, e2, e3;
-  auto a = serve(tok, tmpl, e1, true), b = serve(tok, tmpl, e2, true), none = serve(tok, tmpl, e3, false);
+  EngineSlots s1(e1), s2(e2), s3(e3);
+  auto a = serve(tok, tmpl, e1, s1, true), b = serve(tok, tmpl, e2, s2, true), none = serve(tok, tmpl, e3, s3, false);
   CHECK(a->start() && b->start() && none->start());
   const std::string started = of(*a);
   CHECK(started.starts_with("b70-"));
@@ -254,7 +258,8 @@ void switch_spec_inkling() {
   in.host_experts_why = "Inkling 2 Mini keeps every expert on the card";
   in.set_proposer = [&](uint32_t k, bool on) { engine.mtp = on ? k : 0; };
   o.reconfigure = cli::reconfigure<Flags>(in, o);
-  server::Server s({tok, tmpl, engine}, o);
+  EngineSlots s_slots(engine);
+  server::Server s({tok, tmpl, engine}, o, &s_slots);
   CHECK(s.start());
   const std::string drafted = complete(s);
   const auto r = post(s, "/v1/control/reconfigure", R"({"spec": "off", "host-experts": "cpu"})");
@@ -283,7 +288,8 @@ void reset_to_load() {
   MockTemplate tmpl;
   MockEngine engine;
   engine.script = tok.encode("w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12");
-  server::Server s({tok, tmpl, engine}, base());
+  EngineSlots s_slots(engine);
+  server::Server s({tok, tmpl, engine}, base(), &s_slots);
   CHECK(s.start());
   const std::string first = complete(s);
   const auto r = post(s, "/v1/control/reset", "");
@@ -440,9 +446,9 @@ void several_requests() {
               "reset; restart keys and bad values refused\n");
 }
 
-// A server of one request: switching the prompt-chunk width in place and --spec-fixed-k are several requests' (refused);
-// --prefill-chunk at startup is the engine's plan, which the server accepts; the prefix cache's size switches within what
-// it started with.
+// A server of one request switches the prompt-chunk width and --spec-fixed-k in place as one of several does;
+// --prefill-chunk at startup within the engine's plan is accepted; the prefix cache's size switches within what it
+// started with.
 void one_request_own_keys() {
   MockTok tok;
   MockTemplate tmpl;
@@ -452,21 +458,22 @@ void one_request_own_keys() {
   in.set_proposer = [](uint32_t, bool) {};
   server::Options o = base();
   o.reconfigure = cli::reconfigure<Flags>(in, o);
-  server::Server s({tok, tmpl, engine}, o);
+  EngineSlots s_slots(engine);
+  server::Server s({tok, tmpl, engine}, o, &s_slots);
   CHECK(s.start());
   const json j = reconfigure(s, R"({"prefill-chunk": 64, "spec-fixed-k": true, "prefix-cache-gb": 4})");
-  CHECK(j.at("applied").empty());
-  CHECK_EQ(j.at("refused").size(), size_t(3));
+  CHECK_EQ(j.at("applied").size(), size_t(2));
+  CHECK(j.at("applied")[0] == (json{{"setting", "prefill-chunk"}, {"from", "auto"}, {"to", "64"}}));
+  CHECK(j.at("applied")[1].at("setting") == "spec-fixed-k");
+  CHECK_EQ(j.at("refused").size(), size_t(1));
   CHECK(j.at("refused")[0].at("reason") == "this server started with the prefix cache off and set aside no pinned host "
                                            "memory for it; a cache needs a restart");
-  CHECK(j.at("refused")[1].at("reason") == "switches in place on a server of several requests only; this one serves one "
-                                           "at a time");
-  CHECK(j.at("refused")[2].at("setting") == "spec-fixed-k");
   s.stop();
   server::Options chunked = base();
   chunked.prefill_chunk = 256;
-  server::Server c({tok, tmpl, engine}, chunked);   // the width was planned into the engine: no refusal here
-  std::printf("one request: prefill-chunk and spec-fixed-k refused in place, --prefill-chunk accepted at startup, a "
+  EngineSlots c_slots(engine);
+  server::Server c({tok, tmpl, engine}, chunked, &c_slots);   // within the engine's plan: no refusal
+  std::printf("one request: prefill-chunk and spec-fixed-k switched in place, --prefill-chunk accepted at startup, a "
               "prefix cache larger than the started one refused\n");
 }
 
@@ -552,7 +559,8 @@ void disk_gone() {
   o.prefix_disk.model = "mock";
   const std::string warning = "the disk tier did not start again";
   {
-    server::Server s({tok, tmpl, engine}, o);
+    EngineSlots s_slots(engine, /*hooked=*/true);
+    server::Server s({tok, tmpl, engine}, o, &s_slots);
     CHECK(s.start());
     const std::string first = complete(s);
     gone();

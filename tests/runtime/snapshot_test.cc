@@ -9,16 +9,18 @@
 //      with stale KV above it.
 //   C: save_kv(4096, 4395) / load_kv round-trip into a zeroed cache, nothing written
 //      outside the range; an empty range copies nothing.
-//   D: hook set, prefill 5000 ids from 0 -> (2048,true), (4096,true), (5000,false); at
-//      --chunk-cap 4096 (4096-row chunks to the prompt's end) (4096,true), (5000,false).
-//   E: hook set, prefill 4000 ids from 300 -> chunks 1748, 2048, 204; calls (2048,true),
-//      (4096,true), (4300,false); at cap 4096 chunks 3796, 204, calls (4096,true), (4300,false).
+//   D: hook set, prefill 5000 ids from 0 -> (2048,true), (4096,true), (4992,false), (5000,false); at
+//      --chunk-cap 4096 (4096-row chunks) (4096,true), (4992,false), (5000,false). 4992 is the prompt's grid
+//      point: the last multiple of 64 at least 8 positions before its end (runtime/prefill_chunks.h).
+//   E: hook set, prefill 4000 ids from 300 -> chunks 1748, 2048, 192, 12; calls (2048,true),
+//      (4096,true), (4288,false), (4300,false); at cap 4096 chunks 3796, 192, 12, calls (4096,true),
+//      (4288,false), (4300,false).
 //      A hook that throws at its first block end (2048, at cap 4096 4096) leaves pos there.
 //   F: the hook saves the state and the new KV range at every call; restoring the 4096
 //      snapshot + KV [0,4096) and prefilling [4096,5000) gives the hooked run's first
 //      id and 64 greedy ids, bitwise.
 //   G (--chunk-cap 4096 only): a hooked 14000-id prefill runs 4096-row chunks to
-//      its end: calls (4096, 8192, 12288, 14000). Its first id and 64 greedy ids are
+//      its end: calls (4096, 8192, 12288, 13952, 14000). Its first id and 64 greedy ids are
 //      bitwise those of 2048-row chunks (the cap 2048 server's) and of unhooked 4096-row chunks.
 // every case runs in the engine's KV form (B70_KV_CACHE=int8: snapshot_kv8_test).
 // The host layout is save_kv's - per tensor (K, V) every layer's rows, then at int8 every
@@ -187,8 +189,8 @@ int main(int argc, char** argv) {
   e.set_block_hook(record);
   e.reset();
   e.prefill(head(ids, 5000));
-  CHECK(calls == (cap == 4096 ? Calls{{4096, true}, {5000, false}}
-                              : Calls{{2048, true}, {4096, true}, {5000, false}}));
+  CHECK(calls == (cap == 4096 ? Calls{{4096, true}, {4992, false}, {5000, false}}
+                              : Calls{{2048, true}, {4096, true}, {4992, false}, {5000, false}}));
   CHECK_EQ(e.pos(), 5000u);
   std::puts("case D OK");
   // E
@@ -198,8 +200,8 @@ int main(int argc, char** argv) {
   e.prefill(head(ids, 300));
   e.set_block_hook(record);
   e.prefill(std::vector<uint32_t>(ids.begin() + 300, ids.begin() + 4300));
-  CHECK(calls == (cap == 4096 ? Calls{{4096, true}, {4300, false}}
-                              : Calls{{2048, true}, {4096, true}, {4300, false}}));
+  CHECK(calls == (cap == 4096 ? Calls{{4096, true}, {4288, false}, {4300, false}}
+                              : Calls{{2048, true}, {4096, true}, {4288, false}, {4300, false}}));
   CHECK_EQ(e.pos(), 4300u);
   e.reset();
   const uint32_t first_end = cap == 4096 ? 4096 : 2048;
@@ -249,7 +251,7 @@ int main(int argc, char** argv) {
     e.set_block_hook({});
     const uint32_t first = e.buffers().control.as<runtime::Control>()->cur_token[0];
     const auto x = e.generate(64);
-    CHECK((ends == (cap == 4096 ? std::vector<uint32_t>{4096, 5000} : std::vector<uint32_t>{2048, 4096, 5000})));
+    CHECK((ends == (cap == 4096 ? std::vector<uint32_t>{4096, 4992, 5000} : std::vector<uint32_t>{2048, 4096, 4992, 5000})));
     // Restore the 4096 snapshot and KV [0, 4096) over another prompt's state: the first
     // 4096 positions of every run of kv_all.
     l0::Mem kv(ctx, l0::MemKind::Host, e.kv_bytes(4096));
@@ -280,7 +282,7 @@ int main(int argc, char** argv) {
     e.reset();
     e.prefill(head(ids, 14000));
     e.set_block_hook({});
-    CHECK((calls == Calls{{4096, true}, {8192, true}, {12288, true}, {14000, false}}));
+    CHECK((calls == Calls{{4096, true}, {8192, true}, {12288, true}, {13952, false}, {14000, false}}));
     const auto first_and_64 = [&](uint32_t chunk) {
       if (chunk != 0) {   // an unhooked run at `chunk` rows a chunk
         e.reset();
@@ -290,7 +292,7 @@ int main(int argc, char** argv) {
       for (uint32_t id : e.generate(64)) out.push_back(id);
       return out;
     };
-    const auto hooked_run = first_and_64(0);   // the hooked run above (its last chunk 1712 rows)
+    const auto hooked_run = first_and_64(0);   // the hooked run above (its last chunks 1664 and 48 rows)
     const auto c2048 = first_and_64(2048), c4096 = first_and_64(4096);
     std::printf("G: first id %u (hooked) %u (2048) %u (4096); 64 greedy ids %s / %s\n", hooked_run[0], c2048[0],
                 c4096[0],

@@ -13,8 +13,8 @@
 //              (KT, RPW, HPW, QREG, EXP2)
 //   KV8_GATE   pf_attn_gate_kv8      pf_attn.cl's pf_attn_gate with the un-rotation first
 //
-// Every existing kernel source is untouched: these are new binaries (`*_KV8`, bound only
-// under --kv-cache int8), so `--kv-cache bf16` runs today's binaries bit for bit.
+// These are binaries of their own (`*_KV8`, bound only
+// under --kv-cache int8); `--kv-cache bf16` binds the bf16 ones.
 //
 // ---------------------------------------------------------------------------
 // The scheme (src/common/kv8.h is the host twin, kv8_scheme.h the signs and scale format; edit them together)
@@ -112,24 +112,6 @@
                  (KV8_FLASH && ((defined(KV8_PAIR) && KV8_PAIR) || (defined(KV8_SPLIT) && KV8_SPLIT))))
 #error "kv8 KV8_I8S: the prefill writer (KV8_PREP, PF 1), the pair flash (KV8_PAIR) and the split flash (KV8_SPLIT) only"
 #endif
-// KV8_OWN (undefined on every other command line): the l0-int8 prompt pass's attention reads the chunk's
-// own rows as bf16, older rows from the int8 cache, where it scores in bf16 - a split chunk (a whole chunk scores by
-// int8 DPAS, KV8_I8S, its K int8 by design). The writer (PF = 1, bf16 q) also stores rne_bf16 of each rotated K / V
-// row into the widened scratch (kr, vr) at the row's position; the split readers take `own` (the chunk's first
-// position) and use scale 1 for keys at or past it, whose scratch rows are those bf16 values. The raw split widens
-// only the rows before `own`. Every other value and order is the build without it.
-#ifndef KV8_OWN
-#define KV8_OWN 0
-#endif
-#if KV8_OWN && (KV8_I8S || !((KV8_PREP && defined(PF) && PF && !defined(BATCH_ROWS)) || KV8_FLASH))
-#error "kv8 KV8_OWN: the prefill writer (PF = 1, bf16 q) and the raw split flash reader only"
-#endif
-#if KV8_OWN
-#define KV8_SC(key, x) ((key) >= own ? 1.0f : (x))
-#else
-#define KV8_SC(key, x) x
-#endif
-
 // PREP_SG (on for every prompt-pass writer, KV8_PREP with PF = 1, unless the command line sets it 0): the writer one
 // sub-group a (head, row), its header at the kernel.
 #ifndef PREP_SG
@@ -167,7 +149,7 @@
 
 // The model's dimensions (model::Qwen35; FA heads as attn.cl bakes them).
 // another head count comes in as -DFA_Q_HEADS / -DFA_KV_HEADS (attn.cl's override; the binary is
-// `_Q<q>KV<kv>_KV8`) - tensor parallel's per-card 12 / 2. Unset, the eight lines below are token for token as before.
+// `_Q<q>KV<kv>_KV8`) - tensor parallel's per-card 12 / 2. Unset: the eight lines below.
 #ifndef FA_Q_HEADS
 #define Q_HEADS 24
 #define KV_HEADS 4
@@ -218,8 +200,7 @@ inline float sigmoid_f32(float x) { return 1.0f / (1.0f + exp(-x)); }
 // takes element 32 (l % 8) + 4 s + l / 8 through `buf`, so stages 32..128 pair lanes too, and
 // the elements move back. The same additions in the same stage order as pairing through `buf`
 // at every stage: 4 barriers where that took 16. Element e sits at buf[e + 4 (e / 32)], so the
-// moved reads and writes hit 32 different banks. (SIMD32, the width the compiler picked for
-// these kernels before: forced to 16 they ran 1.76-1.87x slower.)
+// moved reads and writes hit 32 different banks. (SIMD32: SIMD16 is slower here.)
 #define KV8_SG 32
 #define KV8_XCH (HD + 4 * (HD / 32))
 inline float kv8_fwht(float v, uint i, __local float* buf) {
@@ -276,7 +257,7 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 //     attn_prep's RUNS (its header): ctrl1.., pages1.., run_r0 and run_n after the other arguments; row m at row
 //     m - run_r0[z] of its request z (RoPE, the K / V row, the limit), at row m of the partials, attn_q and attn_gate.
 // ---------------------------------------------------------------------------
-#if defined(RUNS) && (!defined(KV_PAGED) || defined(BATCH_ROWS) || PF || KV8_OWN || KV8_I8S)
+#if defined(RUNS) && (!defined(KV_PAGED) || defined(BATCH_ROWS) || PF || KV8_I8S)
 #error "attn_prep_kv8 RUNS: the decode pool form (KV_PAGED)"
 #endif
 #ifdef RUNS
@@ -312,9 +293,8 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 
 // -DMROPE (the Qwen family's M-RoPE, mrope.h): the decode form (PF = 0) ropes row p at p + Control::rope_shift - with
 // BATCH_ROWS, at p + the row's own word BROW_SHIFT of the row table; the prefill form (PF = 1, MROPE_ROWS) reads each
-// frequency's position from the last argument `rpos`. Unset, ROPE_P is the identity and RCS(ii) the row pointer `cs`:
-// the source below is byte for byte what it was (the one-row form's call site holds ROPE_P in parentheses of its own,
-// so its shifted form needs none).
+// frequency's position from the last argument `rpos`. Unset, ROPE_P is the identity and RCS(ii) the row pointer `cs`
+// (the one-row form's call site holds ROPE_P in parentheses of its own, so its shifted form needs none).
 #ifdef MROPE
 #include "mrope.h"
 #if defined(MROPE_ROWS) != PF
@@ -453,9 +433,6 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 #if KV8_I8S
                             , __global float* restrict q_scale
 #endif
-#if KV8_OWN
-                            , __global ushort* restrict kr, __global ushort* restrict vr
-#endif
 #ifdef KV_PAGED
                             , __global const uint* restrict pages
 #endif
@@ -560,11 +537,6 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
     for (uint j = 0; j < SGJ; ++j) v[j] = bf16f(rne_bf16(v[j]));
     sg_rotate(v, l);
     sg_store(v, l, kv_v + row * HD, v_scale + row);
-#if KV8_OWN
-    const size_t own_row = ((size_t)(pos + m) * KV_HEADS + h) * HD;   // the scratch's sequence position
-    sg_out16(kr + own_row, o);
-    sg_out16(vr + own_row, v);
-#endif
   }
 }
 #else  // PREP_SG
@@ -579,9 +551,6 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
                             __global ushort* restrict k_scale, __global ushort* restrict v_scale
 #if KV8_I8S
                             , __global float* restrict q_scale
-#endif
-#if KV8_OWN
-                            , __global ushort* restrict kr, __global ushort* restrict vr
 #endif
 #ifdef BATCH_ROWS
                             , __global const uint* restrict rows
@@ -698,11 +667,6 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
     const float vb = bf16f(rne_bf16(qkv_sum(qkv_partials, m, V_OFF + (size_t)h * HD + i)));
     const float yv = kv8_rotate(vb, i, xch);
     kv8_store(yv, i, red, kv_v + row * HD, v_scale + row);
-#if KV8_OWN
-    const size_t own_row = ((size_t)(pos + m) * KV_HEADS + h) * HD + i;   // the scratch's sequence position
-    kr[own_row] = rne_bf16(yk);
-    vr[own_row] = rne_bf16(yv);
-#endif
   }
 }
 #endif  // PREP_SG
@@ -720,17 +684,15 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 // K: sub-group s owns position p; lane l's 16 elements are dims l + 16 t (two uchar8
 //    sub-group block reads, attn_v2.cl's order), dequantised as float(q8) * f16f(scale[p]).
 // V: packed 16-bit 2D reads; sub-group pairs share a block and take its low / high bytes, so
-//    a work-item's dim is v8_dim(sgid, lane), a fixed permutation of the work-group's 256
-//    (the previous reader shuffled each lane's byte in). One scale gather per lane supplies
+//    a work-item's dim is v8_dim(sgid, lane), a fixed permutation of the work-group's 256. One scale gather per lane
+//    supplies
 //    the wave through subgroup broadcasts; rows past `last` remain zero.
-// The online softmax and its orders are attn_v2.cl's, unchanged. Each (q head, row)
+// The online softmax and its orders are attn_v2.cl's. Each (q head, row)
 // pair's max, weights and sum are computed by one owner sub-group per wave and passed
-// through SLM (one more barrier a wave), where every sub-group used to repeat them; each
-// value is the same operation on the same operands, so the partials are bitwise the previous
-// reader's (tests/kernels/kv8_decode_bitwise_test.cc). Also at M = 1 the score dot's lane
+// through SLM (one more barrier a wave); tests/kernels/kv8_decode_bitwise_test.cc holds the partials to a
+// reference build. Also at M = 1 the score dot's lane
 // partials reach the owner through SLM (DOT_SLM), x s dequantises in one fma (kv8_deq), and
-// the K / V rows and scales PFD waves ahead are prefetched into the cache. At 150k this
-// reader takes ~0.53 of bf16's time where the previous one took ~1.27 (probe_kv8_decode).
+// the K / V rows and scales PFD waves ahead are prefetched into the cache.
 // ---------------------------------------------------------------------------
 #ifndef M
 #define M 1
@@ -758,10 +720,10 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 #define NPR (M * GQA)
 #define NOWN ((NPR + SG - 1) / SG)   /* the (q head, row) pairs one sub-group owns */
 // The score dot's lane partials go through SLM and the owner sums them, the shuffle
-// tree's adds in its order, in its own lanes (M = 1: measured slower at M = 4).
+// tree's adds in its order, in its own lanes (M = 1 only: slower at M = 4).
 #define DOT_SLM (NPR <= 6)
-#define PFD 2u   /* waves ahead the cache prefetch runs (2 measured best of 2, 3, 4, 6) */
-#define SSCALE 0.0625f       /* attn_v2's shipped EXP2 = 0 form: exp and 1/16 */
+#define PFD 2u   /* waves ahead the cache prefetch runs */
+#define SSCALE 0.0625f       /* attn_v2's EXP2 = 0 form: exp and 1/16 */
 #define EXPF(x) exp(x)
 
 inline uint v2_ppw(uint len) {
@@ -910,7 +872,7 @@ __kernel void attn_decode_v2_kv8(__global const uint* restrict ctrl,
 
   // (q head, row) pair pr's running max and sum live in ONE sub-group, its owner
   // (pr % 16 == sgid), which computes the wave's weights once for the work-group; acc
-  // (lane = dim v8_dim) is every sub-group's. The values and their orders are unchanged.
+  // (lane = dim v8_dim) is every sub-group's.
   float mx[NOWN], sm[NOWN], acc[NPR];
   for (uint k = 0; k < NOWN; ++k) { mx[k] = -INFINITY; sm[k] = 0.0f; }
   for (uint q = 0; q < NPR; ++q) acc[q] = 0.0f;
@@ -1466,12 +1428,6 @@ __kernel void kv8_widen(__global const char* restrict K,
 #ifndef KV8_SPLIT
 #define KV8_SPLIT 0
 #endif
-#if KV8_OWN && !(KV8_SPLIT && KV8_RAW)
-#error "kv8 KV8_OWN: the raw split form only (a whole chunk on the int8 pass scores by int8, KV8_I8S)"
-#endif
-#if FOLD && KV8_OWN
-#error "kv8 FOLD: no KV8_OWN - a split chunk reads the rows a whole chunk does"
-#endif
 #if KV8_I8S && QREG
 #error "kv8 KV8_I8S: QREG 0"
 #endif
@@ -1487,12 +1443,6 @@ __kernel void kv8_widen(__global const char* restrict K,
 // at a time, just before their K - the same reads and DPAS in the same order, 2 of the 16 A operands in registers in
 // place of all 16.
 #define KV8_QLATE (FOLD && !KV8_SPLIT && !KV8_PAIR && !KV8_I8S && !QREG)
-// The reader's KV8_OWN argument, after its own: `own`.
-#if KV8_OWN
-#define KV8_OWN_ARGS , uint own
-#else
-#define KV8_OWN_ARGS
-#endif
 #if KV8_PAIR
 // KV8_PAIR=1 (long-context prefill over the widened rows): pf_flash_attn.cl's PAIR form (its comment is the contract:
 // two sub-groups share 16 query rows of one head, scores by key-atom pair, row maxima through SLM, sub-group 0 hands
@@ -1807,7 +1757,7 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
                                 __global const KV8_VALUE* restrict Vc,
                                 __global const ushort* restrict Vs,
                                 __global float* restrict O, uint pos, uint C, uint rows,
-                                __global float* restrict ML, uint span KV8_OWN_ARGS
+                                __global float* restrict ML, uint span
 #ifdef KV_PAGED
                                 , __global const uint* restrict pages
 #endif
@@ -2049,12 +1999,12 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
       const uint key = t0 + 16u * b + l;
       const bool live = key < depth;
 #ifndef KV_PAGED
-      const float sk = live ? KV8_SC(key, kv8_flash_scale(Ks, (size_t)key * KV8F_KVU + j)) : 0.0f;
-      svl[b] = live ? KV8_SC(key, kv8_flash_scale(Vs, (size_t)key * KV8F_KVU + j)) : 0.0f;
+      const float sk = live ? kv8_flash_scale(Ks, (size_t)key * KV8F_KVU + j) : 0.0f;
+      svl[b] = live ? kv8_flash_scale(Vs, (size_t)key * KV8F_KVU + j) : 0.0f;
 #else
       const size_t krow = ppr + (key - pgs);
-      const float sk = live ? KV8_SC(key, kv8_flash_scale(Ks, krow * KV8F_KVU + j)) : 0.0f;
-      svl[b] = live ? KV8_SC(key, kv8_flash_scale(Vs, krow * KV8F_KVU + j)) : 0.0f;
+      const float sk = live ? kv8_flash_scale(Ks, krow * KV8F_KVU + j) : 0.0f;
+      svl[b] = live ? kv8_flash_scale(Vs, krow * KV8F_KVU + j) : 0.0f;
 #endif
 #define MASK(r) sacc[b].s##r = (key <= pos + r0 + r && live) ? (sacc[b].s##r * sk) * SCORE_SCALE : -INFINITY;
       MASK(0) MASK(1) MASK(2) MASK(3) MASK(4) MASK(5) MASK(6) MASK(7)

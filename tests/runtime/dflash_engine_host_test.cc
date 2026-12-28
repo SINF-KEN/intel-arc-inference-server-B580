@@ -142,7 +142,7 @@ void cost_case() {
   const uint32_t hi = run(0.95), mid = run(0.5), lo = run(0.1);
   std::print("adaptive K over MtpCost::dflash (int8 head, int8 drafter): alpha 0.95 -> K {:d}, 0.5 -> K {:d}, "
              "0.1 -> K {:d}; draft row {:.3f}\n", hi, mid, lo, c.draft[0]);
-  // measured rows keep the widest block worthwhile at high acceptance.
+  // The cost table keeps the widest block worthwhile at high acceptance.
   CHECK(hi == 6 || hi == 7);
   CHECK(c.verify[7] == 1.246703 && c.verify[4] == 1.170806);
   CHECK(mid >= 1 && mid <= 4);

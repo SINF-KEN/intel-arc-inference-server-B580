@@ -44,7 +44,7 @@
 // keys read back as dwords), the accumulators dims x heads (lane = head). Sub-group s then holds dims 128 s .. 128 s +
 // 127 of all 16 (12 live, or 8 at GQA <= 8) heads, so each gathered V row is read once a work-group. The same products
 // and sums in the same order as a gather of V lane = dim (the corrections, then the tile's atoms ascending): the GQA <= 8
-// form is bitwise its one-sub-group P.V (tests/kernels/qwen4exp_pf_sparse_test.cc --against an older tree's binaries).
+// form is bitwise its one-sub-group P.V (tests/kernels/qwen4exp_pf_sparse_test.cc).
 // tests/kernels/qwen4exp_pf_ref.h sparse_attn_fp64 is the default form's walk in fp64 (the cosine >= 0.99999 bar of
 // qwen4exp_pf_kernels_test on the card); sparse_row_eager the eager chain. Card only: DPAS and sub-group
 // broadcasts / reductions.
@@ -86,17 +86,15 @@
 #ifndef KV8
 #define KV8 0
 #endif
-// **QSA_IDX4** (set on the int8-cache binaries where it measured faster; unset in every other): the cache rows of a
+// **QSA_IDX4** (set on the int8-cache binaries where it is faster; unset in every other): the cache rows of a
 // lane's two list entries a tile (t0 + l, t0 + 16 + l) read 4 tiles ahead into a ring of registers, so no gathered K / V
 // load waits on its list word (and, paged, its page word). The same rows, the same values: every O word.
-// qwen4exp_pf_sparse_test --bench, captured layer-19 lists, 4k / the last 32k chunk: _KV8 0.965-0.985x, Flash-Next's
-// _KV8_I8SQ 0.939-0.955x; not on the bf16 forms (0.989-1.020x), Qwen4's _KV8_I8SQ (1.105-1.154x) or any _KV8_I8S
-// (Flash-Next 1.013-1.022x, Qwen4 1.165-1.177x).
+// Set on _KV8 and Flash-Next's _KV8_I8SQ; not on the bf16 forms, Qwen4's _KV8_I8SQ or any _KV8_I8S.
 #ifndef QSA_IDX4
 #define QSA_IDX4 0
 #endif
 // WIDE: a lane's K and V loads 64 bytes (two dim atoms, four 8-dim blocks) - at GQA <= 8 and on the int8 cache; the
-// bf16 GQA > 8 forms keep 32 bytes, 2 - 5 % faster there (qwen4exp_pf_sparse_test --bench). The same values either way.
+// bf16 GQA > 8 forms take 32 bytes, which is faster there. The same values either way.
 #define WIDE (GQA <= 8 || KV8)
 #if GQA <= 8 && KT != 32
 #error "q4_pf_sparse_attn: GQA <= 8 splits a tile's two key atoms over the two sub-groups (KT 32)"

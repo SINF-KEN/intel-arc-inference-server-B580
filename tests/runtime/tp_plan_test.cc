@@ -4,7 +4,8 @@
 // Every combination the CLI can ask - --prefill-backend l0 / l0-int8 x --kv-cache bf16 / int8 x MTP / DFlash 2 / DSpine
 // (its int4 export, a block of 16: one sequence's 16-row tap list on the 32-row landing at bf16 KV) / no proposer x N 1..8 x --max-len auto (the trained 262144) / explicit 32768 - on two 32.5 GB cards holding a card's
 // weights (10.56 GB) and the serve reserve:
-//   N = 1      today's tp plan: tp_plan_pool refuses one sequence (tp_card_plan / tp_max_len_that_fits plan it);
+//   N = 1      the one-sequence tp plan: tp_plan_pool refuses one sequence (tp_card_plan / tp_max_len_that_fits plan
+//   it);
 //              b70-serve plans its prefill at 4096 rows a card: --max-len auto sized at 4096 fits both cards, and the
 //              limit asked explicitly (where 2048-row chunks reach it) plans at tp_chunk_cap_that_fits' cap and fits;
 //   N >= 2     a pool that fits both cards (each card's plan + the reserve), one request reaching at least
@@ -36,6 +37,7 @@
 #include "runtime/buffer_sizes.h"
 #include "runtime/dflash/dflash_sizes.h"
 #include "runtime/memory_plan.h"
+#include "runtime/prefill/tp_i8_sums.h"
 #include "runtime/prefill_backend.h"
 #include "runtime/tp_plan.h"
 
@@ -59,6 +61,28 @@ int main() {
   fp32_operands_from_env();   // the *_fp32_operands twin: the fp32 forms' plans
   const model::ModelDesc& card = model::tp_card_desc(model::qwen38(), model::TpCrossing::Folded);
   const model::TpCrossing c = model::TpCrossing::Folded;
+  // the halves as int8 rows and scales, a chunk cap's: in the place of its fp32 rows (this card's) and of its bf16
+  // landing rows (the peer's); their fp32 sum in the prompt pass's partials
+  for (const uint32_t cap : {64u, 1024u, 2048u, 4096u}) {
+    const size_t i8 = size_t(cap) * card.hidden + size_t(cap) * (card.hidden / runtime::prefill::kTpI8Group) * 4;
+    const runtime::TpPfDeviceSizes z = runtime::tp_pf_device_sizes(card, cap, false);
+    CHECK(z.own / runtime::kTpPrefillChunks >= i8);
+    CHECK(z.land / (runtime::kTpPrefillChunks * runtime::kTpPrefillLandSlots) >= i8);
+  }
+  // a pool whose K tensor is past the 2D copies' reach (bf16: from 262,144 positions a card on) plans the memory a
+  // restore's rows pass through there
+  {
+    const auto far = [&](uint32_t positions) {
+      const size_t k = runtime::PersistentDims::sizes(positions, card, runtime::KvCache::Bf16).kv_k;
+      return runtime::tp_card_sizes(card, runtime::tp::layout(card, c), true, false, 0, 0, k).far_rows;
+    };
+    CHECK_EQ(far(262144), size_t(0));
+    CHECK_EQ(far(262144 + runtime::kKvPage), runtime::kFarRowsBytes);
+    const auto fixed = [&](uint32_t positions) {
+      return runtime::tp_card_plan(card, c, positions, 0, runtime::KvCache::Bf16).decode_state;
+    };
+    CHECK(fixed(262144 + runtime::kKvPage) >= fixed(262144) + runtime::kFarRowsBytes);
+  }
   static constexpr char kDFlash2Config[] = {
 #embed "../model/dflash/qwen38_dflash2_config.json" suffix(, 0)
   };
@@ -89,7 +113,7 @@ int main() {
     runtime::PrefillPath path;
     path.backend = backend;
     ++combos;
-    if (n == 1) {   // one sequence: today's plan; the pool planner's caller bug
+    if (n == 1) {   // one sequence: tp_card_plan's; the pool planner's caller bug
       CHECK(dies([&] { runtime::tp_plan_pool(card, c, {1, 16, 32768}, kWeights[0], kv, path, mtp, drafter); }));
       const uint32_t L2 =
           runtime::tp_max_len_that_fits(card, c, kWeights, kDevice, kReserve, limit, kv, path, mtp, drafter);
@@ -120,13 +144,21 @@ int main() {
                       runtime::prefill_backend_name(backend), runtime::kv_cache_name(kv), name(proposer),
                       proposer == 1 ? 3u : 7u, slots / 1e9, L4 - old4, L2 - old2);
       }
-      // a block of 16 plans its 16-row tap list's landing at bf16 KV
-      if (proposer == 3) {
-        runtime::DrafterPlan chain = drafter;
-        chain.wide_block = false;
-        const size_t with = runtime::tp_card_plan(card, c, L4, kWeights[0], kv, wide, mtp, drafter).total();
-        const size_t without = runtime::tp_card_plan(card, c, L4, kWeights[0], kv, wide, mtp, chain).total();
-        CHECK(kv == runtime::KvCache::Bf16 ? with > without : with == without);
+      // the 16-row lists' landing: a block of 16 plans it at bf16 KV (its tap list), a block of 8 at both (its draft
+      // trees' list, whose Control, tables and page table it plans too)
+      if (proposer >= 2) {
+        const runtime::tp::Layout L = runtime::tp::layout(card, c);
+        const size_t landing = runtime::tp_card_sizes(card, L, true, false, 1, 1).total() -
+                               runtime::tp_card_sizes(card, L, true, false, 0, 1).total();
+        CHECK_EQ(landing, size_t(1971200));   // 32 rows in place of 8
+        const size_t lists = runtime::SlotDims::sizes(card, 1, false, runtime::kv_pages(L4)).total();
+        CHECK_EQ(lists, size_t(4 * 832 + 4 * 1024) + size_t(runtime::kv_pages(L4)) * 4);
+        runtime::DrafterPlan other = drafter;
+        other.wide_block = !drafter.wide_block;
+        const size_t mine = runtime::tp_card_plan(card, c, L4, kWeights[0], kv, wide, mtp, drafter).total();
+        const size_t its = runtime::tp_card_plan(card, c, L4, kWeights[0], kv, wide, mtp, other).total();
+        const size_t block8 = proposer == 2 ? mine : its, block16 = proposer == 2 ? its : mine;
+        CHECK_EQ(block8, block16 + lists + (kv == runtime::KvCache::Bf16 ? 0 : landing));
       }
       uint32_t cap = 0;
       if (L2 == limit) {
@@ -148,16 +180,6 @@ int main() {
         std::printf("tp one request %-7s %-4s %-7s auto at 4096 %6u (at 2048 %6u); --max-len %u at chunk %u\n",
                     runtime::prefill_backend_name(backend), runtime::kv_cache_name(kv),
                     name(proposer), L4, L2, limit, cap);
-      return;
-    }
-    if (proposer >= 2 && n > runtime::SlotDims::kMaxTpDflashSeqs) {
-      bool named = false;
-      try {
-        runtime::tp_pool_that_fits(card, c, n, kWeights, kDevice, kReserve, limit, kv, path, mtp, drafter);
-      } catch (const std::invalid_argument& e) {
-        named = std::string(e.what()).find("--spec mtp") != std::string::npos;
-      }
-      CHECK(named);
       return;
     }
     const runtime::PoolShape s =

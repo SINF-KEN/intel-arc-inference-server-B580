@@ -1,18 +1,19 @@
-// F2 for the prefill: Qwen3.8-Flash-Next's prefill kernels on the card, at the real shapes, against
+// Qwen3.8-Flash-Next's prefill kernels on the card, at the real shapes, against
 // tests/kernels/qwen4exp_pf_ref.h / qwen4exp_ref.h and against the dense prefill GEMMs the grouped ones are built
 // from. Needs a B70, no checkpoint (synthetic weights). Every binary is one runtime/qwen4exp/qwen4exp_prefill.cc
-// binds (kernels::qwen4exp names), plus pf_gemm_T0_SILU for the dense comparison. Written blind on the Mac (validation
-// queue row 33).
+// binds (kernels::qwen4exp names), plus pf_gemm_T0_SILU for the dense comparison.
 //
 //   1. the slabs: pf_dequant_slab at qkv||z 2560 x 16384 (whole slabs), pf_int4_slab at out / o 6144 x 2560
 //      (the 512-column tail), q4_pf_bf16_slab at the HC down||inject 10240 x 336 (one 512-column slab, 176 zero
 //      columns) exact; the HC down through pf_gemm_T0 at pitch 512 within cosine 0.99999 of fp64;
-//   2. HC at M = 2048: combine _E / _S1 / _Y / _X / _Y_NN and the up-mix at pitch 512 bitwise q4ref's;
+//   2. HC at M = 2048: combine _E / _S1 / _Y / _X / _Y_NN and the up-mix at pitch 512 bitwise q4ref's; the combines,
+//      tp's folds and the _RS forms at every chunk width of the three shape sets;
 //   3. the indexer over chunks (q4_qsa_prep _PF + q4_qsa_ring: q, the compressed keys, the tail ring == decode's) and
 //      score + select at M = 2048 over a sparse chunk - bitwise; the deep select of 16-row chunks (q4_qsa_cand +
 //      q4_qsa_select_cand) == q4_qsa_select across its threshold and at 1M;
 //   4. the PLE over a chunk: q4_ple_gather _PF (the tables in device memory behind the pointer table) ids / rows,
-//      and gate / conv / ring == q4pf::ple_chunk bitwise, through chunks 5, 16, 17, 40;
+//      and gate / conv / ring == q4pf::ple_chunk bitwise, through chunks 5, 16, 17, 40 at every chunk width, on
+//      Flash-Next and Qwen4-35B-A3B; the staged rows' gathers, and those of 1..8 rows;
 //   5. the router over the chunk (pf_ab_proj rows bitwise decode's gemv_bf16) and decode's q4_route on grid (1, C):
 //      ids exact (q4ref::route over the device's logits);
 //   6. the MoE block over C = 64: sort / gather exact; the dequantised blocks exact (block 512 the
@@ -183,9 +184,11 @@ std::vector<float> rope_table(uint32_t rows) {   // fp32 [rows][2][32] (the load
 uint32_t slab_width(uint32_t N, uint32_t n0) { return N - n0 >= kq::kPfSlab ? kq::kPfSlab : (N - n0 + 255) / 256 * 256; }
 
 void slabs(Dev& dv) {
-  for (int tail = 0; tail <= 1; ++tail) {   // int4 layout 0: qkv||z whole slabs; out / o with the 512 tail
-    const uint32_t K = tail ? kq::kGdnZN : H, N = tail ? H : kq::kQkvzN;
-    Rng r(1 + tail);
+  // int4 layout 0: qkv||z whole slabs; out / o with the 512 tail; tp's halves of q||gate||k||v and out / o, and
+  // Qwen4-35B-A3B's q||gate||k||v
+  for (const auto& [K, N] : {std::pair{H, kq::kQkvzN}, {kq::kGdnZN, H}, {2560u, 6656u}, {3072u, 2560u}, {2048u, 4608u}}) {
+    const bool tail = kq::pf_int4_slab_tail(N);
+    Rng r(1 + K + N);
     std::vector<uint32_t> words(size_t(K / 8) * N);
     for (uint32_t& w : words) w = r.u32();
     std::vector<uint16_t> sc(size_t(K / 64) * N);
@@ -227,7 +230,8 @@ void slabs(Dev& dv) {
     for (uint32_t n = N; n < LD; ++n) CHECK_EQ(got[size_t(m) * LD + n], 0.0f);   // the padding columns: exact zeros
   }
   CHECK(worst >= 0.99999);
-  std::printf("1. slabs exact (int4 qkv||z 2560 x 16384, int4 out / o 6144 x 2560 = 1024 + 1024 + 512, bf16 HC down "
+  std::printf("1. slabs exact (int4 qkv||z 2560 x 16384, int4 out / o 6144 x 2560 = 1024 + 1024 + 512, "
+              "int4 2560 x 6656, 3072 x 2560, 2048 x 4608, bf16 HC down "
               "10240 x 336 in one 512 slab); the HC down through pf_gemm_T0 at pitch 512: rows worst cosine %.7f, the "
               "padding exact zeros\n", worst);
 }
@@ -276,6 +280,81 @@ void hc(Dev& dv) {
   }
   std::printf("2. the HC at M = %u over %u rows: combine _E / _S1 / _Y / _X / _Y_NN (H, xn) and the up-mix at pitch 512 "
               "(x, inj) bitwise q4ref's\n", kC, C);
+}
+
+// The combine at every chunk width and shape set: _E / _S1 / _X (and _Y / _Y_NN on a MoE set), tp's fold of two partials
+// _S2 / _B2 (and _NN; its slices sit a chunk width apart), and the _RS forms (a row's four rstd in xn's place)
+qr::Shape twin(const kq::Q4Shapes& s) {
+  return {s.hidden, s.hc_low, s.q_heads, s.kv_heads, s.top_k, s.inter, s.ple_dim, s.gdn_k_heads, s.gdn_v_heads};
+}
+void hc_widths(Dev& dv) {
+  const uint32_t C = 21;
+  for (const kq::Q4Shapes* sh : {&kq::kFlashNext, &kq::kQwen4Moe, &kq::kQwen4Dense}) {
+    const uint32_t D = sh->hidden, HN = sh->hc_n();
+    const qr::Shape z = twin(*sh);
+    const std::vector<uint16_t> H0 = rbf16(size_t(C) * HN, -2.f, 2.f, 17), y = rbf16(size_t(2) * C * D, -1.f, 1.f, 18);
+    const std::vector<float> w = rbv(HN, 0.5f, 1.5f, 19), sl = rf32(size_t(2) * C * D, -0.5f, 0.5f, 20);
+    std::vector<float> inj(size_t(C) * 4);
+    for (size_t i = 0; i < inj.size(); ++i) inj[i] = rf(0.5f + 0.125f * float(i % 13));
+    l0::Mem dw = dv.up(w), di = dv.up(inj);
+    dv.set_ctl(4000, C);
+    uint32_t n = 0;
+    for (const uint32_t cap : {2048u, 4096u, 8192u, 16384u}) {
+      struct V { kq::HcSrc src; uint32_t S; bool norm, rs; };
+      std::vector<V> vs;
+      for (const bool rs : {false, true}) {
+        if (rs && !kq::pf_hc_norm_load(*sh)) continue;
+        for (const V v : {V{kq::HcSrc::Embed, 1, true, rs}, V{kq::HcSrc::Slices, 1, true, rs}, V{kq::HcSrc::None, 1, true, rs}})
+          vs.push_back(v);
+        if (sh->dense) continue;
+        for (const V v : {V{kq::HcSrc::Y, 1, true, rs}, V{kq::HcSrc::Slices, 2, true, rs}, V{kq::HcSrc::Halves, 2, true, rs}})
+          vs.push_back(v);
+        if (rs) continue;
+        for (const V v : {V{kq::HcSrc::Y, 1, false, rs}, V{kq::HcSrc::Slices, 2, false, rs}, V{kq::HcSrc::Halves, 2, false, rs}})
+          vs.push_back(v);
+      }
+      // both slices at the pitch of the chunk
+      l0::Mem ds = dv.zeros(size_t(2) * cap * D * 4), dy = dv.zeros(size_t(2) * cap * D * 2);
+      for (uint32_t q = 0; q < 2; ++q) {
+        dv.imm.copy(ds.as<float>() + size_t(q) * cap * D, sl.data() + size_t(q) * C * D, size_t(C) * D * 4);
+        dv.imm.copy(dy.as<uint16_t>() + size_t(q) * cap * D, y.data() + size_t(q) * C * D, size_t(C) * D * 2);
+      }
+      for (const V& v : vs) {
+        l0::Mem dh = dv.up(H0), dxn = dv.zeros(size_t(C) * HN * 2);
+        const std::string name = (v.S == 2 ? kq::tp_pf_fold_variant(v.norm, cap, v.src == kq::HcSrc::Halves, *sh)
+                                           : kq::pf_hc_combine_norm_variant(v.src, v.norm, cap, *sh)) + (v.rs ? "_RS" : "");
+        dv.go(name, "q4_hc_combine_norm", 4, C, 1,
+              {PtrArg(dv.ctrl.ptr()), PtrArg(dh.ptr()), PtrArg(v.src == kq::HcSrc::Slices ? ds.ptr() : dy.ptr()), PtrArg(di.ptr()),
+               PtrArg(dw.ptr()), PtrArg(dxn.ptr())});
+        const std::vector<uint16_t> Hd = dv.rd<uint16_t>(dh, size_t(C) * HN), xd = dv.rd<uint16_t>(dxn, size_t(C) * HN);
+        const std::vector<float> rd = dv.rd<float>(dxn, size_t(C) * 4);
+        const qr::HcSrc hs = v.src == kq::HcSrc::Embed ? qr::HcSrc::Embed : v.src == kq::HcSrc::None ? qr::HcSrc::None : qr::HcSrc::Y;
+        for (uint32_t m = 0; m < C; ++m) {
+          std::vector<uint16_t> Hh(H0.begin() + size_t(m) * HN, H0.begin() + size_t(m + 1) * HN), xh(HN, 0), ym(D);
+          for (uint32_t k = 0; k < D; ++k) {
+            const size_t a = size_t(m) * D + k, b = a + size_t(C) * D;
+            ym[k] = v.src == kq::HcSrc::Halves ? rne(f32(y[a]) + f32(y[b]))
+                    : v.src != kq::HcSrc::Slices ? y[a]
+                    : v.S == 2 ? rne(rf(sl[a]) + rf(sl[b])) : rne(sl[a]);
+          }
+          qr::hc_combine_norm(Hh.data(), hs, ym.data(), inj.data() + size_t(m) * 4, w.data(), v.norm && !v.rs ? xh.data() : nullptr, z);
+          CHECK(std::equal(Hh.begin(), Hh.end(), Hd.begin() + size_t(m) * HN));
+          if (v.rs) {
+            std::vector<float> row(D);
+            for (uint32_t s = 0; s < 4; ++s) {
+              for (uint32_t k = 0; k < D; ++k) row[k] = f32(Hh[size_t(s) * D + k]);
+              CHECK_EQ(qr::as_u32(rd[size_t(m) * 4 + s]), qr::as_u32(qr::rstd_tree(row.data(), D, 256)));
+            }
+          } else if (v.norm) {
+            CHECK(std::equal(xh.begin(), xh.end(), xd.begin() + size_t(m) * HN));
+          }
+        }
+        ++n;
+      }
+    }
+    std::printf("2. the HC combine on %s at 2048 / 4096 / 8192 / 16384-row chunks: %u binaries bitwise q4ref's over %u rows\n",
+                sh->name, n, C);
+  }
 }
 
 // ---- 3. the indexer over chunks ------------------------------------------------------------------------------------
@@ -362,86 +441,141 @@ void indexer(Dev& dv) {
 }
 
 // ---- 4. the PLE over a chunk -----------------------------------------------------------------------------------------
-void ple(Dev& dv) {
-  const uint32_t KVN_ = HCN + H;
-  // the gather: 16 heads of a reduced-prime table (base 1000) in device memory behind the pointer table
-  const std::vector<uint64_t> sizes = loader::q4_ple_primes(1000, 16, 0), offs = loader::q4_ple_offsets(sizes);
-  const std::array<uint64_t, 3> mult = loader::q4_ple_multipliers(kq::kVocab, 3, 0, 1234);
+struct NGrams {   // 16 heads of a reduced-prime table (base 1000) in device memory behind the pointer table
+  uint32_t dim;
+  std::vector<uint64_t> sizes = loader::q4_ple_primes(1000, 16, 0), offs = loader::q4_ple_offsets(sizes);
+  std::array<uint64_t, 3> mult = loader::q4_ple_multipliers(kq::kVocab, 3, 0, 1234);
+  std::vector<std::vector<int8_t>> qh{16};
+  std::vector<std::vector<uint16_t>> sh{16};
   std::vector<std::unique_ptr<l0::Mem>> qm, sm;
-  std::vector<uint64_t> ptrs(32);
-  std::vector<std::vector<int8_t>> qh(16);
-  std::vector<std::vector<uint16_t>> sh(16);
-  for (uint32_t h = 0; h < 16; ++h) {
-    Rng r(40 + h);
-    qh[h].resize(size_t(sizes[h]) * 160);
-    for (int8_t& v : qh[h]) v = int8_t(int(r.u32() % 255) - 127);
-    sh[h].resize(sizes[h]);
-    for (uint16_t& v : sh[h]) v = rne(r.uni(0.001f, 0.05f));
-    qm.push_back(std::make_unique<l0::Mem>(dv.up(qh[h])));
-    sm.push_back(std::make_unique<l0::Mem>(dv.up(sh[h])));
-    ptrs[h] = reinterpret_cast<uint64_t>(qm.back()->ptr());
-    ptrs[16 + h] = reinterpret_cast<uint64_t>(sm.back()->ptr());
+  std::unique_ptr<l0::Mem> ptrs, consts;
+  NGrams(Dev& dv, uint32_t d) : dim(d) {
+    std::vector<uint64_t> p(32), c(35);
+    for (uint32_t h = 0; h < 16; ++h) {
+      Rng r(40 + h);
+      qh[h].resize(size_t(sizes[h]) * dim);
+      for (int8_t& v : qh[h]) v = int8_t(int(r.u32() % 255) - 127);
+      sh[h].resize(sizes[h]);
+      for (uint16_t& v : sh[h]) v = rne(r.uni(0.001f, 0.05f));
+      qm.push_back(std::make_unique<l0::Mem>(dv.up(qh[h])));
+      sm.push_back(std::make_unique<l0::Mem>(dv.up(sh[h])));
+      p[h] = reinterpret_cast<uint64_t>(qm.back()->ptr());
+      p[16 + h] = reinterpret_cast<uint64_t>(sm.back()->ptr());
+      c[3 + h] = sizes[h];
+      c[19 + h] = offs[h];
+    }
+    for (uint32_t i = 0; i < 3; ++i) c[i] = mult[i];
+    ptrs = std::make_unique<l0::Mem>(dv.up(p));
+    consts = std::make_unique<l0::Mem>(dv.up(c));
   }
-  std::vector<uint64_t> consts(35);
-  for (uint32_t i = 0; i < 3; ++i) consts[i] = mult[i];
-  for (uint32_t h = 0; h < 16; ++h) {
-    consts[3 + h] = sizes[h];
-    consts[19 + h] = offs[h];
+  std::array<uint64_t, 16> ids(const loader::Q4PleHistory& t) const { return loader::q4_ple_ids(t.t0, t.t1, t.t2, mult, sizes, offs); }
+  const int8_t* row(uint32_t h, uint64_t id) const { return qh[h].data() + (id - offs[h]) * dim; }
+  // the rows a host reads from the drive for the same ids: int8 [rows][16][dim]
+  std::vector<int8_t> staged(const std::vector<loader::Q4PleHistory>& hs) const {
+    std::vector<int8_t> v;
+    for (const loader::Q4PleHistory& t : hs) {
+      const std::array<uint64_t, 16> want = ids(t);
+      for (uint32_t h = 0; h < 16; ++h) v.insert(v.end(), row(h, want[h]), row(h, want[h]) + dim);
+    }
+    return v;
   }
-  l0::Mem dptrs = dv.up(ptrs), dconsts = dv.up(consts), e = dv.zeros(size_t(kC) * H * 2), ids_out = dv.zeros(size_t(kC) * 16 * 8),
-          idring = dv.zeros(16 * 4), ring = dv.zeros(size_t(16) * HCN * 2), gated = dv.zeros(size_t(kC) * HCN * 2),
-          gn = dv.zeros(size_t(kC) * HCN * 2), ids_buf = dv.zeros(size_t(kC) * 4);
-  std::vector<float> pw = rbv(size_t(3) * HCN, 0.5f, 1.5f, 50);
-  const std::vector<float> taps = rbv(size_t(HCN) * 4, -0.5f, 0.5f, 51);
+  void check(const std::vector<loader::Q4PleHistory>& hs, const std::vector<uint64_t>& got, const std::vector<uint16_t>& e) const {
+    std::vector<uint16_t> want_e(dim);
+    for (size_t m = 0; m < hs.size(); ++m) {
+      const std::array<uint64_t, 16> want = ids(hs[m]);
+      for (uint32_t h = 0; h < 16; ++h) {
+        CHECK_EQ(got[m * 16 + h], want[h]);
+        qr::ple_row(row(h, want[h]), f32(sh[h][want[h] - offs[h]]), want_e.data(), dim);
+        CHECK(std::equal(want_e.begin(), want_e.end(), e.begin() + (m * 16 + h) * dim));
+      }
+    }
+  }
+};
+void ple(Dev& dv, const kq::Q4Shapes& set) {
+  const uint32_t D = set.hidden, HN = set.hc_n(), E = set.ple_e(), most = 40;
+  const qr::Shape z = twin(set);
+  const NGrams t(dv, set.ple_dim);
+  l0::Mem e = dv.zeros(size_t(most) * E * 2), ids_out = dv.zeros(size_t(most) * 16 * 8), gated = dv.zeros(size_t(most) * HN * 2),
+          gn = dv.zeros(size_t(most) * HN * 2), ids_buf = dv.zeros(size_t(most) * 4);
+  std::vector<float> pw = rbv(size_t(3) * HN, 0.5f, 1.5f, 50);
+  const std::vector<float> taps = rbv(size_t(HN) * 4, -0.5f, 0.5f, 51);
   pw.insert(pw.end(), taps.begin(), taps.end());
   l0::Mem dpw = dv.up(pw);
   std::vector<uint32_t> seq(78);
   {
     Rng r(52);
-    for (uint32_t& t : seq) t = r.u32() % kq::kVocab;
+    for (uint32_t& v : seq) v = r.u32() % kq::kVocab;
     seq[4] = seq[21] = seq[22] = kq::kPleEos;
   }
-  std::vector<uint16_t> ring_h(size_t(16) * HCN, 0);
-  std::vector<uint32_t> idr_h(16, 0);
-  uint32_t pos = 0;
-  for (uint32_t C : {5u, 16u, 17u, 40u}) {
-    const std::vector<float> kv = rf32(size_t(C) * KVN_, -2.f, 2.f, 60 + pos);
-    const std::vector<uint16_t> H0 = rbf16(size_t(C) * HCN, -2.f, 2.f, 70 + pos);
-    l0::Mem dkv = dv.up(kv), dh = dv.up(H0);
-    dv.imm.copy(ids_buf.ptr(), seq.data() + pos, size_t(C) * 4);
-    dv.set_ctl(pos, C);
-    dv.go(kq::pf_ple_gather_variant(true), "q4_ple_gather", 16, C, 1,
-          {PtrArg(dv.ctrl.ptr()), PtrArg(idring.ptr()), PtrArg(dptrs.ptr()), PtrArg(dconsts.ptr()), PtrArg(e.ptr()),
-           PtrArg(ids_out.ptr()), PtrArg(ids_buf.ptr())});
-    const std::vector<loader::Q4PleHistory> hs = qp::ple_ids_chunk(seq.data() + pos, pos, C, idr_h.data());
-    const std::vector<uint64_t> got = dv.rd<uint64_t>(ids_out, size_t(C) * 16);
-    const std::vector<uint16_t> ed = dv.rd<uint16_t>(e, size_t(C) * H);
-    for (uint32_t m = 0; m < C; ++m) {
-      const std::array<uint64_t, 16> want = loader::q4_ple_ids(hs[m].t0, hs[m].t1, hs[m].t2, mult, sizes, offs);
-      for (uint32_t h = 0; h < 16; ++h) {
-        CHECK_EQ(got[size_t(m) * 16 + h], want[h]);
-        const uint64_t r = want[h] - offs[h];
-        uint16_t row[160];
-        qr::ple_row(qh[h].data() + r * 160, f32(sh[h][r]), row);
-        CHECK(std::equal(row, row + 160, ed.begin() + size_t(m) * H + h * 160));
+  for (const uint32_t cap : {2048u, 4096u, 8192u, 16384u}) {
+    l0::Mem idring = dv.zeros(16 * 4), ring = dv.zeros(size_t(16) * HN * 2);
+    std::vector<uint16_t> ring_h(size_t(16) * HN, 0);
+    std::vector<uint32_t> idr_h(16, 0);
+    uint32_t pos = 0;
+    for (uint32_t C : {5u, 16u, 17u, most}) {
+      const std::vector<float> kv = rf32(size_t(C) * (HN + D), -2.f, 2.f, 60 + pos);
+      const std::vector<uint16_t> H0 = rbf16(size_t(C) * HN, -2.f, 2.f, 70 + pos);
+      l0::Mem dkv = dv.up(kv), dh = dv.up(H0);
+      dv.imm.copy(ids_buf.ptr(), seq.data() + pos, size_t(C) * 4);
+      dv.set_ctl(pos, C);
+      const std::vector<loader::Q4PleHistory> hs = qp::ple_ids_chunk(seq.data() + pos, pos, C, idr_h.data());
+      const l0::Mem stage = dv.up(t.staged(hs));
+      for (const bool staged : {false, true}) {
+        dv.imm.fill(e.ptr(), 0u, e.size());
+        std::vector<KernelArg> args;
+        const void* const p[8] = {dv.ctrl.ptr(), idring.ptr(), t.ptrs->ptr(), t.consts->ptr(), e.ptr(), ids_out.ptr(), ids_buf.ptr(), stage.ptr()};
+        for (uint32_t i = 0; i < (staged ? 8u : 7u); ++i) args.push_back(KernelArg{&p[i], sizeof(void*)});
+        dv.cx.launch(dv.kc(kq::pf_ple_gather_variant(true, cap, staged, set), "q4_ple_gather"), 16, C, 1, std::span<const KernelArg>(args));
+        dv.cx.wait();
+        t.check(hs, dv.rd<uint64_t>(ids_out, size_t(C) * 16), dv.rd<uint16_t>(e, size_t(C) * E));
       }
+      const std::string v = kq::pf_ple_variant(cap, set);
+      dv.go(v, "q4_pf_ple_gate", 4, C, 1,
+            {PtrArg(dv.ctrl.ptr()), PtrArg(dkv.ptr()), PtrArg(dh.ptr()), PtrArg(dpw.ptr()), PtrArg(gated.ptr()), PtrArg(gn.ptr())});
+      dv.go(v, "q4_pf_ple_conv", HN / 256, C, 1,
+            {PtrArg(dv.ctrl.ptr()), PtrArg(gated.ptr()), PtrArg(gn.ptr()), PtrArg(ring.ptr()), PtrArg(dpw.ptr()), PtrArg(dh.ptr())});
+      dv.go(v, "q4_pf_ple_ring", HN / 256, 16, 1,
+            {PtrArg(dv.ctrl.ptr()), PtrArg(gn.ptr()), PtrArg(ids_buf.ptr()), PtrArg(ring.ptr()), PtrArg(idring.ptr())});
+      std::vector<uint16_t> Hh = H0;
+      qp::ple_chunk(Hh.data(), kv.data(), seq.data() + pos, pos, C, pw.data(), pw.data() + HN, pw.data() + 2 * HN, taps.data(),
+                    ring_h.data(), idr_h.data(), z);
+      CHECK(dv.rd<uint16_t>(dh, size_t(C) * HN) == Hh);
+      CHECK(dv.rd<uint16_t>(ring, size_t(16) * HN) == ring_h);
+      CHECK(dv.rd<uint32_t>(idring, 16) == idr_h);
+      pos += C;
     }
-    dv.go(kq::pf_ple_variant(), "q4_pf_ple_gate", 4, C, 1,
-          {PtrArg(dv.ctrl.ptr()), PtrArg(dkv.ptr()), PtrArg(dh.ptr()), PtrArg(dpw.ptr()), PtrArg(gated.ptr()), PtrArg(gn.ptr())});
-    dv.go(kq::pf_ple_variant(), "q4_pf_ple_conv", HCN / 256, C, 1,
-          {PtrArg(dv.ctrl.ptr()), PtrArg(gated.ptr()), PtrArg(gn.ptr()), PtrArg(ring.ptr()), PtrArg(dpw.ptr()), PtrArg(dh.ptr())});
-    dv.go(kq::pf_ple_variant(), "q4_pf_ple_ring", HCN / 256, 16, 1,
-          {PtrArg(dv.ctrl.ptr()), PtrArg(gn.ptr()), PtrArg(ids_buf.ptr()), PtrArg(ring.ptr()), PtrArg(idring.ptr())});
-    std::vector<uint16_t> Hh = H0;
-    qp::ple_chunk(Hh.data(), kv.data(), seq.data() + pos, pos, C, pw.data(), pw.data() + HCN, pw.data() + 2 * HCN, taps.data(),
-                  ring_h.data(), idr_h.data());
-    CHECK(dv.rd<uint16_t>(dh, size_t(C) * HCN) == Hh);
-    CHECK(dv.rd<uint16_t>(ring, size_t(16) * HCN) == ring_h);
-    CHECK(dv.rd<uint32_t>(idring, 16) == idr_h);
-    pos += C;
   }
-  std::printf("4. the PLE over chunks 5, 16, 17, 40: the gather's ids and rows (the pointer table), gate / conv / ring "
-              "== q4pf::ple_chunk - H and both rings bitwise\n");
+  // the decode and verify lists' gathers: 1..4 rows take their tokens from Control and write the id ring, 5..8 the chunk
+  // form; the table's rows and the staged ones
+  for (uint32_t M = 1; M <= 8; ++M)
+    for (const bool staged : {false, true}) {
+      const uint32_t pos = 30;
+      std::vector<uint32_t> idr_h(16);
+      for (uint32_t q = pos - 16; q < pos; ++q) idr_h[q % 16] = seq[q];
+      l0::Mem idring = dv.up(idr_h);
+      dv.set_ctl(pos, M);
+      std::memcpy(dv.ctrl.as<runtime::Control>()->cur_token, seq.data() + pos, size_t(M) * 4);
+      dv.imm.copy(ids_buf.ptr(), seq.data() + pos, size_t(M) * 4);
+      const std::vector<loader::Q4PleHistory> hs = qp::ple_ids_chunk(seq.data() + pos, pos, M, idr_h.data());
+      const l0::Mem stage = dv.up(t.staged(hs));
+      dv.imm.fill(e.ptr(), 0u, e.size());
+      const bool chunk = M > 4;
+      std::vector<const void*> p = {dv.ctrl.ptr(), idring.ptr(), t.ptrs->ptr(), t.consts->ptr(), e.ptr(), ids_out.ptr()};
+      if (chunk) p.push_back(ids_buf.ptr());
+      if (staged) p.push_back(stage.ptr());
+      std::vector<KernelArg> args;
+      for (const void* const& a : p) args.push_back(KernelArg{&a, sizeof(void*)});
+      dv.cx.launch(dv.kc(chunk ? kq::pf_ple_gather_variant(true, M, staged, set) : kq::ple_gather_variant(M, true, staged, set), "q4_ple_gather"),
+                   16, M, 1, std::span<const KernelArg>(args));
+      dv.cx.wait();
+      t.check(hs, dv.rd<uint64_t>(ids_out, size_t(M) * 16), dv.rd<uint16_t>(e, size_t(M) * E));
+      if (!chunk)
+        for (uint32_t m = 0; m < M; ++m) idr_h[(pos + m) % 16] = seq[pos + m];
+      CHECK(dv.rd<uint32_t>(idring, 16) == idr_h);
+    }
+  std::printf("4. the PLE on %s over chunks 5, 16, 17, 40 at 2048 / 4096 / 8192 / 16384 rows: the gather's ids and rows (the "
+              "pointer table, the staged rows), gate / conv / ring == q4pf::ple_chunk - H and both rings bitwise; the gathers "
+              "of 1..8 rows\n", set.name);
 }
 
 // ---- 5. the router -------------------------------------------------------------------------------------------------
@@ -734,12 +868,7 @@ void attention(Dev& dv) {
 // (pf_gemm_T0_R, K 4 x hidden, the 512-column slab) whole against K split over S work-group layers (and the 256 down
 // columns alone), and the up-mix (pf_gemm_T0_HCFIN_R, K 2 x low hi||lo, against the hi slab alone); the up linear's
 // k loop with fp32 out in bf16 against int8 (pf_gemm_i8: whole-K scales, and the per-group form pf_gemm_i8_G[N]) -
-// R launches a round, 3 warm-up rounds, the median of 5 in us a launch. 2026-12-07, card 0: the split down lost at
-// every S (q4m 244 -> 259 / 289 / 352 us, Flash-Next 298 -> 321 / 361 / 416: the GEMM computes the slab's zero
-// columns, N 256 alone takes the 512 slab's time on half the work-groups); the per-group int8 up linear 451 -> 396 us
-// (q4m, 549 -> 493 Flash-Next) against the bf16 hi slab alone 338 (384). The down at 128 rows a work-group: q4m's
-// 256 columns 185 us, with the inject columns as the tail atom (pf_gemm_T0_R_M128_T2) 192, bitwise the slab's;
-// Flash-Next's whole slab 320 against 298.
+// R launches a round, 3 warm-up rounds, the median of 5 in us a launch.
 double bench_us(Dev& dv, uint32_t R, const std::function<void()>& one) {
   for (int w = 0; w < 3; ++w) {
     for (uint32_t r = 0; r < R; ++r) one();
@@ -1097,10 +1226,8 @@ void bench_hc_fused(Dev& dv) {
 // as hc() binds it on the resident int8 up slab - the combine, the down, q4_hc_up_act_i8 and pf_gemm_i8_HCFIN - in its
 // two forms: the norm on load (_RS combine, the down and the fin over H) and over xn (the combine writes xn, the down
 // and the fin read it), the latter with the down at 128 and at 64 rows a work-group. x, H and the down's sums compared
-// word for word; interleaved triples x 3 after a warm-up. 2026-12-10, card 1, the norm on load / xn with the 128-row
-// down / the 64-row down: 4096 rows 1125.9 / 1119.1 / 1220.2 us after a MoE block, 886.9 / 866.2 / 976.6 after a
-// mixer; 8192 rows 2321.5 / 2274.8 / 2381.9 and 1836.4 / 1762.0 / 1860.8. The 64-row down alone (--bench-hc-down)
-// times faster at 4096 (192.8 -> 185.1 us) but not after its combine.
+// word for word; interleaved triples x 3 after a warm-up. The 64-row down is faster alone (--bench-hc-down), not after
+// its combine.
 int bench_hc_seq(Dev& dv) {
   constexpr uint32_t R = 20, LD = kq::kPfHcDownLd;
   const kq::Q4Shapes& sh = kq::kQwen4Moe;
@@ -1204,8 +1331,8 @@ int bench_hc_seq(Dev& dv) {
 }
 
 // --bench-hc-down (alone): Qwen4-35B-A3B's tail-form down over xn at 128 and at 64 rows a work-group, 2048..16384 rows:
-// the sums word for word, interleaved pairs x 3 after a warm-up. Alone the 64-row form is faster at most heights
-// (card 1: 4096 rows 192.8 -> 185.1 us, 16384 1034.0 -> 756.5), but after its combine it is not (--bench-hc-seq).
+// the sums word for word, interleaved pairs x 3 after a warm-up. Alone the 64-row form is faster at most heights; after
+// its combine it is not (--bench-hc-seq).
 int bench_hc_down(Dev& dv) {
   constexpr uint32_t R = 20, LD = kq::kPfHcDownLd;
   const kq::Q4Shapes& sh = kq::kQwen4Moe;
@@ -1460,14 +1587,15 @@ uint32_t spill_of(Dev& dv, const std::string& v, const char* entry) {
 }
 int fp32_fin(Dev& dv, bool timing) {
   constexpr uint32_t R = 20;
-  for (const kq::Q4Shapes* sh : {&kq::kQwen4Moe, &kq::kFlashNext}) {
+  for (const kq::Q4Shapes* sh : {&kq::kQwen4Moe, &kq::kFlashNext, &kq::kQwen4Dense}) {
     const uint32_t D = sh->hidden, HN = sh->hc_n(), LOW = sh->hc_low, G = D / 64, Kq = (D + 1023) / 1024 * 1024;
     std::vector<uint16_t> sigt(65536);
     for (uint32_t i = 0; i < 65536; ++i) sigt[i] = rne(1.0f / (1.0f + std::exp(-f32(uint16_t(i)))));
     const l0::Mem sig = dv.up(sigt);
     // forms: 0 pf_gemm_i8 HC8_FIN, 1 pf_gemm HC_FIN (_R), 2 its NA form, 3 q4_hc_up_fin, 4 the int8 form with the norm
-    // in its load (H in xn's place, the rstd and the norm weights after)
-    for (uint32_t form = 0; form < 5; ++form) {
+    // in its load (H in xn's place, the rstd and the norm weights after); 5, 6, 7 form 3 at the wider chunks
+    for (uint32_t f = 0; f < 8; ++f) {
+      const uint32_t form = f > 4 ? 3 : f, cap = f > 4 ? kC << (f - 4) : kC;
       if ((form == 2 || form == 4) && !kq::pf_hc_norm_load(*sh)) continue;
       const bool i8 = form == 0 || form == 4;
       const uint32_t M = form == 3 ? 1000u : 4096u, Mp = (M + 255) / 256 * 256;
@@ -1488,7 +1616,7 @@ int fp32_fin(Dev& dv, bool timing) {
       if (i8) v = kq::pf_hcfin_i8_variant(D), entry = "pf_gemm_i8";
       if (form == 1) v = kq::pf_hcfin_variant(true, *sh), entry = "pf_gemm";
       if (form == 2) v = kq::pf_hc_na_variant(true, *sh), entry = "pf_gemm";
-      if (form == 3) v = kq::pf_hc_up_gemm_variant(kC, *sh), entry = "q4_hc_up_fin";
+      if (form == 3) v = kq::pf_hc_up_gemm_variant(cap, *sh), entry = "q4_hc_up_fin";
       // the argument values live in pv / uv (reserved: no reallocation) until the launch has copied them
       const auto fin = [&](const std::string& sfx) {
         std::vector<const void*> pv;
@@ -1576,7 +1704,7 @@ int fp32_fin(Dev& dv, bool timing) {
       CHECK(x1 == x0 && x2 == x0 && f1 == f2);
       CHECK_EQ(bad_r + bad_q + bad_s, size_t(0));
       CHECK_EQ(sp1 + sp2, 0u);
-      if (!timing || form == 2 || form == 3) continue;
+      if (!timing || form == 2 || form == 3 || sh->dense) continue;
       // the experts' operand: main's fin + pf_moe_i8_quant over x against the fin's _F32_Q64; the mixer's: main's fin
       // + pf_quant_had over x against _F32 + pf_quant_had _F32 over xf
       const std::string mq = "pf_moe_i8gu_K" + std::to_string(D) + "_N" + std::to_string(2 * (sh == &kq::kFlashNext ? 640 : 512));
@@ -1616,8 +1744,10 @@ int main(int argc, char** argv) {
   std::printf("qwen4exp_pf_kernels_test on %s\n", dv.ctx.name().c_str());
   slabs(dv);
   hc(dv);
+  hc_widths(dv);
   indexer(dv);
-  ple(dv);
+  ple(dv, kq::kFlashNext);
+  ple(dv, kq::kQwen4Moe);
   const uint32_t C = 64;
   const std::vector<uint16_t> x = rbf16(size_t(kC) * H, -0.2f, 0.2f, 120);
   const std::vector<uint32_t> routes = routers(dv, C, x);

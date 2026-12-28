@@ -2,10 +2,15 @@
 #include <algorithm>
 #include <format>
 #include <print>
+#include <string>
+#include <string_view>
 #include "cli/max_len.h"
 #include "runtime/inkling2/inkling2_sizes.h"
 
 namespace cli::inkling2 {
+
+// The flags a refused context's message names: the smaller cache, and both cards with it.
+inline constexpr std::string_view kInt8CacheFlag = "--kv-cache int8", kTwoCardFlags = "--parallel tp --kv-cache int8";
 
 inline bool is_inkling2(const std::string& path) {
   try {
@@ -27,7 +32,8 @@ inline std::string no_fit(const model::Inkling2Desc& d, const loader::Inkling2We
   std::string msg = "Inkling does not fit one card at --max-len " + std::to_string(length) + " with the " +
                     (kv8 ? "int8" : "bf16") + " KV cache. ";
   if (!kv8 && int8 >= length)
-    return msg + "Add --kv-cache int8 (it holds up to " + std::to_string(int8) + " positions) or use --max-len " +
+    return msg + "Add " + std::string(kInt8CacheFlag) + " (it holds up to " + std::to_string(int8) +
+           " positions) or use --max-len " +
            std::to_string(bf16) + " or less.";
   return msg + "Use --max-len auto or at most " + std::to_string(kv8 ? int8 : bf16) + ".";
 }
@@ -52,8 +58,8 @@ inline uint32_t served_max_len(const model::Inkling2Desc& d, const loader::Inkli
 }
 
 // --max-num-seqs N (Inkling's limits, before the device): one card up to kMaxSeqs requests (each beyond the first
-// costs ~0.7 GB of window rings, and a step carries 8 rows), `replica` 2..2 kMaxSeqs (a pool a card; 2 is one
-// request a card), `tp` up to kMaxTpSeqs on one pool over both cards (kDraftSeqs with the drafter). Several
+// costs ~0.7 GB of window rings, and a step carries up to kStepRows rows), `replica` 2..2 kMaxSeqs (a pool a card; 2 is one
+// request a card), `tp` up to kMaxTpSeqs on one pool over both cards. Several
 // requests draft with the DFlash 2 drafter (or none): DSpark (`--spec mtp`) keeps one request.
 inline void check_seqs(const std::string& parallel, uint32_t seqs, const std::string& spec) {
   namespace ri = runtime::inkling2;
@@ -65,11 +71,8 @@ inline void check_seqs(const std::string& parallel, uint32_t seqs, const std::st
                              std::to_string(seqs) + ", --parallel tp or replica");
   if (seqs <= 1) return;
   if (parallel == "tp" && seqs > ri::kMaxTpSeqs)
-    throw std::runtime_error(n + "--parallel tp serves at most " + std::to_string(ri::kMaxTpSeqs) + " requests at once");
-  if (parallel == "tp" && spec == "dflash" && seqs > ri::kDraftSeqs)
-    throw std::runtime_error(n + "under --parallel tp the DFlash 2 drafter serves at most " +
-                             std::to_string(ri::kDraftSeqs) + " requests at once; up to " +
-                             std::to_string(ri::kMaxTpSeqs) + " with --spec off");
+    throw std::runtime_error(n + "--parallel tp serves at most " + std::to_string(ri::kMaxTpSeqs) +
+                             " requests at once");
   if (parallel == "replica" && seqs > 2 * ri::kMaxSeqs)
     throw std::runtime_error(n + "--parallel replica serves at most " + std::to_string(2 * ri::kMaxSeqs) +
                              " requests at once (" + std::to_string(ri::kMaxSeqs) + " a card)");
@@ -100,7 +103,8 @@ inline runtime::PoolShape served_pool(const model::Inkling2Desc& d, const loader
   if (!kv8) {
     const auto int8 = ri::pool_that_fits(d, w, seqs, capacity, reserve, limit, draft, chunk, true, int8_pass);
     if (int8.pages != 0 && int8.cap >= length.value)
-      throw std::runtime_error(msg + "Add --kv-cache int8 (one request up to " + std::to_string(int8.cap) +
+      throw std::runtime_error(msg + "Add " + std::string(kInt8CacheFlag) + " (one request up to " +
+                               std::to_string(int8.cap) +
                                ") or use --max-len " + std::to_string(pool.cap) + " or less." +
                                tower_note(vision_bytes));
   }
@@ -108,7 +112,7 @@ inline runtime::PoolShape served_pool(const model::Inkling2Desc& d, const loader
   const auto tp = ri::tp_pool_that_fits(d, w, tp_seqs, capacity, reserve - vision_bytes, limit, draft, chunk, true,
                                         int8_pass, vision_bytes);
   if (tp.pages != 0 && tp.cap >= length.value)
-    msg += "Two cards hold it: --parallel tp --kv-cache int8 (one request up to " + std::to_string(tp.cap) + "). ";
+    msg += "Two cards hold it: " + std::string(kTwoCardFlags) + " (one request up to " + std::to_string(tp.cap) + "). ";
   throw std::runtime_error(msg + "Use --max-len auto or at most " + std::to_string(pool.cap) + "." +
                            tower_note(vision_bytes));
 }
@@ -130,7 +134,8 @@ inline runtime::PoolShape served_tp_pool(const model::Inkling2Desc& d, const loa
     const auto int8 =
         ri::tp_pool_that_fits(d, w, seqs, capacity, reserve, limit, draft, chunk, true, int8_pass, vision_bytes);
     if (int8.pages != 0 && int8.cap >= length.value)
-      throw std::runtime_error(msg + "Add --kv-cache int8 (one request up to " + std::to_string(int8.cap) +
+      throw std::runtime_error(msg + "Add " + std::string(kInt8CacheFlag) + " (one request up to " +
+                               std::to_string(int8.cap) +
                                ") or use --max-len " + std::to_string(pool.cap) + " or less." +
                                tower_note(vision_bytes));
   }

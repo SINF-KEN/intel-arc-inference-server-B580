@@ -68,10 +68,10 @@ int main() {
   try { q38.shape(LinearId::kCount); } catch (const std::out_of_range&) { threw = true; }
   CHECK(threw);
 
-  // I3: LayerDesc::small_tensors is the loader's single source of truth, so it
+  // LayerDesc::small_tensors is the loader's single source of truth, so it
   // is asserted here rather than only inside the checkpoint test. Six GDN
   // entries, four FA; the offsets are loader/small_layout.h's constants and the
-  // decision of 2026-08-25 (RMSNorm fp32 (1+w), gated norm plain bf16) is what
+  // bakes (RMSNorm fp32 (1+w), gated norm plain bf16) are what
   // the bake column has to say.
   using model::SmallBake;
   using model::SmallBlock;

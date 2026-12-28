@@ -268,13 +268,13 @@ uint32_t MtpDims::hh_rows(uint32_t seqs) {
 // --- SlotDims --------------------------------------------------------------------
 
 namespace {
-// runtime::BatchRowTable (batch_rows.h): kWideRowsM rows of 32 B
+// runtime::BatchRowTable (batch_rows.h), and TreeRow (draft_tree.h) beside it: kWideRowsM rows of 32 B
 constexpr size_t kCtl = sizeof(Control), kTable = size_t{DecodeScratchDims::kWideRowsM} * 32;
 }  // namespace
 
 SlotSizes SlotDims::sizes(const model::ModelDesc& desc, uint32_t seqs, bool mtp, uint32_t kv_pages) {
   SlotSizes s;
-  if (seqs == 1) return s;
+  if (seqs == 1 && kv_pages == 0) return s;
   const size_t more = seqs - 1;
   s.states = mtp ? 0 : more * gdn_state_bytes(desc);
   s.rings = more * PersistentDims::sizes(0, desc).conv_ring;
@@ -283,7 +283,7 @@ SlotSizes SlotDims::sizes(const model::ModelDesc& desc, uint32_t seqs, bool mtp,
   return s;
 }
 // The controls block: [slot 1..seqs-1 Control][their head Control][rows][rows head][gather][draft head]
-// [rows table][head table][draft table].
+// [rows table][their trees' table][head table][draft table].
 size_t SlotDims::control_at(uint32_t /*seqs*/, uint32_t seq) { return size_t(seq - 1) * kCtl; }
 size_t SlotDims::head_control_at(uint32_t seqs, uint32_t seq) { return size_t(seqs - 1 + seq - 1) * kCtl; }
 size_t SlotDims::rows_control_at(uint32_t seqs) { return size_t(2 * (seqs - 1)) * kCtl; }
@@ -291,7 +291,8 @@ size_t SlotDims::rows_head_control_at(uint32_t seqs) { return rows_control_at(se
 size_t SlotDims::gather_control_at(uint32_t seqs) { return rows_control_at(seqs) + 2 * kCtl; }
 size_t SlotDims::draft_control_at(uint32_t seqs) { return rows_control_at(seqs) + 3 * kCtl; }
 size_t SlotDims::rows_table_at(uint32_t seqs) { return rows_control_at(seqs) + 4 * kCtl; }
-size_t SlotDims::head_table_at(uint32_t seqs) { return rows_table_at(seqs) + kTable; }
+size_t SlotDims::tree_table_at(uint32_t seqs) { return rows_table_at(seqs) + kTable; }
+size_t SlotDims::head_table_at(uint32_t seqs) { return tree_table_at(seqs) + kTable; }
 size_t SlotDims::draft_table_at(uint32_t seqs) { return head_table_at(seqs) + kTable; }
 
 bool EngineDims::deferred(const model::ModelDesc& desc) {
@@ -335,7 +336,7 @@ EnginePrefillSizes engine_prefill_sizes(const model::ModelDesc& desc, uint32_t c
   EnginePrefillSizes s;
   const size_t row = size_t{desc.hidden} * kBf16;
   if (mtp)
-    s.mtp_hid = mtp_prefill_hidden_bytes(desc, chunk_cap) + (kMaxPassRuns - 1) * row;
+    s.mtp_hid = mtp_prefill_hidden_bytes(desc, chunk_cap) + (kMaxPassParts - 1) * row;
   else
     s.head_rows = kMaxPassRuns * row;
   if (n_taps) s.df_taps = TapVerifyDims::prefill_taps_bytes(desc, n_taps, chunk_cap);
@@ -436,8 +437,13 @@ uint32_t prefill_int8_max_k(const model::ModelDesc& desc) {
   return int8_padded_k(desc.intermediate);
 }
 
+bool prefill_gdn_bundle(const model::ModelDesc& desc) {
+  const bool one = desc.gdn_k_heads == kernels::kRefGdnKHeads && desc.gdn_v_heads == kernels::kRefGdnVHeads;
+  return one || (desc.gdn_k_heads * 2 == kernels::kRefGdnKHeads && desc.gdn_v_heads * 2 == kernels::kRefGdnVHeads);
+}
+
 bool prefill_ab_on_gemm(const model::ModelDesc& desc) {
-  return desc.gdn_k_heads == kernels::kRefGdnKHeads && desc.gdn_v_heads == kernels::kRefGdnVHeads;
+  return prefill_gdn_bundle(desc);
 }
 
 size_t route_slab_bytes(const model::ModelDesc& desc, uint32_t first, uint32_t last) {

@@ -1,6 +1,6 @@
 // kol_pf_moe.cl - Kolibri-1's routed experts over a PREFILL chunk - everything of the MoE
 // block but the router GEMV (prefill/pf_gemv_bf16.cl), the route (Kolibri's kol_moe.cl kol_route, decode's
-// binary on grid (1, C)) and the grouped GEMMs (prefill/pf_moe_gemm.cl, unchanged, at
+// binary on grid (1, C)) and the grouped GEMMs (prefill/pf_moe_gemm.cl at
 // Kolibri's shapes). One binary (kernels::kolibri::pf_moe_variant), five entry points:
 //
 //   kol_pf_sort(route, hdr, tiles, row_tok, pair_row, C, tmax)        grid (1), WG PF_WG (256)
@@ -9,9 +9,8 @@
 //   kol_pf_dequant_dn(w_dn, w_sh_dn, hdr, out, b0, b1)                grid (D / 16, I / 64, b1 - b0), WG 16
 //   kol_pf_moe_combine(route, hdr, pair_row, y, mo, C)               grid (D / 256, C), WG 256
 //
-// Why not prefill/pf_moe.cl at Kolibri's defines - the three things this file
-// changes, the design (the sorted layout, the header, the tmax bound, the determinism argument) being
-// theirs, restated below:
+// Where it differs from prefill/pf_moe.cl (the sorted layout, the header, the tmax bound and the determinism
+// argument are shared, restated below):
 //
 //   * 384 experts. A byte-id sort stages the chunk's ids as BYTES (PF_E <= 255) and gives each lane ONE
 //     expert (PF_WG >= PF_E, 256 lanes at most). Here the ids are staged as ushort
@@ -226,12 +225,12 @@ KOL_PF_DEQUANT(kol_pf_dequant_dn, PF_INTER, PF_D)
 #if INK_PREFILL
 // The expert GEMMs' rows arrive as bf16 (pf_moe_q4gemm's OUT_BF16_LANES: each sum rounded once).
 // The softcapped SwiGLU of the gate||up GEMM's rows (atom 2p gate, 2p + 1 its up):
-// h = rne(4 tanh(g / 4) sigmoid(g) 25 tanh(u / 25)). As a pass of its own it is ~5x cheaper than in the GEMM's epilogue:
-// there the transcendentals ran at the GEMM's few 256-register threads. With q = e^(-|g| / 2) and p = e^(-2 |u| / 25),
+// h = rne(4 tanh(g / 4) sigmoid(g) 25 tanh(u / 25)). A pass of its own: in the GEMM's
+// epilogue the transcendentals would run at the GEMM's few 256-register threads. With q = e^(-|g| / 2) and p = e^(-2
+// |u| / 25),
 // tanh(|g| / 4) = (1 - q) / (1 + q), tanh(|u| / 25) = (1 - p) / (1 + p) and sigmoid(g) = 1 / (1 + q^2) (g >= 0) or
 // q^2 / (1 + q^2), so the three functions are two exps and one divide; below 1/16 a tanh is its series (1 - q loses
-// too many bits there). Against tanh / exp / divide each: 1.7e-5 of the outputs one bf16 step apart, none further
-// (a real 4,096-id chunk's rows at layers 2, 12, 22), and 0.57 ms a layer at 4k instead of 0.95-0.98.
+// too many bits there). Against tanh / exp / divide each: 1.7e-5 of the outputs one bf16 step apart, none further.
 // Four outputs a work-item (16-byte loads and an 8-byte store). The grid is sized for the sort's worst case; rows
 // past hdr[H_ROWS] belong to no tile and no work item of the down GEMM reads them, so their work-groups return at once.
 // SWIGLU_WG: its work-group (96; a `--parallel tp` card's 576 columns take 48).

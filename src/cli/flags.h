@@ -10,9 +10,9 @@
 //                 annotation names none, and the default by its spelling. Anything else is refused: with the
 //                 enumerators' `about`, --f x: use a (what a does), b (...) or c (...); without, --f expects a, b or c,
 //                 got 'x'. An enum with a `refuse_value(E, flag, value)` found by name lookup gets its say first (a
-//                 removed spelling's own refusal)
+//                 refusal of its own)
 //   Arg<T>        a std::string, uint32_t or enum, and whether the flag was given
-// A member annotated Hidden is parsed but left out of --help (an old flag name kept for scripts; the caller maps it).
+// A member annotated Hidden is parsed but left out of --help (another name of a flag, for scripts; the caller maps it).
 // The parser's own refusals: --x needs a value; unknown option '--y' and unexpected extra argument 'z' (after `usage`);
 // no positional argument: a snapshot directory or HF repo id is required (after `usage`).
 #include <cstdint>

@@ -30,7 +30,7 @@ build.ninja
 *.gch
 *.pch
 
-# ---- SYCL / oneAPI / Level Zero --------------------------------------------
+# ---- Compiled device code / Level Zero -------------------------------------
 # Offline-compiled device code: ocloc output, SPIR-V, LLVM IR, AOT blobs.
 # All regenerable from source; some are large.
 *.spv
@@ -44,7 +44,7 @@ build.ninja
 # icpx integration headers / temporaries
 *.integration.h
 *.integration.cpp
-# SYCL JIT + Level Zero on-disk caches
+# JIT + Level Zero on-disk caches
 .neo_cache/
 .cl_cache/
 .syclcache/
@@ -110,8 +110,7 @@ Thumbs.db
 .env
 *.local
 local.*
-# A .git moved aside before a history rewrite. Never part of the tree: the old
-# packs still hold everything a rewrite was meant to remove.
+# A .git moved aside before a history rewrite: never part of the tree.
 .git.pre-rewrite-*
 
 # Local worktrees and private notes

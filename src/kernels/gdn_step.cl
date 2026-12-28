@@ -1,11 +1,10 @@
 // gdn_step.cl - the gated delta-rule decode step: one GDN layer's depthwise
 // conv1d update + SiLU, the q/k l2norm, and the recurrent state update. 48 of
-// the model's 64 layers run this, `sycl-tla` has no example for it, and no
-// library implements it - it is the engine's original-work kernel.
+// the model's 64 layers run this.
 //
-// The maths is docs/03-models.md, "Layer math, verified against the modeling file"
+// The maths is docs/03-models.md, "Layer math"
 // (the GDN block), a transcription of `torch_recurrent_gated_delta_rule` and
-// `causal_conv1d_update`. Doc 03 wins over any other text, this comment
+// `causal_conv1d_update`. docs/03-models.md wins over any other text, this comment
 // included. `tests/kernels/gdn_ref.h` is the same chain on the host and repeats
 // every ordering statement below verbatim; the two must be edited together.
 //
@@ -27,7 +26,7 @@
 // Grid = (48 heads, 4 chunks), work-group 256 = **16 subgroups of 16 lanes**
 // (SIMD16, the project's width). Work-group `(h, c)` owns state columns
 // `[32c, 32c+32)` of head `h` - 192 work-groups per layer instead of the 48 a
-// head-per-group decomposition would give (docs/12-kernels.md). With
+// head-per-group decomposition would give. With
 // `lid = get_local_id(0)`, `sgid = lid / 16` and `lane = lid % 16`, work-item
 // `(sgid, lane)` owns the 8x2 state tile
 //
@@ -106,10 +105,7 @@
 //     `causal_conv1d_update`'s: it rolls the conv state left by one and drops
 //     the new input into the last column, then multiplies column `i` by
 //     `weight[i]` - so `conv_state[..., -1]` (the newest value) meets weight
-//     index `width − 1`, i.e. tap 3 here. Checked against the SYCL reference's
-//     decode path, `vllm-xpu-kernels/csrc/xpu/gdn_attn/causal_conv1d.hpp`, which
-//     fills `local_input[Width-1]` from the current token and sums
-//     `local_input[i] * local_weights[i]` over ascending `i`;
+//     index `width − 1`, i.e. tap 3 here;
 //   * `x_b = rne_bf16(silu_f32(conv))` - the activation's bf16 output;
 //   * l2norm sums squares of the widened bf16 in fp32 (tree above),
 //     `inv = 1.0f / sqrt(sum + 1e-6f)` - **never `rsqrt`**, which is a ~2 ulp
@@ -137,7 +133,7 @@
 #error "gdn_step: DTBIAS_OFF must be defined (src/kernels/CMakeLists.txt)"
 #endif
 
-// The qkv‖z GEMV's split-K slice count (model::Qwen35's table, docs/13-loader.md).
+// The qkv‖z GEMV's split-K slice count (model::Qwen35's table).
 // At S = 1 the fp32 `[S][M][N]` partials collapse to `[M][N]` and a token's row
 // base is `m·QKVZ_N`, which is what the `raw_b` load below assumes. If qkv‖z is
 // ever re-tuned to a wider split-K, that load must sum the slices the way
@@ -152,9 +148,8 @@
 #error "gdn_step assumes qkv||z runs S=1; the partials index must loop s otherwise"
 #endif
 
-// The model's dimensions (model::ModelDesc). Unset GDN_K_HEADS / GDN_V_HEADS (every
-// Qwen3.8 and Agnes command line, unchanged) they are Qwen3.8's, spelled token for
-// token as they always were. Another model's heads come in as
+// The model's dimensions (model::ModelDesc). Unset GDN_K_HEADS / GDN_V_HEADS they are Qwen3.8's.
+// Another model's heads come in as
 // -DGDN_K_HEADS / -DGDN_V_HEADS and the widths follow from them (16 / 32:
 // conv rows 8192, qkv||z 12288, b at column 32, 2 v-heads per k-head) - the binary is
 // named `_GK<k>V<v>` (kernels::gdn_suffix).
@@ -321,7 +316,8 @@ inline bool run_start(__global const uint* rows, uint m) {
 // launches. The build is M 16; launch ROW0 runs the list's rows ROW0 .. ROW0 + 15 (the host binds the partials, a||b
 // and gdn_o at that row) at position pos + ROW0, and takes two more arguments: `state_x`, the scratch state, and
 // `conv_x`, the conv scratch [48 rows][CONV_ROWS] of rows 16.. (the 32-deep ring keeps rows 0..15 only, so a rejected
-// row never overwrites the window the next step reads). ROW0 0 is today's launch (the replay, then its rows) and
+// row never overwrites the window the next step reads). ROW0 0 is the list's first launch (the replay, then its rows)
+// and
 // stores the state after its rows to state_x; ROW0 > 0 starts from state_x, replays nothing, reads its window from
 // the ring (rows < 16) or conv_x, writes its rows' conv inputs to conv_x and stores its state back to state_x. Every
 // row's recurrence inputs go to the pending rows at ROW0 + m. The recurrence, the norms and their order are the
@@ -356,8 +352,8 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 // the runs packed greedily in row order into at most M rows (a chunk closes before the run that would pass M). Every
 // work-group finds its chunk from the table itself (n_active <= WIDE_ROWS rows) and runs it as the M build runs its
 // rows - the partials, a||b, gdn_o and the table at the chunk's first row - so a run's arithmetic is the deferred row
-// build's at any width. lever: M 8 - a work-group a run of up to 8 rows (34 KB of SLM, three work-groups an Xe
-// core) instead of two runs at M 16 (49 KB, two), which doubled the 32-row step's waves; the host launches a chunk a
+// build's at any width. At M 8 a work-group is a run of up to 8 rows (34 KB of SLM, three work-groups an Xe
+// core); the host launches a chunk a
 // sequence (a chunk holds at least one run).
 #ifdef WIDE_ROWS
 #if !defined(BATCH_ROWS) || !defined(DEFERRED) || (M != 8 && M != 16)
@@ -365,7 +361,7 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 #endif
 #endif
 
-// RUNS (with DEFERRED, not BATCH_ROWS): the one-sequence DEFERRED step of up to RUNS (4 or 8) requests in one launch,
+// RUNS (with DEFERRED, not BATCH_ROWS): the one-sequence DEFERRED step of up to RUNS (4, 8 or 16) requests in one launch,
 // grid dimension 2 the request. The segment table is two words after the pointers (src/kernels/runs_table.h): byte z
 // of `run_r0` is request z's first row in the list and byte z of `run_n` its rows (the list's runs, back to back: 4
 // rows each, or beside the drafter 8 and 4); request z's rows are rows run_r0 .. run_r0 + run_n - 1 of the partials,
@@ -383,7 +379,12 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 #define GDN_RUN_ARGS(z)                                                                                          \
   , __global const uint *restrict ctrl##z, __global ushort *restrict conv_ring##z, __global float *restrict state##z, \
       __global uchar *restrict pend##z
-#if RUNS == 8
+#if RUNS == 16
+#define RUNS_PTRS4                                                                                                 \
+  GDN_RUN_ARGS(1) GDN_RUN_ARGS(2) GDN_RUN_ARGS(3) GDN_RUN_ARGS(4) GDN_RUN_ARGS(5) GDN_RUN_ARGS(6) GDN_RUN_ARGS(7)  \
+  GDN_RUN_ARGS(8) GDN_RUN_ARGS(9) GDN_RUN_ARGS(10) GDN_RUN_ARGS(11) GDN_RUN_ARGS(12) GDN_RUN_ARGS(13)             \
+  GDN_RUN_ARGS(14) GDN_RUN_ARGS(15) RUNS_TABLE_ARGS
+#elif RUNS == 8
 #define RUNS_PTRS4 \
   GDN_RUN_ARGS(1) GDN_RUN_ARGS(2) GDN_RUN_ARGS(3) GDN_RUN_ARGS(4) GDN_RUN_ARGS(5) GDN_RUN_ARGS(6) GDN_RUN_ARGS(7) RUNS_TABLE_ARGS
 #else
@@ -400,10 +401,7 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 // and every lane by sub_group_broadcast; row m's update, its o and row m + 1's decay and kv are one pass over the
 // column. The column work-items read their columns and replay the committed rows (kf, v and scalars straight from the
 // pending rows) while the other work-items convolve; each row's two l2norms are then a sub-group's (section 3a's tree,
-// its last strides by xor shuffle) and its decay and beta one lane's, shared through SLM - two barriers a step. The
-// band-tree build at 8 rows spent a barrier, two SLM trees and every work-item's head scalars a row:
-// qwen4exp_kernels_test --bench-gdn-cols, Qwen4-35B-A3B's 16 / 32 heads, 8 rows 39.9 -> 17.4 us a layer, the tp card's
-// 8 / 16 21.4 -> 11.1.
+// its last strides by xor shuffle) and its decay and beta one lane's, shared through SLM - two barriers a step.
 // With BATCH_ROWS (the 2..8-row lists of several sequences): the first run's sequence is read and replayed before
 // section 1 as the one sequence's is, each later run's at its turn in section 3 (its state from `src`, its pending rows
 // from its slot's), and every run's rows go through the same column chain - no barrier between runs, the rows' SLM
@@ -445,9 +443,8 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 // GDN_PREP (with WIDE_ROWS): the 16- and 32-row steps in two launches. gdn_rows_prep - a work-group a (k-head, row) -
 // runs section 1's conv1d + SiLU for the row's channels of that k-head (its q, its k, its V_PER_K heads' v), the conv
 // ring's write, the row's two l2norms (section 3a's terms, tree and rounding) and its heads' decay and beta, into
-// `prep`; then gdn_step reads them instead of computing them. Every work-group of the one-launch build ran that part
-// for its head and column chunk - each k-head's q / k conv and norms 4 x V_PER_K times (3.3 of the 32-row step's
-// 10.75 ms on one card). A row's conv window is section 1's: its run's earlier rows from the qkv partials (their
+// `prep`; then gdn_step reads them instead of computing them. The one-launch build runs that part in every work-group, so
+// each k-head's q / k conv and norms 4 x V_PER_K times. A row's conv window is section 1's: its run's earlier rows from the qkv partials (their
 // raw bf16), the positions before its run from the ring (below position 0: 0). The values are the one-launch build's,
 // bit for bit. `prep` (fp32 words): qf [WIDE_ROWS][KHEADS][DIM], kf the same, {decay, beta} [WIDE_ROWS][HEADS], then
 // v as bf16 [WIDE_ROWS][HEADS][DIM].
@@ -483,15 +480,15 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 #endif
 
 // ---------------------------------------------------------------------------
-// NORMS_BATCHED: the SPEC_SLOTS builds at M >= 2, and (verify-cost-m8) every DEFERRED build
+// NORMS_BATCHED: the SPEC_SLOTS builds at M >= 2, and every DEFERRED build
 // ---------------------------------------------------------------------------
 // The rows' l2norms do not depend on the state, so these builds take every row's two trees before the recurrence:
 // the same terms, the same pairwise tree and the same rounding as a row's own (each row keeps its own SLM row), with
-// one set of barriers for all rows instead of one a row. The recurrence then double-buffers kv_red / o_red by row
-// parity, so the barrier that guarded their reuse goes: a row writes the buffer row m - 2 used, and every work-item
+// one set of barriers for all rows. The recurrence then double-buffers kv_red / o_red by row
+// parity, so their reuse needs no barrier: a row writes the buffer row m - 2 used, and every work-item
 // has passed row m - 1's barriers - after its last read of row m - 2's - before that write. Arithmetic, and so every
-// row's state, gdn_o and ring, is bitwise the per-row form's (gdn_step_slots_test). Every other build (M = 1 but
-// DEFERRED's, the plain and BATCH_ROWS builds) preprocesses to the tokens it always had: QF / KF / KVR / OR expand to the old names.
+// row's state, gdn_o and ring, is bitwise the per-row form's (gdn_step_slots_test). In every other build (M = 1 but
+// DEFERRED's, the plain and BATCH_ROWS builds) QF / KF / KVR / OR are the plain names.
 #if (defined(SPEC_SLOTS) && M > 1) || defined(DEFERRED) || GDN_ROW1
 #define NORMS_BATCHED 1
 #define QF(i) rq[m][i]
@@ -526,8 +523,8 @@ inline void band_sum(__local float (*r)[CHUNK_V], uint lane, float* x0, float* x
 #if defined(DEFERRED) && defined(BATCH_ROWS) && defined(WIDE_ROWS)
 // LANE_BANDS (the 16- and 32-row steps of several sequences): a work-item's k band is its LANE and its two columns
 // 32c + sgid and 32c + sgid + 16, so a column's 16 band partials sit in one sub-group and its tree is a butterfly of
-// shuffles - no SLM and no barrier a row (32 rows 11.32 -> 10.73 ms a step, 16 rows 5.97 -> 5.39; the 8-row step
-// lost, 4.41 -> 4.66, and keeps the band tree). Each step adds a value and its xor partner's, so after the stride-8 step lane s holds
+// shuffles - no SLM and no barrier a row (the 8-row step is faster on the
+// band tree and keeps it). Each step adds a value and its xor partner's, so after the stride-8 step lane s holds
 // band s + band s + 8 (s < 8) or its commuted twin, after stride 4 band_sum's a[s] at stride 4, and so on: every lane
 // ends with band_sum's a[0], bit for bit (IEEE addition commutes). The per-band fma chains (ascending kk) are band_sum's
 // inputs unchanged, so every value is the band-tree kernel's.
@@ -749,9 +746,8 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   __local float o_red[SG][CHUNK_V];        // o  band partials
 #endif
 #ifdef DEFERRED
-  // the replayed rows' kf, REP_ROWS at a time (a replay of up to PR = 64 rows reloads it every REP_ROWS rows;
-  // the rows run in the same order, so nothing but the SLM size changes - [PR] rows took the 16-row and first-link
-  // builds from 4.9 to 9.8 ms a token, measured).
+  // the replayed rows' kf, REP_ROWS at a time (a replay of up to PR = 64 rows reloads it every REP_ROWS rows; the
+  // rows run in the same order; [PR] rows of SLM would halve the 16-row and first-link builds' speed).
 #define REP_ROWS 16
   __local float rep_k[REP_ROWS][DIM];
   __local float rep_red[2][SG][CHUNK_V];   // their kv band partials, by row parity
@@ -938,8 +934,7 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
       {   // the row's ancestors at depth d - 3 .. d - 1 (header, TREE): win2 the parent, win0 the great-grandparent.
           // Its ancestors are anc[m]'s other bits, deepest the highest; their raw bf16 from SLM, where this work-item
           // left its channel's rows; below the anchor the ring's three positions read before the rows. The tree's
-          // words come from registers (td / ta, read once): a load a row and a ring read a position took the chain
-          // tree's step from 24.9 to 32.9 us a layer, its recurrence alone ~2.
+          // words come from registers (td / ta, read once): a load a row costs more than the row's recurrence.
         const int dm = (int)((td[m / 4] >> (8 * (m % 4))) & 0xFFu);
         uint an = ((ta[m / 2] >> (16 * (m % 2))) & 0xFFFFu) & ~(1u << m);
         float w[3];
@@ -1571,7 +1566,7 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
       }
     }
 #endif
-    // The recurrence (doc 03), pure fp32 - nothing below rounds.
+    // The recurrence (docs/03-models.md), pure fp32 - nothing below rounds.
     for (uint kk = 0; kk < BAND_K; ++kk) {          // S *= exp(g)
       S[kk][0] *= decay;
       S[kk][1] *= decay;

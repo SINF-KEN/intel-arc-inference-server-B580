@@ -1,10 +1,12 @@
 #pragma once
 // b70-serve's routes for d1-Omni-2B and d1-2B (cli/d1.h): the decision routes (the questions in, the answers out) and
-// the raw slots route (one pass a sequence).
+// the raw slots route (up to 8 waiting sequences in one pass).
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <exception>
 #include <format>
 #include <functional>
 #include <map>
@@ -12,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <print>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -27,6 +30,7 @@
 #include "runtime/lfm3/decide.h"
 #include "server/api_key.h"
 #include "server/metrics.h"
+#include "server/toolcall.h"
 
 namespace cli::d1 {
 
@@ -48,7 +52,7 @@ inline std::string base64(const void* data, size_t n) {
 // d1-Omni-2B's audio: a request body may reach 256 MiB (600 s of 48 kHz stereo 16-bit WAV is 154 MB in base64), and
 // the requests being answered hold at most 2 GiB of decoded audio together (their clips' 16 kHz samples, fp32); a
 // request that would pass it is answered 503 with Retry-After.
-inline constexpr size_t kAudioBodyBytes = size_t(256) << 20, kLiveAudioBytes = size_t(2) << 30;
+inline constexpr size_t kAudioBodyBytes = size_t(256) << 20;
 
 // The decoded audio a request holds, counted against the live budget while it is answered; ok() false when the budget
 // had no room for it (nothing is held then).
@@ -140,6 +144,89 @@ class Meter {
   double audio_seconds_ = 0;
 };
 
+// Up to kMaxSeqs waiting sequences in one pass (runtime::lfm3::Pass::run over a list: each answer bitwise its
+// sequence's own pass). A request queues its sequences; whoever holds the pass lock takes the oldest waiting ones (at
+// most kPassRows rows together) and runs them, so requests that arrive while a pass runs share the next one. A pass
+// that throws runs its sequences again one at a time, so a bad sequence fails only its own request.
+class Packer {
+ public:
+  static constexpr size_t kMaxSeqs = 8;
+  Packer(runtime::lfm3::Pass& pass, std::mutex& one_pass) : pass_(pass), one_pass_(one_pass) {}
+  std::vector<runtime::lfm3::Answer> run(std::span<const runtime::lfm3::Sequence* const> seqs) {
+    std::vector<Job> jobs(seqs.size());
+    {
+      const std::lock_guard<std::mutex> g(queue_);
+      for (size_t i = 0; i < seqs.size(); ++i) {
+        jobs[i].s = seqs[i];
+        waiting_.push_back(&jobs[i]);
+      }
+    }
+    for (;;) {
+      const std::lock_guard<std::mutex> p(one_pass_);
+      std::vector<Job*> batch;
+      {
+        const std::lock_guard<std::mutex> g(queue_);
+        bool mine = true;
+        for (const Job& j : jobs) mine = mine && j.done;
+        if (mine) break;
+        size_t rows = 0;
+        while (!waiting_.empty() && batch.size() < kMaxSeqs &&
+               rows + waiting_.front()->s->ids.size() <= runtime::lfm3::kPassRows) {
+          rows += waiting_.front()->s->ids.size();
+          batch.push_back(waiting_.front());
+          waiting_.pop_front();
+        }
+        if (batch.empty() && !waiting_.empty()) {   // one sequence past the rows: its own pass refuses it
+          batch.push_back(waiting_.front());
+          waiting_.pop_front();
+        }
+      }
+      run_batch(batch);
+    }
+    std::vector<runtime::lfm3::Answer> out;
+    for (Job& j : jobs) {
+      if (j.error) std::rethrow_exception(j.error);
+      out.push_back(std::move(j.answer));
+    }
+    return out;
+  }
+
+ private:
+  struct Job {
+    const runtime::lfm3::Sequence* s = nullptr;
+    runtime::lfm3::Answer answer;
+    std::exception_ptr error;
+    bool done = false;
+  };
+  // under the pass lock
+  void run_batch(const std::vector<Job*>& batch) {
+    std::vector<const runtime::lfm3::Sequence*> p;
+    for (const Job* j : batch) p.push_back(j->s);
+    std::vector<runtime::lfm3::Answer> got;
+    try {
+      got = pass_.run(p);
+    } catch (...) {
+      if (batch.size() == 1) {
+        const std::lock_guard<std::mutex> g(queue_);
+        batch[0]->error = std::current_exception();
+        batch[0]->done = true;
+        return;
+      }
+      for (Job* j : batch) run_batch({j});
+      return;
+    }
+    const std::lock_guard<std::mutex> g(queue_);
+    for (size_t i = 0; i < batch.size(); ++i) {
+      batch[i]->answer = std::move(got[i]);
+      batch[i]->done = true;
+    }
+  }
+  runtime::lfm3::Pass& pass_;
+  std::mutex& one_pass_;
+  std::mutex queue_;
+  std::deque<Job*> waiting_;
+};
+
 // b70-serve d1: POST /v1/d1/slots runs one sequence -
 //   {"ids": [...], "state_len": S, "question": [...] (-1 on the state), "slot_rows": [...], "head_rows": [...],
 //    "head_ids": [[...], ...] (optional, one list a head row), "state_rows": R, "media": [clip, ...] (optional)}
@@ -160,12 +247,12 @@ class Meter {
 // every sequence that reads it. `model` names the responses' model field. `audio_budget`: the live decoded audio
 // (kLiveAudioBytes; the test sets a small one).
 // GET /health answers 200 once the model is loaded; GET /ready too, and 503 {"status":"full"} while `max_queued`
-// requests already wait for the one pass running (--max-queued-requests): one more is refused with 429 and Retry-After.
-// A non-empty `api_key` (--api-key) refuses a request to the routes but /health, /ready and /metrics that sends another
-// key with 401 (server/api_key.h). `listening` runs once the model is loaded, before the port is taken; `server` is
-// set while it listens.
+// requests already wait for the pass running (--max-queued-requests): one more is refused with 429 and Retry-After.
+// Non-null `api_keys` (--api-key, --api-keys) refuse a request to the routes but /health and /ready (and /metrics with
+// an unnamed key) that sends another key or none with 401 (server/api_key.h); named keys' limits are the chat server's
+// alone. `listening` runs once the model is loaded, before the port is taken; `server` is set while it listens.
 inline int serve(const std::string& path, bool w8a8, const std::string& model, const std::string& host, int port,
-                 bool metrics, std::optional<uint32_t> max_queued, const std::string& api_key,
+                 bool metrics, std::optional<uint32_t> max_queued, std::shared_ptr<server::ApiKeys> api_keys,
                  std::function_ref<void()> listening,
                  std::atomic<httplib::Server*>& server, size_t audio_budget = kLiveAudioBytes) {
   l0::Context ctx(0);
@@ -174,9 +261,10 @@ inline int serve(const std::string& path, bool w8a8, const std::string& model, c
   if (runtime::lfm3::has_audio(path)) encoder.emplace(ctx, path);
   const runtime::lfm3::Decider decider(loader::resolve_snapshot(path));
   std::mutex one_pass;
+  Packer packer(pass, one_pass);
   httplib::Server svr;
   if (encoder) svr.set_payload_max_length(kAudioBodyBytes);
-  server::require_api_key(svr, api_key);
+  server::require_api_key(svr, std::move(api_keys));
   const auto error = [](httplib::Response& r, int status, const std::string& message) {
     r.status = status;
     r.set_content(nlohmann::json{{"error", {{"message", message}, {"type", "invalid_request_error"}}}}.dump(),
@@ -246,13 +334,13 @@ inline int serve(const std::string& path, bool w8a8, const std::string& model, c
       features.push_back(audio::features(c.samples));
       seconds += double(c.samples.size()) / audio::kTargetRate;
     }
-    std::vector<std::shared_ptr<const std::vector<uint16_t>>> rows;
+    std::vector<runtime::lfm3::MediaRows> rows;
     {
       const std::lock_guard<std::mutex> g(one_pass);
       for (const std::vector<uint16_t>& f : features) {
         runtime::lfm3::AudioEncoder::Encoded e = encoder->encode(f);
         ms += e.ms;
-        rows.push_back(std::make_shared<const std::vector<uint16_t>>(std::move(e.rows)));
+        rows.push_back({0, e.n, std::shared_ptr<const void>(e.rows, e.rows->ptr())});
       }
     }
     if (meter) meter->audio(clips.size(), seconds);
@@ -263,6 +351,7 @@ inline int serve(const std::string& path, bool w8a8, const std::string& model, c
     std::vector<runtime::lfm3::Plan> plans;
     nlohmann::ordered_json body;
     try {   // every request of a batch is checked before the card runs any
+      if (server::json_nests_past(req.body)) throw runtime::lfm3::Refused(server::body_too_deep());
       body = nlohmann::ordered_json::parse(req.body);
       if (body.is_array()) {
         for (size_t i = 0; i < body.size(); ++i) {
@@ -293,13 +382,11 @@ inline int serve(const std::string& path, bool w8a8, const std::string& model, c
           const auto rows = encode(plan.clips, ms);
           for (size_t g = 0; g < plan.sequences.size(); ++g)
             for (const runtime::lfm3::Plan::Run& run : plan.groups[g].runs)
-              plan.sequences[g].media.emplace_back(run.row, rows[run.clip]);
+              plan.sequences[g].media.push_back({run.row, rows[run.clip].n, rows[run.clip].bf16});
         }
-        std::vector<runtime::lfm3::Answer> passes;
-        for (const runtime::lfm3::Sequence& s : plan.sequences) {
-          const std::lock_guard<std::mutex> g(one_pass);
-          passes.push_back(pass.run(s));
-        }
+        std::vector<const runtime::lfm3::Sequence*> seqs;
+        for (const runtime::lfm3::Sequence& s : plan.sequences) seqs.push_back(&s);
+        const std::vector<runtime::lfm3::Answer> passes = packer.run(seqs);
         nlohmann::ordered_json a = decider.answer(plan, passes, pass.desc().hidden);
         tokens += a["usage"].value("input_tokens", uint64_t(0));
         questions += a["answers"].size();
@@ -317,6 +404,7 @@ inline int serve(const std::string& path, bool w8a8, const std::string& model, c
   svr.Post("/v1/systemone", queued(decisions));
   svr.Post("/v1/d1/slots", queued([&](const httplib::Request& req, httplib::Response& r) {
     try {
+      if (server::json_nests_past(req.body)) throw runtime::lfm3::Refused(server::body_too_deep());
       const nlohmann::ordered_json j = nlohmann::ordered_json::parse(req.body);
       runtime::lfm3::Sequence s;
       s.ids = j.at("ids").get<std::vector<uint32_t>>();
@@ -359,10 +447,10 @@ inline int serve(const std::string& path, bool w8a8, const std::string& model, c
       double audio_ms = 0;
       if (!clips.empty()) {
         const auto rows = encode(clips, audio_ms);
-        for (size_t c = 0; c < clips.size(); ++c) s.media.emplace_back(runs[c].first, rows[c]);
+        for (size_t c = 0; c < clips.size(); ++c) s.media.push_back({runs[c].first, rows[c].n, rows[c].bf16});
       }
-      const std::lock_guard<std::mutex> g(one_pass);
-      const runtime::lfm3::Answer a = pass.run(s);
+      const runtime::lfm3::Sequence* one = &s;
+      const runtime::lfm3::Answer a = std::move(packer.run(std::span(&one, 1)).front());
       nlohmann::json out{{"slot_hidden", base64(a.slot_hidden.data(), a.slot_hidden.size() * 2)},
                          {"logits", base64(a.logits.data(), a.logits.size() * 2)},
                          {"state_hidden", base64(a.state_hidden.data(), a.state_hidden.size() * 2)},
@@ -374,9 +462,9 @@ inline int serve(const std::string& path, bool w8a8, const std::string& model, c
     }
   }));
   listening();
-  std::print(stderr, "{} on {}: http://{}:{}/v1/decisions (also /v1/systemone; one pass a sequence of up to {} "
-             "questions), /v1/d1/slots ({}, {:.2f} GB of weights{})\n", pass.desc().name, ctx.name(), host, port,
-             decider.set_size(), w8a8 ? "W8A8" : "bf16", pass.weight_bytes() / 1e9,
+  std::print(stderr, "{} on {}: http://{}:{}/v1/decisions (also /v1/systemone; a sequence of up to {} "
+             "questions, up to {} sequences in one pass), /v1/d1/slots ({}, {:.2f} GB of weights{})\n", pass.desc().name, ctx.name(), host, port,
+             decider.set_size(), Packer::kMaxSeqs, w8a8 ? "W8A8" : "bf16", pass.weight_bytes() / 1e9,
              encoder ? std::format("; audio input on, encoder {:.2f} GB", encoder->weight_bytes() / 1e9) : "");
   if (meter)
     std::print(stderr, "metrics: http://{}:{}/metrics (vLLM metric names where one fits, b70:d1_* for the rest; vLLM's "

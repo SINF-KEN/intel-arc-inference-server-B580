@@ -1,7 +1,7 @@
 # name        source                              pin                                       sha256
 # json header: third_party/json/nlohmann/json.hpp (kept at the include path minja uses)
 json          https://github.com/nlohmann/json   v3.12.0                                  aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63
-minja         https://github.com/google/minja    021c2293c187789ef13d56c6cfd89c9b134fd80f  8ce4ea4dfe0332c0384ad626774c3b86beb0498af7d1bc47a24c3b3ac4768320 593f0f70d722074a0cb048f394e42e0ed480e803bc0ed06975ae2917f86ff395
+minja         https://github.com/google/minja    021c2293c187789ef13d56c6cfd89c9b134fd80f  eeaf5d71f9ba3160b7a070eb28520b84fcbf22b5550ecec227848edf96974e8b 37960d2021e19d13d18e55c4704934a9e041fe8df15de154525960ff7e49ecce
 httplib       https://github.com/yhirose/cpp-httplib v0.54.1                                 5933c14b2d0f45212925ed18ca579841f5fce717f431fc20cec712423e905b10
 stb_image     https://github.com/nothings/stb        1da9ade1e66195252114f5da497f244704a6c58d  3ba32d9bb1e7fe356caa78ba95b723568fcd752b958b9143185744dda7fad758
 dr_mp3        https://github.com/mackron/dr_libs dfbebc36e7a17a0f9511798c1bd77d96f0e74413  bd539c0cafee96a73b6075607aa3caae375ca1eda7eeb8479b87b33b16212570
@@ -43,8 +43,13 @@ dr_flac       https://github.com/mackron/dr_libs dfbebc36e7a17a0f9511798c1bd77d9
 #                      reverse (upstream took no argument; Jinja's default folds case, now so too - no other vendored
 #                      template calls it); tojson's separators and sort_keys (Python's json.dumps of them, transformers'
 #                      tojson filter); a trailing comma in a dict or list literal; the float filter.
+#   minja.hpp          b70 patch (Muse Glimmer 1.5's template), against Jinja2 3.1.6 in minja_ext_cases.json (unique_sort):
+#                      the unique and sort filters with case_sensitive and reverse.
 #   chat-template.hpp  b70 patch (spec 24e): the rewrite's "Failed to parse arguments" notice is printed once per process
 #                      (tests/tokenizer/minja_ext_test.cc, case_tool_call_probe_pythonic).
+#   minja.hpp          b70 patch (tests/tokenizer/minja_ext_test.cc, case_long_integers): str() of an unsigned integer above
+#                      2^63 - 1 (upstream printed it negative), and an integer of more than 64 bits, which the server passes
+#                      as a binary value holding its digits, printed as Python prints the int by str() and tojson.
 # The Qwen3.8 / Agnes template tests are unchanged by them (byte-identical renders).
 #
 # stb_image (third_party/stb/stb_image.h, v2.34; public domain or MIT) decodes the images every model's vision input

@@ -33,14 +33,30 @@ const std::string& kernel_dir() {
   return dir;
 }
 
+namespace {
+bool own_binaries_only() {   // B70_EXTRA_KERNELS=0: the variant's own binary even where an extra form is built
+  const char* use_extra = std::getenv("B70_EXTRA_KERNELS");
+  return use_extra && std::string(use_extra) == "0";
+}
+}  // namespace
+
 std::string variant_path(const std::string& dir, const std::string& variant) {
   std::error_code ec;
   const std::string extra = dir + "/extra_" + variant + ".bin";
-  const char* use_extra = std::getenv("B70_EXTRA_KERNELS");   // "0": the variant's own binary even where an extra form is built
-  if (!(use_extra && std::string(use_extra) == "0") && std::filesystem::exists(extra, ec)) return extra;
+  if (!own_binaries_only() && std::filesystem::exists(extra, ec)) return extra;
   return dir + "/" + variant + ".bin";
 }
 
 std::string path(const std::string& variant) { return variant_path(kernel_dir(), variant); }
+
+std::string variant_for(const std::string& dir, const std::string& use, const std::string& variant) {
+  std::error_code ec;
+  const std::string second = use + "_" + variant;
+  return !own_binaries_only() && std::filesystem::exists(dir + "/" + second + ".bin", ec) ? second : variant;
+}
+
+std::string variant_for(const std::string& use, const std::string& variant) {
+  return own_binaries_only() ? variant : variant_for(kernel_dir(), use, variant);
+}
 
 }  // namespace kernels

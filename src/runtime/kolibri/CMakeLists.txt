@@ -2,7 +2,7 @@
 # its capture; the qwen3_5 path is untouched).
 #
 # b70_kolibri_plan: the allocations' sizes and the planner as device-free arithmetic (kolibri_sizes.cc) - host only,
-# so tests/runtime/kolibri_plan_test.cc runs on the Mac. It reuses runtime::format_memory and the max_len grid from
+# so tests/runtime/kolibri_plan_test.cc runs without a card. It reuses runtime::format_memory and the max_len grid from
 # b70_plan, and the loader's byte formulas (header-only loader/kolibri1_layout.h).
 add_library(b70_kolibri_plan STATIC kolibri_sizes.cc)
 target_include_directories(b70_kolibri_plan PUBLIC ${CMAKE_SOURCE_DIR}/src)

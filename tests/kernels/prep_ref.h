@@ -22,8 +22,8 @@
 //   1. **`1.0f / sqrt(x)`, never `rsqrt`.** OpenCL's `rsqrt` (and the host's)
 //      is a ~2 ulp approximation with no cross-implementation guarantee, so a
 //      bit-exact comparison through it is not available. Correctly rounded
-//      `sqrt` followed by a correctly rounded divide is (the decision recorded
-//      2026-08-25; docs/12-kernels.md, "Rounding discipline").
+//      `sqrt` followed by a correctly rounded divide is
+//      (docs/12-kernels.md, "Rounding discipline").
 //   2. **The square-accumulate is an explicit `fma`.** `sum += v*v` may or may
 //      not be contracted into a fused multiply-add by either compiler; writing
 //      the fusion explicitly on both sides removes the question. The variance
@@ -206,7 +206,7 @@ inline void silu_mul(const float* partials, uint16_t* x_out, uint32_t M, uint32_
     }
 }
 
-// prep_gated_head: Qwen3_5RMSNormGated over one GDN v-head (doc 03).
+// prep_gated_head: Qwen3_5RMSNormGated over one GDN v-head (docs/03-models.md).
 //   o_b = rne(gdn_o[m][h][i])                       (recurrence output -> bf16)
 //   z_b = rne(Σ_s qkvz[s][m][kZOff + h·128 + i])
 //   var = mean_i(f32(o_b)²)                         (128-lane tree, order above)

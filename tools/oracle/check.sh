@@ -3,8 +3,7 @@
 # them - the writer's own asserts are not evidence. Checks `tokens` length and
 # distinctness, `resid.L63`/`logits` finiteness and range, the metadata, and
 # decodes the continuation back to text through tokenize.py. Run from the repo
-# root on the GPU machine, after tools/oracle/golden.sh. Output is the block quoted in
-# "Sanity checks on the written files" in tools/oracle/README.md.
+# root on the GPU machine, after tools/oracle/golden.sh.
 #
 # OUT_DIR selects the golden set, and the checkpoint must be the one that set
 # was dumped from -- the decode step at the end reads the tokenizer out of

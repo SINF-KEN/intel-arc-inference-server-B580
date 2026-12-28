@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -12,6 +13,7 @@
 #include "runtime/prefill/chunk_media.h"
 #include "runtime/prefill/context.h"
 #include "runtime/prefill/kernels.h"
+#include "runtime/prefill/tp_i8_sums.h"
 #include "runtime/prefill_backend.h"
 
 namespace runtime::prefill {
@@ -77,7 +79,8 @@ struct PrefillSlot {
 // positions pos .. pos + rows - 1, its own state (`slot`: step_chunk's PrefillSlot; null, the buffers' own) and its
 // Control `ctrl` (pos / n_active set by the caller, as before a chunk); `taps` step_chunk's for the run's rows, r0
 // counted from the run's first row. The caller has uploaded every run's ids into `s.ids` at its row0. The runs are
-// contiguous from row 0 in order, together at most the chunk cap, each slot at most once.
+// contiguous from row 0 in order, together at most the chunk cap, each slot at most once but for a prompt's two parts
+// (pass_error).
 //
 // The embedding, every linear, norm and residual fold run ONCE over all the pass's rows; each
 // layer's GDN chain and attention (prep, attention, gate; at int8 its widening) run once a run, one run after the
@@ -85,12 +88,16 @@ struct PrefillSlot {
 // reads and writes only its own rows and state. A run's results are bitwise its alone chunk's where the pass's width
 // takes the same kernel class as the run's own (the linears are row-independent within a class); otherwise they
 // differ by the other class's bf16 rounding. One run is step_chunk, launch for launch.
+// Two runs of one pass may be a prompt's rows and the rows behind them: the second goes on from the state the first
+// leaves. `state_at` (a snapshot point at the run's end) is called behind the run's rows of every GDN layer with the
+// layer's ordinal: it appends the copies of that layer's state and ring, which the next run rewrites.
 struct PassRun {
   uint32_t row0 = 0, rows = 0, pos = 0;
   void* ctrl = nullptr;
   const PrefillSlot* slot = nullptr;
   const PrefillTaps* taps = nullptr;
   const ChunkMedia* media = nullptr;
+  const std::function<void(uint32_t gdn)>* state_at = nullptr;
 };
 // Optional capture of per-layer GDN (qkvz_partials, ab_out) inputs during a short
 // speculative verify pass so partial rejection can replay only gdn_chunk (~1.5 ms)
@@ -101,6 +108,44 @@ struct GdnRecord {
   void* ab = nullptr;
   size_t ab_layer_bytes = 0;
 };
+// What step_pass refuses about a pass's runs over `layers` layers and `max_len` positions, null where it takes them.
+inline const char* pass_error(std::span<const PassRun> runs, uint32_t max_len, uint32_t layers) {
+  for (size_t i = 0; i < runs.size(); ++i) {
+    const PassRun& r = runs[i];
+    if (r.rows == 0 || r.ctrl == nullptr) return "a run without rows or Control";
+    if (r.row0 != (i == 0 ? 0 : runs[i - 1].row0 + runs[i - 1].rows)) return "the runs are not contiguous in order";
+    if (size_t(r.pos) + r.rows + (r.slot ? r.slot->kv_base : 0) >
+        size_t(r.slot && r.slot->positions ? r.slot->positions : max_len))
+      return "a run's pos + rows exceeds its slot's positions";
+    if (r.taps && !(r.taps->dst && r.taps->sites && r.taps->sites->size() == size_t(layers) + 1 && r.taps->sites->back().empty()))
+      return "a run's taps do not cover every layer, or tap the final norm's fold";
+    for (size_t j = 0; j < i; ++j) {
+      if (runs[j].ctrl == r.ctrl) return "two runs with one Control in a pass";
+      // the rows behind a snapshot point right after those up to it: they go on from the state left there
+      const bool goes_on = j + 1 == i && runs[j].state_at != nullptr && r.pos == runs[j].pos + runs[j].rows;
+      if (runs[j].slot == r.slot && !goes_on) return "two runs of one slot in a pass";
+    }
+  }
+  return nullptr;
+}
+// A pass's parts, in order: each run `k` of a call (its `n` ids from position base[k], a snapshot point `snap` inside or
+// 0) whole, or its rows up to the point and those behind it. `to_snap`: the part ends at its run's point.
+struct PassPart {
+  uint32_t k = 0, pos = 0, rows = 0, row0 = 0;
+  bool to_snap = false;
+};
+template <class Run>
+std::vector<PassPart> pass_parts(std::span<const Run> runs, std::span<const uint32_t> base) {
+  std::vector<PassPart> parts;
+  uint32_t row0 = 0;
+  for (uint32_t k = 0; k < runs.size(); ++k) {
+    const uint32_t to = runs[k].snap != 0 ? runs[k].snap - base[k] : 0;
+    if (to != 0) parts.push_back({k, base[k], to, row0, true});
+    parts.push_back({k, base[k] + to, runs[k].n - to, row0 + to, false});
+    row0 += runs[k].n;
+  }
+  return parts;
+}
 void step_pass(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m, uint32_t max_len,
                std::span<const PassRun> runs, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem,
                l0::Mem& kv_v_mem, const KvLayout& kv, PrefillBackend backend, Int8State* q,
@@ -136,22 +181,38 @@ void step_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::L
 //            output and the landing buffer the peer's crossing filled) - into io.resid, then pf_norm_finish with
 //            the unit's norm: the layer's input norm into x (mixer) or its post-attention norm into mixer_out (MLP)
 //   then     the unit's body - walk_layers' launches for that half-layer at the card's shapes (step.cc mixer_body /
-//            mlp_body) - its row-parallel linear (out_proj, o_proj, down) writing this card's half into io.own
-//            (fp32 [pad256(C)][hidden]); the caller rounds it to the bf16 words that cross (tp_pack), which must
-//            survive until the next unit's fold.
+//            mlp_body) - its row-parallel linear (out_proj, o_proj, down) writing this card's half as the bf16 words
+//            that cross into io.own_b where tp_half_bf16(C), else fp32 into io.own (both [pad256(C)][hidden]), which
+//            the caller rounds into io.own_b (tp_pack: the same words). They must survive until the next unit's fold.
 //
-// Only io.resid and io.own outlive a unit; every other scratch buffer is dead between units, so the chunks in flight
-// share one PrefillScratch. The fold replaces one card's pf_res_fold, so a unit differs from one card only in the
+// Only io.resid, io.own and io.own_b outlive a unit; every other scratch buffer is dead between units, so the chunks
+// in flight share one PrefillScratch. The fold replaces one card's pf_res_fold, so a unit differs from one card only in the
 // row-parallel linears' K split (judged, not bitwise; both cards compute the same bits). L0 backends, flash
 // attention, bf16 or int8 KV; `ctrl` holds the chunk's pos / n_active. The caller orders the crossings. `slot` (a
 // TpEngine with sequence slots): the chunk is that slot's - its GDN state, conv ring and KV pages, step_chunk's
 // PrefillSlot contract; null is the walk above, unchanged.
+// A unit's two halves as both cards fold them, card 0's first: bf16 rows, or with their scales `s` int8 rows
+// (tp_i8_sums.h: a scale a row and 64 columns). `from`: the halves from row `row` on.
+struct TpHalves {
+  const uint8_t* p[2] = {nullptr, nullptr};
+  const float* s[2] = {nullptr, nullptr};
+  bool int8() const { return s[0] != nullptr; }
+  explicit operator bool() const { return p[0] && p[1]; }
+  TpHalves from(size_t row, size_t hidden) const {
+    TpHalves h = *this;
+    for (int i = 0; i < 2; ++i) {
+      h.p[i] += row * hidden * (int8() ? 1 : 2);
+      if (int8()) h.s[i] += row * (hidden / kTpI8Group);
+    }
+    return h;
+  }
+};
 struct TpUnitIo {
   const void* ids = nullptr;   // unit 0: the chunk's C ids
   void* resid = nullptr;       // bf16 [C][hidden]
   float* own = nullptr;        // fp32 [pad256(C)][hidden]: this card's half of the unit's row-parallel output
-  const uint16_t* p0 = nullptr;   // u > 0: the previous unit's halves as bf16, card 0's then card 1's
-  const uint16_t* p1 = nullptr;
+  uint16_t* own_b = nullptr;   // bf16 [pad256(C)][hidden]: the same half rounded, what crosses and what folds
+  TpHalves halves;             // u > 0: the previous unit's
 };
 void step_tp_unit(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m, uint32_t max_len,
                   void* ctrl, uint32_t pos, uint32_t C, uint32_t unit, l0::Mem& gdn_state_mem,
@@ -165,21 +226,25 @@ void step_tp_unit(Context& cx, KernelCache& kc, PrefillScratch& s, const loader:
                   std::span<const PassRun> runs, uint32_t unit, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem,
                   l0::Mem& kv_k_mem, l0::Mem& kv_v_mem, const KvLayout& kv, const TpUnitIo& io,
                   PrefillBackend backend = PrefillBackend::L0, Int8State* q = nullptr);
-// After the last unit of the prompt's last chunk: the last row's fold (p0 / p1 / resid_row at that row), the final
+// After the last unit of the prompt's last chunk: the last row's fold (halves / resid_row at that row), the final
 // norm, the card's int8 vocabulary half of lm_head (the tensor-parallel gemv_i8w binary) and tp.cl's argmax over it, whose ids
 // start at `id_base` with `vocab_used` real rows - the winner's id and value into ctrl (out_token / out_value,
 // cur_token, pos += n_active). The caller merges the two cards' winners, as TpEngine's decode step does.
 // `normed_row` non-null when the last row's fold and final norm were already run (step_tp_final, with the
-// MTP head): the fold and the norm are skipped and lm_head reads it (p0 / p1 / resid_row unused).
+// MTP head): the fold and the norm are skipped and lm_head reads it (halves / resid_row unused).
+// Whether a unit of C rows writes its half as bf16 itself: the GEMMs' bf16 store takes chunks past the small forms'.
+bool tp_half_bf16(uint32_t C);
 // The unit's half `own` (rows [0, C), fp32) rounded into `out` (bf16, the same pitch): what crosses and what folds.
 void tp_pack(Context& cx, KernelCache& kc, PrefillScratch& s, const float* own, uint16_t* out, uint32_t C);
+// `own_b`'s C rows (bf16) as int8 rows and their scales (tp_i8_sums.h): what crosses and what folds in their place.
+void tp_pack_i8(Context& cx, KernelCache& kc, PrefillScratch& s, const uint16_t* own_b, uint8_t* q, float* qs, uint32_t C);
 void step_tp_head(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m, void* ctrl,
-                  const uint16_t* p0, const uint16_t* p1, void* resid_row, uint32_t vocab_used, uint32_t id_base,
+                  const TpHalves& halves, void* resid_row, uint32_t vocab_used, uint32_t id_base,
                   const void* normed_row = nullptr);
 
 // the MTP head's KV for a TP card's chunk (runtime/prefill/tp_prefill.cc). The head is whole on each card
 // (loader::load_tp's `mtp`), so its front runs at the head's own shapes (`head`: the one-card descriptor) in the
-// card's scratch. step_tp_final first: the last unit's two halves (p0 card 0's, p1 card 1's) folded into every row of
+// card's scratch. step_tp_final first: the last unit's two halves folded into every row of
 // `resid` and the final norm of every row into `hid` rows 1..C (step_mtp_kv's step 1 with the TP fold). Then
 // step_tp_mtp_kv: step_mtp_kv's steps 2-5 over the pairs (hid[r], ids[r]) at positions pos - 1 + r (pos 0: rows
 // 1..C-1) in passes of at most tp_mtp_kv_pass(s) rows - the card's pf_q holds a row of half the head's q heads - each
@@ -187,8 +252,8 @@ void step_tp_head(Context& cx, KernelCache& kc, PrefillScratch& s, const loader:
 // pair is appended; tp_mtp_kv_passes(pos, C, s) of them), its bf16 linears dequantised through `slab` (bf16
 // [10240][1024] at least: the card's own slab is [8704][1024]). `kv` is the head's layer on this card; `pages` a
 // sequence slot's KV page table (the layer whole), as step_mtp_kv's.
-void step_tp_final(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m, const uint16_t* p0,
-                   const uint16_t* p1, void* resid, uint16_t* hid, uint32_t C);
+void step_tp_final(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m,
+                   const TpHalves& halves, void* resid, uint16_t* hid, uint32_t C);
 inline uint32_t tp_mtp_kv_pass(const PrefillScratch& s) { return s.chunk_cap() / 2; }
 inline uint32_t tp_mtp_kv_passes(uint32_t pos, uint32_t C, const PrefillScratch& s) {
   const uint32_t rows = pos == 0 ? C - 1 : C, P = tp_mtp_kv_pass(s);
@@ -239,8 +304,8 @@ void step_mtp_norm(Context& cx, KernelCache& kc, PrefillScratch& s, const loader
 inline uint32_t mtp_kv_rows(uint32_t pos, uint32_t C) { return pos == 0 ? C - 1 : C; }
 
 // The launch arithmetic, derived from the walk itself rather than restated:
-// what `Context::launches()` advances by. `C` is the chunk width: since the parity
-// program's S3 the composed attention issues its QK^T GEMM per 256-row block, so a chunk's
+// what `Context::launches()` advances by. `C` is the chunk width:
+// the composed attention issues its QK^T GEMM per 256-row block, so a chunk's
 // launch count depends on it there (Qwen3.8: 945 at C = 64, 8753 at C = 2048; step.cc's closing block).
 // the count follows `attn_mode()`; in Flash mode (the default) attention is one
 // launch per FA layer; int8 KV adds one exact raw-widening launch per FA layer.
@@ -248,21 +313,20 @@ inline uint32_t mtp_kv_rows(uint32_t pos, uint32_t C) { return pos == 0 ? C - 1 
 // `pos` is the chunk's first position - a short chunk deep in the cache splits its
 // attention (flash_split_span) and adds the merge per FA layer.
 // `one_card`: step_chunk's walk (false: the tp card's four-launch GDN form).
+// `paged`: a sequence slot's cache (attn_launch_rows).
 size_t step_chunk_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t C,
-                           KvCache kv = KvCache::Bf16, uint32_t pos = 0, bool one_card = true);
+                           KvCache kv = KvCache::Bf16, uint32_t pos = 0, bool one_card = true,
+                           bool paged = false);
 // step_pass's launches on one card: step_chunk_launches at the pass's rows, its one run's per-run launches replaced
 // by every run's own (`runs`: each run's (pos, rows); one run is step_chunk_launches).
 size_t step_pass_launches(const model::ModelDesc& d, PrefillBackend b, std::span<const std::pair<uint32_t, uint32_t>> runs,
-                          KvCache kv = KvCache::Bf16);
+                          KvCache kv = KvCache::Bf16, bool paged = false);
 inline constexpr size_t kStepHeadLaunches = 5;   // 2 norm + lm_head + 2 argmax
 // on a dense model's one-card walk (and a tp card's unit) l0-int8's linears (the
 // MLP's, and the mixer's: walk_layers, step_tp_unit) take the bf16 l0 walk on a chunk of at most this many rows
 // - pf_gemm_q4, or the slab walk with pf_gemm_small - instead of the h8 walk, whose per-chunk rotated int8
 // rebuild of every weight costs a full chunk's time whatever the rows (tools/probe/probe_int8_short.cc). Not
-// bitwise: those rows' MLP is bf16 math. The chunk is then l0's launch for launch. The probe's one layer's MLP,
-// h8 against bf16 (ms, 2026-11-19, card 0, two interleaved runs): 16 rows 3.81 / 0.72, 128 3.62 / 1.49, 256 3.68 /
-// 2.07, 384 4.00 / 2.79, 512 4.01-4.18 / 3.74-4.01, 640 4.99 / 4.11, 768 4.58-5.09 / 4.74-4.77, 1024 5.16 / 5.59,
-// 2048 6.26 / 8.82: the bf16 walk wins through 640 in both runs, and 768 is a tie. Under prefill_row_invariant
+// bitwise: those rows' MLP is bf16 math. The chunk is then l0's launch for launch. Under prefill_row_invariant
 // (`--deterministic`) every chunk keeps the h8 walk: a request's rows fall in chunks of other sizes alone, beside other
 // requests in one pass and on a prefix cache hit, and the bf16 rule would give the same rows bf16 math in one and int8
 // in another.

@@ -280,7 +280,7 @@ python3 tools/bench/chrome_trace_analyze.py before.json --compare after.json
 ## Upstream Arc Pro B70 and B60
 
 This fork is based on [urakozz/intel-arc-inference-server](https://github.com/urakozz/intel-arc-inference-server)
-(synced through v1.12.0). If you are running Arc Pro B70, B65 or B60 cards and want prebuilt signed Docker images or
+(synced through v1.15.0). If you are running Arc Pro B70, B65 or B60 cards and want prebuilt signed Docker images or
 Linux release tarballs without compiling from source, upstream publishes images on Docker Hub.
 
 <details>
@@ -292,30 +292,36 @@ Upstream prebuilt Docker images (two B70 cards require kernel peer-to-peer and G
 
 ```sh
 # Arc Pro B70 / B65 (bmg-g31)
-docker pull urakozz/intel-arc-inference-server:1.12.0
+docker pull urakozz/intel-arc-inference-server:1.15.0
 
 # Arc Pro B60 (bmg-g21)
-docker pull urakozz/intel-arc-inference-server:1.12.0-bmg-g21
+docker pull urakozz/intel-arc-inference-server:1.15.0-bmg-g21
 ```
 
 Every upstream image is signed with [cosign](https://docs.sigstore.dev/cosign/) against [cosign.pub](cosign.pub):
 
 ```sh
-cosign verify --key cosign.pub urakozz/intel-arc-inference-server:1.12.0
+cosign verify --key cosign.pub urakozz/intel-arc-inference-server:1.15.0
 ```
 
-Upstream BetterBench decode scores (standard profile, thinking off, t/s) and prompt speeds on Arc Pro B70
-([docs/benchmarks.md](docs/benchmarks.md)):
+Upstream BetterBench throughput on Arc Pro B70 in total tokens per second across concurrent requests
+(greedy decoding). See [benchmark conditions](docs/benchmarks.md) for the hardware and models.
 
-| Model | Setup | Score | Code | Prose | Prompt |
-|---|---|---:|---:|---:|---:|
-| Qwen4-35B-A3B | 1x B70 | 323 | 380 | 184 | 11,537 (4k, int8) |
-| Qwen4-35B-A3B | 2x B70, `tp` | 372 | 433 | 205 | 17,431 (32k, int8) |
-| Qwen3.8-Flash-Next | 2x B70, `tp` | 256 | 308 | 147 | 7,357 (32k, int8) |
-| Inkling 2 Mini | 1x B70 | 191 | 216 | 131 | 5,417 (4k, int8) |
-| Inkling 2 Mini | 2x B70, `tp` | 249 | 276 | 171 | 8,514 (4k, int8) |
-| Qwen3.8-27B | 1x B70 | 136 | 169 | 71 | 3,329 (4k, int8) |
-| Qwen3.8-27B | 2x B70, `tp` | 180 | 216 | 106 | 5,146 (4k, int8) |
+| Model | Setup | 1 request | 8 requests | 16 requests |
+|---|---|---:|---:|---:|
+| Qwen4-35B-A3B | One card | 309 | 617 | - |
+| Qwen4-35B-A3B | Two cards, `tp` | 375 | 774 | 830 |
+| Qwen4-35B-A3B | Two cards, `replica` (a model copy per card) | 277 | 802 | - |
+| Qwen4-35B-A3B, high precision (W8A16) | Two cards, `tp` | 276 | 520 | - |
+| Qwen3.8-Flash-Next | Two cards, `tp` | 232 | 420 | 460 |
+| Qwen3.8-27B | One card | 130 | 335 | - |
+| Qwen3.8-27B | Two cards, `tp` | 183 | 438 | 484 |
+| Qwen3.8-27B | Two cards, `replica` (a model copy per card) | - | - | 452 |
+| Muse Glimmer 1.5 30B | One card | 127 | 315 | - |
+| Muse Glimmer 1.5 30B | Two cards, `tp` | 185 | 477 | 536 |
+| Inkling 2 Mini | One card | 164 | 236 | - |
+| Inkling 2 Mini | Two cards, `tp` | 219 | 357 | 394 |
+| Inkling 2 Mini | Two cards, `replica` (a model copy per card) | - | - | 395 |
 
 For Arc Pro B60 measurements (Qwen4-35B-A3B at 128k context, code at 266 t/s and 4k prompt at 6,300 t/s), see
 [docs/01-hardware.md](docs/01-hardware.md#arc-pro-b60) and [docs/benchmarks.md](docs/benchmarks.md#arc-pro-b60).

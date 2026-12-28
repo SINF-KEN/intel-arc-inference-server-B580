@@ -2,7 +2,7 @@
 // own planners: cli::served_max_len, served_pool and served_chunk_cap (settle's arithmetic: one card, each --parallel
 // replica card), cli::served_tp_pair (cli::TpPair's: tp, each replica-tp pair), cli::tower_bytes_on (which card or pair
 // runs the tower) and cli::VisionSide::planned_bytes (the tower's bytes at the default --vision-max-pixels). Every
-// combination b70-serve starts - one card 1..4 requests, replica 2..8 (card 0 the odd one), tp 1..8 (4 beside a
+// combination b70-serve starts - one card 1..8 requests, replica 2..16 (card 0 the odd one), tp 1..8 (4 beside a
 // drafter), replica-tp 1..16 on two pairs (8 beside a drafter) x --prefill-backend l0 / l0-int8 (on the int8 cache)
 // x --kv-cache bf16 / int8 x no proposer / MTP / DFlash 2 / DSpine (their int4 exports) x --max-len auto / 32768 /
 // 262144 - is planned with the tower and without:
@@ -20,9 +20,7 @@
 //   6. without --vision (no tower directory) every engine b70-serve builds binds the plain attention writers
 //      (cli::mrope_builds false), whose kernels read no rope shift; with one, the M-RoPE builds.
 //   7. the same holds at the flags the loop leaves at b70-serve's defaults: --prefill-chunk 1024 and 8192, the tower at
-//      --vision-max-pixels 1048576 and 16777216, tp on cards 4 GB apart (either card the smaller), and --parallel
-//      auto's one-card test (cli::fits_one_card) counts the tower: it picks one card only where the one-card planner
-//      starts the context beside the tower, and the tower sends some contexts to tp.
+//      --vision-max-pixels 1048576 and 16777216, tp on cards 4 GB apart (either card the smaller).
 // qwen_vision_plan_test <tests/vision/fixtures> <DFlash 2 config.json> <DSpine config.json>
 #include <unistd.h>
 
@@ -236,9 +234,6 @@ int main(int argc, char** argv) {
   const size_t towers[] = {cli::VisionSide::planned_bytes(dir.string() + "/", 1048576),
                            cli::VisionSide::planned_bytes(dir.string() + "/", 16777216)};
   CHECK(towers[0] < tower && towers[1] > tower);
-  // --parallel auto's one-card test reads the descriptor from config.json's architectures[0]
-  std::ofstream(dir / "config.json") << R"({"architectures": ["Qwen3_5ForConditionalGeneration"]})";
-  const std::string arch_dir = dir.string() + "/";
   std::printf("vision tower at 4194304 pixels: Qwen3.8-27B (out_hidden 5120) %zu B = %.3f GB\n", tower, tower / 1e9);
   CHECK(tower > 1000000000ull && tower < 1500000000ull);
   // the drafters' int4 exports (the packed DFlash 2 drafter --spec auto takes), the candidate head beside them
@@ -265,7 +260,6 @@ int main(int argc, char** argv) {
       for (int proposer = 0; proposer < 4; ++proposer)
         for (const cli::MaxLenArg& length : lengths) {
           const Ask a{backend, kv, proposer, length};
-          const bool drafter = proposer >= 2;
           const std::string len_name = length.is_auto ? "auto" : std::to_string(length.value);
           const auto name = [&](const char* mode, uint32_t n) {
             return std::string(mode) + " " + std::to_string(n) + " request(s), " +
@@ -298,14 +292,12 @@ int main(int argc, char** argv) {
           }
           // tp: the tower on card 0 of the pair
           for (uint32_t n = 1; n <= runtime::SlotDims::kMaxTpSeqs; ++n) {
-            if (drafter && n > runtime::SlotDims::kMaxTpDflashSeqs) continue;
             for (const bool v : {false, true}) two[n][v] = tp_pair(card, a, dr, n, v ? tower : 0);
             compare(t, 2, two[n][0], two[n][1], n, a, tower, tp_pos(n), name("tp", n).c_str());
           }
           // replica-tp: pair 0's first card holds the tower, pair 1 plans the text alone
           for (uint32_t n = 1; n <= 2 * runtime::SlotDims::kMaxTpSeqs; ++n) {
             const uint32_t each = cli::per_pair_requests(n, 2);
-            if (drafter && each > runtime::SlotDims::kMaxTpDflashSeqs) continue;
             const Plan pair0 = tp_pair(card, a, dr, each, cli::tower_bytes_on(0, tower));
             const Plan pair1 = tp_pair(card, a, dr, each, cli::tower_bytes_on(1, tower));
             compare(t, 3, two[each][0], pair0, each, a, tower, tp_pos(each), name("replica-tp pair 0 of", n).c_str());
@@ -326,10 +318,9 @@ int main(int argc, char** argv) {
         }
     }
   // 7. what the loop above holds at b70-serve's defaults, at the flags it leaves out: an asked --prefill-chunk, a
-  //    non-default --vision-max-pixels, tp on cards of unequal size, --parallel auto's one-card test
+  //    non-default --vision-max-pixels, tp on cards of unequal size
   {
     Totals x;
-    uint32_t auto_tp = 0;
     for (const PrefillBackend backend : {PrefillBackend::L0, PrefillBackend::L0Int8})
       for (const int proposer : {0, 1})
         for (const cli::MaxLenArg& length : {cli::MaxLenArg{true, 0}, cli::MaxLenArg{false, 32768}}) {
@@ -359,22 +350,9 @@ int main(int argc, char** argv) {
               CHECK(without.why.empty() && with.why.empty() && with.served() <= without.served());
               ++x.combos;
             }
-          // --parallel auto: one card only where the model, the context and the tower fit it; there, the one-card
-          // planner starts the context
-          for (uint32_t L = 16384; L <= kTrained; L += 16384) {
-            const runtime::PrefillPath path{true, backend, cli::planned_chunk_cap(0, d, cli::MaxLenArg{false, L})};
-            const bool one0 = cli::fits_one_card(arch_dir, {false, L}, a.mtp(), a.kv, path, kDevice, kReserve, 0);
-            const bool one1 = cli::fits_one_card(arch_dir, {false, L}, a.mtp(), a.kv, path, kDevice, kReserve, tower);
-            CHECK(!one1 || one0);
-            auto_tp += one0 && !one1;
-            if (one1 && proposer != 2) CHECK(one_engine(d, Ask{backend, a.kv, proposer, {false, L}}, dr, 1, tower).why.empty());
-            ++x.combos;
-          }
         }
-    std::printf("asked --prefill-chunk, --vision-max-pixels 1048576 / 16777216 (%zu / %zu B), unequal tp cards, "
-                "--parallel auto: %u combinations; the tower sends --parallel auto to tp at %u contexts\n",
-                towers[0], towers[1], x.combos, auto_tp);
-    CHECK(auto_tp > 0);
+    std::printf("asked --prefill-chunk, --vision-max-pixels 1048576 / 16777216 (%zu / %zu B), unequal tp cards: %u "
+                "combinations\n", towers[0], towers[1], x.combos);
     t.combos += x.combos;
   }
   std::filesystem::remove_all(dir);

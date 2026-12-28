@@ -101,6 +101,21 @@
 #if LFM2 && !(QLANE && SLIDING)
 #error "kol_pf_attn LFM2: the sliding window on the query-in-the-lane walk (LFM3, QLANE, WINDOW)"
 #endif
+// SEGS (LFM3's text layers; undefined on every other command line): a pass holds several sequences one after another
+// and `seg` (the last argument, u32 [C][4]) names each row's: seg[4 r] the first row g0 of row r's sequence,
+// seg[4 r + 1] its end g1, seg[4 r + 2] the end of its state rows [g0, seg[4 r + 2]). A row sees keys of its own
+// sequence only - the window stops at g0; under the `set` mask a state row sees [g0, g1), every row its sequence's
+// state, a question row its `qspan` (absolute rows) - and `S` is not read. The key tiles are counted from g0, not from
+// row 0, so a key sits in the tile and at the place it has in its sequence's own pass: the same scores, maxima, sums
+// and P V in the same order, and each sequence's rows are its own pass's bytes. A row block that holds rows of several
+// sequences walks once a sequence, the other sequences' rows masked (they see no key and are not written) - a row's
+// numbers do not depend on the rows beside it.
+#ifndef SEGS
+#define SEGS 0
+#endif
+#if SEGS && (!LFM3 || LFM2 || !(QLANE || SLIDING))
+#error "kol_pf_attn SEGS: LFM3's text layers - the query-in-the-lane forms, or the 8-row sliding form"
+#endif
 #ifndef HD
 #define HD 128
 #endif
@@ -235,9 +250,7 @@
 #error "kol_pf_attn QSPLIT: the bf16 K2D and KV8_SHARE PAIR forms"
 #endif
 // A row step's run is at most 8 rows (runtime::inkling2::kRows): its work-groups walk row block 0 only (RBS 1) - half
-// the DPAS, q and relative bias work of the 16-row form (4 requests x 2 rows at 4,096 positions: with both row blocks
-// the row step's 48 visits lost to kol_attn's row form, 5.12 -> 5.89 ms; with one, 20 window + 4 full visits 2.68 ->
-// 1.81 ms).
+// the DPAS, q and relative bias work of the 16-row form.
 #ifdef BATCH_ROWS
 #define RBS 1u
 #else
@@ -419,8 +432,7 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
   // three heads (bitwise: the same bf16 words, the same DPAS order). A widened unit is 16 words a lane, [z][lane]:
   // K unit 4 p + a = key atom a x dims 32 p .. 32 p + 31 (units 0-7 in kvw, 8-15 in sbuf, free until the softmax);
   // V unit 8 hv + da = dim atom da x keys 32 hv .. 32 hv + 31, all in kvw (sbuf holds P then). 16 KB more SLM: 32 KB a
-  // work-group, four resident an Xe-core (128 KB) instead of five - still faster than an 8 KB kvw taking V one key
-  // half at a time (two more barriers a tile; 64k full flash 10.54 s vs 10.26 s, card 0).
+  // work-group, four resident an Xe-core (128 KB) instead of five.
   __local uint kvw[4096];
 #define KV8_UNIT(u) (((u) < 8u ? kvw : (__local uint*)sbuf) + ((u) & 7u) * 256u)
 #endif
@@ -681,6 +693,9 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const u
 #if !LFM2
                                 , uint S, __global const uint* restrict qspan, __global const float* restrict gate
 #endif
+#if SEGS
+                                , __global const uint* restrict seg
+#endif
                                 ) {
   // sub-group s's Q^T from s NDA 128 words: dim atom kk's word i of lane l at kk 128 + 16 i + l
   __local uint qt[HPW * NDA * 8 * SG];
@@ -694,7 +709,25 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const u
   for (uint kk = 0; kk < NDA; ++kk)   // dims 16 kk .. + 15 of the lane's row as 8 VNNI words
     intel_sub_group_block_write8(qs + kk * 8u * SG,
                                  vload8(0, (const __global uint*)(Q + ((size_t)rq * Q_HEADS + h) * HD + 16u * kk)));
+#if SEGS
+  // the block's rows a sequence at a time: [g0, g1) is row sr's, `act` the lanes whose row it holds
+  const uint r0 = get_group_id(0) * RPW;
+  const uint r_end = min(C, r0 + RPW);
+  for (uint sr = r0, g1; sr < r_end; sr = g1) {
+  const uint g0 = seg[4u * sr];
+  g1 = seg[4u * sr + 1u];
+  const bool act = row >= g0 && row < g1;
 #if SLIDING
+  const uint t_end = min(g1, r0 + RPW);
+#else
+  // the lane's keys past its sequence's state [g0, st): its question's [lo, hi); a state row's every key of [g0, g1)
+  const uint st = seg[4u * sr + 2u];
+  const uint lo = !act ? g1 : (row < st ? g0 : qspan[2 * rq]), hi = !act ? g0 : (row < st ? g1 : qspan[2 * rq + 1]);
+  const uint s_end = g0 + (st - g0 + KT - 1u) / KT * KT;
+  const uint t_skip = max(s_end, g0 + (sub_group_reduce_min(lo) - g0) / KT * KT);
+  const uint t_end = sub_group_reduce_max(hi);
+#endif
+#elif SLIDING
   const uint r0 = get_group_id(0) * RPW;
   const uint t_end = min(C, r0 + RPW);
 #else
@@ -710,7 +743,12 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const u
 #pragma unroll
   for (uint d = 0; d < 2 * NDA; ++d) o[d] = (float8)(0.0f);
   float m = -INFINITY, lsum = 0.0f;
-#if SLIDING
+#if SEGS && SLIDING
+  for (uint t0 = g0 + (sr - g0 > (uint)(WINDOW - 1) ? (sr - g0 - (uint)(WINDOW - 1)) / KT * KT : 0u); t0 < t_end;
+       t0 += KT) {
+#elif SEGS
+  for (uint t0 = g0; t0 < t_end; t0 = (t0 + KT >= s_end && t0 + KT < t_skip) ? t_skip : t0 + KT) {
+#elif SLIDING
   for (uint t0 = r0 > (uint)(WINDOW - 1) ? (r0 - (uint)(WINDOW - 1)) / KT * KT : 0u; t0 < t_end; t0 += KT) {
 #else
   for (uint t0 = 0; t0 < t_end; t0 = (t0 + KT >= s_end && t0 + KT < t_skip) ? t_skip : t0 + KT) {
@@ -738,7 +776,12 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const u
 #pragma unroll
     for (uint b = 0; b < KT / 8; ++b) {
       const uint8 key = (uint8)(t0 + 8u * b) + (uint8)(0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u);
-#if SLIDING
+#if SEGS && SLIDING
+      const int8 vis = (key >= (uint8)g0) & (key <= (uint8)row) & ((uint8)row < (uint8)g1) &
+                       (key + (uint8)WINDOW > (uint8)row);
+#elif SEGS
+      const int8 vis = (key >= (uint8)g0) & ((key < (uint8)(act ? st : g0)) | ((key >= (uint8)lo) & (key < (uint8)hi)));
+#elif SLIDING
       const int8 vis = (key < (uint8)C) & (key <= (uint8)row) & (key + (uint8)WINDOW > (uint8)row);
 #else
       const int8 vis = (key < (uint8)C) & ((key < (uint8)S) | ((key >= (uint8)lo) & (key < (uint8)hi)));
@@ -808,7 +851,11 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const u
         }
       }
   }
+#if SEGS
+  if (act) {
+#else
   if (row < C) {
+#endif
 #if !LFM2
     const float g = gate[(size_t)row * Q_HEADS + h];
 #endif
@@ -827,6 +874,9 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const u
       vstore8(vload8(0, u), 0, op + 8u * d);
     }
   }
+#if SEGS
+  }   // the block's next sequence
+#endif
 }
 #else
 __attribute__((reqd_work_group_size(SG * SGS, 1, 1)))
@@ -841,6 +891,9 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const K
                                 uint C, __global const float* restrict relative,
                                 __global const float* restrict table, __global const float* restrict sinks,
                                 __global const float* restrict gate) {
+#elif LFM3 && SEGS
+                                uint C, uint S, __global const uint* restrict qspan,
+                                __global const float* restrict gate, __global const uint* restrict seg) {
 #elif LFM3
                                 uint C, uint S, __global const uint* restrict qspan,
                                 __global const float* restrict gate) {
@@ -854,7 +907,10 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const K
   if (r0 >= C) return;                                                  // no barriers below
   const uint depth = pos + C;
   const uint p0 = pos + r0;                                             // the group's first position
-#if SLIDING && LFM3
+#if SEGS
+  const int rows_h = (int)depth;                                        // the pass's own rows, no ring
+#define KROW(t) (t)
+#elif SLIDING && LFM3
   const int rows_h = (int)depth;                                        // the pass's own rows, no ring
   const uint tstart = p0 > (uint)(WINDOW - 1) ? (p0 - (uint)(WINDOW - 1)) / KT * KT : 0u;
 #define KROW(t) (t)
@@ -883,6 +939,14 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const K
     qa[kk] = as_short8(vload8(0, t));
   }
 
+#if SEGS
+  // the 8 rows a sequence at a time: [g0, g1) is row sr's, its tiles counted from g0
+  const uint r_end = min(C, r0 + 8u);
+  for (uint sr = r0, g1; sr < r_end; sr = g1) {
+  const uint g0 = seg[4u * sr];
+  g1 = seg[4u * sr + 1u];
+  const uint tstart = g0 + (sr - g0 > (uint)(WINDOW - 1) ? (sr - g0 - (uint)(WINDOW - 1)) / KT * KT : 0u);
+#endif
   float8 o[NDA];
 #pragma unroll
   for (uint dd = 0; dd < NDA; ++dd) o[dd] = (float8)(0.0f);
@@ -912,6 +976,8 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const K
   const uint s_end = state_block ? depth : (S + KT - 1u) / KT * KT;
   const uint t_skip = state_block ? s_end : max(s_end, qs[0] / KT * KT);
   const uint t_end = state_block ? depth : qe[7];
+#elif SEGS
+  const uint last = min(g1, p0 + 8u);                   // keys this SG's rows of the sequence can see
 #else
   const uint last = min(depth, p0 + 8u);                // keys this SG's rows can see
 #endif
@@ -1003,6 +1069,8 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const K
 #endif
 #if LFM3 && !SLIDING
 #define KOL_VISIBLE(r) (key < depth && (p0 + r < S || key < S || (key >= qs[r] && key < qe[r])))
+#elif SEGS
+#define KOL_VISIBLE(r) (key >= g0 && key <= p0 + r && p0 + r < g1 && key + (uint)WINDOW > p0 + r)
 #elif SLIDING
 #define KOL_VISIBLE(r) (key <= p0 + r && key < depth && key + (uint)WINDOW > p0 + r)
 #else
@@ -1133,11 +1201,8 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const K
 #endif
 
   // The default path: the online softmax, P = EXPF(s - m) as hi + lo bf16 halves for P·V (KOL_PV_HL), O / l
-  // last. A single bf16 P (2^-9 per weight against the fp32 l) moved Kolibri-1's real-checkpoint prefill off
-  // decode's fp32-P attention: the code prompt's layer-16 attention rows to cosine 0.974, the residual medians
-  // to 0.962 of f32 by layer 24 (decode 0.994), the routing 8762 sets off f32 against the bf16 golden's 7981
-  // (kolibri_golden_prefill_test, 2026-11-01); hi + lo: 7963 (7792 with the halves' P·V in two passes - the
-  // count's own noise), the code prompt's layer-24 median 0.995. Cost: pp32768 2304 against 2380 t/s (-3 %).
+  // last. A single bf16 P (2^-9 per weight against the fp32 l) moves the prompt pass off
+  // decode's fp32-P attention.
 #if LFM3 && !SLIDING
   for (uint t0 = 0; t0 < t_end; t0 = (t0 + KT >= s_end && t0 + KT < t_skip) ? t_skip : t0 + KT) {
 #else
@@ -1228,6 +1293,9 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const K
     for (uint r = 0; r < 8; ++r) {
       const uint row = r0 + r;
       if (row >= C) break;
+#if SEGS
+      if (row < g0 || row >= g1) continue;
+#endif
 #if INK_PREFILL
       const size_t i = ((size_t)row * Q_HEADS + h) * HD + 16u * dd + l;
       out[i] = OUT_GATED(wv[r] / (1.f + exp(-gate[i])));
@@ -1239,6 +1307,9 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const K
 #endif
     }
   }
+#endif
+#if SEGS
+  }   // the block's next sequence
 #endif
 }
 #endif  // PAIR

@@ -6,9 +6,10 @@
 // (their first kPrompt ids, fed one replay at a time). Every row list keeps its runs' delta-net rows pending (the
 // deferred row build beside the 16- and 32-row lists).
 //
-//   L1  a slot alone is today's tp engine: the session (the prompt, 16 plain steps, 6 MTP iterations at K = 2) in a
+//   L1  a slot alone is the one-sequence tp engine: the session (the prompt, 16 plain steps, 6 MTP iterations at K = 2)
+//   in a
 //       one-sequence TpEngine (loaded, run and freed first) and in slot 2 of the pool's engine gives the same ids and
-//       the last verify's full logits row bitwise (a slot's lists are today's kernels over its own state and pages).
+//       the last verify's full logits row bitwise (a slot's lists are the kernels over its own state and pages).
 //   L2  the page table: after every pool operation (takes, a shared page, a private copy, a reset) both cards'
 //       device tables equal the host's.
 //   L3  the row lists, bitwise: slots 0 and 1 at K = 1 in ONE verify_rows step (4 rows) against each run alone
@@ -22,11 +23,11 @@
 //       and 8-row steps the same, both landings in turn.
 //   W1  the 16- and 32-row lists, bitwise: slots 0..2 at K 3 (12 rows, padded to 16) against the same beside slot 3
 //       at K 3 (16 rows), and slots 0..5 at K 3 (24 rows, padded to 32) against all eight (32 rows) - every row of the
-//       shared slots' ids and full logits equal (the padding and a neighbour change no row's bits).
-//   W2  the 32-row step against each slot's own 4-row step from the same state: the ids printed (the DPAS attention
-//       rounds apart from the narrow lists' v2); after its commit every slot's state saved (the flush replays its
-//       pending rows) is bitwise the same step's state whose pending rows the slot's own verify list replays, and its
-//       lone steps run.
+//       shared slots' ids and full logits equal (the padding and a neighbour change no row's bits); and slots 0 and 1
+//       at K 3 (the 8-row list) against the same beside slot 2 (the 16-row list), as `far` runs it too.
+//   W2  the 32-row step against each slot's own 4-row step from the same state: the ids printed; after its commit
+//       every slot's state saved (the flush replays its pending rows) is bitwise the same step's state whose pending
+//       rows the slot's own verify list replays, and its lone steps run.
 //   L5  the batched drafts (draft_rows: one head pass per draft index for slots 0..2) against each slot's own draft
 //       lists from the same state: the drafts printed (equal unless a near-tie: the small-batch lm_head rounds
 //       differently from the M = 1 GEMV).
@@ -36,9 +37,11 @@
 //       may part from the one-sequence engine's at a near tie: the count that agree is printed).
 //   S1  a snapshot per slot: slot 2's state and KV (save_state / save_kv through its pages, the one-card host layout)
 //       at the prompt's last position but one, restored into slot 0 (load_kv / load_state through slot 0's pages) and
-//       the last id prefilled, decodes slot 2's 16 ids.
+//       the last id prefilled, decodes slot 2's 16 ids. A save beside another slot's prompt and one beside a load into
+//       another slot give the same bytes.
 // `dflash [drafter]` (tp_slots_dflash_test; z-lab/Qwen3.8-27B-DFlash2 by default): the engine with the DFlash drafter split over the cards, 2 slots, no MTP head:
-//   D1  a slot alone against today's tp DFlash engine: the prose prompt and 6 greedy rounds at K 7 in a one-sequence
+//   D1  a slot alone against the one-sequence tp DFlash engine: the prose prompt and 6 greedy rounds at K 7 in a
+//   one-sequence
 //       engine and in slot 1 give the same first id (the pool's lists bind their own linear and
 //       attention forms and its drafter's rows projection another form, so its ids may part from the one-sequence
 //       engine's at a near tie and its rounds accept other counts: the ids that agree are printed);
@@ -49,9 +52,8 @@
 //       alone, whose pending rows its own verify list replays. (Its own lists' rounds give the same ids, not the same
 //       state: the delta-net states part from the fourth GDN layer on, the first after an attention layer.)
 //   D4  four slots' rounds at K 7 together (the batched draft of four blocks, one 32-row verify_rows) against each
-//       alone (its block alone, its 8-row step): the ids printed (the 32-row list's DPAS attention rounds apart from
-//       the 8-row v2), every round completing; each slot's state saved after them (the flush) bitwise the same rounds'
-//       state whose pending rows the slot's own verify list replays.
+//       alone (its block alone, its 8-row step): the ids printed, every round completing; each slot's state saved after
+//       them (the flush) bitwise the same rounds' state whose pending rows the slot's own verify list replays.
 //   D5  a lone round's commit held across another slot's calls (b70-serve's lone round, its commit deferred to the
 //       request's next call): slot 0 drafts and verifies at K 7, slot 1 prefills the code prompt to its last id and
 //       replays that id (the prefix cache's split-last: a one-row verify), then slot 0 commits and goes on - its ids,
@@ -65,27 +67,54 @@
 //         each request's 32 greedy ids against the same rows alone (one run, prefill()'s pair) - identical, or the f32
 //         judge where they part (a part without its reference awaits it: 77);
 //   P-R3  isolation: a slot outside the call keeps its state and KV bytes.
-// `far` (tp_slots_far_test): S1 on a 160-page pool, bf16 KV (327,680 positions: the last layers' K and V lie past
-// 4 GiB of each card's allocation, where save_kv copies plainly instead of by 2D copies) - --max-num-seqs 4's pool is
-// 645,120 positions.
-// argv: [1] the checkpoint; [2] "int8" - the prompt pass on l0-int8 (tp_slots_int8_test), else l0; or "dflash"; or "runs"; or "far".
+//   P-R4  a throw while two requests' prompts are recorded, a third request decoding: both cards come to rest, the two
+//         are refused until their reset, the third goes on with its ids (and drafts), the call again gives its records.
+//   P-R6  a snapshot point inside a run (PrefillRunIn::snap), of one run of 2,922 ids and of two runs in one call: the
+//         lone run's state there bitwise that of the prefill that ends at the point; restored into another slot, the ids
+//         behind it give the run's own first id (and for the lone run the record of the prefill cut there).
+//   P-R5  a list left out of a row step of two requests, and of one request's step: the call's requests are refused, the
+//         others go on without a reset.
+// `far` (tp_slots_far_test, tp_slots_far_kv8_test): S1, and W1's 8 rows against 16, on a pool whose last layers' K and V
+// (int8: and the scales) lie past 4 GiB of each card's allocation, out of the 2D copies' reach: 160 pages at bf16
+// (327,680 positions), 315 at int8 (645,120, --max-num-seqs 4's pool).
+// `pause` (tp_slots_pause_test): a request paused in its answer and resumed through cli::TpSlotsEngine, the drafter
+// drafting (pause_check.h).
+// `late` (tp_slots_late_test): card 1's list submitted late under server::Scheduler as b70-serve runs it, the first
+// submissions of a round in turn: one request without drafts (lists of one row), and two with the drafter drafting (of
+// several). 0.4 s late: a list of card 0 that needs card 1 waits, and nothing is computed again. Later than card 0 waits,
+// which takes 0.5 to 3 s (printed): the requests are computed again, and every id is the one of the run without it; so is
+// a request after them. A list that crosses nothing ends alone and nothing happens to it. Card 1's list goes out after
+// 3.2 s whatever card 0 does, and the test does not start when a wait would last over 3 s (runtime::tp::round_us): a
+// driver resets a card whose work waits for 5 s.
+// argv: [1] the checkpoint; [2] "int8" - the prompt pass on l0-int8 (tp_slots_int8_test), else l0; or "dflash"; or "runs"; or "far"; or
+// "pause"; or "late"; or "behind" <drafter> <N>: the next round's draft submitted behind the running row step (behind_rounds.h), N requests;
+// or "pass" <drafter>: eight requests' draft in one pass against a pass a group (pass_mode); or "many" <drafter>: sixteen
+// requests at once (many_mode).
 // Exits 77 (SKIP) with fewer than two GPUs or without peer access both ways.
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.h"
+#include "cli/slots_engine.h"
 #include "golden_common.h"
 #include "l0/context.h"
 #include "loader/loader.h"
 #include "model/qwen35.h"
 #include "loader/dflash_loader.h"
 #include "loader/dflash_repack.h"
+#include "runtime/behind_rounds.h"
 #include "runtime/dflash/tp_dflash_drafter.h"
+#include "runtime/pause_check.h"
+#include "runtime/prefill_chunks.h"
+#include "runtime/refuse_submit.h"
 #include "runtime/tp_engine.h"
 #include "spec_judge.h"
 #include "greedy_tie.h"
@@ -193,7 +222,7 @@ struct WithDrafter {
   }
 };
 
-// Greedy DFlash rounds at K `k` for `slots` together (one slot: its own lists when `lone`, else its 1-run row steps):
+// Greedy DFlash rounds at K `k` (0: plain steps) for `slots` together (one slot: its own lists when `lone`, else its 1-run row steps):
 // the drafts, the verify, the accepted prefix and the target's next id per round; each slot's ids appended.
 void dflash_rounds(TpEngine& e, const std::vector<uint32_t>& slots, uint32_t rounds, uint32_t k, bool lone,
                    std::vector<std::vector<uint32_t>>& ids) {
@@ -204,14 +233,14 @@ void dflash_rounds(TpEngine& e, const std::vector<uint32_t>& slots, uint32_t rou
       e.select(s);
       const uint32_t kk = std::min(k, e.max_verify_k());
       runs.push_back({s, kk});
-      draft.push_back({s, kk, 0.0f, 0});
+      if (kk != 0) draft.push_back({s, kk, 0.0f, 0});
     }
     if (lone) {
       e.select(slots[0]);
       e.draft_tap(runs[0].k, 0.0f, 0);
       e.verify(runs[0].k);
     } else {
-      e.draft_tap_rows(draft);
+      if (!draft.empty()) e.draft_tap_rows(draft);
       e.verify_rows(runs);
     }
     uint32_t r0 = 0;
@@ -237,7 +266,7 @@ int dflash_mode(l0::Context& d0, l0::Context& d1, const std::string& ckpt, const
     dflash_rounds(*one.e, {0}, 6, 7, true, ref);
   }
   WithDrafter pool(d0, d1, ckpt, path, kPages * runtime::kKvPage,
-                   std::vector<uint32_t>(runtime::SlotDims::kMaxTpDflashSeqs, kCap), kPages);
+                   std::vector<uint32_t>(kSlots, kCap), kPages);
   TpEngine& e = *pool.e;
   std::vector<std::vector<uint32_t>> got(2);
   e.select(1);
@@ -412,9 +441,100 @@ void drafts_of(TpEngine& e, uint32_t slot, uint32_t k) {
   e.select(slot);
   e.draft(k);
 }
+int late_mode(l0::Context& d0, l0::Context& d1, const std::string& ckpt, const std::string& path,
+              std::vector<uint32_t> code, std::vector<uint32_t> prose) {
+  for (const auto kind : {runtime::tp::Wait::FlagFew, runtime::tp::Wait::FlagRows})
+    if (runtime::tp::spin_rounds(kind) * runtime::tp::round_us(kind) > runtime::tp::kWaitMostUs) {
+      std::printf("tp_slots_test late: a wait of kind %u would last over 3 s - not run\n", uint32_t(kind));
+      return 1;
+    }
+  WithDrafter pool(d0, d1, ckpt, path, kPages * runtime::kKvPage, std::vector<uint32_t>(kSlots, kCap), kPages);
+  struct Watched : cli::TpSlotsEngine {
+    using cli::TpSlotsEngine::TpSlotsEngine;
+    bool lost = false;   // a request lost its state
+    bool state_lost(uint32_t slot) override {
+      const bool l = cli::TpSlotsEngine::state_lost(slot);
+      lost = lost || l;
+      return l;
+    }
+  } se(*pool.e, model::Qwen35::kVocabUsed, 7, false, false, TpEngine::kMaxRows, true);
+  pause_check::MallocAlloc alloc;
+  server::PrefixSlots cache(se, size_t(8) << 30, alloc);
+  server::SchedulerOptions o;
+  o.spec.max_k = 7;
+  code.resize(std::min<size_t>(code.size(), 1200));
+  prose.resize(std::min<size_t>(prose.size(), 700));
+  refuse_thread = std::this_thread::get_id();
+  struct Run {
+    std::vector<std::vector<uint32_t>> ids = std::vector<std::vector<uint32_t>>(2);
+    std::string error;
+  };
+  // `n` requests to 96 ids; `late_ms` != 0: once each has 20 ids, the `nth` list of card 1 goes out that late
+  const auto run = [&](uint32_t n, int late_ms, int nth) {
+    Run r;
+    se.lost = false;
+    server::Scheduler s(se, o, &cache);
+    for (uint32_t i = 0; i < n; ++i) {
+      server::SchedRequest q;
+      q.prompt = i == 0 ? code : prose;
+      q.max_tokens = 96;
+      q.ignore_eos = true;
+      q.sampling.greedy = true;
+      q.on_token = [&r, i](uint32_t id) {
+        r.ids[i].push_back(id);
+        return true;
+      };
+      q.on_done = [&r](const server::Finish& f) { r.error += f.error; };
+      CHECK(s.submit(std::move(q)) != nullptr);
+    }
+    bool armed = late_ms == 0;
+    while (s.waiting() != 0 || s.active() != 0) {
+      if (!armed && r.ids[0].size() >= 20 && (n == 1 || r.ids[1].size() >= 20)) {
+        hold_ms = late_ms;
+        hold_side = nth;
+        armed = true;
+      }
+      s.tick();
+    }
+    CHECK(armed && hold_side == 0);
+    return r;
+  };
+  bool ok = true;
+  for (const uint32_t n : {1u, 2u}) {   // one request on the plain step's list, two on the drafts' and the verify's
+    se.set_spec(n == 1 ? 0 : 7);
+    const Run want = run(n, 0, 0);
+    CHECK(want.error.empty() && want.ids[0].size() == 96 && want.ids[1].size() == (n == 1 ? 0u : 96u));
+    uint32_t waited = 0;
+    for (int nth = 1; nth <= (n == 1 ? 2 : 4); ++nth)
+      for (const int ms : {400, 3200}) {
+        const Run got = run(n, ms, nth);
+        const bool same = got.error.empty() && got.ids == want.ids;
+        const double alone = alone_ms;   // -1: card 0's list still waited when card 1's went out
+        const std::string what = "late: " + std::to_string(n) + (n == 1 ? " request, list " : " requests, list ") +
+                                 std::to_string(nth) + " of card 1 ";
+        if (ms == 400 && alone >= 0 && alone < 200) {
+          std::printf("%sis needed by nothing of card 0: %s\n", what.c_str(), same ? "the same ids" : "OTHER IDS");
+          ok &= same && !se.lost;
+          break;
+        }
+        const bool right = ms == 400 ? alone < 0 && !se.lost : alone >= 500 && alone <= 3000 && se.lost;
+        std::printf("%s%s: card 0 %s, %s, %s%s%s\n", what.c_str(), ms == 400 ? "0.4 s late" : "never there",
+                    alone < 0 ? "waited all the time" : ("gave up after " + std::to_string(int(alone)) + " ms").c_str(),
+                    se.lost ? "computed again" : "nothing computed again", same ? "the same ids" : "OTHER IDS",
+                    got.error.empty() ? "" : ": ", got.error.c_str());
+        ok &= same && right;
+        waited += right;
+      }
+    const Run after = run(n, 0, 0);
+    ok &= after.error.empty() && after.ids == want.ids && waited > 0;
+  }
+  std::printf("tp_slots_test late: %s\n", ok ? "OK" : "FAILED");
+  return ok ? 0 : 1;
+}
+
 }  // namespace
 
-// `runs` mode (the header's P-R1..P-R3).
+// `runs` mode (the header's P-R1..P-R5).
 struct RunsRecord {
   uint32_t pos = 0, pending = 0;
   uint64_t state = 0, logits = 0;
@@ -480,7 +600,7 @@ int runs_mode(l0::Context& d0, l0::Context& d1, const std::string& ckpt, runtime
   };
   std::unique_ptr<WithDrafter> wd;
   std::unique_ptr<TpEngine> own;
-  const uint32_t slots = drafter ? runtime::SlotDims::kMaxTpDflashSeqs : kSlots;
+  const uint32_t slots = kSlots;
   if (drafter)
     wd = std::make_unique<WithDrafter>(d0, d1, ckpt, drafter, kPages * runtime::kKvPage,
                                        std::vector<uint32_t>(slots, kCap), kPages);
@@ -580,8 +700,192 @@ int runs_mode(l0::Context& d0, l0::Context& d1, const std::string& ckpt, runtime
     std::printf("P-R3 a call of slots 0 and 1: slot %u %s\n", keep, same ? "byte-identical (PASS)" : "MOVED - FAIL");
     ok &= same;
   }
+  // P-R6
+  for (const std::vector<uint32_t>& rows : {std::vector<uint32_t>{2922}, std::vector<uint32_t>{1500, 1700}}) {
+    const uint32_t n = uint32_t(rows.size()), spare = slots - 1;
+    std::vector<std::vector<uint32_t>> ps(n), rest(n);
+    std::vector<uint32_t> at(n);
+    std::vector<TpEngine::PrefillRunIn> in;
+    for (uint32_t q = 0; q < n; ++q) {
+      ps[q] = cut(srcs[q], 0, rows[q]);
+      at[q] = uint32_t(runtime::prefill_grid_point(rows[q]));
+      rest[q] = cut(ps[q], at[q], rows[q] - at[q]);
+      e.select(q);
+      e.reset();
+      in.push_back({.slot = q, .ids = ps[q].data(), .n = rows[q], .last = true, .snap = at[q]});
+    }
+    e.prefill_runs(in);
+    for (uint32_t q = 0; q < n; ++q) {
+      e.prefill_head(q);
+      const uint32_t id = e.pending();
+      std::vector<uint8_t> state(e.state_bytes()), want(e.state_bytes()), kv(e.kv_bytes(at[q]));
+      e.snap_view(true);
+      e.save_state(state.data());
+      e.snap_view(false);
+      e.save_kv(0, at[q], kv.data());
+      e.select(spare);
+      e.reset();
+      e.prefill(cut(ps[q], 0, at[q]));
+      e.save_state(want.data());
+      e.prefill(rest[q]);
+      const RunsRecord cuts = runs_record(e, spare);
+      e.reset();
+      e.load_state(state.data(), at[q]);
+      e.load_kv(0, at[q], kv.data());
+      e.prefill(rest[q]);
+      const RunsRecord got = runs_record(e, spare);
+      const bool same = n > 1 || (state == want && got == cuts), first = got.pending == id && cuts.pending == id;
+      std::printf("P-R6 %u runs, the point %u of %u ids: %s, the first ids %u %u %u - %s\n", n, at[q], rows[q],
+                  n > 1 ? "two passes cut elsewhere" : same ? "its state and the ids behind it bitwise" : "NOT bitwise", id,
+                  got.pending, cuts.pending, same && first ? "PASS" : "FAIL");
+      ok &= same && first;
+    }
+  }
+  // P-R4: a throw while two requests' prompts are recorded, a third request decoding beside them: between two units
+  // (an odd count), after card 0's part of a unit (an even one) and inside a part, where a kernel binary missing at its
+  // first use throws. Both cards come to rest, the two requests are refused until their reset, and the third, which is
+  // not restored, goes on from where it stood with its own ids (with the drafter its drafts too); the same call then
+  // gives the two requests the records of the call that never failed.
+  {
+    const std::vector<uint32_t> p3 = cut(prose, 0, 900), p0 = cut(code, 0, 600), p1 = cut(lng, 0, 600);
+    const uint32_t keep = slots - 1;
+    const std::vector<std::pair<uint32_t, bool>> stops{{3, false}, {40, false}, {5, true}};
+    for (uint32_t q : {0u, 1u, keep}) {
+      e.select(q);
+      e.reset();
+    }
+    const auto third = [&] {   // the third request's drafts and next ids, from where it stands
+      e.select(keep);
+      std::vector<uint32_t> out;
+      if (drafter) {
+        const runtime::dflash::DFlashDraftOut& o = e.draft_tap(3, 0.f, 0);
+        out.assign(o.ids, o.ids + 3);
+      }
+      const std::vector<uint32_t> ids = e.generate(4);
+      out.insert(out.end(), ids.begin(), ids.end());
+      return out;
+    };
+    // its ids with nothing beside it: one stretch a failure below
+    e.select(keep);
+    e.prefill(p3);
+    std::vector<std::vector<uint32_t>> want;
+    for (size_t i = 0; i < stops.size() + 2; ++i) want.push_back(third());
+    e.reset();
+    e.prefill(p3);
+    const std::vector<RunsRecord> clean = runs_pass(e, {{0, &p0}, {1, &p1}});
+    bool pass = true;
+    for (size_t i = 0; i < stops.size(); ++i) {
+      const auto [parts, in_part] = stops[i];
+      for (uint32_t q : {0u, 1u}) {
+        e.select(q);
+        e.reset();
+      }
+      e.throw_in_walk(parts, in_part);
+      bool threw = false;
+      try {
+        runs_pass(e, {{0, &p0}, {1, &p1}});
+      } catch (const std::runtime_error&) {
+        threw = true;
+      }
+      const bool rest = !e.prefill_in_flight();
+      bool refused = true;
+      for (uint32_t q : {0u, 1u}) {
+        e.select(q);
+        try {
+          (void)e.generate(1);
+          refused = false;
+        } catch (const std::runtime_error&) {
+        }
+      }
+      bool goes_on = false;
+      try {
+        goes_on = third() == want[i];
+      } catch (const std::runtime_error& ex) {
+        std::printf("P-R4 the third request was refused: %s\n", ex.what());
+      }
+      for (uint32_t q : {0u, 1u}) {
+        e.select(q);
+        e.reset();
+      }
+      const bool again = runs_pass(e, {{0, &p0}, {1, &p1}}) == clean;
+      std::printf("P-R4 a throw %s the walk's part %u: thrown %d, both cards at rest %d, its requests refused %d, the "
+                  "third request's ids%s %d, the call again %d\n",
+                  in_part ? "inside" : "before", parts, threw, rest, refused, drafter ? " and drafts" : "", goes_on,
+                  again);
+      pass &= threw && rest && refused && goes_on && again;
+    }
+    // P-R5: card 1's list left out of a row step of the two requests, whose ids it is; then of a lone step of request
+    // 0 alone: request 1 and the third go on without a reset
+    const auto refuses = [&](uint32_t q) {
+      e.select(q);
+      try {
+        (void)e.generate(1);
+      } catch (const std::runtime_error&) {
+        return true;
+      }
+      return false;
+    };
+    const auto fails = [&](const std::function<void()>& f) {
+      e.flush_projection();   // no other request's projection rides with the list that is left out
+      e.drop_next(1);
+      try {
+        f();
+      } catch (const std::runtime_error&) {
+        return true;
+      }
+      return false;
+    };
+    const std::vector<std::function<void()>> calls{[&] { e.verify_rows({{0, 0}, {1, 0}}); },
+                                                   [&] {
+                                                     e.select(0);
+                                                     (void)e.generate(1);
+                                                   }};
+    for (size_t i = 0; i < calls.size(); ++i) {
+      for (uint32_t q : {0u, 1u}) {
+        e.select(q);
+        e.reset();
+      }
+      const bool before = runs_pass(e, {{0, &p0}, {1, &p1}}) == clean;
+      const bool threw = fails(calls[i]), refused = refuses(0), other = refuses(1) == (i == 0);
+      const bool goes_on = third() == want[stops.size() + i];
+      std::printf("P-R5 a list left out of %s: thrown %d, request 0 refused %d, request 1 %s %d, the third request's "
+                  "ids %d, the call before it %d\n",
+                  i == 0 ? "a row step of requests 0 and 1" : "request 0's step", threw, refused,
+                  i == 0 ? "refused" : "goes on", other, goes_on, before);
+      pass &= before && threw && refused && other && goes_on;
+    }
+    ok &= pass;
+  }
   std::printf("tp_slots_test runs: %s\n", ok ? "PASS" : "FAIL");
   return spec_judge::exit_code(ok, "tp_slots_test runs");
+}
+
+// W1's 8 rows against 16: slots 0 and 1 at K 3 in one step (the 8-row list), then beside slot 2 (12 rows on the 16-row
+// list) from the same state - a verify without its commit leaves it. Their ids and full logits rows bitwise.
+void eight_against_sixteen(TpEngine& e, const std::vector<uint32_t>& ids) {
+  for (uint32_t s = 0; s < 3; ++s) {
+    e.select(s);
+    e.reset();
+    e.prefill(std::vector<uint32_t>(ids.begin() + 100 * s, ids.begin() + 100 * s + 700 + 37 * s));
+    for (uint32_t t = 0; t < 3; ++t) e.set_draft_input(t, 220 + t);
+  }
+  e.verify_rows({{0, 3}, {1, 3}});
+  const std::vector<uint32_t> eight(e.rows_ids(), e.rows_ids() + 8);
+  const std::vector<float> a = rows_logits(e, 0, 8);
+  e.verify_rows({{0, 3}, {1, 3}, {2, 3}});
+  const std::vector<uint32_t> sixteen(e.rows_ids(), e.rows_ids() + 8);
+  const std::vector<float> b = rows_logits(e, 0, 8);
+  uint32_t others = 0;
+  for (uint32_t r = 0; r < 8; ++r) {
+    if (std::memcmp(a.data() + r * V, b.data() + r * V, V * 4) == 0) continue;
+    float most = 0;
+    for (size_t i = r * V; i < (r + 1) * V; ++i) most = std::max(most, std::fabs(a[i] - b[i]));
+    std::fprintf(stderr, "W1: row %u of the 8-row list and of the 16-row list: up to %.6g apart\n", r, double(most));
+    ++others;
+  }
+  CHECK_EQ(others, 0u);
+  CHECK(eight == sixteen);
+  std::printf("W1 ok: 8 rows (8) = 12 rows' (16) shared rows, ids and logits bitwise\n");
 }
 
 // S1: slot 2's state and KV saved at the prompt's last position but one, restored into slot 0, decode slot 2's ids.
@@ -598,16 +902,374 @@ void snapshot(TpEngine& e, const std::vector<uint32_t>& long_ids) {
   std::vector<uint8_t> state(e.state_bytes()), kvb(e.kv_bytes(at));
   e.save_state(state.data());
   e.save_kv(0, at, kvb.data());
+  {   // the same snapshot with its copies beside slot 0's prompt (TpEngine::snap_beside): the same bytes
+    std::vector<uint8_t> s(state.size()), k(kvb.size());
+    e.snap_beside(true);
+    e.save_state(s.data());
+    e.save_kv(0, at, k.data());
+    e.snap_beside(false);
+    e.select(0);
+    e.prefill(head);
+    e.snap_beside_wait();
+    CHECK(s == state && k == kvb);
+    // slot 2's K and V saved beside the load of other bytes into slot 0: neither copy takes the other's rows
+    std::vector<uint8_t> other(kvb), back(kvb.size());
+    for (uint8_t& b : other) b = uint8_t(~b);
+    std::ranges::fill(k, uint8_t(0));
+    e.select(2);
+    e.snap_beside(true);
+    e.save_kv(0, at, k.data());
+    e.snap_beside(false);
+    e.select(0);
+    e.load_kv(0, at, other.data());
+    e.save_kv(0, at, back.data());
+    CHECK(k == kvb && back == other);
+    e.select(2);
+  }
   e.prefill(last);
   const std::vector<uint32_t> want = e.generate(16);
   e.select(0);
   e.reset();
   e.load_kv(0, at, kvb.data());
   e.load_state(state.data(), at);
+  {   // what the restore put on both cards, saved again: the same bytes
+    std::vector<uint8_t> s(state.size()), k(kvb.size());
+    e.save_state(s.data());
+    e.save_kv(0, at, k.data());
+    CHECK(s == state && k == kvb);
+  }
   e.prefill(last);
   CHECK(e.generate(16) == want);
   tables_equal(e, "the restore");
   std::printf("S1 ok: slot 2's snapshot at %u restored into slot 0 decodes slot 2's ids\n", at);
+}
+
+int behind_mode(l0::Context& d0, l0::Context& d1, const std::string& ckpt, const std::string& path, uint32_t n,
+                const std::vector<uint32_t>& ids) {
+  constexpr uint32_t kLen = 4096;
+  const uint32_t pages = n == 1 ? 0 : n * kLen / runtime::kKvPage;
+  WithDrafter w(d0, d1, ckpt, path, n * kLen, n == 1 ? std::vector<uint32_t>{} : std::vector<uint32_t>(n, kLen), pages);
+  TpEngine& e = *w.e;
+  const std::vector<std::vector<uint32_t>> mixes = {std::vector<uint32_t>(n, std::min(7u, e.max_rows() / n - 1)),
+                                                    std::vector<uint32_t>(n, 1)};
+  using Runs = std::vector<runtime::TapDrafter::DraftRun>;
+  int parted = 0, bad = 0;   // parted: requests whose drafts beside the others are not their draft alone
+  // more than a group's requests drafted in one pass, then in a pass a group
+  for (const bool every : {true, false}) {
+    if (!every && (n <= kernels::dflash::kSeqs || !w.drafter->has_every_list())) break;
+    w.drafter->take_every_list(every);
+    if (n > kernels::dflash::kSeqs)
+      std::printf("tp_slots_test behind %u: drafted in %s\n", n, every && w.drafter->has_every_list() ? "one pass" : "a pass a group");
+    bad += runtime::behind_rounds(
+        e, n, mixes, w.drafter->ring_bytes(), model::Qwen35::kVocab, e.model(0).desc->vocab_used,
+        [&](uint32_t s) { e.prefill(std::vector<uint32_t>(ids.begin() + 100 * s, ids.begin() + 100 * s + 700)); },
+        [&](const Runs& d) {
+          std::vector<TpEngine::DraftRun> v;
+          for (const auto& x : d) v.push_back({x.slot, x.k, x.temperature, x.seed});
+          e.draft_tap_rows(v);
+          std::vector<std::vector<uint32_t>> beside;
+          for (const auto& x : v)
+            beside.emplace_back(e.tap_readback(x.slot).ids, e.tap_readback(x.slot).ids + x.k);
+          for (size_t i = 0; i < v.size(); ++i) {   // the other group's lists between a draft and its tail change nothing
+            e.draft_tap_rows({v[i]});
+            const auto& o = e.tap_readback(v[i].slot);
+            parted += !std::equal(beside[i].begin(), beside[i].end(), o.ids);
+          }
+        },
+        [&](const Runs& d) { return e.draft_behind(d); },
+        [&](uint32_t s) -> const runtime::dflash::DFlashDraftOut& { return e.tap_readback(s); });
+  }
+  w.drafter->take_every_list(true);
+  if (n <= 2 && e.takes_trees(16))
+    bad += runtime::behind_trees(
+        e, n, ids, 700, model::Qwen35::kVocab,
+        [&](uint32_t s) { e.prefill(std::vector<uint32_t>(ids.begin(), ids.begin() + 700 + s)); },
+        [&](const Runs& d) {
+          std::vector<TpEngine::DraftRun> v;
+          for (const auto& x : d) v.push_back({x.slot, x.k, x.temperature, x.seed});
+          e.draft_tap_rows(v);
+        },
+        [&](const Runs& d) { return e.draft_behind(d); },
+        [&](uint32_t s) -> const runtime::dflash::DFlashDraftOut& { return e.tap_readback(s); });
+  std::printf("tp_slots_test behind %u: %d drafts part from the request's draft alone: %s\n", n, parted,
+              bad || parted ? "FAILED" : "OK");
+  return bad || parted ? 1 : 0;
+}
+
+// `pass <drafter>` (tp_slots_pass_test): eight requests' draft in ONE pass on the lists over every request against
+// the pass a group of four - every request's drafts, candidates and scores the same words, greedy and sampled, at mixes
+// of K and with requests that do not draft; then both timed in pairs, the order turned each round. Exits 77 where the
+// build holds no list over eight requests.
+int pass_mode(l0::Context& d0, l0::Context& d1, const std::string& ckpt, const std::string& path,
+              const std::vector<uint32_t>& ids) {
+  constexpr uint32_t kLen = 4096, n = 8;
+  const uint32_t pages = n * kLen / runtime::kKvPage;
+  WithDrafter w(d0, d1, ckpt, path, pages * runtime::kKvPage, std::vector<uint32_t>(n, kLen), pages);
+  TpEngine& e = *w.e;
+  if (!w.drafter->has_every_list()) {
+    std::printf("SKIP: the build holds no draft list over eight requests on two cards\n");
+    return 77;
+  }
+  for (uint32_t s = 0; s < n; ++s) {
+    e.select(s);
+    e.reset();
+    e.prefill(std::vector<uint32_t>(ids.begin() + 100 * s, ids.begin() + 100 * s + 700 + 37 * s));
+  }
+  using Out = runtime::dflash::DFlashDraftOut;
+  const auto draft = [&](const std::vector<TpEngine::DraftRun>& v, bool every) {
+    w.drafter->take_every_list(every);
+    e.draft_tap_rows(v);
+    std::vector<Out> out;
+    for (const TpEngine::DraftRun& x : v) out.push_back(e.tap_readback(x.slot));
+    return out;
+  };
+  // each mix: the requests' K, request 0 first (0: it does not draft)
+  const std::vector<std::vector<uint32_t>> mixes = {{3, 3, 3, 3, 3, 3, 3, 3}, {1, 1, 1, 1, 1, 1, 1, 1},
+                                                    {3, 1, 2, 3, 0, 3, 1, 2}, {0, 0, 0, 7, 7, 0, 0, 0},
+                                                    {2, 2, 2, 0, 2, 2, 2, 2}, {7, 5, 0, 0, 0, 0, 1, 1},
+                                                    {7, 7, 7, 7, 0, 0, 0, 0}};
+  int bad = 0, one = 0;
+  for (const auto& mix : mixes)
+    for (const float t : {0.0f, 0.7f}) {
+      std::vector<TpEngine::DraftRun> v;
+      std::vector<runtime::TapDrafter::DraftRun> asked;
+      for (uint32_t s = 0; s < n; ++s)
+        if (mix[s] != 0) {
+          v.push_back({s, mix[s], t, 0x1234567890ull + s});
+          asked.push_back({s, mix[s], t, 0x1234567890ull + s});
+        }
+      const std::vector<Out> a = draft(v, true);
+      one += w.drafter->passes_of(asked).size() == 1 && w.drafter->lists_of(asked)[2] != 0;
+      const std::vector<Out> b = draft(v, false);
+      for (size_t i = 0; i < v.size(); ++i) {
+        bool ok = a[i].k == b[i].k && a[i].k == v[i].k;
+        for (uint32_t j = 0; j < v[i].k; ++j)
+          ok = ok && a[i].id(j) == b[i].id(j) && std::memcmp(a[i].cand_row(j), b[i].cand_row(j), 64) == 0 &&
+               std::memcmp(a[i].unary_row(j), b[i].unary_row(j), 64) == 0 &&
+               std::memcmp(a[i].scores_row(j), b[i].scores_row(j), 64) == 0;
+        if (!ok) {
+          std::fprintf(stderr, "FAIL temperature %.1f: request %u's %u drafts in the pass over every request are not "
+                               "those of its group's pass\n", double(t), v[i].slot, v[i].k);
+          ++bad;
+        }
+      }
+    }
+  CHECK(one >= 10);   // the mixes over both groups that fit 32 rows took the one pass
+  std::printf("tp_slots_test pass: %zu mixes greedy and sampled, %d of them one pass over both groups: %s\n",
+              mixes.size(), one, bad ? "FAILED" : "every word the groups' passes'");
+  // eight requests at K 3: one pass against two, in pairs
+  std::vector<TpEngine::DraftRun> v;
+  for (uint32_t s = 0; s < n; ++s) v.push_back({s, 3, 0.0f, 0});
+  std::vector<double> ms[2];
+  for (uint32_t round = 0; round < 18; ++round)
+    for (const bool first : {true, false}) {
+      const bool every = first == (round % 2 == 0);
+      w.drafter->take_every_list(every);
+      const auto t0 = std::chrono::steady_clock::now();
+      e.draft_tap_rows(v);
+      if (round > 1) ms[every].push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+  w.drafter->take_every_list(true);
+  for (auto& x : ms) std::ranges::sort(x);
+  std::printf("tp_slots_test pass: eight requests at K 3, the draft in one pass %.3f ms, in a pass a group %.3f ms "
+              "(medians of %zu pairs)\n", ms[1][ms[1].size() / 2], ms[0][ms[0].size() / 2], ms[0].size());
+  return bad ? 1 : 0;
+}
+
+// `many <drafter>` (tp_slots_many_test): sixteen requests on the pool, each of its own text and length.
+//   N1  the plain step of all sixteen (the 16-row list of sixteen runs): every request's full logits row the bits it has
+//       in a step of eight (the 8-row list), and in one of nine;
+//   N2  steps of 16, 3, 8, 9, 5 and 16 requests in turn, those of up to eight drafting (at most 32 rows with their
+//       drafts, a step's most), their requests anywhere among the sixteen: every request's ids, delta-net state,
+//       convolution rows and drafter ring are those of the same rounds without the others;
+//   N3  a pause (pause_check.h) on the server of sixteen;
+//   N4  where the build holds the draft list over sixteen requests: nine to sixteen requests' draft in ONE pass against
+//       the two passes of up to eight - every request's drafts, candidates and scores the same words, greedy and
+//       sampled, at mixes of K and with requests that do not draft; then sixteen at K 1 timed both ways in pairs, and
+//       eight at K 3 in their one pass beside them.
+// Prints how many of the drafter's lists were recorded for the requests of a step, and their time.
+int many_mode(l0::Context& d0, l0::Context& d1, const std::string& ckpt, const std::string& path,
+              const std::vector<uint32_t>& ids) {
+  constexpr uint32_t kLen = 4096, n = runtime::SlotDims::kMaxTpSeqs;
+  const uint32_t pages = n * kLen / runtime::kKvPage;
+  WithDrafter w(d0, d1, ckpt, path, pages * runtime::kKvPage, std::vector<uint32_t>(n, kLen), pages);
+  TpEngine& e = *w.e;
+  const auto recorded = [&](const char* when) {
+    const auto& r = w.drafter->recorded();
+    std::printf("tp_slots_test many: %s %u draft lists and %u projections recorded for a set of requests, %.1f ms\n", when,
+                r.draft, r.projection, r.ms);
+  };
+  std::printf("tp_slots_test many: %u slots, their lists captured in %.0f ms\n", e.slots(), e.capture_ms());
+  recorded("at the start");
+  const auto prepare = [&](uint32_t s) {
+    e.select(s);
+    e.reset();
+    e.prefill(std::vector<uint32_t>(ids.begin() + 100 * s, ids.begin() + 100 * s + 700 + 37 * s));
+  };
+  int failed = 0;   // the parts that failed: each runs whatever the ones before it gave
+  {   // N1: a verify without its commit leaves the state where it was
+    for (uint32_t s = 0; s < n; ++s) prepare(s);
+    const auto step = [&](const std::vector<uint32_t>& slots) {
+      std::vector<TpEngine::Run> runs;
+      for (const uint32_t s : slots) runs.push_back({s, 0});
+      e.verify_rows(runs);
+      return rows_logits(e, 0, uint32_t(slots.size()));
+    };
+    const auto range = [](uint32_t from, uint32_t to) {
+      std::vector<uint32_t> v;
+      for (uint32_t s = from; s < to; ++s) v.push_back(s);
+      return v;
+    };
+    const std::vector<float> all = step(range(0, n));
+    int bad = 0;
+    const std::vector<std::vector<uint32_t>> parts = {range(0, 8), range(8, 16), range(0, 9), range(7, 16)};
+    for (const std::vector<uint32_t>& part : parts) {
+      const std::vector<float> some = step(part);
+      for (size_t i = 0; i < part.size(); ++i)
+        if (const float *a = some.data() + i * V, *b = all.data() + part[i] * V; std::memcmp(a, b, V * 4) != 0) {
+          size_t at = 0, others = 0;
+          for (size_t j = 0; j < V; ++j) {
+            others += a[j] != b[j];
+            if (std::abs(a[j] - b[j]) > std::abs(a[at] - b[at])) at = j;
+          }
+          std::fprintf(stderr, "FAIL N1: request %u's logits in the step of sixteen are not those in one of %zu: %zu of %zu "
+                       "differ, the most at id %zu, %.6g against %.6g; the best id %td against %td\n", part[i], part.size(),
+                       others, V, at, double(b[at]), double(a[at]), std::max_element(b, b + V) - b,
+                       std::max_element(a, a + V) - a);
+          ++bad;
+        }
+    }
+    std::printf("N1 %s: sixteen plain rows against steps of eight and nine\n", bad ? "FAILED" : "ok");
+    failed += bad != 0;
+  }
+  struct Phase {
+    std::vector<uint32_t> slots;
+    uint32_t rounds, k;
+  };
+  std::vector<uint32_t> every;
+  for (uint32_t s = 0; s < n; ++s) every.push_back(s);
+  const std::vector<Phase> phases = {{every, 4, 0},
+                                     {{3, 9, 12}, 2, 7},
+                                     {{1, 2, 4, 6, 8, 10, 12, 15}, 3, 3},
+                                     {{0, 3, 5, 7, 9, 11, 12, 13, 14}, 3, 0},
+                                     {{0, 5, 9, 11, 14}, 2, 5},
+                                     {{15}, 2, 7},
+                                     {every, 2, 0}};
+  const auto state = [&](uint32_t s) {
+    e.select(s);
+    std::vector<uint8_t> st(e.state_bytes());
+    e.save_state(st.data());
+    return st;
+  };
+  std::vector<std::vector<uint32_t>> alone(n), together(n);
+  std::vector<std::vector<uint8_t>> alone_state(n);
+  for (uint32_t s = 0; s < n; ++s) {
+    prepare(s);
+    for (const Phase& p : phases)
+      if (std::ranges::contains(p.slots, s)) dflash_rounds(e, {s}, p.rounds, p.k, false, alone);
+    alone_state[s] = state(s);
+  }
+  for (uint32_t s = 0; s < n; ++s) prepare(s);
+  for (const Phase& p : phases) dflash_rounds(e, p.slots, p.rounds, p.k, false, together);
+  int bad = 0;
+  for (uint32_t s = 0; s < n; ++s) {
+    const bool same_ids = together[s] == alone[s], same_state = state(s) == alone_state[s];
+    if (same_ids && same_state) continue;
+    size_t at = 0;
+    while (at < std::min(alone[s].size(), together[s].size()) && alone[s][at] == together[s][at]) ++at;
+    std::fprintf(stderr, "FAIL N2: request %u beside the others: %zu of %zu ids equal, its state %s\n", s, at,
+                 alone[s].size(), same_state ? "equal" : "another");
+    ++bad;
+  }
+  std::printf("N2 %s: rounds of 16, 3, 8, 9, 5, 1 and 16 requests against each request without the others\n",
+              bad ? "FAILED" : "ok");
+  failed += bad != 0;
+  recorded("then");
+  if (w.drafter->has_most_list()) {   // N4
+    int others = 0;
+    using Out = runtime::dflash::DFlashDraftOut;
+    const auto draft = [&](const std::vector<TpEngine::DraftRun>& v, bool most) {
+      w.drafter->take_every_list(true, most);
+      e.draft_tap_rows(v);
+      std::vector<Out> out;
+      for (const TpEngine::DraftRun& x : v) out.push_back(e.tap_readback(x.slot));
+      return out;
+    };
+    // each mix: the requests' K, request 0 first (0: it does not draft)
+    const std::vector<std::vector<uint32_t>> mixes = {{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+                                                      {2, 2, 1, 0, 2, 2, 1, 0, 2, 2, 1, 0, 2, 2, 1, 0},
+                                                      {3, 3, 0, 3, 3, 0, 2, 2, 1, 0, 0, 2, 1, 0, 0, 0},
+                                                      {1, 0, 1, 2, 1, 0, 1, 1, 3, 1, 1, 0, 2, 1, 0, 1},
+                                                      {0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0},
+                                                      {3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0}};
+    int one = 0;
+    for (const auto& mix : mixes)
+      for (const float t : {0.0f, 0.7f}) {
+        std::vector<TpEngine::DraftRun> v;
+        std::vector<runtime::TapDrafter::DraftRun> asked;
+        for (uint32_t s = 0; s < n; ++s)
+          if (mix[s] != 0) {
+            v.push_back({s, mix[s], t, 0x1234567890ull + s});
+            asked.push_back({s, mix[s], t, 0x1234567890ull + s});
+          }
+        const std::vector<Out> a = draft(v, true);
+        one += w.drafter->passes_of(asked).size() == 1;
+        const std::vector<Out> b = draft(v, false);
+        CHECK_EQ(w.drafter->passes_of(asked).size(), size_t(2));
+        for (size_t i = 0; i < v.size(); ++i) {
+          bool ok = a[i].k == b[i].k && a[i].k == v[i].k;
+          for (uint32_t j = 0; j < v[i].k; ++j)
+            ok = ok && a[i].id(j) == b[i].id(j) && std::memcmp(a[i].cand_row(j), b[i].cand_row(j), 64) == 0 &&
+                 std::memcmp(a[i].unary_row(j), b[i].unary_row(j), 64) == 0 &&
+                 std::memcmp(a[i].scores_row(j), b[i].scores_row(j), 64) == 0;
+          if (!ok) {
+            std::fprintf(stderr, "FAIL N4, temperature %.1f: request %u's %u drafts in the pass over sixteen requests are "
+                                 "not those of the passes of eight\n", double(t), v[i].slot, v[i].k);
+            ++others;
+          }
+        }
+      }
+    CHECK_EQ(one, int(2 * mixes.size()));
+    std::printf("N4 %s: %zu mixes of nine to sixteen requests, greedy and sampled, one pass against two\n",
+                others ? "FAILED" : "ok", mixes.size());
+    failed += others != 0;
+    std::vector<TpEngine::DraftRun> all, eight;
+    for (uint32_t s = 0; s < n; ++s) all.push_back({s, 1, 0.0f, 0});
+    for (uint32_t s = 0; s < 8; ++s) eight.push_back({s, 3, 0.0f, 0});
+    std::vector<double> ms[3];
+    const auto timed = [&](const std::vector<TpEngine::DraftRun>& v, bool most, std::vector<double>* into) {
+      w.drafter->take_every_list(true, most);
+      const auto t0 = std::chrono::steady_clock::now();
+      e.draft_tap_rows(v);
+      if (into) into->push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    };
+    for (uint32_t round = 0; round < 18; ++round) {
+      for (const bool first : {true, false}) {
+        const bool most = first == (round % 2 == 0);
+        timed(all, most, round > 1 ? &ms[most] : nullptr);
+      }
+      timed(eight, true, round > 1 ? &ms[2] : nullptr);
+    }
+    w.drafter->take_every_list(true);
+    for (auto& x : ms) std::ranges::sort(x);
+    std::printf("tp_slots_test many: sixteen requests at K 1, the draft in one pass %.3f ms, in two passes of eight %.3f ms; "
+                "eight requests at K 3 in one pass %.3f ms (medians of %zu)\n", ms[1][ms[1].size() / 2],
+                ms[0][ms[0].size() / 2], ms[2][ms[2].size() / 2], ms[0].size());
+  } else {
+    std::printf("N4 not run: the build holds no draft list over sixteen requests on two cards\n");
+  }
+  for (uint32_t s = 0; s < n; ++s) {
+    e.select(s);
+    e.reset();
+  }
+  cli::TpSlotsEngine se(e, model::Qwen35::kVocabUsed, 7, false, false, TpEngine::kMaxRows, true);
+  for (const uint32_t m : {2u, 8u}) CHECK(se.row_budget(m) > m);
+  for (const uint32_t m : {9u, 16u}) CHECK_EQ(se.row_budget(m), w.drafter->one_pass_requests() >= m ? e.max_rows() : m);
+  if (!pause_check::run(se, std::vector<uint32_t>(ids.begin(), ids.begin() + 1200),
+                        std::vector<uint32_t>(ids.begin() + 1200, ids.begin() + 1900), 7))
+    ++failed;
+  std::printf("tp_slots_test many: %s\n", failed ? "FAILED" : "OK");
+  return failed ? 1 : 0;
 }
 
 int main(int argc, char** argv) {
@@ -628,6 +1290,18 @@ int main(int argc, char** argv) {
   std::vector<uint32_t> prose = golden::read_ids("tests/golden/prompts/prose.ids");
   std::vector<uint32_t> code = golden::read_ids("tests/golden/prompts/code.ids");
   std::vector<uint32_t> long_ids = golden::read_ids("tests/golden/prompts/long32k.ids");
+  if (argc > 2 && std::string(argv[2]) == "late")
+    return late_mode(d0, d1, ckpt, argc > 3 ? argv[3] : "z-lab/Qwen3.8-27B-DFlash2", code, prose);
+  if (argc > 2 && std::string(argv[2]) == "pause") {
+    WithDrafter pool(d0, d1, ckpt, argc > 3 ? argv[3] : "z-lab/Qwen3.8-27B-DFlash2", kPages * runtime::kKvPage,
+                     std::vector<uint32_t>(kSlots, kCap), kPages);
+    cli::TpSlotsEngine se(*pool.e, model::Qwen35::kVocabUsed, 7, false, false, TpEngine::kMaxRows, true);
+    code.resize(std::min<size_t>(code.size(), 1200));
+    prose.resize(std::min<size_t>(prose.size(), 700));
+    const bool ok = pause_check::run(se, code, prose, 7);
+    std::printf("tp_slots_test pause: %s\n", ok ? "OK" : "FAILED");
+    return ok ? 0 : 1;
+  }
   long_ids.resize(kLong);
   prose.resize(std::min<size_t>(prose.size(), kPrompt));
   code.resize(std::min<size_t>(code.size(), kPrompt));
@@ -642,23 +1316,29 @@ int main(int argc, char** argv) {
     return runs_mode(d0, d1, ckpt, kv, int8 ? runtime::PrefillBackend::L0Int8 : runtime::PrefillBackend::L0, df);
   }
   if (argc > 2 && std::string(argv[2]) == "far") {   // S1 on a pool whose last layers' K and V lie past 4 GiB a card
-    constexpr uint32_t kFarPages = 160;   // 327,680 positions x 16 layers x 1 KiB (bf16 half the heads) = 5 GiB
+    // bf16: 327,680 positions x 16 layers x 1 KiB (half the heads) = 5 GiB; int8 rows and scales, 645,120 x 516 B
+    const uint32_t kFarPages = kv == runtime::KvCache::Int8 ? 315 : 160;
     const model::TpCrossing c = runtime::kTpDefaultCrossing;
     std::array<loader::LoadedModel, 2> cards{loader::load_tp(d0, ckpt, {0, c}, kCap, kHead, true),
                                              loader::load_tp(d1, ckpt, {1, c}, kCap, kHead, true)};
     for (uint32_t r = 0; r < 2; ++r)   // as b70-serve's pool: loaded at a request's length, then the pool's
       loader::set_max_len(r == 0 ? d0 : d1, cards[r], kFarPages * runtime::kKvPage, kCap);
-    TpEngine e(d0, d1, std::move(cards), kFarPages * runtime::kKvPage, runtime::TpOptions{}, runtime::KvCache::Bf16,
-               nullptr, std::vector<uint32_t>(3, kCap), kFarPages);
+    TpEngine e(d0, d1, std::move(cards), kFarPages * runtime::kKvPage, runtime::TpOptions{}, kv, nullptr,
+               std::vector<uint32_t>(3, kCap), kFarPages);
     std::printf("pool engine: %u slots, %u pages\n", e.slots(), e.kv_pool_pages());
+    eight_against_sixteen(e, long_ids);
     snapshot(e, long_ids);
     std::printf("tp_slots_test far OK\n");
     return 0;
   }
+  if (argc > 3 && std::string(argv[2]) == "pass") return pass_mode(d0, d1, ckpt, argv[3], long_ids);
+  if (argc > 3 && std::string(argv[2]) == "many") return many_mode(d0, d1, ckpt, argv[3], long_ids);
+  if (argc > 4 && std::string(argv[2]) == "behind")
+    return behind_mode(d0, d1, ckpt, argv[3], uint32_t(std::stoul(argv[4])), long_ids);
   if (argc > 2 && std::string(argv[2]) == "dflash")
     return dflash_mode(d0, d1, ckpt, argc > 3 ? argv[3] : "z-lab/Qwen3.8-27B-DFlash2", prose, code);
 
-  // L1's reference: today's one-sequence engine.
+  // L1's reference: the one-sequence engine.
   Session ref;
   std::vector<uint32_t> ref_pf;   // P1's: the long prompt prefilled, 16 greedy ids
   {
@@ -680,7 +1360,7 @@ int main(int argc, char** argv) {
   // L1
   e.select(2);
   const Session got = session(e, prose);
-  // the pool's attention is its one form (runtime/verify_attn.h, pool_attn), the one-sequence engine's the measured
+  // the pool's attention is its one form (runtime/verify_attn.h, pool_attn), the one-sequence engine's the attention
   // table: the same ids, the rows a rounding apart
   CHECK(got.ids == ref.ids);
   float worst = 0.0f;
@@ -821,6 +1501,8 @@ int main(int argc, char** argv) {
     step({{4, 1}, {5, 1}, {6, 1}, {7, 1}});                    // 8 rows
     std::printf("L4 ok: 8-, 32-, 3-, 16-, 1-, 20- and 8-row steps in turn\n");
   }
+
+  eight_against_sixteen(e, long_ids);
 
   // W1 / W2: every slot from its prompt (prefilled) and two greedy ids, then one row step at K 3 from there.
   {

@@ -7,7 +7,7 @@ their reference outputs (d1_ref.py).
 
 `make` writes OUT/requests/<name>.json (`{"state": ..., "questions": {name: question}}`) and OUT/requests.json (the
 list, each request's packed length and question count). The requests: JSON and text states of the calibration's
-domains (tools/quantize/d1/calib.py, other draws) at four packed lengths - 200 tokens (inside the sliding window),
+domains (the quantizer repo's tools/quantize/d1/calib.py, other draws) at four packed lengths - 200 tokens (inside the sliding window),
 1k, 4k and 16k - with 1, 4 and 16 questions a state (16: one `set` pass of the checkpoint's `d1_set_size`), the
 questions of every type d1 reads (noul, choice with up to 26 and with more than 26 options, multiple, score, text /
 number / date reads, a number estimate on a grid), and at each length a needle read: one line holding an access code
@@ -17,10 +17,10 @@ at 10, 50 and 90 % of a service log, read back by a text question (the long-cont
 `--device`, writing OUT/<dtype>/<name>.d1.safetensors and .d1.json (d1_ref.write_run: each slot's logits at the ids
 its readout asks, the vocabulary's logsumexp, the slot hiddens, the state rows' final hidden, the answers). A request
 whose output exists is skipped, so a run resumes; `--only` runs the requests whose name starts with P (one queue line a
-set: a 16k bf16 request takes ~7 min on the box CPU). The fp32 run on a card (`--device xpu`) pins IEEE fp32
+set: a 16k bf16 request takes ~7 min on a 44-thread AVX2 CPU). The fp32 run on a card (`--device xpu`) pins IEEE fp32
 (oracle/device.py).
 
-d1-Omni-2B's golden audio set (oracle-out/d1-omni-2b/audio) is made in two steps, the first on a Mac:
+d1-Omni-2B's golden audio set (oracle-out/d1-omni-2b/audio) is made in two steps, the first on macOS:
 
     python3 -m tools.oracle.d1_golden speech OUT          (macOS: `say` and ffmpeg, standard library only)
     python -m tools.oracle.d1_golden make SNAPSHOT OUT --audio

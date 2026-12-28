@@ -30,9 +30,9 @@ global greedy over all (layer, expert) pairs by the profile's counts - the margi
 own curve - round(f x L x E) slots in total (ties: lower layer, lower id). h = routed slots that hit / all routed
 slots, over every layer and row.
 
-Every table is printed and, with --json FILE, written as JSON for the record.
+Every table is printed and, with --json FILE, written as JSON.
 
-`project` (P0.7) is below.
+`project` is below.
 """
 import os
 import sys
@@ -552,13 +552,13 @@ def read_profile(path: str) -> dict:
         return {"counts": f.get_tensor("counts"), "mtp_counts": f.get_tensor("mtp_counts"), "meta": meta}
 
 
-# --- P0.7: the projection and the stopping rule ------------------------------------------------------------------------------
+# --- the projection and the stopping rule ------------------------------------------------------------------------------
 STOP_PP_TPS = 30.0                # STOP when (a) pp + tier < 30 t/s and (b) tp + tier < 50 t/s
 STOP_TP_TPS = 50.0
 HC_BYTES = 1.29e9                 # the hyper-connections a token, bf16, replicated on both cards under tp
 TP_ALLREDUCE_MS = 0.34            # b: two all-reduces a layer over P2P, ~98 a token x 3.5 us
 ROOFLINE_GBPS = 590.0             # the B70's roofline
-ROOFLINE_SHARE = 0.776            # the share Qwen3.8 reaches (docs/05)
+ROOFLINE_SHARE = 0.776            # the share Qwen3.8 reaches
 KV_ROW_BYTES = 24576              # a selected position's KV over the 12 QSA layers
 INDEXER_BYTES = 768               # the indexer scan a position
 QSA_SELECTED = 2051               # at most 2051 positions attended

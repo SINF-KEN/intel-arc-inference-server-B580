@@ -67,7 +67,7 @@ struct Server {
   Server(const std::string& snapshot, size_t audio_budget) : port(free_port()) {
     t = std::thread([this, snapshot, audio_budget] {
       try {
-        cli::d1::serve(snapshot, false, "d1-test", "127.0.0.1", port, true, std::nullopt, "", [] {}, svr, audio_budget);
+        cli::d1::serve(snapshot, false, "d1-test", "127.0.0.1", port, true, std::nullopt, nullptr, [] {}, svr, audio_budget);
       } catch (const std::exception& e) {
         std::fprintf(stderr, "serve: %s\n", e.what());
         std::exit(1);
@@ -242,8 +242,14 @@ int main(int argc, char** argv) {
       const auto [st, msg] = srv.refused("/v1/decisions", request(state, json::array({item}), kQuestions));
       CHECK(st == 400 && has(msg, why));
     }
-    std::printf("3. 400 for a clip path, a picture, an unknown format, bad base64, an empty waveform and one with no "
-                "rate\n");
+    json deep = json::array();
+    for (int i = 0; i < 1000; ++i) deep = json::array({deep});
+    for (const char* route : {"/v1/decisions", "/v1/d1/slots"}) {
+      const auto [st, msg] = srv.refused(route, request(deep, nullptr, kQuestions));
+      CHECK(st == 400 && has(msg, "nests more than 256 levels deep"));
+    }
+    std::printf("3. 400 for a clip path, a picture, an unknown format, bad base64, an empty waveform, one with no "
+                "rate and a body nested 1,000 deep\n");
 
     // 4. the body limit
     CHECK_EQ(status_of_oversized(srv.port), 413);

@@ -4,7 +4,7 @@
 // usage: gemm_sm_names_test <every kernel_gemm_sm_* target the block made> -- <the consumer builds it made>
 //                            -- <its builds with a residual norm in the activation load>
 // Every (row, M) of the table at kernels::gemm_sm_built_m must be built, and the block builds nothing else -
-// a row whose knobs the block spells differently is a failure here on the Mac, not a missing file at
+// a row whose knobs the block spells differently is a failure here on the host, not a missing file at
 // capture on the GPU machine. The consumers: gate||up's one-slice row needs prep_silu_mul's _S1 build at M 2..8
 // (kernels::gemm_sm_silu_variant), and nothing else. gemm_sm_wide's rows at 32 / 64 are in the same list. The norm
 // builds: every (row, M) kernels::gemm_sm_norm_x names, and nothing else.
@@ -39,11 +39,11 @@ int main(int argc, char** argv) {
   // one card's q||k||v at one row
   CHECK_EQ(want_nx.size(), size_t(1));
   // The consumer builds a one-slice row of another S needs: gate||up's SiLU (I = N / 2) at the lists' M (
-  // 16, the one-card wide list's, on Qwen3.8's row). A tp card's out_proj / o_proj (kSmWide16, kSmWide16W32) has none:
+  // 16, the one-card wide list's, on Qwen3.8's row). A tp card's out_proj / o_proj (kSmWide16, kSmWide16W64) has none:
   // its crossing sums the one slice.
   std::set<std::string> want_c;
   for (const kernels::SmallMTuning& t : kernels::kSmallMTuning)
-    if (t.layout != 2 && kernels::gemm_sm_out_s(t) != t.S && t.mset != kernels::kSmWide16 && t.mset != kernels::kSmWide16W32)
+    if (t.layout != 2 && kernels::gemm_sm_out_s(t) != t.S && t.mset != kernels::kSmWide16 && t.mset != kernels::kSmWide16W64)
       for (unsigned M : kernels::gemm_sm_built_m(t))
         if (M <= 8 || (M >= 16 && t.N == 34816)) want_c.insert(kernels::gemm_sm_silu_variant(M, t.N / 2, kernels::gemm_sm_out_s(t), t.S));
   CHECK(want_c == consumers);
@@ -122,7 +122,7 @@ int main(int argc, char** argv) {
   CHECK_EQ(kernels::gemm_sm_variant(64, *op), std::string("gemm_sm_wide_M64_K6144_N5120_S4_L0_mg_b2d_rc32_u2_sb_pf1_g256"));
   CHECK_EQ(kernels::gemm_sm_variant(64, *hd), std::string("gemm_sm_i8w_M64_K5120_N248320_wg_g256"));
   CHECK_EQ(std::string(kernels::gemm_sm_entry(64, *hd)), std::string("gemm_sm_i8w"));
-  // The routing helpers: Gemv names today's binaries; SmallM a tuned shape's gemm_sm, an untuned one's gemv.
+  // The routing helpers: Gemv names the gemv binaries; SmallM a tuned shape's gemm_sm, an untuned one's gemv.
   CHECK_EQ(kernels::int4_linear_variant(kernels::LinearKind::Gemv, 4, 5120, 34816, 8, 0),
            kernels::gemv_variant(4, 5120, 34816, 8, 0));
   CHECK_EQ(kernels::int4_linear_variant(kernels::LinearKind::SmallM, 4, 5120, 34816, 8, 0),

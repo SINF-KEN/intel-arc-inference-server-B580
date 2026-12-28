@@ -8,7 +8,7 @@
 //           sub-groups a work-group, ONE launch over the linear's whole N, rows padded to 8 X only
 // gate||up runs its SiLU epilogue (bf16 x), as the engine does. Synthetic weights have the real
 // shapes and, by default, independent allocations for every layer. --weights resident reproduces
-// the old single-matrix protocol; only that mode extrapolates one measured linear to a chunk.
+// one matrix on every layer; only that mode extrapolates one measured linear to a chunk.
 //
 // The gate, before any time: every qXbYsZ output equals the slab walk's bit for bit over the M real
 // rows (memcmp as 32-bit words) at every layer, row count and shape - plain for all five, the SiLU epilogue
@@ -175,7 +175,7 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (uint16_t& v : x) v = f32_to_bf16(nd(rng));
   }
-  // Preserve the old first matrix and activations across modes and shapes. Extra layers
+  // Keep the same first matrix and activations across modes and shapes. Extra layers
   // advance a separate generator, so resident/layers differ only in the weight walk.
   std::mt19937 extra_rng(rng);
   std::vector<DeviceWeights> bank;

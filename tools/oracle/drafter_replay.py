@@ -6,6 +6,7 @@
     drafter_replay.py draft --kind dflash2|dspine --drafter D --target T --dumps DIR --out OUT.safetensors
                             [--tensors EXPORT] [--device xpu] [--batch 64] [--tables F]
     drafter_replay.py walk OUT.safetensors [...] [--md table.md] [--policy chain7:36.0,tree7:36.5,tree15:42.0]
+    drafter_replay.py fit OUT.safetensors [...]
     drafter_replay.py walk OUT.safetensors [...] --rows 1:28.1,2:27.9,...,8:29.8,16:35.5 --draft 7:4.6,15:4.9
 
 **The texts.** A dump (probe_dflash_iter --engine-taps --generate T, one a prompt of a list) holds the prompt and the
@@ -30,6 +31,16 @@ the continuation's ids / rounds. Arms:
                conditioned on the parent's pick through the table), at most the block's rows deep; the kept count is
                the depth of the deepest node on the text's path. N nodes verify in N + 1 rows.
 Per category (the dump name's part before '/') and overall.
+
+A text recorded with its request's `seed` (muse_dflash_test --record) was drawn with position-keyed noise
+(server::draw: the largest log p + g, g from the key, the position and the id), and its chain is the drafter's walk under
+the same noise. There a row's scores are S / T + g before the softmax, as the walk reads them; --noise off leaves g out.
+--sharp B multiplies them (one value, or greedy:B,sampled:B by the file name's part); `fit` finds B. --starts N walks each
+text from its first N positions and takes them together.
+
+**fit.** Over every position whose drafts so far are the text's: the B under which softmax(B x scores) gives the text's
+next id the highest likelihood among the 16 candidates, how often it is among them, and by bins of the stated
+probability how often a candidate was the text's id (B 1 and the fitted B).
 
 **policy** (--policy LIST:MS,...: each list's round ms, a fixed table - draft + verify + the rest, as the engine's
 budget tables give it). Every round takes the list with the most expected ids a ms: 1 (the target's own id) + a
@@ -269,9 +280,136 @@ def tree_kept(cand, logp, text: list[int], nodes: int, depth: int, picked: dict 
     return kept
 
 
-def walk_one(chain, cand, logp, ids, n_prompt: int, n: int, arm: tuple[str, int], rows: int):
+def noise_uniform(key: int, pos: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    """server::noise_uniform at the positions `pos` (broadcast against `ids`), float64."""
+    M = 0xFFFFFFFF
+
+    def rotl(x, r):
+        return ((x << r) | (x >> (32 - r))) & M
+
+    def mix(h, k):
+        k = (k * 0xCC9E2D51) & M
+        k = (rotl(k, 15) * 0x1B873593) & M
+        return (rotl(h ^ k, 13) * 5 + 0xE6546B64) & M
+
+    h = torch.zeros_like(ids + pos)
+    for k in (torch.tensor(key & M), torch.tensor((key >> 32) & M), (pos + (1 << 30)) & M, ids):
+        h = mix(h, k)
+    h = h ^ 16
+    h = ((h ^ (h >> 16)) * 0x85EBCA6B) & M
+    h = ((h ^ (h >> 13)) * 0xC2B2AE35) & M
+    h = h ^ (h >> 16)
+    return (h >> 16).double() * 2.0**-16 + ((h & 0xFFFF).double() + 0.5) * 2.0**-32
+
+
+def row_scores(t: dict, key: str, md: dict, noise: bool = True) -> torch.Tensor:
+    """The table a round's rows are read by, [positions][rows][sender][candidate]: S, or S / T + g for a text drawn with
+    its request's noise."""
+    S = t[key + ".table"].double()
+    T = float(md.get("temperature", 0.0))
+    if T <= 0 or "seed" not in md:
+        return S
+    S = S / T
+    if not noise:
+        return S
+    cand = t[key + ".cand"].long()
+    pos = md["n_prompt"] + torch.arange(cand.shape[0])[:, None, None] + torch.arange(cand.shape[1])[None, :, None]
+    u = noise_uniform(int(md["seed"]), pos, cand)
+    return S - torch.log(-torch.log1p(-u))[:, :, None, :]
+
+
+def read_recording(path: str) -> tuple[dict, dict]:
+    """The tensors and the metadata of a recording. Read here: the engine's writer starts each tensor at a multiple of 8
+    bytes, gaps the safetensors library refuses."""
+    with open(path, "rb") as f:
+        head = json.loads(f.read(int.from_bytes(f.read(8), "little")))
+        data = bytearray(f.read())
+    meta = head.pop("__metadata__", {})
+    kinds = {"I32": torch.int32, "F32": torch.float32}
+    t = {k: torch.frombuffer(data, dtype=kinds[v["dtype"]], count=math.prod(v["shape"]), offset=v["data_offsets"][0])
+         .view(v["shape"]) for k, v in head.items()}
+    return t, meta
+
+
+def recorded(path: str):
+    """(tensors, key, about) of each recorded text."""
+    t, meta = read_recording(path)
+    for key, js in meta.items():
+        if key[:1].isalpha() and key not in ("kind", "drafter", "tensors", "rows"):
+            yield t, key, json.loads(js)
+
+
+def block_rows(path: str) -> int:
+    return int(read_recording(path)[1]["rows"])
+
+
+def texts(path: str, a):
+    """(category, ids, chain, cand, log-probabilities, n_prompt, n) of each recorded text."""
+    sharp = 1.0
+    for item in (a.sharp or "1").split(","):
+        name, _, v = item.rpartition(":")
+        if name in os.path.basename(path):
+            sharp = float(v)
+    for t, key, md in recorded(path):
+        logp = torch.log_softmax(sharp * row_scores(t, key, md, a.noise == "on"), -1).tolist()
+        yield (md["name"].split("/")[0], t[key + ".ids"].tolist(), t[key + ".chain"].tolist(), t[key + ".cand"].tolist(),
+               logp, md["n_prompt"], md["n"])
+
+
+def run_fit(a) -> None:
+    for path in a.files:
+        rows, hits, miss, by_row, pick = [], [], 0, {}, 0
+        for t, key, md in recorded(path):
+            x = row_scores(t, key, md, a.noise == "on")
+            ids, cand, chain = t[key + ".ids"].tolist(), t[key + ".cand"].tolist(), t[key + ".chain"].tolist()
+            for p in range(x.shape[0]):
+                sender, own = 0, True
+                for j in range(x.shape[1]):
+                    at = md["n_prompt"] + p + 1 + j
+                    if at >= md["n"]:
+                        break
+                    if own:   # the walk's own scores name its pick
+                        c = int(x[p, j, sender].argmax())
+                        pick += cand[p][j][c] != chain[p][j]
+                    n = by_row.setdefault(j, [0, 0])
+                    n[0] += 1
+                    if ids[at] not in cand[p][j]:
+                        miss += 1
+                        rows.append(x[p, j, sender])
+                        hits.append(-1)
+                        break
+                    n[1] += 1
+                    c = cand[p][j].index(ids[at])
+                    rows.append(x[p, j, sender])
+                    hits.append(c)
+                    own = own and ids[at] == chain[p][j]
+                    sender = c
+        X, y = torch.stack(rows), torch.tensor(hits)
+        inside = y >= 0
+
+        def nll(b):
+            return float(-torch.log_softmax(b * X[inside], -1).gather(1, y[inside][:, None]).mean())
+
+        best = min((0.3 + 0.05 * i for i in range(75)), key=nll)
+        print(f"\n{os.path.basename(path)}: {len(hits)} rows on the text's path, {100 * miss / len(hits):.1f} % of "
+              f"them have an id off the candidates; {pick} rows whose largest score is not the walk's pick")
+        print(f"sharp {best:.2f}: {nll(best):.4f} nats a row (1.00: {nll(1.0):.4f})")
+        print("among the candidates by row: " + ", ".join(f"{j} {v[1] / v[0]:.3f}" for j, v in sorted(by_row.items())))
+        edges = [0, .01, .02, .05, .1, .2, .35, .5, .7, .85, .95, .99, 1.0001]
+        for b in (1.0, best):
+            P = torch.softmax(b * X, -1)
+            hit = torch.zeros_like(P).scatter_(1, y.clamp(min=0)[:, None], inside.double()[:, None])
+            line = []
+            for lo, hi in zip(edges, edges[1:]):
+                m = (P >= lo) & (P < hi)
+                if m.sum():
+                    line.append(f"{float(P[m].mean()):.3f} -> {float(hit[m].mean()):.3f} ({int(m.sum())})")
+            print(f"sharp {b:.2f}, stated -> measured (rows): " + "; ".join(line))
+
+
+def walk_one(chain, cand, logp, ids, n_prompt: int, n: int, arm: tuple[str, int], rows: int, start: int = 0):
     kind, size = arm
-    p, rounds = n_prompt, 0
+    p, rounds = n_prompt + start, 0
     while p < n - 1:
         a = p - n_prompt
         text = ids[p + 1:n]
@@ -281,7 +419,7 @@ def walk_one(chain, cand, logp, ids, n_prompt: int, n: int, arm: tuple[str, int]
             kept = tree_kept(cand[a], logp[a], text, size, rows)
         p += min(kept + 1, n - 1 - p)
         rounds += 1
-    return n - 1 - n_prompt, rounds
+    return n - 1 - n_prompt - start, rounds
 
 
 def chain_kept(chain_a, text: list[int], size: int, rows: int) -> int:
@@ -313,10 +451,11 @@ def tree_shape(picked: dict) -> tuple[int, int, int]:
     return max(len(k) for k in picked), leaves, sum(1 for n in children.values() if n > 1)
 
 
-def policy_one(chain, cand, logp, ids, n_prompt: int, n: int, arms: list, rows: int, taken: dict, shapes: list):
+def policy_one(chain, cand, logp, ids, n_prompt: int, n: int, arms: list, rows: int, taken: dict, shapes: list,
+               start: int = 0):
     """The policy over `arms` ((kind, size, ms), ...): ids, the rounds' ms; `taken` counts each arm, `shapes` gets each
     taken tree's tree_shape."""
-    p, ms = n_prompt, 0.0
+    p, ms = n_prompt + start, 0.0
     while p < n - 1:
         a = p - n_prompt
         text = ids[p + 1:n]
@@ -338,7 +477,7 @@ def policy_one(chain, cand, logp, ids, n_prompt: int, n: int, arms: list, rows: 
         taken[(kind, size)] = taken.get((kind, size), 0) + 1
         p += min(kept + 1, n - 1 - p)
         ms += cost
-    return n - 1 - n_prompt, ms
+    return n - 1 - n_prompt - start, ms
 
 
 def parse_policy(text: str) -> list:
@@ -354,31 +493,21 @@ def run_policy(a) -> None:
     arms = parse_policy(a.policy)
     lines = []
     for path in a.files:
-        t = load_file(path)
-        with safe_open(path, framework="pt", device="cpu") as f:
-            meta = dict(f.metadata())
-        rows = int(meta["rows"])
+        rows = block_rows(path)
         label = a.label.get(path, os.path.basename(path).removesuffix(".safetensors"))
         acc, taken, shapes = {}, {}, []
-        for key, js in meta.items():
-            if not key[:1].isalpha() or key in ("kind", "drafter", "tensors", "rows"):
-                continue
-            md = json.loads(js)
-            cat = md["name"].split("/")[0]
-            ids = t[key + ".ids"].tolist()
-            chain = t[key + ".chain"].tolist()
-            cand = t[key + ".cand"].tolist()
-            logp = torch.log_softmax(t[key + ".table"].float(), -1).tolist()
+        for cat, ids, chain, cand, logp, n_prompt, n in texts(path, a):
             for arm in arms + [("policy", 0, 0.0)]:
-                if arm[0] == "policy":
-                    ids_n, ms = policy_one(chain, cand, logp, ids, md["n_prompt"], md["n"], arms, rows, taken, shapes)
-                else:
-                    ids_n, rounds = walk_one(chain, cand, logp, ids, md["n_prompt"], md["n"], arm[:2], rows)
-                    ms = rounds * arm[2]
-                for c in (cat, "overall"):
-                    s = acc.setdefault((c, arm[:2]), [0, 0.0])
-                    s[0] += ids_n
-                    s[1] += ms
+                for start in range(min(a.starts, n - 1 - n_prompt)):
+                    if arm[0] == "policy":
+                        ids_n, ms = policy_one(chain, cand, logp, ids, n_prompt, n, arms, rows, taken, shapes, start)
+                    else:
+                        ids_n, rounds = walk_one(chain, cand, logp, ids, n_prompt, n, arm[:2], rows, start)
+                        ms = rounds * arm[2]
+                    for c in (cat, "overall"):
+                        s = acc.setdefault((c, arm[:2]), [0, 0.0])
+                        s[0] += ids_n
+                        s[1] += ms
         cats = sorted({c for c, _ in acc if c != "overall"}) + ["overall"]
         tps = {k: 1000.0 * v[0] / v[1] for k, v in acc.items()}
         lines += [f"\n{label} (t/s by the round table {a.policy})", "| arm | " + " | ".join(cats) + " |",
@@ -499,35 +628,26 @@ def run_costs(a) -> None:
 
 def run_walk(a) -> None:
     rows_out = []
+    arms = [("chain", 3), ("tree", 3), *ARMS]
     for path in a.files:
-        t = load_file(path)
-        with safe_open(path, framework="pt", device="cpu") as f:
-            meta = dict(f.metadata())
-        rows = int(meta["rows"])
+        rows = block_rows(path)
         label = a.label.get(path, os.path.basename(path).removesuffix(".safetensors"))
         acc = {}
-        for key, js in meta.items():
-            if not key[:1].isalpha() or key in ("kind", "drafter", "tensors", "rows"):
-                continue
-            md = json.loads(js)
-            cat = md["name"].split("/")[0]
-            ids = t[key + ".ids"].tolist()
-            chain = t[key + ".chain"].tolist()
-            cand = t[key + ".cand"].tolist()
-            logp = torch.log_softmax(t[key + ".table"].float(), -1).tolist()
-            for arm in ARMS:
+        for cat, ids, chain, cand, logp, n_prompt, n in texts(path, a):
+            for arm in arms:
                 if arm[0] == "chain" and arm[1] > rows:
                     continue
-                ids_n, rounds = walk_one(chain, cand, logp, ids, md["n_prompt"], md["n"], arm, rows)
-                for c in (cat, "overall"):
-                    s = acc.setdefault((c, arm), [0, 0])
-                    s[0] += ids_n
-                    s[1] += rounds
+                for start in range(min(a.starts, n - 1 - n_prompt)):
+                    ids_n, rounds = walk_one(chain, cand, logp, ids, n_prompt, n, arm, rows, start)
+                    for c in (cat, "overall"):
+                        s = acc.setdefault((c, arm), [0, 0])
+                        s[0] += ids_n
+                        s[1] += rounds
         rows_out.append((label, acc))
     cats = sorted({c for _, acc in rows_out for c, _ in acc if c != "overall"}) + ["overall"]
     lines = ["| arm | " + " | ".join(cats) + " |", "|---|" + "---:|" * len(cats)]
     for label, acc in rows_out:
-        for arm in ARMS:
+        for arm in arms:
             if (cats[-1], arm) not in acc:
                 continue
             cells = [f"{acc[(c, arm)][0] / acc[(c, arm)][1]:.2f}" if (c, arm) in acc else "" for c in cats]
@@ -560,9 +680,17 @@ def main() -> None:
     w.add_argument("--policy", default=None, help="LIST:MS,... (chain7, tree7, tree15, ...): the policy arm's table")
     w.add_argument("--rows", default=None, help="M:MS,...: the verify lists' ms by rows (with --draft: the K policies)")
     w.add_argument("--draft", default=None, help="K:MS,...: the draft pass's ms at up to K drafts")
+    fit = sub.add_parser("fit")
+    fit.add_argument("files", nargs="+")
+    for x in (w, fit):
+        x.add_argument("--noise", choices=("on", "off"), default="on")
+    w.add_argument("--sharp", default=None, help="B, or greedy:B,sampled:B by the file's name")
+    w.add_argument("--starts", type=int, default=1, help="walk each text from its first N positions")
     a = ap.parse_args()
     if a.cmd == "draft":
         run_draft(a)
+    elif a.cmd == "fit":
+        run_fit(a)
     else:
         labels = [x for x in a.labels.split(",") if x]
         a.label = dict(zip(a.files, labels))

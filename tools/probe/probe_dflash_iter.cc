@@ -572,7 +572,7 @@ std::vector<std::string> verify_families(const std::vector<std::string>& labels)
 // gaps between launches (a launch's start minus its predecessor's end; the tap copies sit in the gaps after the
 // input norm of every tapped layer's successor, and after the final norm). The widths are captured in turn inside
 // every round, each after a warm-up, so clock drift spreads over all of them. Then the same widths uninstrumented
-// as interleaved pairs against verify at 1 row (the decision numbers).
+// as interleaved pairs against verify at 1 row.
 void verify_profile(runtime::Engine& e, df::DFlashDrafter& d, uint32_t depth, unsigned calls, unsigned rounds,
                     bool pairs_only, const runtime::CaptureOptions& base, bool print_launches) {
   e.recapture_verify(base);
@@ -851,7 +851,7 @@ int main(int argc, char** argv) {
     for (int i = 3; i < argc; ++i) {
       const std::string arg = argv[i];
       if (arg == "--candidate-head") { candidate_head = true; continue; }
-      if (arg == "--candidate-int4") { candidate_bits = 4; continue; }   // the earlier form
+      if (arg == "--candidate-int4") { candidate_bits = 4; continue; }   // the head's candidate pass at int4
       if (arg == "--candidates-64") { candidates = 64; continue; }
       if (arg == "--verify-profile") { vprofile = true; continue; }
       if (arg == "--verify-pairs") { vprofile = vpairs = true; continue; }

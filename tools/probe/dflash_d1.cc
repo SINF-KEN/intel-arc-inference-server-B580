@@ -1,6 +1,6 @@
 // dflash_d1 - the engine's half of the drafter check: the DFlash drafter on the card beside the loaded
-// target drafts at teacher-forced anchors of tap dumps (tools/oracle/dump_taps.py's format - the reference's dumps, or the
-// engine's own once it writes them), and every draft's readback is written as one JSON line for
+// target drafts at teacher-forced anchors of tap dumps (tools/oracle/dump_taps.py's format - the reference's dumps or
+// the engine's own), and every draft's readback is written as one JSON line for
 // tools/oracle/dflash_d1.py, which runs tools/oracle/dflash_ref.py on the SAME taps and holds the two to these bars
 // (top-16 sets tie-aware, scores cosine >= 0.9999 bf16 / >= 0.999 int8, walk ids equal at T = 0).
 //

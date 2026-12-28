@@ -17,6 +17,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/openai.h"
 #include "server/server.h"
@@ -39,7 +40,7 @@ struct RealTemplate : server::TemplateIface {
 };
 
 struct Fixture {
-  explicit Fixture(const std::string& dir) : tmpl(dir), server({tok, tmpl, engine}, options()) { CHECK(server.start()); }
+  explicit Fixture(const std::string& dir) : tmpl(dir), server({tok, tmpl, engine}, options(), &slots) { CHECK(server.start()); }
   ~Fixture() { server.stop(); }
   static server::Options options() {
     server::Options o;
@@ -60,6 +61,7 @@ struct Fixture {
   MockTok tok;
   RealTemplate tmpl;
   MockEngine engine;
+  EngineSlots slots{engine};
   server::Server server;
 };
 

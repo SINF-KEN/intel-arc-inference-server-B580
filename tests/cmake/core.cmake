@@ -1,9 +1,6 @@
 # common::parallel_for: every index once, a thread the system cannot start done without (pthread_create stood in
 # for), a ThreadBudget shared by several calls never exceeded. No device.
-add_executable(parallel_for_test common/parallel_for_test.cc)
-target_include_directories(parallel_for_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(parallel_for_test PRIVATE ${CMAKE_DL_LIBS})
-add_test(NAME parallel_for_test COMMAND parallel_for_test)
+b70_unit_test(parallel_for_test common/parallel_for_test.cc ${CMAKE_DL_LIBS})
 
 b70_unit_test(json_test common/json_test.cc)
 
@@ -51,6 +48,23 @@ add_executable(dequant_fixture_test loader/dequant_fixture_test.cc)
 target_include_directories(dequant_fixture_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(dequant_fixture_test PRIVATE b70_loader)
 add_test(NAME dequant_fixture_test COMMAND dequant_fixture_test ${CMAKE_SOURCE_DIR}/tests/golden/dequant_fixture.safetensors)
+
+# Muse Glimmer 1.5's numerics on the host (common/fq4.h) against tools/oracle/muse_fixture.py's own outputs: the
+# packed fractional_q4 dequant, the per-token int8 activation codes and the 4-bit K/V round trip, bit for bit.
+add_executable(muse_fq4_fixture_test loader/muse_fq4_fixture_test.cc)
+target_include_directories(muse_fq4_fixture_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_fq4_fixture_test PRIVATE b70_loader)
+add_test(NAME muse_fq4_fixture_test COMMAND muse_fq4_fixture_test ${CMAKE_SOURCE_DIR}/tests/loader/muse_fq4_fixture.safetensors)
+set_tests_properties(muse_fq4_fixture_test PROPERTIES LABELS muse)
+# model::Muse15Desc against the release's config.json and qat_quantization_spec.json (tests/model/muse15/).
+add_executable(muse15_test model/muse15_test.cc)
+target_include_directories(muse15_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse15_test PRIVATE b70_muse_model)
+add_test(NAME muse15_test COMMAND muse15_test ${CMAKE_SOURCE_DIR}/tests/model/muse15)
+set_tests_properties(muse15_test PROPERTIES LABELS muse)
+# The loader's host half on a synthetic checkpoint in the release's naming: both weight forms bit for bit.
+b70_unit_test(muse15_repack_test loader/muse15_repack_test.cc b70_muse_loader)
+set_tests_properties(muse15_repack_test PROPERTIES LABELS muse)
 
 # the GDN a||b in the checkpoint's form (loader/ab.h) - the int4 checkpoint's
 # a||b repacked exactly with its zero padding, its bf16 prefill copy, the bf16 row
@@ -106,7 +120,7 @@ add_test(NAME kernel_table_test COMMAND kernel_table_test)
 b70_unit_test(buffers_test runtime/buffers_test.cc b70_runtime b70_l0 b70_model)
 
 # max_len auto: the memory planner on the host - buffers_test's table
-# from the size functions alone, measured 128k line, max_len_that_fits's
+# from the size functions alone, the 128k line, max_len_that_fits's
 # contract. No device, no checkpoint.
 b70_unit_test(memory_plan_test runtime/memory_plan_test.cc b70_plan)
 # The startup log's VRAM chart (runtime/vram_bars.h), host only: 64 cells, free stretches, shades, wrap, ASCII.
@@ -116,8 +130,13 @@ b70_unit_test(batch_rows_test runtime/batch_rows_test.cc b70_plan)
 
 # the planner's sequences of one card (plan_pool, pool_that_fits), host only.
 b70_unit_test(pool_plan_test runtime/pool_plan_test.cc b70_plan)
+# the rows Qwen3.8's lists of draft trees read and write, worked out without a card
+b70_unit_test(qwen38_tree_reach_test runtime/qwen38_tree_reach_test.cc b70_runtime b70_dflash_plan)
 # the slots' KV page allocator (runtime/kv_pool.h), host only.
 b70_unit_test(kv_pool_test runtime/kv_pool_test.cc b70_plan)
+# the same allocator against a model of it: take, release with kept pages, share, make_private, grow and shrink in
+# one random sequence.
+b70_unit_test(kv_pool_model_test runtime/kv_pool_model_test.cc b70_plan)
 # the KV page pool's growth into the expert cache (runtime/kv_elastic.h) over a mock of the driver's virtual memory.
 b70_unit_test(kv_elastic_test runtime/kv_elastic_test.cc)
 

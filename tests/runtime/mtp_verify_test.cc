@@ -1,4 +1,4 @@
-// 3, 4, 5: the verify list at M = k + 1 with
+// The verify list at M = k + 1 with
 // per-row GDN slots, and commit.
 //
 // S0 = a prompt prefilled to pos n with its pending id; the reference is T plain M = 1
@@ -13,12 +13,12 @@
 //        then a WRONG id at j+1 (and junk after), verify(k), commit(j, argmax row j),
 //        then 64 plain greedy ids == the run that never saw the rejected drafts: the same
 //        verify(k) with the TRUE drafts g[1..k], commit(j), 64 plain ids - bitwise (rows 0..j
-//        do not depend on rows past j). Now the verify rows run
-//        gemm_sm and are no longer bitwise M = 1, so the 64 ids against the plain run's
+//        do not depend on rows past j). The verify rows run
+//        gemm_sm and are not bitwise M = 1, so the 64 ids against the plain run's
 //        g[j+1 .. j+64] are graded: identical, or
 //        from the first difference the f32 judge rejects no more of the ids than of the plain run's
-//        (tests/server/spec_judge.h), the golden tie rule without a judge - before gemm_sm the two
-//        references were the same run. M2a's logits rows likewise: cosine >= 0.99999 against the
+//        (tests/server/spec_judge.h), the golden tie rule without a judge.
+//        M2a's logits rows likewise: cosine >= 0.99999 against the
 //        plain row, or no further from the f32 judge's row than the plain row (x kCosSlack). Run at n % 16 == 14, so pos % 16 wraps inside the
 //        verify rows (the conv ring), and at n % 16 == 5.
 //   RF4  C1 case A with MTP on (state and KV carry the head), plus the same
@@ -48,14 +48,14 @@
 // usage: mtp_verify_test <snapshot> [max_len = 16384] [vattn = rule] [wide | deep]   (cwd = the source tree)
 //
 // `vattn` v2 | dpas | rule (test-only) - the verify lists' attention forced (Engine::recapture_verify) or
-// the capture's measured rule. Where DPAS is bound the verify rows are no longer bitwise their M = 1 steps: M2a's
+// the capture's rule. Where DPAS is bound the verify rows are not bitwise their M = 1 steps: M2a's
 // cosine bars hold, its "(bitwise)" marks go.
 //
 // MTP at every context length; with max_len above 16384
 // (mtp_verify_{32k,128k}_test) the same cases run at that length, plus M2 deep in the
 // cache (n = max_len - 1026, n % 16 = 14) and RF4 at max_len / 2 + 4395 (C1 with
 // MTP at ~64k on the 131072 run); RF3 sits at max_len - 4. The prompt is long32k.ids
-// repeated as far as the run needs. At 16384 every case and line is as before.
+// repeated as far as the run needs.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -180,7 +180,7 @@ bool m2(Ctx& c, const Snap& s0, const Ref& ref, const std::vector<uint32_t>& pro
       fj, tag + "_m2a", prompt, std::vector<uint32_t>(ref.g.begin(), ref.g.begin() + runtime::Engine::kMaxDraft + 2),
       uint32_t(V));
   // M2a. The logits rows' f32-judge distance is gated on the median row (the near-miss judge's rule); the worst row is
-  // printed. A row at the old bar or without a judge counts as 0.
+  // printed. A row at the plain bar or without a judge counts as 0.
   std::vector<double> ratios;
   for (uint32_t k = 1; k <= runtime::Engine::kMaxDraft; ++k) {
     // Row r's state: its slot after verify(k); with the deferred build (no per-row state) the committed state after
@@ -290,7 +290,7 @@ bool w16(Ctx& c, const Snap& s0, const std::vector<uint32_t>& prompt, const std:
   const spec_judge::RowJudge rj =
       spec_judge::open_rows(fj, tag + "_w16", prompt, std::vector<uint32_t>(g.begin(), g.begin() + K + 2), uint32_t(V));
   // Gated on the median row's f32-judge distance, as M2a (the 16-row a||b keeps the scalar chain, the plain rows' the
-  // DPAS); the worst row is printed. A row at the old bar or without a judge counts as 0.
+  // DPAS); the worst row is printed. A row at the plain bar or without a judge counts as 0.
   std::vector<double> ratios;
   for (uint32_t r = 0; r <= K; ++r) {
     const double cl = cosine(all.data() + size_t(r) * V, plain[r].data(), VU);

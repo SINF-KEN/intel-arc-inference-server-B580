@@ -1,9 +1,9 @@
 // the int8 `lm_head`, quantised on the host at load.
 // Host-only, on synthetic rows: the per-row scale (max|row| / 127, fp32), round to
-// nearest even, the clamp to [-127, 127], the round-trip bound measured on
+// nearest even, the clamp to [-127, 127], the round-trip bound of
 // the real head, the tiled layout gemv_i8w reads, and that the thread count does not
 // change a byte. At an output head's width the tiles are k-major (while
-// loader::kInt8HeadKMajor holds) - today's n-major tiles reordered by common::tiles_k_major,
+// loader::kInt8HeadKMajor holds) - the n-major tiles reordered by common::tiles_k_major,
 // byte for byte; every other width keeps n-major.
 #include <cmath>
 #include <cstdio>
@@ -97,7 +97,7 @@ int main() {
     CHECK_EQ(loader::int8_tiled_index(K, N, 0, 16), size_t(K) * 16);
   }
 
-  // 2b. At a head width (the TP half, 124160; K 128, one K block) the quantised tiles are today's n-major tiles
+  // 2b. At a head width (the TP half, 124160; K 128, one K block) the quantised tiles are the n-major tiles
   //     reordered k-major in blocks of kInt8HeadKBlock steps by common::tiles_k_major, byte for byte, the scales
   //     unchanged; the index is a bijection; 7 threads write the same bytes.
   {

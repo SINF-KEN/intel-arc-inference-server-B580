@@ -23,7 +23,7 @@
 // The engine's interface (what this calls; the engines above and the test's fake):
 //   reset, prefill(ids), ingest(ids), generate(1), pos, max_len, kBlock, kMaxDraft,
 //   state_bytes, kv_bytes(n), kv_cache, save_state, load_state, save_kv, load_kv,
-//   set_block_hook, pending, set_token(id), read_logits_into(host, rows),
+//   pending, set_token(id), read_logits_into(host, rows),
 //   read_draft_logits_into(host, i), host_rows(floats), mtp, max_verify_k, draft(k, pick),
 //   draft_ids, verify(k), verify_ids, commit(j, t), set_draft_input(i, id); max_draft, draft_tap(k, T,
 //   seed), tap_samples, drafter_key.
@@ -48,6 +48,7 @@
 #include "runtime/prefill_chunks.h"   // kRestoreGrid (header-only)
 #include "runtime/prefill/attn.h"   // prefill_grid
 #include "cli/round_times.h"
+#include "common/round_parts.h"
 #include "server/adaptive_k.h"
 #include "server/deps.h"
 #include "server/spec_accept.h"
@@ -88,8 +89,8 @@ struct HasDeferredCommit : std::false_type {};
 template <class E>
 struct HasDeferredCommit<E, std::void_t<decltype(std::declval<E&>().commit(0u, 0u, true))>> : std::true_type {};
 
-// engines whose drafter can verify prompt-lookup drafts on its tap lists (runtime::TpEngine) - prompt lookup
-// inside DFlash is compiled only for those.
+// engines whose drafter can verify prompt-lookup drafts on its tap lists (runtime::TpEngine, both Qwen4 engines) -
+// prompt lookup inside DFlash is compiled only for those.
 template <class E, class = void>
 struct HasDrafterWindow : std::false_type {};
 template <class E>
@@ -281,6 +282,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
 
   // A new request (prefill(), or load_head() in its place): the previous one's summary lines, the counters reset.
   void begin_request() {
+    image_at_ = UINT32_MAX;
     key_set = false;   // a new request: its first sampled step takes its key (EngineAdapter's rule)
     if (gen_tokens_ > 0) {
       const double ms =
@@ -341,11 +343,15 @@ struct PipelineEngineAdapterT : server::EngineIface {
   }
 
   uint32_t max_len() override { return eng.max_len(); }
+  bool state_lost() override {
+    if constexpr (requires { eng.state_lost(0u); }) return eng.state_lost(0);   // the engine's one request
+    else return false;
+  }
   uint32_t pos() override { return pending_ ? pending_pos_ + pending_j_ + 1 : eng.pos(); }
-  // EngineAdapter::pending_id - with no deferred commit, the engine's pending id (what step() and every
+  // EngineAdapter::pending_id - a deferred run's next id, else the engine's pending id (what step() and every
   // iteration below return first); a sampled request's first id is drawn here, as the call would draw it.
   std::optional<uint32_t> pending_id(const server::Sampling& sampling) override {
-    if (pending_) return std::nullopt;
+    if (pending_) return pending_next_;
     sample_first(sampling);
     return eng.pending();
   }
@@ -360,7 +366,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
     if (std::ranges::find(*masked.banned, id) == masked.banned->end()) return;
     const uint32_t row = pending_ ? pending_j_ : row_;
     const float* p = rows_ + size_t(Engine::kMaxDraft) * V_;   // load_head's row
-    if (!(first_ && first_host_)) {
+    if (pending_ || image_at_ != pos()) {
       eng.read_logits_into(rows_, row + 1);
       p = rows_ + size_t(row) * V_;
     }
@@ -608,6 +614,10 @@ struct PipelineEngineAdapterT : server::EngineIface {
     if constexpr (HasDrafterWindow<Engine>::value) return dflash_lookup_ ? eng.drafter_window() : 0;
     return 0;
   }
+  uint32_t drafter_ring() override {
+    if constexpr (HasDrafterWindow<Engine>::value) return eng.drafter_window();
+    return 0;
+  }
   std::vector<uint32_t> step_drafts_or_many(const server::Sampling& sampling, uint32_t k_dflash,
                                             const Proposer& propose) override {
     if constexpr (HasDrafterWindow<Engine>::value && kTap) {
@@ -660,7 +670,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   }
   // A 16-row verify here costs ~4.4 plain steps and MTP keeps ~2.9 ids a plain step on tool calls, so a wide verify
   // pays from ~13 kept drafts: it needs and stays hot with 13, after two narrow lookup verifies in a row kept whole
-  // (2026-11-29, pp, served: the bars of 8 / 1 left tool calls at x0.95).
+  // (a lower bar slows tool calls).
   void lookup_policy(server::LookupInDFlashOptions& o) override {
     if constexpr (HasWideList<Engine>::value) {
       o.wide_keep = 13;
@@ -789,9 +799,11 @@ struct PipelineEngineAdapterT : server::EngineIface {
     eng.commit(m, m < pending_j_ ? pending_drafts_[m] : pending_next_);
   }
 
+  bool has_pending() const { return pending_; }   // a run's commit is deferred
   // `defer` (an engine with HasDeferredCommit): the drafter's projection stays pending for the next submit.
   void flush_commit(bool defer = false) {
     if (!pending_) return;
+    const common::RoundCommit commit_part;
     pending_ = false;
     row_ = pending_j_;
     pending_lookup_ = false;
@@ -839,7 +851,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
     eng.load_state(host, p);
   }
   // EngineAdapter's: the prompt pass's last logits row (fp32, V) then the pending id - read in the prompt-end
-  // hook, after the head on the last card (pp) / both cards' halves merged (tp) has left both. load_head puts the id back
+  // hook, after both cards' halves merged (tp) have left both. load_head puts the id back
   // on every card and keeps the row on the host for sample_first. What MTP drafts from (the head's hidden row and KV
   // layer) and the DFlash drafter's ring are in the state and the KV already.
   size_t head_bytes() override { return size_t(V_) * sizeof(float) + sizeof(uint32_t); }
@@ -857,6 +869,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
     std::memcpy(&id, h + size_t(V_) * sizeof(float), sizeof(uint32_t));
     eng.set_token(id);
     first_ = first_host_ = true;
+    image_at_ = pos();
     gen_start_ = std::chrono::steady_clock::now();
   }
   void save_kv(uint32_t b, uint32_t e, void* host) override {
@@ -864,7 +877,12 @@ struct PipelineEngineAdapterT : server::EngineIface {
     eng.save_kv(b, e, host);
   }
   void load_kv(uint32_t b, uint32_t e, const void* host) override { eng.load_kv(b, e, host); }
-  void set_block_hook(BlockHook hook) override { eng.set_block_hook(std::move(hook)); }
+  bool snap_beside(bool on) override {
+    eng.snap_beside(on);
+    return true;
+  }
+  void snap_beside_wait() override { eng.snap_beside_wait(); }
+  bool snap_beside_done() override { return eng.snap_beside_done(); }
   void ingest(const std::vector<uint32_t>& ids) override {
     key_set = false;
     flush_commit();
@@ -914,6 +932,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   bool key_set = false;
   bool first_ = false;   // the pending id is still the prompt pass's argmax
   bool first_host_ = false;   // that row is in the sample row of rows_ (load_head)
+  uint32_t image_at_ = UINT32_MAX;   // ... for the id pending at this position, drawn from it or not (redraw_banned)
   uint32_t gen_tokens_ = 0;
   std::chrono::steady_clock::time_point gen_start_{};
   uint32_t k_ = 0;

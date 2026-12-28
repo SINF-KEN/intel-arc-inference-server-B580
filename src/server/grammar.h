@@ -18,15 +18,25 @@
 // vocabulary's ids by their bytes, and a whole row's mask walks them in that order, each token's bytes after the
 // prefix it shares with the one before (xgrammar's and llama.cpp's trie walk): a prefix the grammar refuses skips every
 // token that starts with it.
+//
+// A grammar may come from a client's schema, so nothing in it may cost the server more than a refusal. finish()
+// drops every alternative that can never end (it leads back to itself, or only ever deeper) and refuses a grammar
+// whose root is one (GrammarError), and one where a rule comes back to itself at its left edge with text still owed
+// after it. A rule that reaches itself through alternatives which add nothing (a schema's anyOf or $ref back to
+// itself) is read once. The matcher opens the positions a state leaves with a work list, each once, so neither a
+// deep nor a wide grammar deepens the call stack; a state of more than kMaxStacks open stacks - an ambiguous
+// recursion doubles them with every level - is not kept: the grammar refuses what leads there.
 #include <bitset>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -40,6 +50,11 @@ struct Elem {
 };
 
 using ByteSet = std::bitset<256>;
+
+// A grammar no text can follow to its end, or one whose rules cannot be walked: finish() throws it.
+struct GrammarError : std::invalid_argument {
+  using std::invalid_argument::invalid_argument;
+};
 
 // A grammar while it is built (add_rule, alt, set_root), read only after finish().
 class Grammar {
@@ -57,18 +72,22 @@ class Grammar {
   // `s` as one Bytes element a byte.
   std::vector<Elem> lit(std::string_view s);
   void set_root(uint32_t rule) { root_ = rule; }
+  // Lays the rules out for the matcher. An alternative that can never end is left out; GrammarError when the root is
+  // one, or when a rule reaches itself at its left edge before the text after that reference.
   void finish();
 
-  // After finish(): every alternative's elements, each closed by an End.
+  // After finish(): every alternative's elements, each closed by an End (a rule nothing can end has none).
   const std::vector<Elem>& elems() const { return elems_; }
   const std::vector<uint32_t>& alts(uint32_t rule) const { return alt_at_[rule]; }
   const ByteSet& byte_set(uint32_t i) const { return byte_sets_[i]; }
   const std::vector<uint32_t>& id_set(uint32_t i) const { return id_sets_[i]; }
   uint32_t root() const { return root_; }
   size_t rules() const { return rules_.size(); }
+  size_t elements() const { return elements_; }   // of every alternative added
 
  private:
   std::vector<std::vector<std::vector<Elem>>> rules_;
+  size_t elements_ = 0;
   std::vector<Elem> elems_;
   std::vector<std::vector<uint32_t>> alt_at_;
   std::vector<ByteSet> byte_sets_;
@@ -82,6 +101,9 @@ class Matcher {
  public:
   explicit Matcher(std::shared_ptr<const Grammar> g);
   static constexpr uint32_t kDead = 0;   // no stack left: nothing continues it
+  // A state of more open stacks is kDead. Each position that may come next is one: an object of 60,000 optional
+  // members opens that many, an ambiguous recursion twice as many with every level.
+  static constexpr size_t kMaxStacks = size_t(1) << 16;
   uint32_t start() const { return start_; }
   uint32_t byte(uint32_t state, unsigned char b);
   uint32_t marker(uint32_t state, uint32_t id);
@@ -93,6 +115,7 @@ class Matcher {
   int forced_byte(uint32_t state) const;
   // Longest deterministic sequence of forced bytes starting from `state` (up to `max_bytes`).
   std::string forced_bytes(uint32_t state, size_t max_bytes = 64);
+  size_t stacks(uint32_t state) const { return states_[state].stacks.size(); }
   size_t states() const { return states_.size(); }
 
  private:
@@ -116,6 +139,8 @@ class Matcher {
   std::vector<State> states_;
   std::unordered_map<std::string, uint32_t> state_ids_;
   std::vector<uint32_t> scratch_;
+  std::vector<std::pair<uint32_t, uint32_t>> work_;   // expand: the positions still to open
+  std::unordered_set<uint64_t> opened_;               // ... and those opened for the state being built
   uint32_t start_ = kDead;
 };
 

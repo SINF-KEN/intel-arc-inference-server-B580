@@ -22,15 +22,22 @@
 //     arguments are repaired (server::escape_raw_controls), and an argument the tool's schema types as a string but
 //     written as another JSON value becomes its JSON text (server::parse_json_call's rules). A body that is not such
 //     a call is content: NAME, the marker and the body verbatim;
+//   - a text block that begins with a tool's name and <|content_invoke_tool_json|> is a call block: with thinking off the
+//     prompt has opened the text block, and the model writes its call into it;
 //   - the drift the model shows: text outside any block is content as it is; a header followed by
 //     another marker (not one of the above) opens a content block holding that marker; a NAME closed by
 //     <|end_message|> with no call marker is content; a stray <|content_model_end_sampling|> between blocks is
 //     dropped;
+//   - a thinking block the model never closed can hold its calls (server/toolcall.h, calls in open thinking): when the
+//     output ends in call blocks from a <|message_model|> inside the thinking on, they are calls. The first one's
+//     <|end_message|> closes the thinking too, so when anything but calls follows it is reasoning and the blocks after
+//     it are read as usual;
 //   - a block cut by the end of generation: reasoning or content keeps its text; a call (in its NAME or its JSON) is
 //     dropped - neither a call nor content - so a truncated call is never executed.
 // With set_parse_calls(false) (a request without tools) a call block is content: its NAME and JSON, without the
 // marker, and a cut one keeps its text.
-// Holds back only what may still be a marker. Pure host code: no engine, no tokenizer.
+// Holds back only what may still be a marker, a call until it closes, and calls in open thinking. Pure host code: no
+// engine, no tokenizer.
 
 #include <cstdint>
 #include <string>
@@ -47,11 +54,12 @@ class Inkling2OutputStream : public OutputParser {
   // `in_text`: the prompt opened a text block, so the output starts as its content.
   explicit Inkling2OutputStream(nlohmann::json tools, bool in_text = false);
   std::vector<Delta> push(const std::string& piece) override;
-  std::vector<Delta> finish() override;
+  std::vector<Delta> finish(bool eos = true) override;
 
  private:
   enum class State { Between, Header, Text, Name, Call };
-  void run(std::vector<Delta>& out, bool final);
+  void run(std::vector<Delta>& out, bool final, bool eos);
+  Run read_run(const std::string& text, size_t at) const override;
   void emit(std::vector<Delta>& out, Delta::Kind kind, std::string text);
 
   State state_ = State::Between;
@@ -59,6 +67,7 @@ class Inkling2OutputStream : public OutputParser {
   nlohmann::json tools_;
   std::string buf_;
   std::string name_;   // Call: the block's NAME
+  bool text_start_;    // Text: nothing of the block is read yet, it may still be a call
   uint32_t calls_ = 0;
   uint64_t seed_;
 };

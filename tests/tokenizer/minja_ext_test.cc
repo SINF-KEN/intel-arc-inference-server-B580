@@ -7,10 +7,12 @@
 // tool calls, so its tool-call history is rendered by the template, not polyfilled as JSON.
 #include <unistd.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include <minja/chat-template.hpp>
 #include <minja/minja.hpp>
@@ -192,6 +194,18 @@ void case_tool_call_probe_pythonic() {
 
 }  // namespace
 
+// Integers as Python prints them: an unsigned value above 2^63 - 1, and one of more than 64 bits, which the server
+// hands over as a binary value holding its digits (server/json_exact.h). Jinja2 renders the same context, with Python
+// ints, to the same text.
+void case_long_integers() {
+  nlohmann::ordered_json context = nlohmann::ordered_json::parse(R"({"u": 18446744073709551615})");
+  const std::string digits = "100000000000000000000";
+  context["x"] = nlohmann::ordered_json::binary(std::vector<std::uint8_t>(digits.begin(), digits.end()));
+  CHECK_EQ(render("{{ u }}|{{ u | string }}|{{ [u] | tojson }}|{{ x }}|{{ x | string }}|{{ {'k': [x]} | tojson }}", context),
+           std::string("18446744073709551615|18446744073709551615|[18446744073709551615]|100000000000000000000|"
+                       "100000000000000000000|{\"k\": [100000000000000000000]}"));
+}
+
 int main(int argc, char** argv) {
   const std::string dir = argc > 1 ? argv[1] : "tests/tokenizer";
   const int bad = run_jinja_cases(dir);
@@ -199,6 +213,7 @@ int main(int argc, char** argv) {
   case_tool_call_probe();
   case_tool_call_probe_attribute();
   case_tool_call_probe_pythonic();
+  case_long_integers();
   std::printf("minja_ext_test OK\n");
   return 0;
 }

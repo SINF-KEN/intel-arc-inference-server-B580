@@ -20,12 +20,17 @@
 #include "runtime/buffers.h"
 #include "runtime/capture.h"
 #include "runtime/control.h"
+#include "runtime/held_draft.h"
 #include "runtime/kv_pool.h"
 #include "runtime/memory_plan.h"
+#include "runtime/prefill_chunks.h"
+#include "runtime/prompt_call.h"
 #include "runtime/tp_names.h"
+#include "runtime/tp_plan.h"
 #include "runtime/tp_protocol.h"
 #include "runtime/prefill_backend.h"
 #include "runtime/prompt_media.h"
+#include "runtime/kept_paths.h"
 #include "runtime/side_thread.h"
 #include "runtime/tap_drafter.h"
 #include "runtime/top_logits.h"
@@ -76,8 +81,9 @@
 // --parallel tp is that adapter over this engine: pending / set_draft_input / host_rows, read_logits_into gathering
 // both cards' halves of each row into one full row (the gather; the sampler then filters the
 // whole row on the host exactly as one card's), read_draft_logits_into likewise, and snapshots in the
-// one-card host layouts both ways (runtime/tp_gather.h: save gathers, load scatters; with MTP the head's hidden row
-// and KV layer, card 0's - the cards' are the same bytes), and prefill's block hook (runtime/prefill/tp_prefill.cc).
+// one-card host layouts both ways (runtime/tp_gather.h, by 2D copies on both cards' copy engines; with MTP the head's
+// hidden row and KV layer, card 0's - the cards' are the same bytes), and prefill's block hook
+// (runtime/prefill/tp_prefill.cc).
 //
 // **DFlash.** With a TpTapDrafter (runtime/tap_drafter.h; runtime::dflash::TpDFlashDrafter) the drafter
 // is split over both cards like the target, and Engine's tap-drafter contract runs on both:
@@ -115,24 +121,24 @@ namespace runtime {
 
 struct TpPrefill;   // runtime/prefill/tp_prefill.cc
 
-// review: the crossing a `--parallel tp` engine runs. One constant. The rule
-// recorded with the decision - slices (bitwise one card) unless they cost more than ~5 % against folded - chose folded
-// on row 79's first measurement (2026-11-10, depth 4096, interleaved, median of 3: one card 33.5 t/s, slices 50.0
-// (1.49x), folded 53.9 (1.61x): slices 7.3 % slower). Folded is bitwise between the cards and judged against one card
-// (tp_decode_test: identical ids on the gate prompts); Slices stays built and tested, one word to switch back.
+// The crossing a `--parallel tp` engine runs. One constant. Folded is bitwise between the cards and judged against one
+// card (tp_decode_test: identical ids on the gate prompts); Slices is bitwise one card, slower, and stays built and
+// tested.
 constexpr model::TpCrossing kTpDefaultCrossing = model::TpCrossing::Folded;
 
 struct TpOptions {
   uint32_t timeout_ms = 30000;                  // one step's fence wait (a step is ~18 ms)
-  uint32_t spin_limit = tp::kDefaultSpinLimit;  // flag loads one wait spins before it gives up
+  uint32_t spin_limit = 0;                      // rounds of loads every wait polls; 0: its form's (tp::spin_rounds)
   bool debug_resid = false;                     // the per-layer residual tap on both cards (T1 / T2 tests)
   // timing seam (tp_prefill_test `time`): the prefill appends no crossing and no wait for one - each fold
   // adds whatever its landing slot holds - so the wall is the cards' compute alone. The numbers are WRONG; never set
   // outside that measurement.
   bool prefill_timing_no_crossing = false;
-  // `--deterministic` (TpLink::deterministic): every decode, verify and row list in one form at every row count, so a
-  // request's ids do not depend on the lists that compute its rows (the other requests in a step, the drafts)
-  bool deterministic = false;
+  // TpLink::deterministic: every decode, verify and row list in one form at every row count (the cards' sums cross in
+  // bf16 at every step), so a request's ids do not depend on the lists that compute its rows (the other requests in a
+  // step, the drafts). What b70-serve runs, and so the default: false is for a test or a probe that says why. The folded
+  // crossing only
+  bool deterministic = true;
 };
 
 class TpEngine {
@@ -142,8 +148,8 @@ class TpEngine {
   // landing buffer).
   // `drafter` (`--spec dflash`): borrowed, it must outlive the engine; its halves' tap buffers are bound
   // into the verify lists here, then drafter->attach(engine) captures its draft lists (TpDFlashDrafter).
-  // `slot_lens` and `pool_pages` (the header's **Sequence slots**): empty and 0 - one sequence of max_len, today's
-  // engine. Several sequences (2..SlotDims::kMaxTpSeqs, every cap equal) share `pool_pages` pages of kKvPage positions
+  // `slot_lens` and `pool_pages` (the header's **Sequence slots**): empty and 0 - one sequence of max_len.
+  // Several sequences (2..SlotDims::kMaxTpSeqs, every cap equal) share `pool_pages` pages of kKvPage positions
   // on both cards (max_len = pool_pages x kKvPage, the cards loaded at it); several without a pool throw.
   TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedModel, 2> cards, uint32_t max_len,
            const TpOptions& opt = {}, KvCache kv = default_kv_cache(), TpTapDrafter* drafter = nullptr,
@@ -177,13 +183,26 @@ class TpEngine {
   // and the drafter's taps on its slot; an ending run's head row kept for prefill_head(slot). `pass_cap` (a call the
   // stall budget cut, BatchEngineIface::set_pass_cap): the first pass holds at most that many rows (one run is a pair
   // already).
+  // `reach` (0: the run's end): where the slot's state is read next, at or past the run's end - the caller has more of
+  // the prompt to read up to there, so the drafter's taps are the rows inside the window of `reach`.
+  // `snap` (0: none): a snapshot point inside the run, near its end - the state there is copied during the pass (the rows
+  // behind it need no call of their own), and save_state gives it between snap_view(true) and snap_view(false) on the
+  // slot.
   struct PrefillRunIn {
     uint32_t slot = 0;
     const uint32_t* ids = nullptr;
     uint32_t n = 0;
     bool last = false;
+    uint32_t reach = 0;
+    uint32_t snap = 0;
   };
   void prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_cap = 0);
+  // What a call takes, of an engine of `slots` requests with passes of `rows` rows (runtime/prompt_call.h).
+  static constexpr CallRules call_rules(uint32_t slots, uint32_t rows) {
+    return {.slots = slots, .runs = kMaxPassRuns, .rows = rows, .passes = kTpPrefillChunks,
+            .snap_rows = kRestoreGrid + kGridMargin};
+  }
+  void snap_view(bool on);
   // The head of slot `slot`'s ending run of the last prefill_runs: both cards' vocabulary halves, the argmax merged into
   // its Controls (pos = the prompt's end, the first id pending), its logits row where read_logits_into reads it.
   void prefill_head(uint32_t slot);
@@ -222,18 +241,27 @@ class TpEngine {
   // host layouts of ONE card (runtime/tp_gather.h): the same bytes Engine::save_state / save_kv write at the
   // same position on one card - bitwise equal under the slices crossing.
   // with MTP the state ends with the head's hidden row h_{pos-1} and the KV carries the head's layer after
-  // the last FA layer (Engine's MTP layouts); load_* are the scatters - state into slot 0 of each card (gdn_live 0),
+  // the last FA layer (Engine's MTP layouts); load_* are the way back - state into slot 0 of each card (gdn_live 0),
   // pos set, n_active 0, cur_token NOT restored (prefill at least one id after a restore).
   static constexpr uint32_t kBlock = 2048;   // Engine::kBlock
   size_t state_bytes() const;
   size_t kv_bytes(uint32_t n_pos) const;
   void save_state(void* host) const;
   void save_kv(uint32_t begin, uint32_t end, void* host) const;
+  // Between snap_beside(true) and snap_beside(false) save_state and save_kv return with their device-to-host copies
+  // still running on the copy engine, beside whatever the engine is asked to run next; snap_beside_wait() waits for
+  // all of them, snap_beside_done() asks whether they ended. Until then the caller leaves the session they read (and the
+  // host memory) alone - but for its next prompt call or step, which rewrites the state and no saved K/V row: those wait
+  // for the state's copies alone (snap_state_wait).
+  void snap_beside(bool on) { snap_beside_ = on; }
+  void snap_beside_wait() const;
+  void snap_state_wait() const;
+  bool snap_beside_done() const;
   void load_state(const void* host, uint32_t pos);
   void load_kv(uint32_t begin, uint32_t end, const void* host);
   // under TP (runtime/prefill/tp_prefill.cc): called after a pair of chunks that ends on a block end of
-  // the hook's stride (both cards finished it), at the prompt's last block end below its end, and after the prompt's
-  // end - Engine's contract. The stride is a pair's rows rounded up to whole blocks (2 x the chunk cap: 4096 at cap
+  // the hook's stride (both cards finished it), at the prompt's last block end and its grid point, and after
+  // the prompt's end - Engine's contract. The stride is a pair's rows rounded up to whole blocks (2 x the chunk cap: 4096 at cap
   // 2048 - rule (A) for a chunk wider than a block); a pair never straddles one.
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
@@ -292,6 +320,10 @@ class TpEngine {
   // started before either is waited on; false (nothing read) where they do not fit the scratch - the caller reads each
   // request's own.
   bool read_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t r0, uint32_t n);
+  // Whether the next verify_rows also reads its rows' candidates, in its own submission: read_rows_top_logits_into
+  // then finds them in host memory.
+  void rows_top(bool on) { rows_top_ = on; }
+  bool rows_top_read() const { return rows_top_read_; }   // whether the last verify_rows did, for every row
   // the selected slot's draft i's head row (read_draft_logits_into's halves) as candidates, the same layout at one row.
   void read_draft_top_logits_into(uint32_t* ids, float* logits, uint32_t i);
   // run m's draft row of the last draft_rows step (read_draft_rows_logits_into's) as candidates, the same layout.
@@ -313,14 +345,28 @@ class TpEngine {
   struct Run {
     uint32_t slot = 0;
     uint32_t k = 0;   // drafts in the slot's cur_token[1..k]
+    // Engine::Run's: k + 1 ids in place of the slot's, and a draft tree's parents
+    std::vector<uint32_t> ids{};
+    std::vector<uint8_t> parent{};
   };
+  static constexpr uint32_t kTreeRows = DecodeScratchDims::kWideM;   // 16
+  // Engine::takes_trees and commit_path, on both cards.
+  bool takes_trees(uint32_t rows) const {
+    return rows <= max_rows() && rows_tree_[0][rows <= kMaxRows ? 0 : rows <= kTreeRows ? 1 : 2].has_value();
+  }
+  void commit_path(std::span<const uint8_t> path, uint32_t next_token, bool defer_projection = false)
+    pre(!path.empty());
   // A run's rows at most and the narrow row lists' (M = 2..8); max_rows() is a step's ceiling - kMaxWideRows where the
   // 16- and 32-row lists are built (the MTP head beside several sequences), kMaxRows elsewhere.
   static constexpr uint32_t kMaxRows = DecodeScratchDims::kM;
   static constexpr uint32_t kMaxWideRows = DecodeScratchDims::kWideRowsM;
   static constexpr uint32_t kMaxDraftRows = kTpDraftRows;       // the row draft lists' sequences
-  uint32_t max_rows() const { return wide_ ? kMaxWideRows : kMaxRows; }
+  // One sequence's steps are its own verify lists' and, where they are built, the lists of draft trees at 8 and 16 rows.
+  uint32_t max_rows() const { return wide_ ? kMaxWideRows : rows_tree_[0][1] ? kTreeRows : kMaxRows; }
   uint32_t slots() const { return static_cast<uint32_t>(seqs_.size()); }
+  // Whether request `slot` has no valid state: a call it was in failed on one card, or its prompt pass stopped part way.
+  // The cards are well; its reset() or load_state() starts it again.
+  bool state_lost(uint32_t slot) const { return slot < lost_.size() && lost_[slot]; }
   void select(uint32_t slot);
   uint32_t selected() const { return cur_; }
   uint32_t slot_len(uint32_t slot) const { return seqs_.at(slot).len; }
@@ -333,6 +379,7 @@ class TpEngine {
   // Engine::take_pages / share_page: the table's change written to both cards' tables before the call returns.
   bool take_pages(uint32_t upto);
   bool share_page(uint32_t slot, uint32_t index, uint32_t from_slot);
+  void keep_pages(uint32_t upto);   // Engine::keep_pages on both cards
   // the host's page table and card `card`'s device copy of it (the tests hold the two cards' copies equal).
   const std::vector<uint32_t>& kv_page_table() const { return pages_; }
   std::vector<uint32_t> device_page_table(uint32_t card) const;
@@ -364,6 +411,17 @@ class TpEngine {
     uint64_t seed = 0;
   };
   void draft_tap_rows(const std::vector<DraftRun>& runs);
+  // The next round's draft behind the running verify (runtime/held_draft.h): each card's half up to its candidates,
+  // every group's. draft_end merges them on the host and runs the tails.
+  bool draft_behind(const std::vector<TapDrafter::DraftRun>& runs);
+  bool draft_shut() const { return held_.at == HeldDraft::At::Shut; }
+  void draft_go() { release_draft(false); }
+  void draft_drop() {
+    release_draft(true);
+    draft_end();
+  }
+  void draft_end();
+  void recommit(uint32_t j, uint32_t next_token);
   const dflash::DFlashDraftOut& tap_readback(uint32_t slot);
   // The lists' capture at construction: wall time and the bytes of every captured list's commands (both cards).
   double capture_ms() const { return capture_ms_; }
@@ -371,6 +429,12 @@ class TpEngine {
   // T4's test hook: the next step submits only the other card's list - card `card`'s parts never arrive. The step
   // must throw within the bounds, never hang; reset() recovers. a verify (or draft) step too.
   void drop_next(uint32_t card) { drop_ = int(card); }
+  // Tests: the next prompt pass throws before it records its `parts`-th part (a card's share of a unit), with the
+  // parts before it in flight: an odd count stops between two units, an even one after card 0's part of a unit.
+  // `in_part`: inside that part instead, after its waits for the other card's rows, where a kernel binary missing at
+  // its first use throws. And whether a prompt pass's lists still run.
+  void throw_in_walk(uint32_t parts, bool in_part = false) { walk_throw_ = parts, walk_throw_in_part_ = in_part; }
+  bool prefill_in_flight() const;
   // tp_prefill_test's timing seam (TpOptions::prefill_timing_no_crossing) switched between calls.
   void set_options_for_test(const TpOptions& o) { opt_ = o; }
 
@@ -380,7 +444,7 @@ class TpEngine {
   struct Card;
   // One sequence slot (Engine::Seq's, on both cards): its region of the page table, its GDN states, the session
   // state the single-sequence calls act on, and per card its Controls, state addresses and lists. Slot 0 of one
-  // sequence is today's engine: its bind all null, its Control the card's host copy, its lists today's.
+  // sequence: its bind all null, its Control the card's host copy.
   static constexpr uint32_t kNoVerify = 0xFFFFFFFFu;
   struct SlotCard {
     SlotBind bind;                    // what its lists were captured with
@@ -414,6 +478,8 @@ class TpEngine {
     bool from_rows = false;           // its last verify was a verify_rows run at rows rows_row0 ..
     uint32_t rows_row0 = 0;
     uint32_t kv_end = 0;              // its written bound (what reset() zeroes)
+    std::unique_ptr<l0::Mem> snap_sh;   // Engine::Seq's: the state at its last pass's snapshot point
+    bool snapped = false, snap_view = false;
     std::array<SlotCard, model::kTpSize> card;
   };
   Seq& seq() { return seqs_[cur_]; }
@@ -426,6 +492,7 @@ class TpEngine {
   void capture_slot(uint32_t q);
   void capture_rows();
   void zero_slot();
+  void give_back(uint32_t keep);   // Engine's, both cards' rows and tables
   uint32_t gdn_index(uint32_t slot, uint32_t k) const { return seqs_[slot].first + k; }
   uint32_t kv_write_from(uint32_t slot) const;
   using Rows = std::vector<std::pair<uint32_t, uint32_t>>;
@@ -444,8 +511,8 @@ class TpEngine {
   // list) the cards' state words are read after the fences, and with `heads` the head's rows merged (merge) in those
   // two Controls (each card's, at their n_active) - none: a draft list merges itself;
   // `front` - lists submitted before each card's own in the same execute (a deferred projection, the drafter's tails).
-  // a card's projections (one a slot committed since the last submit), its tail
-  using Front = std::array<std::inplace_vector<l0::CmdList*, SlotDims::kMaxTpSeqs + 1>, model::kTpSize>;
+  // a card's kept paths, its projections (one a slot committed since the last submit), its tail
+  using Front = std::array<std::inplace_vector<l0::CmdList*, SlotDims::kMaxTpSeqs + 2>, model::kTpSize>;
   void run_lists(const std::array<l0::CmdList*, model::kTpSize>& lists, bool crossings, const char* what,
                  const std::array<Control*, model::kTpSize>& heads = {}, const Front& front = {});
   void mtp_step1();
@@ -461,7 +528,26 @@ class TpEngine {
   };
   std::vector<PassHead> pass_heads_;
   void require_spec(const char* what) const;                          // MTP or a drafter
+  // the crossings' state words after a call: a failed wait fails it
+  void check_crossings(const std::string& dropped = {});
   Front take_front(bool tails);
+  // the draft behind a row step and its gate; submit_behind submits it behind the step whose lists run
+  HeldDraft held_;
+  bool held_trees_ = false;   // its step holds draft trees: their kept paths move first
+  bool held_own_ = false;     // its step is a slot's own list: the slot's own projections, of own_commit_
+  TapDrafter::RowsCommit own_commit_;
+  std::array<l0::CmdList*, model::kTpSize> own_projection(const TapDrafter::RowsCommit& c);   // c.n 0: they store nothing
+  const uint32_t* own_ids_ = nullptr;   // the last row step was one slot's own list: its ids
+  // the selected slot's verify list of k + 1 rows; `behind` with what a row step has behind it (rows_top, draft_behind)
+  void run_verify(uint32_t k, bool behind);
+  void top_behind(uint32_t rows);       // the candidates of the next step's rows, in its submission (rows_top)
+  std::unique_ptr<l0::Gate> gate_;
+  void submit_behind();
+  void release_draft(bool empty);
+  std::vector<TpTapDrafter::SeqsRun> held_runs(size_t pass, bool at);   // a pass's runs, with `at` where each starts
+  // the batched drafts of `groups` (ascending), their lists run: both halves' candidates merged, the tails in one
+  // submission a card
+  void draft_tails(const std::vector<uint32_t>& groups, const std::vector<uint32_t>& of);   // the passes' keys, the slots
   bool settle(uint32_t card);
   [[noreturn]] void fail(const std::string& what);
   Card& cd(uint32_t card) const;
@@ -472,11 +558,55 @@ class TpEngine {
   model::TpCrossing crossing_;
   tp::Layout layout_;
   std::array<std::unique_ptr<Card>, model::kTpSize> cards_;
-  // each card's copy-engine list: save_state / save_kv's 2D copies into the one-card host layouts (lazy)
-  mutable std::vector<l0::CmdList> snap_copy_;
+  // each card's copy-engine lists: the 2D copies between the cards and the one-card host layouts, both ways (lazy). The
+  // K/V rows a snapshot saves have one of their own: no later call rewrites them, so a call waits for the state's alone.
+  mutable std::vector<l0::CmdList> snap_copy_, snap_rows_;
   l0::CmdList& snap_copy(uint32_t card) const;
+  l0::CmdList& snap_rows(uint32_t card) const;
+  // `rows` rows of `width` bytes on one card and their place `at` in the host layout; one row is a contiguous run
+  struct HostRows {
+    uint32_t card;
+    uint8_t* dev;
+    size_t at, width;
+    size_t rows = 1, dev_pitch = 0, host_pitch = 0;
+    bool far = false;   // out of the 2D copies' reach in its allocation (the rows then lie together on the card)
+  };
+  // the selected slot's state and its KV of [begin, end); `load`: where a restore writes them (the parts whole on each
+  // card on both)
+  std::vector<HostRows> state_rows(bool load) const;
+  std::vector<HostRows> layer_rows(uint32_t card, uint32_t gdn, uint8_t* state, uint8_t* ring) const;   // one GDN layer's
+  std::vector<HostRows> kv_host_rows(uint32_t begin, uint32_t end, bool load) const;
+  void copy_out(const std::vector<HostRows>& rows, uint8_t* host, bool kv) const;   // `kv`: on snap_rows's list
+  void copy_in(const std::vector<HostRows>& rows, const uint8_t* host);
+  bool snap_beside_ = false;
+  mutable bool image_saving_ = false;   // Engine's: copies of a slot's snap_sh may still run (snap_rows' lists)
+  uint8_t* snap_image();
   bool broken_ = false;
   int drop_ = -1;
+  uint32_t walk_throw_ = 0;   // throw_in_walk
+  bool walk_throw_in_part_ = false;
+  // The requests of a call that failed (a crossing, a list that did not end, a prompt walk stopped part way): refused
+  // until their own reset() or load_state(). The other requests go on: the next call starts the crossings again once
+  // both cards are idle (restart_crossings).
+  std::vector<bool> lost_;
+  void mark_lost(uint32_t slot);
+  void need_state(uint32_t slot) const;
+  void restart_crossings();
+  // the requests of the call that runs, where they are not the selected one (CallOf); and those whose deferred
+  // projection rides at the front of the submission
+  std::vector<uint32_t> call_slots_;
+  uint32_t front_slots_ = 0;
+  void lose_call();
+  struct CallOf {
+    std::vector<uint32_t>& at;
+    std::vector<uint32_t> before;
+    CallOf(std::vector<uint32_t>& a, std::vector<uint32_t> slots) : at(a), before(std::exchange(a, std::move(slots))) {}
+    CallOf(const CallOf&) = delete;
+    ~CallOf() { at = std::move(before); }
+  };
+  // A prompt pass's lists that still run are released and waited for, false when a card does not come to rest: set
+  // with the prompt scratch (prepare_prefill), so the decode side needs nothing of the prompt pass's code.
+  bool (*pf_settle_)(TpPrefill*, uint64_t timeout_ns) = nullptr;
   std::array<bool, model::kTpSize> pending_{};
   SideThread side_;   // card 1's submits
   double last_tok_per_s_ = 0.0, last_gen_ms_ = 0.0, last_fence_ms_ = 0.0;
@@ -494,8 +624,17 @@ class TpEngine {
   // the 16- and 32-row lists (each card's [0] 16, [1] 32) and what they bind; the last row step's width.
   bool wide_ = false;
   bool wide_taps_ = false;   // a drafter's block of 16 on one sequence: its 16-row tap list on the 32-row landing
+  bool one_trees_ = false;   // one sequence beside a drafter's block of 8: its lists of draft trees, 16 rows on that landing
   std::array<BatchRowsBind, model::kTpSize> rows_wide_bind_;
   std::array<std::array<std::optional<CapturedStep>, 2>, model::kTpSize> rows_wide_;
+  // Engine's lists for draft trees on each card (8, 16 and 32 rows, where built) and the kept paths
+  std::array<std::array<std::optional<CapturedStep>, 3>, model::kTpSize> rows_tree_;
+  // ... and both kinds at 16 and 32 rows for a step of more than kMaxRows sequences: the lists above launch a run of the
+  // attention and the delta-net step for up to kMaxRows of them, so what a step of fewer costs does not depend on slots().
+  std::array<std::array<std::optional<CapturedStep>, 2>, model::kTpSize> rows_many_, rows_many_tree_;
+  mutable std::array<std::unique_ptr<KeptPaths>, model::kTpSize> kept_;
+  void build_rows_tree();
+  void flush_moves(uint32_t card) const;   // a card's kept paths, waited for: before a copy by another list
   uint32_t rows_w_ = 0;
   double capture_ms_ = 0;
   // the borrowed drafter, its deferred projections (each card's lists: one a committed slot, all in the next
@@ -510,6 +649,9 @@ class TpEngine {
   std::array<l0::CmdList*, model::kTpSize> pending_tail_{};
   BlockHook block_hook_;
   [[=gs::Outside("pinned host memory: outside the device plan")]] std::unique_ptr<l0::Mem> host_rows_;
+  bool rows_top_ = false;   // rows_top
+  bool rows_top_read_ = false;   // rows_top_read
+  std::array<l0::CmdList*, model::kTpSize> behind_{};   // each card's list behind the next submission's (rows_top)
   std::array<std::string, model::kTpSize> top_variant_;   // read_top_logits_into's binaries, a card's half each
   // the prefill half (allocated by prepare_prefill; deleted through the pointer prefill code set, so this
   // archive needs none of it), its chunk cap and each card's device bytes (memory_use). Declared after cards_: it

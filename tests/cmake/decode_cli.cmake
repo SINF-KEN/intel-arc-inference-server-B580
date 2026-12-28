@@ -1,6 +1,6 @@
 # --- b70-decode's host-side rejections ---------------------------------------
-# The product binary had no automated test at all. These are the argument
-# rejections that short-circuit BEFORE `l0::Context` is constructed
+# These argument rejections
+# short-circuit BEFORE `l0::Context` is constructed
 # (src/cli/b70_decode.cc: the parse loop, the mode checks, then `read_ids`) - so
 # they need neither a GPU nor the 19 GB checkpoint, and they carry no label:
 # they belong in the plain suite that runs everywhere.
@@ -21,9 +21,7 @@
 # so a test for a flag the parser does not know yet passes for the wrong reason
 # and keeps passing if the feature is deleted. The default expectation is
 # `b70-decode:`, the prefix `main`'s catch-all prints on every rejection (and
-# which `usage()`'s own "b70-decode <snapshot-or-repo>" lines do not match), so
-# the nine cases written before this argument existed gain a free check and
-# none of them changes.
+# which `usage()`'s own "b70-decode <snapshot-or-repo>" lines do not match).
 function(b70_cli_reject name)
   cmake_parse_arguments(R "" "EXPECT" "" ${ARGN})
   if(NOT R_EXPECT)
@@ -68,7 +66,7 @@ set(B70_OK_IDS ${CMAKE_CURRENT_SOURCE_DIR}/cli/ok.ids)
 set(B70_OOV_IDS ${CMAKE_CURRENT_SOURCE_DIR}/cli/oov.ids)
 
 # The flag parser's own refusals, and every flag accepted (the run gets past the parser to the model, which does not
-# exist) - pinned before the flags became one struct (src/cli/flags.h).
+# exist).
 b70_cli_reject(cli_reject_flag_needs_value ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n EXPECT "--n needs a value")
 b70_cli_reject(cli_reject_flag_u32_text ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n x
   EXPECT "--n expects a non-negative integer, got 'x'")
@@ -84,7 +82,7 @@ b70_cli_reject(cli_reject_flag_kv_value ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 
 b70_cli_reject(cli_reject_flag_parallel_value ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 4 --parallel 3
   EXPECT "--parallel expects auto, 1, tp, replica or replica-tp, got '3'")
 b70_cli_reject(cli_reject_flag_parallel_pp_removed ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 4 --parallel pp
-  EXPECT "--parallel pp was removed - use tp, replica or replica-tp")
+  EXPECT "--parallel pp is not supported - use tp, replica or replica-tp")
 b70_cli_reject(cli_accept_flags_ids ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 4 --prefill --max-len auto --kv-cache bf16
   --parallel 1 --spec off --prefill-chunk 256 --prefill-backend l0 EXPECT "not a directory and not an <org>/<name> repo id")
 b70_cli_reject(cli_accept_flags_bench ${B70_NO_MODEL} --bench --tg 8 --prefill-length 64 --prefill-chunk 64
@@ -120,7 +118,7 @@ b70_cli_reject(cli_reject_prefill_backend_with_ids ${B70_NO_MODEL} --ids ${B70_O
 b70_cli_reject(cli_reject_prefill_backend_value ${B70_NO_MODEL} --bench --prefill-length 64
   --prefill-backend cuda EXPECT "--prefill-backend expects l0 or l0-int8")
 # l0-int8 on a dense model runs on the int8 context - an explicit --kv-cache bf16 is refused (the missing
-# model reads as dense); --turbo is gone, an unknown flag.
+# model reads as dense); --turbo is an unknown flag.
 b70_cli_reject(cli_reject_int8_kv_bf16 ${B70_NO_MODEL} --bench --prefill-length 64
   --prefill-backend l0-int8 --kv-cache bf16 EXPECT "--prefill-backend l0-int8 runs on the int8 context")
 b70_cli_reject(cli_reject_turbo_unknown ${B70_NO_MODEL} --bench --prefill-length 64
@@ -161,7 +159,7 @@ b70_cli_reject(cli_reject_oov_id ${B70_NO_MODEL} --ids ${B70_OOV_IDS} --n 4
   EXPECT "outside the vocabulary")
 # a dropped model refused at startup by its config.json's architecture (tests/cli/config_qwen35_moe) and by its
 # name (a repo id that is not on the machine: nothing is resolved or downloaded first).
-set(B70_DROPPED_REFUSAL "Ornith 1.5 35B-A3B is no longer supported")
+set(B70_DROPPED_REFUSAL "Ornith 1.5 35B-A3B is not supported")
 b70_cli_reject(cli_reject_dropped_architecture ${CMAKE_CURRENT_SOURCE_DIR}/cli/config_qwen35_moe --ids ${B70_OK_IDS}
   --n 4 EXPECT "${B70_DROPPED_REFUSAL}")
 b70_cli_reject(cli_reject_dropped_name urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ --ids ${B70_OK_IDS} --n 4
@@ -190,8 +188,7 @@ b70_cli_reject(cli_reject_repeats_with_bench ${B70_NO_MODEL} --bench --repeats 5
   EXPECT "--repeats belongs to --profile")
 b70_cli_reject(cli_reject_repeats_zero ${B70_NO_MODEL} --profile --repeats 0
   EXPECT "--repeats 0 would profile nothing")
-# `--prefill-length` / `--prefill-chunk` / `--prefill` (interfaces.md's CLI contract;
-# `--pp` / `--pp-chunk` until the 2026-10-06 rename).
+# `--prefill-length` / `--prefill-chunk` / `--prefill`.
 # These five are host-side argument validation. Each names its message: "exit 1 before the device" is
 # also what an unknown flag does, and without EXPECT these cases would pass on a
 # binary that had never heard of the flag.
@@ -215,7 +212,7 @@ b70_cli_reject(cli_reject_max_len_zero ${B70_NO_MODEL} --bench --max-len 0
   EXPECT "--max-len 0 is not a model length")
 b70_cli_reject(cli_reject_max_len_word ${B70_NO_MODEL} --bench --max-len big
   EXPECT "--max-len expects auto or a positive integer")
-# `--spec mtp` is --ids mode's greedy speculative decoding (queue row 6's
+# `--spec mtp` is --ids mode's greedy speculative decoding (the
 # long-context checks without the server); parsed and placed before the device like the rest.
 b70_cli_reject(cli_reject_mtp_with_bench ${B70_NO_MODEL} --bench --spec mtp
   EXPECT "--spec belongs to --ids")

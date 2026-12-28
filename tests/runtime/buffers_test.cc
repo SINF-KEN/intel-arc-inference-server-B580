@@ -24,46 +24,29 @@
 //   attn_q       8 x 24 q-heads x 256 x 4 B                       =       196,608
 //   attn_gate    same                                             =       196,608
 //   attn_part    24 x (16384/64 = 256 blocks) x 8 x 258 x 4 B     =    50,724,864
-//                (v1's, removed in the zero-config cleanup; v2, the only one since:
-//                 24 x 32 x 8 x 258 x 4 B = 6,340,608 at any max_len, total 24,268,608)
+//                (the plain decode attention's; the v2 form's: 24 x 32 x 8 x 258 x 4 B = 6,340,608 at any max_len,
+//                total 24,268,608)
 //   attn_out     8 x 24 x 256 x 2 B                               =        98,304
 //   logits       8 x 248320 x 4 B                                 =     7,946,240
 //   argmax_part  8 x ceil(248320/1024) = 243 x 2 x 4 B            =        15,552
 //                                                           total =    68,652,864  (68.65 MB)
 //
-// `attn_part` grew 4x with `DecodeBuffers::kAttnBlock`
-// went 256 -> 64 KV positions per `attn_decode` work-group, which shortens each
-// work-group's serial walk of a block (the critical path docs/15 part 2 measured)
-// and quadruples the block count this buffer is strided by. It is the ONE home
+// `attn_part` is strided by the block count, `DecodeBuffers::kAttnBlock` = 64 KV positions per
+// `attn_decode` work-group. It is the ONE home
 // for that number on the host - `attn_part`'s size, `attn_decode`'s grid in
 // capture.cc, and the `_B64` half of both compiled variant names all read it,
 // so a host that disagrees with the kernel's `ATTN_BLOCK` names a binary that
 // does not exist and throws at capture instead of striding `attn_part` wrongly.
 //
-// lower split widths save **8,912,896 B** in `partials`, taking the
-// whole per-step scratch from 77.57 MB to 68.65 MB. `attn_part` is now the
-// largest line in this table, and it is worth stating what it is NOT: it is not
+// `attn_part` is the largest line in this table. It is not
 // persistent (1240.47 MB of KV and GDN state dwarf it) and it is not close to
-// any limit on a device holding a 15.5 GB checkpoint. What it buys is
-// measured - the attn family 6.058 -> 3.839 ms/token, docs/15, "The three changes of 2026-08-25" - and it is
-// the reason the sweep stopped at 64: `kAttnBlock` 32 would take this buffer to
-// 101 MB for 0.070 ms/token that the step's own total does not show.
+// any limit on a device holding a 15.5 GB checkpoint.
 //
-// `norm_sumsq` is the twelfth field and the only one added since
-// the split of `prep_res_norm` into `prep_res_fold`, which writes one
+// `norm_sumsq` belongs to the pair `prep_res_fold`, which writes one
 // fp32 sum-of-squares per (work-group, token), and `prep_norm_finish`, which
 // folds the 20 of them into the rms. `DecodeBuffers::kNormGroups` = 20 is the
 // one home for that count - it is also stage A's grid and half of both
-// compiled variant names - and 20 x 8 x 4 = 640 B moves the scratch total from
-// 39,521,472 to 39,522,112. That is +0.0016%, which is why the
-// "39.52 MB" summary is unchanged and the byte figure is not.
-//
-// NOTE: prose says scratch is "≈ 44 MB"; the eleven sizes it gave per
-// field add to 39,521,472 B, and its own itemisation (17.8 + 12.7 + 7.9 =
-// 38.4 for the three big ones, 1.1 for the other eight) agrees with 39.52.
-// The "44" is a slip in the summary line, not a missing buffer. Every
-// per-field MB figure in the plan matches the table above exactly - the plan
-// simply predates `norm_sumsq`.
+// compiled variant names.
 #include <cstdint>
 #include <cstddef>
 #include <cstdio>
@@ -75,18 +58,9 @@
 #include "runtime/buffers.h"
 #include "runtime/control.h"
 
-// Prefill scratch @ kC = 2048, max_len = 16384 - (2048, not 4096;
-// every figure RECOMPUTED from model::Qwen35, not scaled) and (the
-// M = 64 attention route is retired, so attn_q / attn_gate /
-// attn_part are gone and S/P scratch is here instead, sized
-// once so L3 does not resize this struct when it lands). The derivation and
-// the three cross-checks are docs/prefill-l1-preregistration-2026-09-05.md.
+// Prefill scratch @ kC = 2048, max_len = 16384, every figure computed from model::Qwen35.
 //
-// this file's S1: the bf16 dequant scratch (356,515,840 B,
-// [5120][34816]) is no longer a member of this table (it was the sycl-tla
-// backend's, removed 2026-10-27); `slab_buffer()` (17408 x 1024 x 2 B =
-// 35,651,584 B, the L0 backend's expansion) is allocated lazily on first use.
-// `bytes()` below is therefore 356,515,840 B smaller than the earlier total;
+// `slab_buffer()` (17408 x 1024 x 2 B = 35,651,584 B, the L0 backend's expansion) is allocated lazily on first use;
 // `lazy_bytes()` reports whichever lazy buffers a session has actually built.
 //
 //   ids          2048 x 4 B                                    =         8,192
@@ -114,21 +88,17 @@
 //                                                        total =   700,563,352
 //
 // `pf_s` / `pf_p` are LAZY, `pf_s_buffer()` / `pf_p_buffer()`, built on
-// the first composed `attn_chunk`; the default flash path never builds them. They were
+// the first composed `attn_chunk`; the default flash path never builds them:
 //   pf_s         6 x 2048 x max_len x 4 B (kSHeads = one GQA grp) = 805,306,368 @16384
 //   pf_p         6 x 2048 x max_len x 2 B                       =   402,653,184 @16384
-// and the old total 1,907,474,328 - 1,207,959,552 = 699,514,776. Nothing left in `bytes()`
-// depends on max_len, so the same 699,514,776 holds at 131072, where the two would have
-// been 9,663,676,416 B (derived: 6 x 2048 x 131072 x 6).
+// Nothing in `bytes()` depends on max_len, so the same total holds at 131072, where these two would
+// be 9,663,676,416 B (derived: 6 x 2048 x 131072 x 6).
 //
 // Cross-checks, each of which fails loudly if a row above is wrong:
-//   * the prefill-owned rows alone (everything but the six pf_* ones, and now also
-//     without the dequant scratch) = 598,654,872;
-//   * the six pf_* rows = 1,308,819,456, "total added" line
-//     exactly (pf_kt excluded: transB measured native and bitwise identical,
-//     commit 792e1dd, so the transpose fallback is not built); the four still
+//   * the prefill-owned rows alone (everything but the six pf_* ones) = 598,654,872;
+//   * the six pf_* rows = 1,308,819,456; the four
 //     eager (pf_q, pf_attn, pf_o, pf_rowsum) = 100,859,904;
-//   * 598,654,872 + 100,859,904 = 699,514,776, + 1,048,576 since ab_out took the a||b GEMM's pitch 256
+//   * 598,654,872 + 100,859,904 = 699,514,776, + 1,048,576 for ab_out at the a||b GEMM's pitch 256
 //     = 700,563,352.
 static void check_prefill_scratch(l0::Context& ctx) {
   // at max_len 131072 no score scratch exists until a composed call asks for it.

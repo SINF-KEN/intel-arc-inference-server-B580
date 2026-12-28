@@ -265,9 +265,8 @@ inline void split3(float x, ushort* hi, ushort* mid, ushort* lo) {
 #if defined(HD) && HD > WG
 #error "head_norm_rope's tree takes at most WG lanes"
 #endif
-// 32 q heads and up: main's SLM tree a stride and the compiler's sub-group (tree_sum's forced 16 lanes made df_qkv_prep
-// 2.33 -> 2.63 us a launch at Qwen3.8's 32 / 8 heads, and the SLM tree at 16 lanes 3.21; at 16 / 4 tree_sum gains
-// 2.12 -> 1.77 - dflash_head_kernels_test --bench-prep); the same sum either way. HNR_SG: the kernels' sub-group.
+// 32 q heads and up: an SLM tree a stride at the compiler's sub-group width; below, tree_sum's forced 16 lanes, which
+// is faster at 16 q / 4 kv heads and slower at 32 / 8. The same sum either way. HNR_SG: the kernels' sub-group.
 #if defined(NH) && NH >= 32
 #define HNR_SLM 1
 #define HNR_SG

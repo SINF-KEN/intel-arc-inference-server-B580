@@ -14,7 +14,7 @@
 // scale bytes. The in-situ number is the engine profile's.
 //
 // the production binary reads the head in the loader's order (loader::int8_tiled_index: k-major while
-// kInt8HeadKMajor holds); its output must be byte for byte today's n-major order's - probe_gemv's explicit
+// kInt8HeadKMajor holds); its output must be byte for byte the n-major order's - probe_gemv's explicit
 // pi8h_gemv_i8w_M<M>_K5120_N248320_NM over the same weights tiled n-major.
 #include <cmath>
 #include <cstdio>
@@ -37,7 +37,7 @@ constexpr uint32_t K = 5120, N = 248320;
 struct Case {
   std::vector<int8_t> q_rm;      // [N][K]
   std::vector<int8_t> q_tiled;   // loader::int8_tiled_index (the head's order)
-  std::vector<int8_t> q_nmajor;  // [N/16][K/16][16 k][16 n], today's order
+  std::vector<int8_t> q_nmajor;  // [N/16][K/16][16 k][16 n]
   std::vector<float> s;          // [N]
 };
 
@@ -130,7 +130,7 @@ int main() {
     }
     const double err = check_against_fp64(c, x, M, out);
     bool same_as_nmajor = true;
-    {   // today's order: the n-major build over the n-major tiles, the same output bytes
+    {   // the n-major build over the n-major tiles, the same output bytes
       l0::Module nm(ctx, kernels::path("pi8h_gemv_i8w_M" + std::to_string(M) + "_K5120_N248320_NM"));
       l0::Kernel kn = nm.kernel("gemv_i8w");
       kn.group_size(kernels::kGemvI8wCols);

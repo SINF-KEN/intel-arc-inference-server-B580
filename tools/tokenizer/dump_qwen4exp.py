@@ -5,10 +5,10 @@
 
 <qwen4exp-snapshot-dir> holds the ORIGINAL checkpoint's small files (Qwen/Qwen3.8-Flash-Next):
 tokenizer.json (sha256 0997f410...), tokenizer_config.json, chat_template.jinja (sha256 c3cf9e34... =
-Qwen3.8's / Agnes's) and generation_config.json - synthetic checkpoints copy them unchanged
-($B70_DATA/oracle-out/flash-next/synth/ours/ckpt). The Flash-Next reference found the tokenizer NOT byte-identical to Qwen3.8's:
+Qwen3.8's) and generation_config.json - synthetic checkpoints copy them unchanged
+($B70_DATA/oracle-out/flash-next/synth/ours/ckpt). The tokenizer is NOT byte-identical to Qwen3.8's:
 same vocabulary, merges and added tokens, but the pre-tokenizer's split regex adds \\p{M} (combining
-marks) - so this writes a fixture rather than asserting Qwen3.8's file. The engine serves the original's
+marks) - so this writes a fixture of its own.
 
 Writes tests/tokenizer/qwen4exp_tokenizer.json, the facts qwen4exp_tokenizer_test checks:
   sha256s (tokenizer.json, chat_template.jinja), the id count, every added token's id (248044..248076),
@@ -18,10 +18,9 @@ Writes tests/tokenizer/qwen4exp_tokenizer.json, the facts qwen4exp_tokenizer_tes
   decodes; with the optional Qwen3.8 tokenizer.json, which of those texts its file encodes differently
   (the evidence that the gate tells the two files apart); digests of tests/tokenizer/corpus.txt's
   encode / decode in 10 chunks; three chat renders' ids (agnes_template_cases.json's plain, thinking,
-  tool_call_history - the template is Agnes's, byte for byte) through transformers' apply_chat_template.
+  tool_call_history - the same template, byte for byte) through transformers' apply_chat_template.
 
-Run in the oracle image (b70-oracle:latest: tokenizers 0.23.3 - check before relying on it: a dump on
-those versions was not re-run against the committed fixture; the engine's Rust crate stays pinned at
+Run in the oracle image (b70-oracle:latest: tokenizers 0.23.3; the engine's Rust crate is pinned at
 =0.22.2), small files only:
   docker run --rm --memory 8g --cpus 4 -v "$PWD:/ws" -v <snapshot>:/q4:ro -w /ws \\
       --entrypoint python3 b70-oracle:latest tools/tokenizer/dump_qwen4exp.py /q4 [/ws/<q38 tokenizer.json>]

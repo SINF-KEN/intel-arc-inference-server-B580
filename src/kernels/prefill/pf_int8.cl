@@ -1,6 +1,4 @@
-// pf_int8 - int8 prefill linears: the h8 path of
-// a W4A8 probe, promoted from
-// tools/probe/probe_w8a8.cl with the arithmetic unchanged. One source, built
+// pf_int8 - the int8 prefill linears. One source, built
 // per family by a define:
 //   PF_QUANT_HAD  (NBLK)       pf_quant_had    bf16 x -> int8 (x R_K), per-token scale
 //   PF_REQUANT_ROT (LAYOUT)    pf_requant_rot  int4 g64 -> per-channel int8 of (W R_K)
@@ -90,7 +88,15 @@ __kernel void pf_quant_had(__global const QUANT_X_T* restrict x, __global const 
 
 #ifdef PF_REQUANT_ROT
 #ifndef LAYOUT
-#error "pf_requant_rot: LAYOUT (0 GPTQ-native, 1 tiled) must be defined"
+#error "pf_requant_rot: LAYOUT (0 GPTQ-native, 1 tiled, 4 int8 GPTQ-native) must be defined"
+#endif
+// LAYOUT 4 (the W8A16 export's dense linears): qweight [K/4][N] u32, code k + 128 in byte k % 4 of word k / 4, layout
+// 0's scales; a block's 256 words a column through SLM at pitch 257, each value (q - 128) x scale, then the same
+// rotation and requant.
+#if LAYOUT == 4
+#define TIN_WORDS 16 * 257
+#else
+#define TIN_WORDS 16 * 129
 #endif
 // One work-group = 16 columns x one 1024-k block; sub-group c owns column c,
 // lane l owns k = 64 l .. 64 l + 63 (one scale group). Stages h = 1..32 are
@@ -103,7 +109,25 @@ inline void pf_rot_load(__global const uint* restrict qw, __global const half* r
   const uint lid = get_local_id(0);
   const uint c = get_sub_group_id();
   const uint l = get_sub_group_local_id();
-#if LAYOUT == 0
+#if LAYOUT == 4
+#pragma unroll
+  for (uint i = 0; i < 16u; ++i) {
+    const uint t = lid + 256u * i;
+#ifdef PAD_K
+    tin[(t % 16u) * 257u + t / 16u] = (blk * 256u + t / 16u) * 4u < K
+        ? qw[(size_t)(blk * 256u + t / 16u) * Nfull + nbase + (t % 16u)] : 0x80808080u;
+#else
+    tin[(t % 16u) * 257u + t / 16u] = qw[(size_t)(blk * 256u + t / 16u) * Nfull + nbase + (t % 16u)];
+#endif
+  }
+#ifdef PAD_K
+  tsc[(lid % 16u) * 17u + lid / 16u] = blk * 16u + lid / 16u < K / 64u
+      ? vload_half((size_t)(blk * 16u + lid / 16u) * Nfull + nbase + (lid % 16u), sc) : 0.0f;
+#else
+  tsc[(lid % 16u) * 17u + lid / 16u] =
+      vload_half((size_t)(blk * 16u + lid / 16u) * Nfull + nbase + (lid % 16u), sc);
+#endif
+#elif LAYOUT == 0
 #pragma unroll
   for (uint i = 0; i < 8u; ++i) {
     const uint t = lid + 256u * i;
@@ -157,6 +181,18 @@ inline void pf_rot_load(__global const uint* restrict qw, __global const half* r
 
   const float s = tsc[c * 17u + l];
   const uint2 sb = vload2(0, sbits + blk * 32u + 2u * l);
+#if LAYOUT == 4
+#pragma unroll
+  for (uint i = 0; i < 16u; ++i) {
+    const uint word = tin[c * 257u + 16u * l + i];
+#pragma unroll
+    for (uint b = 0; b < 4u; ++b) {
+      const uint j = 4u * i + b;
+      const uint bit = ((j < 32u ? sb.x : sb.y) >> (j % 32u)) & 1u;
+      v[j] = as_float(as_uint((float)((int)((word >> (8u * b)) & 0xFFu) - 128) * s) ^ (bit << 31));
+    }
+  }
+#else
 #pragma unroll
   for (uint i = 0; i < 8u; ++i) {
     const uint word = tin[c * 129u + 8u * l + i];
@@ -167,6 +203,7 @@ inline void pf_rot_load(__global const uint* restrict qw, __global const half* r
       v[j] = as_float(as_uint((float)((int)((word >> (4u * b)) & 0xFu) - 8) * s) ^ (bit << 31));
     }
   }
+#endif
 #pragma unroll
   for (uint h = 1u; h < 64u; h <<= 1) {
 #pragma unroll
@@ -202,7 +239,7 @@ __kernel void pf_requant_rot(__global const uint* restrict qw, __global const ha
   const uint blk = get_group_id(1);
   const uint nc = get_group_id(0) * 16u;
   const uint nbase = n0 + nc;
-  __local uint tin[16 * 129];
+  __local uint tin[TIN_WORDS];
   __local float tsc[16 * 17];
   __local uint tout[16 * 257];
   float v[64];
@@ -236,7 +273,7 @@ __kernel void pf_colmax_rot(__global const uint* restrict qw, __global const hal
   const uint l = get_sub_group_local_id();
   const uint blk = get_group_id(1);
   const uint nbase = n0 + get_group_id(0) * 16u;
-  __local uint tin[16 * 129];
+  __local uint tin[TIN_WORDS];
   __local float tsc[16 * 17];
   float v[64];
   pf_rot_load(qw, sc, sbits, nbase, blk, Nfull, K, tin, tsc, v);

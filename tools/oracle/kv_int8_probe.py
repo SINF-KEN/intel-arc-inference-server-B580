@@ -115,7 +115,7 @@ def _bf(x: torch.Tensor) -> torch.Tensor:
 # --fp32-matmul: a bf16 x bf16 matmul computed as fp32 sgemm on the same (exactly
 # representable) values, then rounded once to bf16 - the same math as the bf16 kernel
 # (exact products, fp32 accumulation, one RNE) in another summation order; ~5x faster on
-# the Mac's AVX2 CPU (346 vs 64 GFLOPS measured). Off by default: the tests check the
+# an AVX2 CPU. Off by default: the tests check the
 # exact eager path.
 FP32_MATMUL = False
 

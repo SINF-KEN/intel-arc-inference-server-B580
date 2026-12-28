@@ -292,7 +292,7 @@ int main(int argc, char** argv) {
     a.dflash = ck->desc();
     a.df_format = f;
   }
-  a.cards = mode == "one" ? 1 : cli::hardware_gate().cards;
+  a.cards = mode == "one" ? 1 : cli::hardware_gate(cli::Parallel::Tp).cards;
   if (a.cards < 2 && mode != "one") {
     std::printf("SKIP: two cards\n");
     return 77;

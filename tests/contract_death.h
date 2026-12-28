@@ -7,7 +7,7 @@
 #include <csignal>
 #include <cstdio>
 #include <functional>
-#include <sys/resource.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -16,8 +16,7 @@ inline bool dies(const std::function<void()>& f) {
   const pid_t pid = ::fork();
   if (pid < 0) return false;
   if (pid == 0) {
-    const rlimit none{0, 0};
-    ::setrlimit(RLIMIT_CORE, &none);
+    ::prctl(PR_SET_DUMPABLE, 0);   // a core pattern that is a program (Ubuntu's apport) runs at a core limit of 0 too, about 1 s
     f();
     ::_exit(0);   // no violation
   }

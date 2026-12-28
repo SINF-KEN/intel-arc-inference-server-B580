@@ -9,25 +9,20 @@
 //
 //   (a) arguments are resolved at EACH append, not frozen at the first -- the
 //       whole reason this path exists instead of a captured list;
-//   (b) appended launches execute IN ORDER with no overlap -- what
-//       ZE_COMMAND_QUEUE_FLAG_IN_ORDER buys (ze_api.h:3450) and what replaces
-//       decode's `M + 3 <= RING` ring-ownership argument.
+//   (b) appended launches execute IN ORDER with no overlap -- what the
+//       Context's in-order list, or its barrier between two launches (Groups::SideBySide),
+//       buys and what replaces decode's `M + 3 <= RING` ring-ownership argument.
 //
 // `pf_chain_step(buf, n, step)` does `buf[i] += step`. Launched 1024 times with
 // `step = launch index`, every element must equal sum_{i<1024} i = 523776. A
 // frozen argument gives 0; a lost or duplicated increment gives anything else.
 //
-// **Where the teeth actually are, measured rather than assumed (2026-09-05,
-// card 1).** Two mutations were run and reverted:
+// What it covers: property (a) - `arg_val(steps[0])` in place of `arg_val(steps[i])` in `chain()` fails the sum - and
+// (b) - without the barriers the card may run a launch beside the one before it, and an increment read before the last
+// one was written is lost.
 //
-//   * `arg_val(steps[i])` -> `arg_val(steps[0])` in `chain()`: FAILS at line
-//     "CHECK_EQ failed: host[i] != kExpected". Property (a) is covered.
-//   * `ZE_COMMAND_QUEUE_FLAG_IN_ORDER` removed from src/sycl/context.cc: still
-//     PASSES, 523776. This driver already dispatches a legacy immediate list to
-//     one hardware queue in submission order, so this test does NOT distinguish
-//     the flag being set from it being absent, and must not be cited as proof
-//     that it is. The flag stays for the documented guarantee; src/sycl/
-//     context.cc says so in the same words.
+// Context::group: launches on separate buffers all run, what follows the group sees every one of them, and a group
+// whose launches take the same buffer without sharing it is refused.
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -66,11 +61,10 @@ void chain(runtime::prefill::Context& cx, l0::Kernel& k, void* buf) {
   }
   cx.wait();
 }
-}  // namespace
 
-int main() {
-  l0::Context ctx(0);
-  runtime::prefill::Context cx(ctx);
+// every check on one kind of list
+void run(l0::Context& ctx, runtime::prefill::Context::Groups groups) {
+  runtime::prefill::Context cx(ctx, groups);
   CHECK(cx.ze_context() == ctx.handle());
   CHECK(cx.ze_device() == ctx.device());
   CHECK(cx.l0_list() != nullptr);
@@ -147,6 +141,46 @@ int main() {
   CHECK_EQ(cx.launches(), size_t{1} + 2 * kLaunches);
   std::printf("chain pass 2: every element = %u\n", 2u * kExpected);
 
+  // --- groups ---------------------------------------------------------------
+  {
+    using runtime::prefill::arg_val;
+    using runtime::prefill::PtrArg;
+    constexpr uint32_t kParts = 8, kRounds = 200;
+    std::vector<l0::Mem> part;
+    for (uint32_t i = 0; i < kParts; ++i) {
+      part.emplace_back(ctx, l0::MemKind::Device, size_t{kN} * sizeof(uint32_t));
+      imm.fill(part.back().ptr(), 0u, part.back().size());
+    }
+    const uint32_t n = kN;
+    for (uint32_t round = 0; round < kRounds; ++round) {   // each group's launches after the group before
+      const uint32_t step = round + 1;
+      cx.group({}, [&] {
+        for (l0::Mem& m : part) cx.launch(chain_k, kN / 256, 1, 1, {PtrArg(m.ptr()), arg_val(n), arg_val(step)});
+      });
+    }
+    std::vector<uint32_t> after(kN);
+    cx.copy(after.data(), part.back().ptr(), part.back().size());   // behind the last group
+    cx.wait();
+    for (uint32_t i = 0; i < kN; ++i) CHECK_EQ(after[i], kRounds * (kRounds + 1) / 2);
+    for (l0::Mem& m : part) {
+      imm.copy(host.data(), m.ptr(), m.size());
+      for (uint32_t i = 0; i < kN; ++i) CHECK_EQ(host[i], kRounds * (kRounds + 1) / 2);
+    }
+    bool refused = false;
+    const uint32_t zero = 0;
+    try {
+      cx.group({}, [&] {
+        for (int i = 0; i < 2; ++i)
+          cx.launch(chain_k, kN / 256, 1, 1, {PtrArg(part[0].ptr()), arg_val(n), arg_val(zero)});
+      });
+    } catch (const std::exception& e) {
+      refused = std::string(e.what()).find("pf_chain_step") != std::string::npos;
+    }
+    CHECK(refused);
+    cx.launch(chain_k, kN / 256, 1, 1, {PtrArg(part[0].ptr()), arg_val(n), arg_val(zero)});   // the list goes on
+    cx.wait();
+  }
+
   cx.reset_launches();
   CHECK_EQ(cx.launches(), size_t{0});
 
@@ -207,6 +241,13 @@ int main() {
     CHECK(threw);
   }
 
+}
+}  // namespace
+
+int main() {
+  l0::Context ctx(0);
+  run(ctx, runtime::prefill::Context::Groups::InOrder);
+  run(ctx, runtime::prefill::Context::Groups::SideBySide);
   std::printf("context_test OK\n");
   return 0;
 }

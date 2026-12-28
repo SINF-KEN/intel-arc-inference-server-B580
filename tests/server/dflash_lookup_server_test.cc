@@ -20,6 +20,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "server/engine_slots.h"
 #include "server/lookup_in_dflash.h"
 #include "server/mock.h"
 #include "server/normalise.h"
@@ -45,6 +46,7 @@ server::Options options(Mode m) {
     o.mtp_adaptive.cost = server::MtpCost::dflash(true, true);
   }
   o.spec_dflash_lookup = m == Mode::DFlashLookup;
+  o.spec_dflash_first_match = server::LookupInDFlash::kFirstMatch;
   return o;
 }
 
@@ -56,13 +58,14 @@ struct Fixture {
       engine.bursts = {3, 1, 5, 2};   // the scripted DFlash acceptance
     }
     engine.project_lookup = project_lookup;
-    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options(m));
+    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options(m), &slots);
     CHECK(server->start());
   }
   ~Fixture() { server->stop(); }
   MockTok tok;
   MockTemplate tmpl;
   MockEngine engine;
+  EngineSlots slots{engine};
   std::unique_ptr<server::Server> server;
 };
 
@@ -101,6 +104,7 @@ void check_proposals(const MockEngine& e) {
   o.window = kWindow;
   o.max_k = kK;
   o.in_window_cascade = true;
+  o.first_match = server::LookupInDFlash::kFirstMatch;
   server::LookupInDFlash ref(o);
   size_t at = 0;
   for (size_t it = 0; it < e.proposals.size(); ++it) {
@@ -274,7 +278,8 @@ void refusals() {
     MockEngine engine;   // no drafter
     engine.mtp = kK;
     try {
-      server::Server s({tok, tmpl, engine}, options(Mode::DFlashLookup));
+      EngineSlots s_slots(engine);
+      server::Server s({tok, tmpl, engine}, options(Mode::DFlashLookup), &s_slots);
     } catch (const std::invalid_argument&) {
       threw = true;
     }
@@ -289,7 +294,8 @@ void refusals() {
     o.spec_lookup = true;
     threw = false;
     try {
-      server::Server s({tok, tmpl, engine}, o);
+      EngineSlots s_slots(engine);
+      server::Server s({tok, tmpl, engine}, o, &s_slots);
     } catch (const std::invalid_argument&) {
       threw = true;
     }

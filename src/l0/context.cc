@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <memory>
@@ -15,7 +16,9 @@
 #include <vector>
 #include "l0/cmdlist.h"
 #include "l0/error.h"
+#include "l0/kernel.h"
 #include "l0/memory.h"
+#include "l0/module.h"
 
 namespace l0 {
 namespace {
@@ -97,6 +100,28 @@ Context::Context(const Context& primary, uint32_t device_index)
   ZE_CHECK(zeDeviceGetProperties(dev_, &props_));
   compute_.stype = ZE_STRUCTURE_TYPE_DEVICE_COMPUTE_PROPERTIES;
   ZE_CHECK(zeDeviceGetComputeProperties(dev_, &compute_));
+}
+
+void Context::reserve_scratch(const std::string& kernel_dir) {
+  std::call_once(scratch_reserved_, [&] {
+    Module m;
+    m.load(*this, kernel_dir + "/scratch_reserve.bin");
+    Kernel k(m, "scratch_reserve");
+    Mem out(*this, MemKind::Shared, 16 * sizeof(uint32_t));
+    std::memset(out.ptr(), 0, out.size());
+    k.arg_ptr(0, out.ptr());
+    k.group_size(16);
+    CmdList imm = CmdList::immediate(*this);
+    imm.launch(k, 1);
+  });
+}
+
+std::shared_ptr<Module> Context::module(const std::string& bin_path) {
+  const std::lock_guard lock(modules_mu_);
+  std::weak_ptr<Module>& at = modules_[bin_path];
+  std::shared_ptr<Module> m = at.lock();
+  if (!m) at = m = std::make_shared<Module>(*this, bin_path);
+  return m;
 }
 
 uint32_t Context::gpu_count() {

@@ -8,9 +8,8 @@
 // nothing between them alternate two boxes by the chunk's call number (tp.cl tp_mail).
 // The includer includes tp_wire.h first (SYS_LOAD, tp_record).
 // The sender's words are plain stores (a sub-group's go out as whole lines) and nothing waits for them; the reader's
-// loads are system-scope (a plain load can hold a stale line). Measured, q4m's 8-row crossing a layer on two cards:
-// 17.2 us against 35.6 for the four launches; a system-scope atomic store a word 62.3 us, plain stores with a
-// system-scope release fence 26.6 us; volatile loads read stale words (timeouts).
+// loads are system-scope: a plain or volatile load can hold a stale line. A system-scope atomic store a word or a
+// system-scope release fence after the plain stores is slower.
 inline void mail_put(__global uint* p, float v) {
   uint w = ~as_uint(v);
   if (w == 0u) w = ~0x7fc00000u;

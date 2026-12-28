@@ -20,7 +20,7 @@ void require(bool ok, const std::string& what) {
 }
 uint8_t* at(const l0::Mem& m, size_t off) { return static_cast<uint8_t*>(m.ptr()) + off; }
 
-// What pf_colmax_rot / pf_requant_rot need of the weight: int4, either layout,
+// What pf_colmax_rot / pf_requant_rot need of the weight: int4, either layout (or the W8A16 export's int8 layout 4),
 // zero-extended 1024-k rotation blocks up to the largest K the scratch holds.
 void check_weight(const loader::DeviceWeight& w, uint32_t max_k) {
   const model::GemvShape& sh = w.shape;
@@ -28,8 +28,8 @@ void check_weight(const loader::DeviceWeight& w, uint32_t max_k) {
   require(sh.K % 64 == 0, "K is not a whole number of int4 scale groups");
   require(int8_padded_k(sh.K) <= max_k, "rotated K = " + std::to_string(int8_padded_k(sh.K)) + " exceeds the int8 scratch's " +
                              std::to_string(max_k));
-  require(sh.layout == 0 || sh.layout == 1, "layout " + std::to_string(sh.layout) + " is neither 0 nor 1");
-  require(sh.layout != 0 || w.scales != nullptr, "layout 0 weight has no independent scales allocation");
+  require(sh.layout == 0 || sh.layout == 1 || sh.layout == 4, "layout " + std::to_string(sh.layout) + " is not 0, 1 or 4");
+  require(sh.layout == 1 || w.scales != nullptr, "layout 0 / 4 weight has no independent scales allocation");
 }
 
 // The walk's slab: the whole 1024-column slabs w8_slab ([max_k / 4][1024] u32, max_k x 1024 bytes)
@@ -74,7 +74,7 @@ void walk(Context& cx, KernelCache& kc, Int8State& q, const loader::DeviceWeight
   const uint32_t wgm = kernels::pf_gemm_i8_wg_m(Kq, sh.N, Mp);   // the work-group's rows
   l0::Kernel& gemm = kc(wgm == 128 ? kernels::pf_gemm_i8_m128_variant(gv) : gv, "pf_gemm_i8");
   const uint16_t* sig = silu ? kc.silu_table(cx) : nullptr;   // the SiLU epilogue's table (SILU_SIG)
-  const void* scales = sh.layout == 0 ? w.scales->ptr() : nullptr;
+  const void* scales = sh.layout != 1 ? w.scales->ptr() : nullptr;
   const float* ws = sc.first.as<float>();
   const l0::Mem* res = q.resident(w.mem.ptr());   // the int8 slabs held for the session: no requant
   l0::Mem& w8 = q.w8_slab();
@@ -154,7 +154,7 @@ const std::pair<l0::Mem, l0::Mem>& Int8State::scales(Context& cx, KernelCache& k
   auto it = scales_.find(w.mem.ptr());
   if (it != scales_.end()) return it->second;
   check_weight(w, max_k_);
-  return compute_scales(cx, kc, w.mem.ptr(), w.shape.layout == 0 ? w.scales->ptr() : nullptr,
+  return compute_scales(cx, kc, w.mem.ptr(), w.shape.layout != 1 ? w.scales->ptr() : nullptr,
                         w.shape);
 }
 
@@ -172,8 +172,8 @@ const std::pair<l0::Mem, l0::Mem>& Int8State::compute_scales(Context& cx, Kernel
             int8_padded_k(sh.K) / kRotBlock, 1,
             {PtrArg(qw), PtrArg(scales), PtrArg(bits.ptr()), PtrArg(colmax.ptr()),
              arg_val(0u), arg_val(sh.N), arg_val(sh.K)});
-  // Profiled, its own bucket: a bare wait left these launches to the walk's first phase wait
-  // (73.9 of the 114.3 ms "norm" row at 4k l0-int8, trace). Unprofiled, cx.wait().
+  // Profiled, its own bucket: a bare wait would leave these launches to the walk's first phase
+  // wait (the "norm" row). Unprofiled, cx.wait().
   timed_wait(cx, Phase::kSetup);
   std::vector<uint32_t> mx(sh.N);
   imm_.copy(mx.data(), colmax.ptr(), mx.size() * 4);
@@ -223,7 +223,7 @@ void Int8State::make_resident(Context& cx, KernelCache& kc, const loader::Device
   for (uint32_t n0 = 0; n0 < sh.N; n0 += ns) {   // the walk's slabs, each where the walk reads it
     const uint32_t wn = std::min(ns, sh.N - n0);
     cx.launch(requant, wn / 16, Kq / kRotBlock, 1,
-              {PtrArg(w.mem.ptr()), PtrArg(sh.layout == 0 ? w.scales->ptr() : nullptr),
+              {PtrArg(w.mem.ptr()), PtrArg(sh.layout != 1 ? w.scales->ptr() : nullptr),
                PtrArg(sign_bits(Kq).ptr()), PtrArg(sc.second.ptr()), PtrArg(at(m, size_t(Kq) * n0)), arg_val(n0),
                arg_val(sh.N), arg_val(sh.K), arg_val(wn)});
   }

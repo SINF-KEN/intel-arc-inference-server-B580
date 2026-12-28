@@ -9,8 +9,8 @@
 //   head_cand_argmax  grid (M), WG 256 - row r's best of its C scores (larger, then the lower id: argmax.cl's rule) into
 //                     argmax_part[r][0], the other 242 pairs neutral, so argmax_stage2 picks exactly it
 //
-// The full head's argmax over the vocabulary equals this one whenever its winner is among the row's candidates
-// (measured: a 2-bit rank of at most 30 over 5,816 verify rows of the golden and replay sets, C = 64).
+// The full head's argmax over the vocabulary equals this one whenever its winner is among the row's candidates (C = 64; a winner's
+// 2-bit rank is at most 30 over the reference sets).
 // GATE 2 (head_gate.h): both run on greedy steps only.
 #include "head_gate.h"
 #ifndef K

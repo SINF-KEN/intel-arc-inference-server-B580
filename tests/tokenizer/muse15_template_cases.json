@@ -1,0 +1,158 @@
+{
+  "bos_token": "<|begin_of_text|>",
+  "eos_token": "<|end_of_text|>",
+  "tools": {
+    "g": {
+      "type": "function",
+      "function": {
+        "name": "grep",
+        "description": "search",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "pattern": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pattern"
+          ]
+        }
+      }
+    },
+    "ns": {
+      "type": "namespace",
+      "name": "fs",
+      "description": "files",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read",
+            "description": "read file",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "plain",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "tools": null,
+      "kwargs": {
+        "current_date": "2026-03-01"
+      }
+    },
+    {
+      "name": "tools",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be terse."
+        },
+        {
+          "role": "user",
+          "content": "find foo"
+        }
+      ],
+      "tools": [
+        "g",
+        "ns"
+      ],
+      "kwargs": {
+        "reasoning_effort": "low",
+        "current_date": "2026-03-01"
+      }
+    },
+    {
+      "name": "history",
+      "messages": [
+        {
+          "role": "user",
+          "content": "find foo"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "need grep",
+          "content": "Searching.",
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "grep",
+                "arguments": {
+                  "pattern": "foo"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c1",
+          "content": "a.cc:1:foo"
+        }
+      ],
+      "tools": [
+        "g"
+      ],
+      "kwargs": {
+        "reasoning_effort": "medium",
+        "current_date": "2026-03-01"
+      }
+    },
+    {
+      "name": "image",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "image_url",
+              "image_url": {
+                "url": "x"
+              }
+            },
+            {
+              "type": "text",
+              "text": "describe"
+            }
+          ]
+        }
+      ],
+      "tools": null,
+      "kwargs": {
+        "current_date": "2026-03-01"
+      }
+    },
+    {
+      "name": "bad_effort",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "tools": null,
+      "kwargs": {
+        "reasoning_effort": "bogus"
+      },
+      "error": "Unsupported reasoning_effort"
+    }
+  ]
+}

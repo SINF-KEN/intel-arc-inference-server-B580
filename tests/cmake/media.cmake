@@ -52,7 +52,7 @@ add_test(NAME log_mel_test COMMAND log_mel_test ${CMAKE_SOURCE_DIR}/tests/audio/
 # host: cli::VisionSide's image size limits (--vision-min-pixels, --vision-max-pixels)
 add_executable(vision_side_test cli/vision_side_test.cc)
 target_include_directories(vision_side_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(vision_side_test PRIVATE b70_vision b70_vision_tower b70_server b70_l0)
+target_link_libraries(vision_side_test PRIVATE b70_sidecar b70_vision b70_vision_tower b70_server b70_l0)
 add_test(NAME vision_side_test COMMAND vision_side_test ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
 
 # host: Inkling 2 Mini's image preprocessing (src/vision/inkling_image.h) against transformers' Inkling2ImageProcessor, from
@@ -63,6 +63,31 @@ target_link_libraries(inkling_image_test PRIVATE b70_vision)
 add_test(NAME inkling_image_test COMMAND inkling_image_test ${CMAKE_SOURCE_DIR}/tests/vision/inkling_fixtures
          ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
 set_tests_properties(inkling_image_test PROPERTIES SKIP_RETURN_CODE 77)   # SKIP without libwebp7
+
+# host: Muse Glimmer 1.5's image preprocessing (src/vision/muse_image.h) against transformers' MuseGlimmerImageProcessor,
+# from the fixtures tools/oracle/muse_image_fixtures.py wrote (its inputs are image_test's and pictures it computes).
+add_executable(muse_image_test vision/muse_image_test.cc)
+target_include_directories(muse_image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_image_test PRIVATE b70_vision)
+add_test(NAME muse_image_test COMMAND muse_image_test ${CMAKE_SOURCE_DIR}/tests/vision/muse_fixtures
+         ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
+set_tests_properties(muse_image_test PROPERTIES SKIP_RETURN_CODE 77)   # SKIP without libwebp7
+# host: Muse Glimmer 1.5's vision tower loads in the server's own process: with it the sidecar flag is refused by name,
+# and so is the daemon started on its release.
+if(TARGET b70-serve AND COMMAND b70_serve_reject)
+  b70_serve_reject(cli_reject_serve_muse_sidecar ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --vision on
+    --vision-sidecar on
+    EXPECT "Muse Glimmer 1.5's vision stays in this process - drop --vision-sidecar")
+  set_tests_properties(cli_reject_serve_muse_sidecar PROPERTIES LABELS "muse;host")
+endif()
+add_test(NAME visiond_reject_muse COMMAND sh -c [==[
+out=$("$1" --socket "$2" --model "$3" 2>&1)
+rc=$?
+printf '%s\n' "$out" >&2
+[ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -qF "Muse Glimmer 1.5's vision tower loads in b70-serve itself"
+]==] visiond_reject_muse $<TARGET_FILE:b70-visiond> ${CMAKE_CURRENT_BINARY_DIR}/visiond_reject_muse.sock
+  ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15)
+set_tests_properties(visiond_reject_muse PROPERTIES LABELS "muse;host" TIMEOUT 60)
 
 # ==== Qwen4-35B-A3B's vision tower (label vision) ==== (begin) ====
 # The tower on the card against transformers' Qwen4MoeVisionModel on the CPU: the oracle's cases under
@@ -118,4 +143,27 @@ set_tests_properties(inkling_vision_test PROPERTIES LABELS "vision;checkpoint" S
 # the sizes and the description, host only
 b70_unit_test(inkling_vision_plan_test runtime/inkling_vision_plan_test.cc b70_vision_tower b70_vision b70_l0)
 set_tests_properties(inkling_vision_plan_test PROPERTIES LABELS vision)
+b70_unit_test(muse_vision_plan_test runtime/muse_vision_plan_test.cc b70_vision_tower b70_vision b70_l0)
+set_tests_properties(muse_vision_plan_test PROPERTIES LABELS vision)
 # ==== Inkling 2 Mini's vision tower ==== (end) ====
+
+# The vision sidecar (docs/20-vision-sidecar.md): the framing on a socketpair, and the whole daemon
+# round trip over a spawned b70-visiond - --fake, so no card. The daemon's device-handshake check
+# inside vision_sidecar_test runs only where a Level Zero driver answers, and skips itself naming it
+# where none does.
+b70_unit_test(vision_protocol_test vision/protocol_test.cc b70_sidecar)
+
+add_executable(vision_sidecar_test vision/sidecar_test.cc)
+target_include_directories(vision_sidecar_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(vision_sidecar_test PRIVATE b70_sidecar)
+add_dependencies(vision_sidecar_test b70-visiond)
+add_test(NAME vision_sidecar_test COMMAND vision_sidecar_test $<TARGET_FILE:b70-visiond>)
+
+# The serve-side spawn rules: the mask that crosses unless the daemon has a card of its own, the daemon
+# that outlives a connecting object, and the owned daemon that outlives neither its object nor a killed
+# server. The check of a daemon on a real card skips itself, naming it, where none is in view.
+add_executable(vision_spawn_test vision/spawn_test.cc)
+target_include_directories(vision_spawn_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(vision_spawn_test PRIVATE b70_sidecar)
+add_dependencies(vision_spawn_test b70-visiond)
+add_test(NAME vision_spawn_test COMMAND vision_spawn_test $<TARGET_FILE:b70-visiond>)

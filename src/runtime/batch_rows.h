@@ -21,6 +21,10 @@
 //   slot     the slot (its conv ring; rows of one slot are contiguous - a run)
 //   pend     the DEFERRED row build: the slot's Control::gdn_pend before the step (its committed rows the
 //            run replays first, and their parity); dst is then unused - no per-row state is written
+//   In a list of draft trees (runtime/draft_tree.h: one table row a list row beside this one) pos is the row's logical
+//   position, its anchor's + its depth, and kv_base the slot's + its place among its request's rows less its depth, so that
+//   kv_base + pos is where its K and V are stored. After the acceptance src holds, on a run's first row, the place of the
+//   last row kept (mark_kept): a commit list that reads the kept path from the tree's table starts there.
 //   shift    the M-RoPE builds' (the _MR binaries) rotary position offset: the row is roped at pos + shift - the slot's
 //            request's runtime::PromptMedia::shift, the same for every row of a run (0: every other build ignores it)
 #include <algorithm>
@@ -35,6 +39,7 @@
 #include "model/model_desc.h"
 #include "model/qwen35.h"
 #include "runtime/buffer_sizes.h"
+#include "runtime/draft_tree.h"
 #include "runtime/memory_plan.h"
 
 namespace runtime {
@@ -55,8 +60,7 @@ static_assert(sizeof(BatchRowTable) == 1024, "the table is 32 rows of 32 B");
 using RowTable = std::inplace_vector<BatchRow, DecodeScratchDims::kWideRowsM>;
 
 // One slot of a layout: its positions and whether it carries the MTP head's state (the engine's MTP
-// setting holds for every slot of a served layout; the planner's arithmetic below takes it per slot so the
-// alternatives that were ruled out can be priced too).
+// setting holds for every slot of a served layout; the planner's arithmetic below takes it per slot).
 struct SlotSpec {
   uint32_t max_len = 0;
   bool mtp = true;
@@ -87,9 +91,10 @@ struct BatchLayout {
 // the state after row j written to dst[j].
 struct RowRun {
   uint32_t slot = 0, pos = 0, rows = 1, src = 0;
-  std::inplace_vector<uint32_t, DecodeScratchDims::kM> dst;
+  std::inplace_vector<uint32_t, DecodeScratchDims::kWideM> dst;
   uint32_t pend = 0;   // the slot's pending rows word (BatchRow::pend), the deferred row build
   int32_t shift = 0;   // its request's rotary shift (BatchRow::shift)
+  std::span<const TreeRow> tree{};   // a list of draft trees: its rows' table, a chain's too
 };
 using RowRuns = std::inplace_vector<RowRun, DecodeScratchDims::kWideRowsM>;   // a step's runs: one row each at least
 
@@ -101,7 +106,8 @@ using RowRuns = std::inplace_vector<RowRun, DecodeScratchDims::kWideRowsM>;   //
 //   every dst distinct, and no dst another run's src (every work-group walks the runs in order, so a later run would
 //   read a state an earlier run of the same step had overwritten; its OWN src it may write - the tile is read first).
 //   `deferred` (the DEFERRED row build): no row writes a dst - every dst is its run's src, unchecked.
-inline void check_rows(std::span<const BatchRow> rows, const BatchLayout& lay, bool deferred = false)
+//   `tree`: a list of draft trees - its rows' positions are their depths', a run at most kWideM.
+inline void check_rows(std::span<const BatchRow> rows, const BatchLayout& lay, bool deferred = false, bool tree = false)
   pre(!rows.empty() && rows.size() <= DecodeScratchDims::kWideRowsM) {
   std::inplace_vector<uint32_t, DecodeScratchDims::kWideRowsM> seen, srcs;   // per run: its slot, its src
   uint32_t run = 0;
@@ -109,16 +115,18 @@ inline void check_rows(std::span<const BatchRow> rows, const BatchLayout& lay, b
     const BatchRow& r = rows[m];
     contract_assert(r.slot < lay.slots.size());
     contract_assert(r.pos < lay.slots[r.slot].max_len);
-    contract_assert(r.kv_base == lay.kv_base(r.slot));
     const bool first = m == 0 || rows[m - 1].slot != r.slot;
     run = first ? 1 : run + 1;
-    contract_assert(run <= DecodeScratchDims::kM);   // the wide lists' delta-net chunks hold whole runs (gdn_step.cl)
+    // a tree's row is stored at its place in the run, at or past its position
+    contract_assert(tree ? r.kv_base + r.pos == lay.kv_base(r.slot) + rows[m + 1 - run].pos + run - 1 && r.kv_base >= lay.kv_base(r.slot)
+                         : r.kv_base == lay.kv_base(r.slot));
+    contract_assert(run <= (tree ? DecodeScratchDims::kWideM : DecodeScratchDims::kM));   // the wide lists' delta-net chunks hold whole runs (gdn_step.cl)
     if (first) {
       contract_assert(!std::ranges::contains(seen, r.slot));   // a slot is one run
       seen.push_back(r.slot);
       srcs.push_back(r.src);
     } else {
-      contract_assert(r.pos == rows[m - 1].pos + 1);
+      contract_assert(tree ? r.pos > rows[m + 1 - run].pos : r.pos == rows[m - 1].pos + 1);
       contract_assert(r.src == rows[m - 1].src);
     }
   }
@@ -140,13 +148,16 @@ inline void check_rows(std::span<const BatchRow> rows, const BatchLayout& lay, b
 // The runs as a table, checked (check_rows).
 inline RowTable make_rows(const BatchLayout& lay, const RowRuns& runs, bool deferred = false) {
   RowTable t;
+  bool tree = false;
   for (const RowRun& run : runs) {
+    tree = tree || !run.tree.empty();
     contract_assert(run.rows != 0 && run.dst.size() == run.rows);
     for (uint32_t j = 0; j < run.rows; ++j) {
       contract_assert(t.size() < t.capacity());   // a step carries 1..kWideRowsM rows
       BatchRow r;
-      r.pos = run.pos + j;
-      r.kv_base = run.slot < lay.slots.size() ? lay.kv_base(run.slot) : 0;
+      const uint32_t depth = run.tree.empty() ? j : run.tree[j].depth;
+      r.pos = run.pos + depth;
+      r.kv_base = (run.slot < lay.slots.size() ? lay.kv_base(run.slot) : 0) + j - depth;
       r.src = run.src;
       r.dst = run.dst[j];
       r.slot = run.slot;
@@ -155,8 +166,13 @@ inline RowTable make_rows(const BatchLayout& lay, const RowRuns& runs, bool defe
       t.push_back(r);
     }
   }
-  check_rows(t, lay, deferred);
+  check_rows(t, lay, deferred, tree);
   return t;
+}
+
+// After the acceptance of a list of trees: the kept path of the run that starts at row `row0`, for a commit list.
+inline void mark_kept(BatchRowTable& t, uint32_t row0, std::span<const uint8_t> path) pre(!path.empty()) {
+  t.row[row0].src = path.back();
 }
 
 // The table's shape: the run lengths in row order (what a captured list's per-run copies depend on).

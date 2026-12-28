@@ -172,35 +172,30 @@ void case_res_norm(Dev& d, uint32_t M, uint32_t K, uint32_t S_PREV) {
 // The two-stage prep_res_norm - (prep_res_fold +
 // prep_norm_finish). Three bars, and they are not the same bar:
 //
-//   1. `resid` **bit-exact against the SINGLE-stage reference**. The lever's
-//      whole numerics claim is that the per-element fold chain is untouched, and
-//      this is that claim: the same s = 0..15 order, the same two RNE steps,
-//      just distributed differently. Note what it does NOT buy: this is a
-//      per-launch property for one set of inputs, not a promise about the
-//      engine's tensors. The reordered Sigma below moves `x` in the last ulp on
-//      real rows, so the golden gate's per-layer taps DO move (measured, both
-//      directions, docs/14) even though every `resid` write here is exact.
+//   1. `resid` **bit-exact against the SINGLE-stage reference**: the per-element
+//      fold chain is the same - the same s = 0..15 order, the same two RNE steps,
+//      just distributed differently. This is a per-launch property for one set of
+//      inputs, not a promise about the engine's tensors: the reordered Sigma below
+//      moves `x` in the last ulp on real rows, so the golden gate's per-layer taps
+//      differ even though every `resid` write here is exact.
 //   2. `x` and `sumsq` **bit-exact against the TWO-stage reference**, which
-//      models the new Σ tree (G chunk trees, then ascending g). Nothing in this
+//      models the two-stage Σ tree (G chunk trees, then ascending g). Nothing in this
 //      pair is allowed to be "close": the reference reproduces the tree, so the
 //      only reason for a difference would be a transcription bug.
-//   3. `x` against the single-stage reference at the **Task-5 ruled bar**: <= 2
-//      bf16 ulp wherever |ref| >= rms/8. This is the ONE quantity the lever
-//      moves, it moves it by reordering a fp32 sum, and the printed max ulp is
-//      the number the report carries. The arbiter for the change is the golden
-//      gate, not this tolerance (docs/12, `prep_res_fold` + `prep_norm_finish`).
+//   3. `x` against the single-stage reference: <= 2 bf16 ulp wherever
+//      |ref| >= rms/8. The two-stage form reorders one fp32 sum, and this is the
+//      only quantity that moves. The arbiter is the golden gate, not this
+//      tolerance (docs/12-kernels.md).
 //
 // `norm_wgs` is stage B's own work-group count: 20 is what the runtime binds,
-// 1 is the plan's literal single-work-group finish. Both are run and both must
+// 1 is a single-work-group finish. Both are run and both must
 // produce the same bits, because they fold the same G partials in the same
 // order - the grid changes who rescales which element, not the arithmetic.
 //
-// **How that equality is actually established, precisely.** Each grid is
+// **How that equality is established.** Each grid is
 // compared to the SAME host reference and each is required to be bit-exact
 // against it, so their equality to each other is *transitive through the
-// reference*, not asserted directly. That is strictly as strong (both equal a
-// third fixed thing) and it is worth naming, because a reader looking for a
-// `CHECK(x_got_W1 == x_got_W20)` will not find one. Note also the coverage
+// reference*, not asserted directly (both equal a third fixed thing). Note also the coverage
 // asymmetry: `W = 1` is exercised at **SP4 only** (main() below), because the
 // stage-B kernel does not read `partials` at all and so cannot distinguish the
 // prep modes - SP0 and SP4 bind the identical `prep_norm_finish` binary.

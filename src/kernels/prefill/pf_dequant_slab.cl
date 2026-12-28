@@ -1,9 +1,8 @@
-// pf_dequant_slab - one NS = 1024-column bf16 slab of an int4 linear, the
-// slab probe's kernel (tools/probe/probe_dequant_slab.cl, measured bitwise against
-// pf_dequant_tile) with the layout-1 branch added. It is src/kernels/prefill/dequant.cl at
-// TRANSPOSED 0 with two changes: the source column is n0 + n_local (n0 a runtime argument),
+// pf_dequant_slab - one NS = 1024-column bf16 slab of an int4 linear (layout 0 or 1).
+// It is src/kernels/prefill/dequant.cl at
+// TRANSPOSED 0 with two differences: the source column is n0 + n_local (n0 a runtime argument),
 // and the output pitch is NS, so the destination is a packed [K][NS] slab. The dequant
-// arithmetic is the production kernel's, statement for statement (same xor, same
+// arithmetic is that kernel's, statement for statement (same xor, same
 // sign-extension shift, same single RNE), which is what makes the bitwise test a test.
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
@@ -40,7 +39,14 @@ __kernel void pf_ink_tail(__global const float* restrict src, __global float* re
 #error "pf_dequant_slab: N must be defined"
 #endif
 #ifndef LAYOUT
-#error "pf_dequant_slab: LAYOUT must be defined (0 GPTQ-native, 1 tiled)"
+#error "pf_dequant_slab: LAYOUT must be defined (0 GPTQ-native, 1 tiled, 4 int8 GPTQ-native)"
+#endif
+// LAYOUT 4 (the W8A16 export's dense linears): qweight [K/4][N] u32, code k + 128 in byte k % 4 of word k / 4, and
+// layout 0's scales; each value (q - 128) x scale with the same single RNE.
+#if LAYOUT == 4
+#define WPG 16
+#else
+#define WPG 8
 #endif
 #ifndef BLOCK_STORE
 #define BLOCK_STORE 0
@@ -54,6 +60,7 @@ __kernel void pf_ink_tail(__global const float* restrict src, __global float* re
 #error "pf_dequant_slab: N must be a whole number of 1024-column slabs"
 #endif
 
+#define BF16_SHIFT 1   // the hardware convert
 #include "bf16.h"
 
 __attribute__((intel_reqd_sub_group_size(SG)))
@@ -67,9 +74,13 @@ __kernel void pf_dequant_slab(__global const uint* restrict w,
   const uint g = get_group_id(1);               // k-group
   const uint n_local = n_tile * SG + lane;
   const uint n = n0 + n_local;                  // column within the [K][N] source
-  uint wv[8];
+  uint wv[WPG];
   float scale;
-#if LAYOUT == 0
+#if LAYOUT == 4
+  __global const uint* wp = w + (size_t)(g * 16) * N + n;
+  for (int j = 0; j < 16; ++j) wv[j] = wp[(size_t)j * N];
+  scale = (float)scales[(size_t)g * N + n];
+#elif LAYOUT == 0
   __global const uint* wp = w + (size_t)(g * 8) * N + n;
   for (int j = 0; j < 8; ++j) wv[j] = wp[(size_t)j * N];
   scale = (float)scales[(size_t)g * N + n];
@@ -82,7 +93,27 @@ __kernel void pf_dequant_slab(__global const uint* restrict w,
   const ushort scale_bits = intel_sub_group_block_read_us((__global const ushort*)(tile + 128));
   scale = (float)as_half(scale_bits);
 #endif
-#if BLOCK_STORE
+#if LAYOUT == 4 && BLOCK_STORE
+  // two words (8 k) a 2D block message
+  for (int p = 0; p < 8; ++p) {
+    ushort v[8];
+    for (int i = 0; i < 8; ++i) {
+      const int q = ((int)((wv[2 * p + i / 4] ^ 0x80808080u) << (24 - 8 * (i % 4)))) >> 24;
+      v[i] = rne_bf16((float)q * scale);
+    }
+    intel_sub_group_2d_block_write_16b_8r16x1c((__global void*)out, NS * 2, K, NS * 2,
+                                               (int2)((int)(n_tile * SG), (int)(g * GROUP + (uint)p * 8u)), v);
+  }
+#elif LAYOUT == 4
+  for (int j = 0; j < 16; ++j) {
+    const uint u = wv[j] ^ 0x80808080u;
+    for (int i = 0; i < 4; ++i) {
+      const int q = ((int)(u << (24 - 8 * i))) >> 24;
+      const uint k = g * GROUP + (uint)j * 4u + (uint)i;
+      out[(size_t)k * NS + n_local] = rne_bf16((float)q * scale);
+    }
+  }
+#elif BLOCK_STORE
   // The same values, stored as one 2D block message per word (8 rows x 16 columns, lane =
   // column) instead of eight 32-byte row messages.
   for (int j = 0; j < 8; ++j) {

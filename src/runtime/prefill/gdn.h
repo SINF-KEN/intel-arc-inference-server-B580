@@ -1,6 +1,9 @@
 #pragma once
 #include <cstdint>
+#include <span>
+#include <string>
 
+#include "kernels/kernels.h"
 #include "loader/loader.h"
 #include "runtime/buffers.h"
 #include "runtime/prefill/context.h"
@@ -47,7 +50,7 @@ namespace runtime::prefill {
 // (0, s.chunk_cap()]; anything else throws.
 //
 // `one_card`: Qwen3.8's one-card walk and a pipeline stage (its rings are one card's, bitwise) bind the one-launch
-// intra-chunk kernel on both backends; the tp card keeps the four launches.
+// intra-chunk kernel on both backends; so does the tp card, by its heads.
 // `xq` (the int8 pass, gdn_head_had): the head writes its rows rotated and quantised - out_proj's int8 activations,
 // the words and scales pf_quant_had makes of y - at xq / xs (the call's first row; `had_sgn` the rotation's signs over
 // the v heads x 128), not y.
@@ -55,9 +58,32 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
                const void* qkvz_partials, const float* ab_out, float* gdn_state,
                uint16_t* conv_ring, const void* small, uint16_t* y, bool partials_bf16 = false,
                bool one_card = false, const float* had_sgn = nullptr, void* xq = nullptr, float* xs = nullptr);
+// gdn_chunk over consecutive rows of one layer, call after call with one scratch, state and ring (each call its own rows
+// of qkv||z, a||b and y or xq / xs): the same launches and bits. Where a call is six launches (gdn_chunk_launches), those
+// that do not depend on each other run side by side.
+struct GdnCall {
+  uint32_t pos = 0, C = 0;
+  const void* qkvz = nullptr;
+  const float* ab = nullptr;
+  uint16_t* y = nullptr;
+  void* xq = nullptr;
+  float* xs = nullptr;
+};
+void gdn_calls(Context& cx, KernelCache& kc, PrefillScratch& s, std::span<const GdnCall> calls, float* gdn_state,
+               uint16_t* conv_ring, const void* small, bool partials_bf16, bool one_card, const float* had_sgn);
 // the GDN head's sub-group form (Qwen3.8's 16 / 48 heads, its tp card's 8 / 24), which can end in out_proj's int8
 // rotation and quantisation (pf_gated_head_had)
 bool gdn_head_had(const model::ModelDesc& d);
+// The intra-chunk launch's binary (pf_gdn_intra) at these heads, in the kernel folder `dir`: with `own` the int8 pass's own,
+// pf_gdn_intra.._I8, where the build holds one.
+std::string gdn_intra_variant(const std::string& dir, uint32_t k_heads, uint32_t v_heads, bool own);
+// The same for a card's descriptor (ModelDesc or Qwen4ExpDesc): its own in the int8 pass (`i8`: the head writes out_proj's
+// int8 rows) of a model that takes it (gdn_intra_i8). The names' lists hold the plain one: the bf16 pass, Qwen3.8's short
+// chunks in the int8 pass and every build without the other launch it.
+template <class Desc>
+std::string gdn_intra_variant(const Desc& card, bool i8, const std::string& dir = kernels::kernel_dir()) {
+  return gdn_intra_variant(dir, card.gdn_k_heads, card.gdn_v_heads, i8 && card.gdn_intra_i8);
+}
 
 // What one `gdn_chunk` call appends to the L0 list. Asserted through
 // `Context::launches()` rather than restated in prose; launch
@@ -65,7 +91,7 @@ bool gdn_head_had(const model::ModelDesc& d);
 inline constexpr size_t kGdnChunkLaunches = 10;
 
 // Qwen3.8's gdn_chunk runs the conv + l2norm as one launch (pf_gdn_front, bitwise; nine launches), and on one card
-// A / T / w, u / A2 as one launch as well (pf_gdn_intra, judged; six); its TP card keeps the ten.
+// and a tp card A / T / w, u / A2 as one launch as well (pf_gdn_intra, judged; six).
 // The launches one gdn_chunk call appends for `d`.
 size_t gdn_chunk_launches(const model::ModelDesc& d, bool one_card);
 // The prompt pass's GDN rows (step.cc mixer_body) go to gdn_chunk in calls of at most this many rows, each call its
@@ -76,29 +102,23 @@ uint32_t gdn_call_rows(const model::ModelDesc& d, bool one_card);
 // the launches of a run's C rows in gdn_call_rows calls
 size_t gdn_rows_launches(const model::ModelDesc& d, bool one_card, uint32_t C);
 
-// Qwen3.8 at its one-card heads (runtime::prefill_ab_on_gemm): the a||b runs as the dense GEMM (tiled_gemm on its
+// Qwen3.8 on one card and on a tp card (runtime::prefill_ab_on_gemm): the a||b runs as the dense GEMM (tiled_gemm on its
 // B slab, made once by make_route_slabs - still one launch) into ab_out at pitch pf_route_slab_pitch(N), which
-// gdn_chunk's pf_gdn_gate reads (judged, not bitwise: 47 ms of GEMV at 4k), on both backends; a tensor-parallel
-// card: one pf_ab_proj launch into ab_out.
+// gdn_chunk's pf_gdn_gate reads (judged, not bitwise the GEMV), on both backends.
 bool ab_on_gemm(const model::ModelDesc& d);
 // the a||b B slabs of the GDN layers in [first, last) (tiled_slab), made on cx's list before the first chunk, so no
 // chunk makes one. `m` is the walk's model (a stage's on two cards). Nothing where ab_on_gemm is false.
 void make_route_slabs(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m, uint32_t first,
                       uint32_t last);
 
-// Qwen3.8's at 16 / 48 heads (one card, a pipeline stage) qkv||z partials at a chunk of
+// Qwen3.8's (one card, a tp card) qkv||z partials at a chunk of
 // more than kPfSmallMaxRows rows (pf_gemm, pf_gemm_i8): stored as the bf16
 // words pf_gdn_front and pf_gated_head round them to (linear_l0's `bf16_out`, gdn_chunk's `partials_bf16`) -
 // bitwise, half the bytes. Shorter chunks keep fp32 (pf_gemm_q4 / pf_gemm_small have no bf16 C).
 bool qkvz_bf16(const model::ModelDesc& d, uint32_t C);
 
 // --- the scan's DISPATCH PROOF ----------------------------------------------
-// Rule: a
-// gate run was not admissible evidence unless the run itself said which scan
-// entry it launched (the B70_PREFILL_GDN_SCAN selector is gone since the
-// zero-config cleanup; the proof stays). The 2026-09-21
-// record that declared the split scan green was measuring `pf_gdn_scan`, and
-// nothing in its output could have shown that.
+// A gate run names the scan entry it launched, so its result is tied to that entry.
 //
 //   * `gdn_scan_entry_name()` is the entry `gdn_chunk` binds.
 //   * `gdn_scan_launched_entry()` is the entry string the LAST scan launch was

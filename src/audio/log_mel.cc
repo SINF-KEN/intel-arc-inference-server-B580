@@ -7,10 +7,17 @@
 #include <cstring>
 #include <numbers>
 
+#include "common/parallel_for.h"
+
 namespace audio {
 namespace {
 
 using cplx = std::complex<double>;
+
+// a x b of finite values: std::complex's operator* without its call for NaN operands, the same bits
+cplx mul(cplx a, cplx b) {
+  return {a.real() * b.real() - a.imag() * b.imag(), a.real() * b.imag() + a.imag() * b.real()};
+}
 
 constexpr std::array<uint32_t, 4> kFactors = {4, 4, 5, 5};   // 400
 
@@ -38,10 +45,10 @@ void fft(const cplx* in, size_t stride, cplx* out, size_t len, size_t level) {
   for (size_t q = 0; q < p; ++q) fft(in + q * stride, stride * p, out + q * m, m, level + 1);
   std::array<cplx, 5> y;
   for (size_t k = 0; k < m; ++k) {
-    for (size_t q = 0; q < p; ++q) y[q] = out[q * m + k] * w[(q * k * step) % kFft];
+    for (size_t q = 0; q < p; ++q) y[q] = mul(out[q * m + k], w[(q * k * step) % kFft]);
     for (size_t s = 0; s < p; ++s) {
       cplx sum = y[0];
-      for (size_t q = 1; q < p; ++q) sum += y[q] * w[(q * s * m * step) % kFft];
+      for (size_t q = 1; q < p; ++q) sum += mul(y[q], w[(q * s * m * step) % kFft]);
       out[k + s * m] = sum;
     }
   }
@@ -135,9 +142,9 @@ std::vector<float> log_mel(std::span<const float> samples) {
   const Bank& b = bank();
   const auto& win = window();
   std::vector<float> out(t * kMels);
-  std::array<cplx, kFft> in, spectrum;
-  std::array<float, kBins> power;
-  for (size_t f = 0; f < t; ++f) {
+  const auto frame = [&](size_t f) {
+    std::array<cplx, kFft> in, spectrum;
+    std::array<float, kBins> power;
     const size_t at = f * kHop;
     for (uint32_t n = 0; n < kFft; ++n)
       in[n] = cplx(at + n < samples.size() ? double(samples[at + n]) * double(win[n]) : 0.0, 0.0);
@@ -153,7 +160,11 @@ std::vector<float> log_mel(std::span<const float> samples) {
       const float lg = std::max(float(std::log10(double(float(sum)))), -12.0f);
       row[j] = (lg + 4.0f) / 4.0f;
     }
-  }
+  };
+  constexpr size_t kFramesPerTask = 64;   // the frames share nothing
+  common::parallel_for((t + kFramesPerTask - 1) / kFramesPerTask, 0, [&](size_t task) {
+    for (size_t f = task * kFramesPerTask; f < std::min(t, (task + 1) * kFramesPerTask); ++f) frame(f);
+  });
   return out;
 }
 

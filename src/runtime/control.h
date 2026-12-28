@@ -72,10 +72,13 @@ struct Control {
   int32_t rope_shift;
   // a verify over several requests (Qwen4ExpEngine::verify_rows, the qwen4_exp row lists): bit r set when row r of
   // the list is no request's pending id or a draft it verifies (a run's rows past its drafts) - q4_moe_plan plans
-  // none of its pairs, so the MoE reads no expert for it. 0 everywhere else: every row.
+  // none of its pairs, so the MoE reads no expert for it. 0 everywhere else: every row. cut_rows_hi holds rows 32..63
+  // of a 64-row list (q4_moe_plan reads the two words in turn).
   uint32_t cut_rows;
-  uint32_t pad[14];
+  uint32_t cut_rows_hi;
+  uint32_t pad[13];
 };
 static_assert(sizeof(Control) == 832, "control block is thirteen cache lines");
 static_assert(offsetof(Control, rope_shift) == 192 * 4, "src/kernels/CMakeLists.txt's MROPE_DECODE_DEFINES CTRL_SHIFT");
+static_assert(offsetof(Control, cut_rows_hi) == offsetof(Control, cut_rows) + 4, "q4_moe_plan's cut[0] / cut[1]");
 }  // namespace runtime

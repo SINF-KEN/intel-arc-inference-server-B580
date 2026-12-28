@@ -34,7 +34,7 @@ int main() {
   for (const model::FusedLinear& fl : rows) {
     const model::GemvShape& s = fl.shape;
     // bf16 rows have one tiled layout and no split-K variant; their `layout`
-    // and `S` columns are fillers (docs/13-loader.md), so they are not part of
+    // and `S` columns are fillers, so they are not part of
     // the name. What they DO carry is a tiling - a work-group width and a K
     // split - and it is per shape: the name below therefore
     // goes through the same `gemv_bf16_tiling` the runtime binds with, so this

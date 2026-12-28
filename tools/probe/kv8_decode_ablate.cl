@@ -1,4 +1,4 @@
-// Probe only: today's int8 decode reader (src/kernels/kv8.cl KV8_DEC) with
+// Probe only: the production int8 decode reader (src/kernels/kv8.cl KV8_DEC) with
 // timing ablations that drop one part of the work each - never bitwise, never in an engine.
 //   ABL_K      1: no K row loads (registers from the position), scales still loaded
 //   ABL_V      1: no V loads (registers from the position)
@@ -171,7 +171,7 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 #define PER_LANE 16
 #define PART 258
 #define NPR (M * GQA)
-#define SSCALE 0.0625f       /* attn_v2's shipped EXP2 = 0 form: exp and 1/16 */
+#define SSCALE 0.0625f       /* attn_v2's EXP2 = 0 form: exp and 1/16 */
 #define EXPF(x) exp(x)
 
 inline uint v2_ppw(uint len) {

@@ -1,13 +1,12 @@
 // pf_gdn_wy.cl - `gdn_chunk` part B: the intra-chunk WY representation.
 // `A`, the unit-lower-triangular solve `T = (I + A)^-1`, the `W`/`U` recompute,
-// and `A2`. Four stages, one file - plus the pre-rewrite `*_legacy` entries the
-// bitwise tests pin, and the opt-in `pf_gdn_solve_register`.
+// and `A2`. Four stages, one file - plus the `*_legacy` entries the
+// bitwise tests pin, and `pf_gdn_solve_register`.
 //
 // **THE SIGN IS `(I + A)^-1`, not `(I - A)^-1`.** FLA stores `A` positive and
 // negates its strictly lower half when staging the solve (`solve_tril.py:82`),
 // so the object `pf_gdn_solve` produces inverts `I + A`. The long block above
-// entry (3) derives it. This header said `(I - A)^-1` until stage S4 of the
-// prefill parity program; the wording was stale, the arithmetic never was.
+// entry (3) derives it.
 //
 // The algorithm is transcribed once in `tests/prefill/gdn_chunk_ref.h` and
 // **that file and this one must be edited together**. FLA's stages, for the
@@ -52,14 +51,13 @@
 //       Q3 u[i][x]  = rne(SUM_{j<=i} T[i][j] * f32(vb[j][x])) wy_fast.py:89
 //       Q4 w[i][k]  = rne(SUM_{j<=i} T[i][j] * f32(kb[j][k])) wy_fast.py:112
 //     They are kept because they are the reference vLLM runs, and they are the
-//     dominant term of the numerics band
-//     (docs/prefill-l1-preregistration-2026-09-05.md). Each expression is
+//     dominant term of the numerics band. Each expression is
 //     rounded ONCE, at its end, as FLA's `.to(dtype)` does.
 //   * `T` is **fp32**, deviating from FLA's `solve_tril(..., output_dtype =
-//     k.dtype)` (chunk.py:47-49) - deliberate and recorded.
+//     k.dtype)` (chunk.py:47-49) - deliberate.
 
-// Unset GDN_K_HEADS / GDN_V_HEADS (every Qwen3.8 and Agnes command line) these are
-// Qwen3.8's, token for token; -DGDN_K_HEADS / -DGDN_V_HEADS give another
+// Unset GDN_K_HEADS / GDN_V_HEADS these are
+// Qwen3.8's; -DGDN_K_HEADS / -DGDN_V_HEADS give another
 // model's (16 / 32: conv rows 8192, 2 v-heads per k-head), named `_GK<k>V<v>`.
 #ifndef GDN_V_HEADS
 #define HEADS 48
@@ -98,13 +96,13 @@
 #define TI 2              /* output positions per work-item */
 #define TJ 2              /* output columns per work-item */
 
-/* pf_gdn_wu's tiling after the retiling - see the header block above (4). */
-#define SG 16             /* SIMD16: 16 subgroups of 16 lanes - MEASURED, see (4) */
+/* pf_gdn_wu's tiling - see the header block above (4). */
+#define SG 16             /* SIMD16: 16 subgroups of 16 lanes, see (4) */
 #define WU_COLS 64        /* output columns per work-group: 128 / 2 (grid.z) */
 #define TS_LD 68          /* TsT's row stride: 64 padded to a multiple of 4 */
 #define PB 4              /* positions per block; each subgroup owns two blocks */
 #define VPW 2             /* output columns per lane */
-/* WU_B16 1: pf_gdn_wu stages vb / kb as the bf16 words Q1 / Q2 round them to (the fp32 it read back is that word
+/* WU_B16 1: pf_gdn_wu stages vb / kb as the bf16 words Q1 / Q2 round them to (fp32 otherwise: that word
    widened), halving their SLM: 34,304 B a work-group, three resident per Xe-core instead of two. Bitwise. */
 #ifndef WU_B16
 #define WU_B16 0
@@ -194,21 +192,10 @@ inline void stage_rows(__global const ushort* restrict xb, uint base_m, uint L, 
 // ---------------------------------------------------------------------------
 // (1) A[i][j] = beta[i] * (k_i . k_j) * exp(gc[i] - gc[j])   for i > j, else 0.
 //
-//     REWRITTEN under (2026-09-05), the same treatment as (2) below
-//     and for the same measured reason: as delivered this was
-//     `for (p = lid; p < CT*CT; p += 256)` -- one output per work-item per step,
-//     with no tile -- an 898-instruction hot loop at **14.5% FMA density**, 57%
-//     of which was the bf16 widen (docs/prefill-gdn-a2a-simd32-2026-09-05.md
-//     3.1 and 5.1). It measured **0.6136 ms per GDN layer per chunk**.
-//
-//     Its one advantage over `pf_gdn_A2` is what this rewrite had to KEEP: at
-//     SIMD16 it fit 4 work-groups x 16 threads = all 64 of an Xe-core's slots
-//     and issued at **0.502 instructions/XVE/clock**, the best rate any GDN
-//     kernel here has measured. 32,768 B of SLM keeps that.
-//
-//     Same quadrant grid, 2 x 2 tile, fp32 row-major staging and `tile_dot` as
-//     (2), and `ascale` is 1.0f here so the staged value is plainly
-//     `f32(k_word)`. Two things are its own:
+//     The quadrant grid, 2 x 2 tile, fp32 row-major staging and `tile_dot` are
+//     (2)'s, and `ascale` is 1.0f here so the staged value is plainly
+//     `f32(k_word)`. 32,768 B of SLM: 4 work-groups x 16 threads at SIMD16 fill an Xe-core's 64 slots.
+//     Two things are its own:
 //       * **both operands are `k`**, from the quadrant's `i` rows and its `j`
 //         rows; when `iz == jz` those are the SAME rows, so `kjs` is not staged
 //         and the right-hand pointers aim at `kis`. The test is work-group
@@ -218,12 +205,9 @@ inline void stage_rows(__global const ushort* restrict xb, uint base_m, uint L, 
 //         row, so the global read is unconditional and in bounds and the `< L`
 //         test is a select on the loaded value; one `vload4` of ushort4 and one
 //         `vstore4` of float4 pay the 64-bit global address once per four
-//         values. This is (2)'s measured shortfall -- 53 instructions per
-//         staging iteration, 47% of that kernel -- fixed here BEFORE the build,
-//         not back-ported there after one.
+//         values.
 //
-//     **No rounding point moves and no sum is re-associated**; the bar is bit
-//     equality against `pf_gdn_A_legacy` below.
+//     Bit-equal to `pf_gdn_A_legacy` below.
 // ---------------------------------------------------------------------------
 __attribute__((reqd_work_group_size(WG_TRI, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(ASG)))
@@ -337,72 +321,32 @@ __kernel void pf_gdn_A_legacy(__global const ushort* restrict xb,
 //     Identical to (1) except: the left operand is q scaled by Q_SCALE, there
 //     is no beta[i] factor, and the mask INCLUDES the diagonal.
 //
-//     REWRITTEN under (2026-09-05): a QUADRANT grid, fp32 operands
-//     in SLM, and a 2 x 2 output tile.
-//     ------------------------------------------------------------------------
-//     As delivered this was `for (p = lid; p < CT*CT; p += 256)` -- one output
-//     per work-item per step, with no tile, exactly `pf_gdn_wu`'s old shape --
-//     and it measured **1.0313 ms per GDN layer per chunk = 0.79 TFLOP/s** on
-//     0.818 GFLOP (docs/prefill-gdn-wu-conv-2026-09-05.md 6.1). The Xe2
-//     assembly named TWO terms, not one
-//     (docs/prefill-gdn-a2a-simd32-2026-09-05.md 3.1):
-//       * FMA density **10.5%** -- 47% of the 610-instruction hot loop is the
-//         bf16 widen, and with one output per work-item no widened word is
-//         reused;
-//       * occupancy **37.5%** -- 33,024 B of SLM is 3 work-groups per 128 KB
-//         Xe-core, and at SIMD32 that is 24 of its 64 thread slots. `pf_gdn_A`,
-//         the same code with one staged operand, fits 4 groups x 16 threads and
-//         issues at **0.502** instructions/XVE/clock against this kernel's
-//         **0.257**. That ratio is the whole 1.68x between them.
-//
-//     Four changes, and nothing else:
-//
 //     * **Grid (48 heads, nchunks, 4).** `z` names a quadrant: `iz = z >> 1`
 //       owns `i in [32*iz, 32*iz+32)` and `jz = z & 1` owns the same range of
 //       `j`, so a work-group holds 1024 of the 4096 outputs and stages only the
 //       32 q rows and 32 k rows it needs. The quadrant (iz = 0, jz = 1) is
 //       **entirely above the diagonal** -- every entry has j >= 32 > i -- so it
-//       writes its 1024 exact `0.0f`s and returns without staging. The other
-//       three compute 3 x 1024 = 3072 dots, which is what the old kernel's
-//       predication already paid (12 of 16 iterations x 4096); the split makes
-//       it explicit instead of burning it in dead lanes.
+//       writes its 1024 exact `0.0f`s and returns without staging.
 //     * **`qs`/`ks` staged as fp32**, holding `f32(q_word) * Q_SCALE` and
-//       `f32(k_word)` -- the same fp32 values the old kernel formed inside the
-//       `fma`'s first argument (IGC emits the `mul` and the `mad` separately,
-//       so the product was rounded to fp32 there too), widened once at staging
+//       `f32(k_word)`, widened once at staging
 //       instead of once per use. **SLM: 2 x 32 x 128 x 4 = exactly 32,768 B**,
 //       which is 4 work-groups per Xe-core. `gcs` therefore does NOT live in
 //       SLM -- 256 B more would drop that to 3 -- and is read from global.
-//     * **`intel_reqd_sub_group_size(16)`, chosen and not inherited.** At
+//     * **`intel_reqd_sub_group_size(16)`.** At
 //       32,768 B an Xe-core holds 4 work-groups at either width, so the width
 //       decides residency: 4 x 16 = **64 threads at SIMD16**, the whole budget,
-//       against 4 x 8 = 32 at SIMD32. The measured price of that trade is in
-//       the two rows above, and item 1 of the same task measured the other side
-//       of it on `pf_gdn_wu`.
+//       against 4 x 8 = 32 at SIMD32.
 //     * **A 2 x 2 output tile.** `bi = lid >> 4`, `bj = lid & 15`; the work-item
 //       owns i in {32iz+2bi, +1} and j in {32jz+2bj, +1}. `bi` is uniform
 //       inside a SIMD16 thread, so the `qs` reads broadcast and the thread's 16
 //       lanes store 32 contiguous fp32 of one A2 row -- a coalesced 128 B write.
-//       Four `fma` per four operand values takes the density to ~67%.
+//     * **The staging loop is `pf_gdn_A`'s**: it clamps the ROW (`min(gi, L-1)` is
+//       always live, so the global read is unconditional and in bounds and the
+//       `< L` test is a select on the loaded value) and moves four values at a
+//       time with one `vload4` of `ushort4` and one `vstore4` of `float4`.
 //
-//     **A FIFTH change, 2026-09-05, item 0 of the DPAS-scan task: the staging
-//     loop above is now `pf_gdn_A`'s** (docs/prefill-gdn-scan-dpas-2026-09-05.md). As first built it was `for (p = lid; p < AQ*DIM; p += 256)` - one
-//     value per array per iteration with the `< L` test written as a ternary
-//     around a *load*, which IGC has to branch on - and the Xe2 ISA measured its
-//     body at **53 instructions per iteration, 848 per work-item, 47% of the
-//     kernel** (docs/prefill-gdn-a2a-simd32-2026-09-05.md). `pf_gdn_A`
-//     below was written the other way BEFORE it was built and measured 339.
-//     The back-port is exactly that text: clamp the ROW (`min(gi, L-1)` is
-//     always live, so the global read is unconditional and in bounds and the
-//     `< L` test becomes a select on the loaded value) and move four values at a
-//     time with one `vload4` of `ushort4` and one `vstore4` of `float4`, so the
-//     64-bit address arithmetic is paid once per four values instead of once per
-//     value. **The staged value is the same expression on the same word**, so
-//     this is still bit-identical to `pf_gdn_A2_legacy` - `gdn_wy_test` case 7.
-//
-//     **No rounding point moves and no sum is re-associated**: `tile_dot` above
-//     is `band_dot`'s expression, term for term. The bar is therefore bit
-//     equality against `pf_gdn_A2_legacy` below.
+//     `tile_dot` above is `band_dot`'s expression, term for term, so the kernel is bit-equal to
+//     `pf_gdn_A2_legacy` below (`gdn_wy_test` case 7).
 // ---------------------------------------------------------------------------
 __attribute__((reqd_work_group_size(WG_TRI, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(ASG)))
@@ -470,11 +414,10 @@ __kernel void pf_gdn_A2(__global const ushort* restrict xb,
 }
 
 // ---------------------------------------------------------------------------
-// (2c) `pf_gdn_A2_hilo` - the walk's A2 since the packed-A2 change (2026-11-10): `pf_gdn_A2`
+// (2c) `pf_gdn_A2_hilo` - the walk's A2: `pf_gdn_A2`
 //      above, the same grid, staging, `tile_dot`, gate and mask, line for line,
 //      with ONE difference: instead of storing the fp32 value it stores the scan's
-//      DPAS B-operand words for it, `hi = rne(v)` and `lo = rne(v - hi)`, the split
-//      `pf_gdn_scan_dpas_split` used to make in its own SLM every sub-chunk
+//      DPAS B-operand words for it, `hi = rne(v)` and `lo = rne(v - hi)`
 //      (pf_gdn_scan.cl entry (3); the packed layout is
 //      src/runtime/prefill/gdn_a2_pack.h). Only the A2_BLKS blocks on or below the
 //      diagonal are stored: block (bnt, bkb), bkb <= bnt, is 16 rows i of 8 uints,
@@ -483,9 +426,8 @@ __kernel void pf_gdn_A2(__global const ushort* restrict xb,
 //      the hi ones at +A2HL_LO. A work-item's 2 x 2 tile is two such uints of each.
 //      Quadrant (0, 1) holds no stored block and writes nothing.
 //
-//      The value split is the value `pf_gdn_A2` stores, so the words are the ones
-//      the scan made from it: bitwise (`gdn_chunk_test` case 7 packs `pf_gdn_A2`'s
-//      output on the host and compares every word). FP_CONTRACT is off in the body
+//      The value split is the value `pf_gdn_A2` stores: `gdn_chunk_test` case 7 packs `pf_gdn_A2`'s
+//      output on the host and compares every word. FP_CONTRACT is off in the body
 //      so `v - hi` cannot become an `fma` with the product that made `v`.
 // ---------------------------------------------------------------------------
 #define A2_BLKS 10                    /* pf_gdn_scan.cl's: the live (nt, kb) blocks */
@@ -556,14 +498,12 @@ __kernel void pf_gdn_A2_hilo(__global const ushort* restrict xb,
 }
 
 // ---------------------------------------------------------------------------
-// (2b) `pf_gdn_A2` EXACTLY as it stood before rewrite, kept as the
-//      bitwise reference for `tests/prefill/gdn_wy_test.cc` and launched by
+// (2b) `pf_gdn_A2_legacy`: the untiled A2, grid (48, nchunks, 1), the
+//      bitwise reference for `tests/prefill/gdn_wy_test.cc`, launched by
 //      nothing else -- `src/runtime/prefill/gdn.cc` binds only the tiled kernel
-//      above. Its grid is (48, nchunks, 1).
+//      above.
 //
-//      It is here for the same reason `pf_gdn_wu_legacy` is: the rewrite
-//      re-associates nothing, so the pre-registered bar is bit equality, and
-//      device-vs-device is the only comparison that can carry it -- the host
+//      Device-vs-device is the only comparison that can be bit-exact -- the host
 //      reference's `exp` is correctly rounded where the device's is 3 ulp,
 //      which is why case 4's host bar is <= 4 fp32 ulp and not equality.
 // ---------------------------------------------------------------------------
@@ -654,49 +594,31 @@ __kernel void pf_gdn_solve(__global float* restrict A, uint c_count) {
 }
 
 // ---------------------------------------------------------------------------
-// (3b) **T = (I + A)^-1 with A and T in SEPARATE SLM arrays** - stage S4 of the
-//      prefill parity program (approach B as re-selected by the GDN solve register design).
-//      Unbound since the zero-config cleanup removed its selector
-//      (B70_PREFILL_GDN_SOLVE); the walk binds (3). Identical signature, grid and work-group.
-//
-//      **THE BAR IS BIT EQUALITY WITH (3), and it is a consequence of the code
-//      rather than a hope.** Every value this kernel writes is produced by the
+// (3b) **T = (I + A)^-1 with A and T in SEPARATE SLM arrays.** Unbound: the walk binds (3). Identical signature, grid
+//      and work-group, and bit-equal to (3): every value is produced by the
 //      same expression, in the same order, from the same operands:
-//        * the staging conversion is character-for-character (3)'s, so the
+//        * the staging conversion is (3)'s, so the
 //          dead tail's strictly-lower entries carry `-0.0f` here exactly as
 //          they do there -- `pf_gdn_A` writes `+0.0f` outside [0,L)^2 and the
-//          negation at staging flips its sign bit. A memcmp sees that bit;
-//          a `== 0.0f` check does not, which is why `Ts` is SEEDED FROM THE
+//          negation at staging flips its sign bit. That is why `Ts` is SEEDED FROM THE
 //          SAME EXPRESSION rather than zeroed;
 //        * `acc = As[i*CT+j]` then `fma(As[i*CT+l], T[l][j], acc)` with `l`
 //          ascending, one fp32 accumulator, no reassociation;
 //        * the live diagonal is `1.0f`, lanes `j > i` write nothing, and rows
 //          `i >= L` are never touched.
 //
-//      **WHY THE ROW BARRIERS GO AWAY.** (3) carries two barriers per row and
-//      neither of them ever protected `T`. Lane `j` reads `As[l*CT+j]` at
-//      step `i` -- that is `T[l][j]`, the value THIS SAME LANE wrote at step
-//      `l`, since `As[i*CT+j] = acc` writes only column `j`. The `T`
-//      dependency is entirely intra-lane and needs no synchronization at all.
-//      Both barriers exist for the `A` read: lane `j` reads `As[i*CT+l]` for
-//      `l > j` while lane `l` is overwriting that very element with `T[i][l]`.
-//      Give `A` and `T` separate storage and the hazard is gone with them --
-//      `As` is immutable after staging and each lane's `Ts` column is private
-//      to it in everything but address space. What is left is one barrier
+//      **No row barriers.** The `T` dependency is entirely intra-lane: lane `j` reads `T[l][j]`, which it
+//      wrote itself at step `l`. (3)'s two barriers a row guard the `A` read, which shares its storage with `T`;
+//      here `As` is immutable after staging. What is left is one barrier
 //      after staging and one before the final copy, 2 instead of 128.
 //
-//      **WHY THE OUTPUT IS STILL STAGED THROUGH SLM.** The final copy is the
+//      **The output is staged through SLM.** The final copy is the
 //      coalesced `for (p = j; p < CT*CT; p += WG_SOLVE)` of (3) -- 64 lanes on
-//      64 consecutive words. Having each lane write its own column instead
-//      would be a stride-`CT` global write and would regress the store side to
-//      buy nothing, so the column lives in `Ts` and the copy is unchanged.
+//      64 consecutive words; each lane writing its own column
+//      would be a stride-`CT` global write.
 //
-//      The cost is 16 KiB more SLM (32 KiB per work-group, not 16). The
-//      alternative -- a private `float t[CT]` indexed by a runtime `l` -- is
-//      the canonical pattern IGC lowers to scratch, and scratch would be
-//      slower than the SLM read it replaces. Which one is right is a
-//      compiler-evidence question, answered on
-//      measured spill; this entry is the one that cannot spill.
+//      SLM: 32 KiB per work-group, against (3)'s 16. A private `float t[CT]` indexed by a runtime `l`
+//      would go to scratch.
 // ---------------------------------------------------------------------------
 __attribute__((reqd_work_group_size(WG_SOLVE, 1, 1)))
 __kernel void pf_gdn_solve_register(__global float* restrict A, uint c_count) {
@@ -734,34 +656,18 @@ __kernel void pf_gdn_solve_register(__global float* restrict A, uint c_count) {
 
 // ---------------------------------------------------------------------------
 // (4) vb/kb (Q1/Q2), then u = T*vb and w = T*kb (Q3/Q4), stored bf16.
-//
-//     REWRITTEN under (2026-09-05): an output tile, fp32 operands in
-//     SLM, and a MIRROR-PAIRED position block.
-//     ------------------------------------------------------------------------
-//     As delivered by L1-core this was `for (p = lid; p < L*DIM; p += 256)` -
-//     **one output `(i, x)` per work-item per step, with no tile**. Each output
-//     streamed its whole `j <= i` chain out of SLM: per `j`, `Ts[i*64+j]` plus
-//     `vbs[j*128+x]` and `kbs[j*128+x]` (bf16, each needing the `shl`/`mov`
-//     widen) for **2 FMAs**, with `Ts[i][j]` re-loaded for every `x` and
-//     `vb[j][x]` for every `i`. It measured **2.0595 ms per GDN layer per chunk
-//     = 0.79 TFLOP/s** on 1.636 GFLOP (docs/prefill-gdn-scan-2026-09-05.md), ~18% FMA density.
-//
-//     Four changes, and nothing else:
+//       w, u  bf16 [C][48][128], indexed ((m * 48 + h) * 128 + x)
 //
 //     * **Grid (48 heads, nchunks, 2).** `get_group_id(2)` picks which 64 of the
 //       128 output columns this work-group owns. That halves the operand
-//       staging, which is what buys the fp32 staging below inside the same SLM
-//       budget class, and it doubles the launch to 3072 work-groups.
-//     * **`vbs`/`kbs` are staged as fp32**, holding `f32(rne(...))` - the SAME
-//       rounded bf16 value, widened once at staging instead of once per use, so
-//       **the widen leaves the inner loop entirely**. Q1 and Q2 are unmoved:
-//       what changed is the container, not the rounding, and a bf16 value is
+//       staging, which is what buys the fp32 staging below.
+//     * **`vbs`/`kbs` are staged as fp32**, holding `f32(rne(...))` - the
+//       rounded bf16 value, widened once at staging instead of once per use; a bf16 value is
 //       exact in fp32 by construction.
 //     * **`T` is staged TRANSPOSED**, `TsT[j][i] = T[i][j]`, at row stride
 //       TS_LD = 68 so that four consecutive `i` at one `j` are one 16 B aligned
 //       vector read. 68 rather than 65 (conflict-free writes, unaligned reads)
-//       or 64 (aligned reads, 16-way conflicted writes): it leaves a 4-way bank
-//       conflict on the 16 staging writes each work-item does, ~3% of compute.
+//       or 64 (aligned reads, 16-way conflicted writes).
 //     * **An 8 x 2 output tile per work-item, whose 8 positions are a MIRROR
 //       PAIR.** Subgroup `sgid` takes `cs = sgid & 1` (which 32 of the 64
 //       columns) and `b = sgid >> 1` (which pair of position blocks); lane `l`
@@ -779,11 +685,10 @@ __kernel void pf_gdn_solve_register(__global float* restrict A, uint c_count) {
 //     A over `j = 0 .. min(4b+3, L-1)` with both blocks, phase B over the rest
 //     of the high block's range with the high block alone. **Ascending `j`, one
 //     accumulator per output, contiguous across the two phases - so the
-//     association is the one `gdn_chunk_ref::wu` documents, unchanged, and the
-//     bar is bit equality against `pf_gdn_wu_legacy` below.**
+//     association is the one `gdn_chunk_ref::wu` documents, bit-equal to `pf_gdn_wu_legacy` below.**
 //
 //     No mask is needed on the triangle: `pf_gdn_solve` writes exactly `0.0f`
-//     for `j > i`, so the 12 of 260 pairs (4.6%) a block's shared `j` range
+//     for `j > i`, so the 12 of 260 pairs a block's shared `j` range
 //     over-runs cost `fma(0.0f, vb, acc)`, which is a bitwise no-op - `0*x` is
 //     `+/-0` for finite `x`, `acc` is never `-0.0f` (it starts at `+0.0f` and an
 //     exactly-cancelling sum returns `+0.0f` under round-to-nearest), and
@@ -791,30 +696,10 @@ __kernel void pf_gdn_solve_register(__global float* restrict A, uint c_count) {
 //     work-item reads a `vbs`/`kbs` row the staging loop did not write.
 //
 //     SLM: TsT 64x68 fp32 (17,408 B) + vbs and kbs 64x64 fp32 (16,384 B each)
-//     + bts/egs (512 B) = **50,688 B**, against the previous 49,152 B.
-//       w, u  bf16 [C][48][128], indexed ((m * 48 + h) * 128 + x)
+//     + bts/egs (512 B) = **50,688 B**.
 //
-//     **SIMD16 IS MEASURED, NOT INHERITED - do not "fix" this attribute.**
-//     A28 4.2 derived that dropping to SIMD32 (which is what the legacy entry
-//     point below compiles as) would cost 0.465 ms/layer/chunk against the
-//     tiled SIMD16 kernel's 0.9298, and named register pressure as its risk.
-//     Option (b) built it and MEASURED **1.1505 ms - 1.24x SLOWER**
-//     (docs/prefill-gdn-a2a-simd32-2026-09-05.md 2). It was reverted by the
-//     pre-registered decision rule. Both halves of the named risk fired:
-//       * no spill (`-abortOnSpill 4` would have failed the build), but the
-//         32 fp32 accumulators cost 64 of the 128 GRF at SIMD32 and IGC paid
-//         for it in register moves -- phase A's body went 45 instructions /
-//         32 mad / 71% FMA density at SIMD16 to **84 / 32 / 38%**, 34 of the
-//         39 added instructions being plain `mov`;
-//       * SLM is 50,688 B, so an Xe-core holds 2 work-groups either way: 32
-//         threads at SIMD16 but only **16 at SIMD32**, and the measured issue
-//         rate fell 0.121 -> 0.071 instructions/XVE/clock, which is more than
-//         the 1.38x of issued instructions the widening saved.
-//     The mapping itself IS width-agnostic (`b = (lid/16)>>1` is thread-uniform
-//     at SIMD32 and the two halves' `cs` cover the 64 columns exactly once);
-//     `w`/`u` came out bit-identical to the legacy kernel at all three widths.
-//     The width is not the free lever it looked like; the kernel's remaining
-//     lever is the un-unrolled runtime-bounded `j` loop (A28 4.2 term 2).
+//     **Keep SIMD16**: at SIMD32 the 32 fp32 accumulators take half the register file and an Xe-core, which
+//     holds 2 work-groups of this SLM either way, runs 16 threads instead of 32.
 // ---------------------------------------------------------------------------
 __attribute__((reqd_work_group_size(WG_TRI, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
@@ -939,16 +824,14 @@ __kernel void pf_gdn_wu(__global const ushort* restrict xb,
 }
 
 // ---------------------------------------------------------------------------
-// (4b) `pf_gdn_wu` EXACTLY as it stood before rewrite, kept as the
-//      bitwise reference for `tests/prefill/gdn_wy_test.cc` and launched by
+// (4b) `pf_gdn_wu_legacy`: the untiled W / U, grid (48, nchunks, 1), one work-item owning all 128 columns - the
+//      bitwise reference for `tests/prefill/gdn_wy_test.cc`, launched by
 //      nothing else - `src/runtime/prefill/gdn.cc` binds only the tiled kernel
-//      above. Its grid is (48, nchunks, 1): one work-item owns all 128 columns.
+//      above.
 //
-//      It is here for the same reason `pf_gdn_conv_legacy` is: the rewrite
-//      re-associates nothing, so the pre-registered bar is bit equality, and
-//      device-vs-device is the only comparison that can carry it for `w` (whose
+//      Device-vs-device is the only comparison that can be bit-exact for `w` (whose
 //      Q2 factor `exp(gc[j])` is 3 ulp on the device and correctly rounded on
-//      the host, which is why the standing host bar for `w` is <= 2 bf16 ulp).
+//      the host, which is why the host bar for `w` is <= 2 bf16 ulp).
 // ---------------------------------------------------------------------------
 __attribute__((reqd_work_group_size(WG_TRI, 1, 1)))
 __kernel void pf_gdn_wu_legacy(__global const ushort* restrict xb,

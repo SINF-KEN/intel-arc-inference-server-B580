@@ -29,8 +29,8 @@
 //
 // The descriptor is a struct of plain fields so a test can build a small one (an expert count
 // of 8, tests/loader/kolibri1_repack_test.cc); every width the loader, the buffers, the planner
-// and the capture use is DERIVED here. A synthetic checkpoint (tools/quantize/kolibri/
-// make_synth.py) or `--layers N` holds the first `layers` of the real pattern.
+// and the capture use is DERIVED here. A synthetic checkpoint (the quantizer repo's
+// tools/quantize/kolibri/make_synth.py) or `--layers N` holds the first `layers` of the real pattern.
 namespace model {
 
 // open: the checkpoint's attention arm. The loader reads it from the
@@ -62,8 +62,7 @@ struct Kolibri1Desc {
   double rope_theta = 0;
   float rms_eps = 0;
   KolAttnForm attn = KolAttnForm::Int4;
-  // The int4 arm's split-K (gemv.cl S; layout 0). PROVISIONAL - q||k||v S2 and o_proj S4 are
-  // copied from the measured-nearest cells of a model of the same shapes until sweep.
+  // The int4 arm's split-K (gemv.cl S; layout 0): q||k||v S2 and o_proj S4.
   uint32_t qkv_s = 0, oproj_s = 0;
 
   bool is_sliding(uint32_t l) const { return l % full_every != full_every - 1; }
@@ -76,7 +75,7 @@ struct Kolibri1Desc {
   // The router's rows on the device: the next power of two >= experts (gemv_bf16's 16-column
   // tiles), rows >= experts zero; the route never reads them (sel -INF).
   uint32_t router_n() const;                       // 512
-  static constexpr uint32_t kRouteLanes = 256;     // the route work-group (the Mac's cap too)
+  static constexpr uint32_t kRouteLanes = 256;     // the route work-group
   uint32_t route_epl() const { return router_n() / kRouteLanes; }   // 2 experts per lane
   // Sliding-ring slots per layer: a power of two >= a prefill chunk (2048) + window - 1,
   // so a chunk's own keys and the window before it never collide.

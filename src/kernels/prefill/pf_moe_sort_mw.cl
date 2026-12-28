@@ -1,8 +1,7 @@
 // pf_moe_sort_mw.cl - MoE prefill: the prefill MoE sort as a multi-work-group
-// histogram + scan + scatter. It writes the SAME buffers as the one-work-group pf_moe_sort (pf_moe.cl's until
-// 2026-11-15) and q4_pf_moe.cl's q4_pf_sort, byte for byte (the header, the tile table padded to tmax, row_tok, pair_row - their layout is restated in
-// pf_moe.cl), from the same route rows, without the one-work-group serial walk (1.5 ms a layer and chunk at C = 2048)
-// and without the SLM staging of the whole chunk (KC), so the chunk is not capped by the sort. One binary per
+// histogram + scan + scatter. It writes the header, the tile table padded to tmax, row_tok and pair_row in the layout
+// pf_moe.cl states (q4_pf_moe.cl's q4_pf_sort writes the same, byte for byte) from the route rows, with no
+// SLM staging of the whole chunk (KC), so the chunk is not capped by the sort. One binary per
 // (experts, top_k) (`pf_moe_sort_mw_E<experts>_T<top_k>`, kernels::pf_moe_sort_mw_variant), three entry points:
 //
 //   pf_moe_hist(route, cnt, C)                                   grid (nblk), WG LANES
@@ -14,8 +13,8 @@
 //
 //   1. hist: block b's TB x TOP_K expert ids staged in SLM; lane l counts each of its experts' pairs in the block:
 //      cnt[b][e] = #{(t, k) in block b : id[t][k] == e}.
-//   2. scan: lane l sums each of its experts' counts c_e; lane 0 takes pf_moe_sort's serial prefix over e of
-//      ceil(c_e / TM) (the same sum; r0(e) = TM x it); then lane l replaces cnt[b][e] by expert e's first row of
+//   2. scan: lane l sums each of its experts' counts c_e; lane 0 takes the serial prefix over e of
+//      ceil(c_e / TM) (r0(e) = TM x it); then lane l replaces cnt[b][e] by expert e's first row of
 //      block b - r0(e) plus the pairs of e in the blocks before b - walking b ascending. It writes the tile table (each expert's tiles, the
 //      shared expert's after the last routed one, NONE to tmax), the expert tails' padding rows (row_tok NONE), the
 //      shared expert's rows (token t at Rs + t), the header, and the WORK ITEMS of pf_moe_q4gemm.cl: each
@@ -25,11 +24,11 @@
 //   3. scatter: block b's ids staged again; lane l walks the block's pairs in ascending (token, slot) order and gives
 //      each pair of its experts the next row of that expert: row_tok[row] = t, pair_row[t][k] = row.
 //
-// **Bitwise the one-work-group sort.** Inside an expert, rows run in ascending (token, slot) order: blocks are
+// **Bitwise a one-work-group sort.** Inside an expert, rows run in ascending (token, slot) order: blocks are
 // consecutive token ranges taken in ascending b (step 2's prefix), and step 3 walks a block ascending. That is
-// exactly pf_moe_sort's walk (lane e scans (t, k) ascending), so every row lands where it did. The tiles, the
+// exactly the one-work-group walk (lane e scans (t, k) ascending). The tiles, the
 // padding rows, the shared rows and the header are the same formulas. No atomic anywhere: every count and row is a
-// function of the route rows alone. Ids above EXPERTS - 1 are clamped as pf_moe_sort clamps them (moe_route never
+// function of the route rows alone. Ids above EXPERTS - 1 are clamped (moe_route never
 // writes one). tests/kernels/pf_moe_ref.h's blocked walk is this, on the host.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 

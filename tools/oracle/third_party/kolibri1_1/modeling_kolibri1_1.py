@@ -38,7 +38,7 @@ layer 4 computed for the same rows (the last pass of layer 4, i.e. its quantised
 emptied at the start of every model forward; a reader whose rows are not in it raises.
 
 A tuning run resumed after layer 4 has the store empty. With KOLIBRI1_1_STORE_DIR set, `store_dump` (called
-by tools/quantize/kolibri/autoround_run.py as each layer is recorded done) writes a layer's entries to
+by the quantizer repo's tools/quantize/kolibri/autoround_run.py as each layer is recorded done) writes a layer's entries to
 `<dir>/<kind>-<layer>.pt`, and a reader that misses its rows loads them from there.
 
 Names match the checkpoint: Kolibri 1's, minus `self_attn.{k,v}_proj` and `self_attn.k_norm` on the

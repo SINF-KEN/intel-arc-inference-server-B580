@@ -1,0 +1,25 @@
+{{- if .Values.serviceMonitor.enabled }}
+# Prometheus Operator's scrape of /metrics. With named keys /metrics needs a key: the scrape sends apiKeysSecret's
+# scrapeKey as its Bearer token.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "b70-serve.fullname" . }}
+  labels:
+    {{- include "b70-serve.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "b70-serve.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.serviceMonitor.interval }}
+      {{- if and .Values.apiKeysSecret.name .Values.apiKeysSecret.scrapeKey }}
+      authorization:
+        type: Bearer
+        credentials:
+          name: {{ .Values.apiKeysSecret.name | quote }}
+          key: {{ .Values.apiKeysSecret.scrapeKey | quote }}
+      {{- end }}
+{{- end }}

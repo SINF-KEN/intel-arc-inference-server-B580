@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""is DFlash with several slots a card worth building? Host arithmetic on saved records, no GPU.
+"""DFlash against MTP with several requests a card: host arithmetic on saved records, no GPU.
 
-    dflash_slots_projection.py <acceptance.json> <task8 dir>
-        (e.g. $B70_DATA/logs/dflash-v2/baseline/acceptance.json  $B70_DATA/logs/dflash-v2/task8/main-0b5ef628)
+    dflash_slots_projection.py <acceptance.json> <served runs dir>
 
 Tokens a step, per corpus:
   DFlash  acceptance.json's engine_E at K (ids a round: the accepted drafts and the target's own id
           the engine's taps, one card) - K = 3 for two requests active (8 rows / 2), K = 1 for four.
-  MTP     the served MTP arm of (one card, `--spec mtp`, K adaptive per step <= 3): its server prints
+  MTP     the served MTP arm (one card, `--spec mtp`, K adaptive per step <= 3): its server prints
           per request "mtp: ... A/D drafts accepted ... iterations at K 0/1/2/3: n0/n1/n2/n3", which does not split the
           accepted drafts by K. So per corpus one per-position acceptance p is fitted (a geometric chain: a K-draft
           iteration accepts p + .. + p^K on average) to sum(A) = sum over requests of n1 f1(p) + n2 f2(p) + n3 f3(p),
@@ -16,12 +15,11 @@ Tokens a step, per corpus:
           Requests are matched to their prompts (requests.jsonl) by prompt and completion lengths, rounds r1..r3;
           the opencode corpus is every request of the opencode-session* arms.
 Costs a step in plain steps:
-  ROW[n]   the row step of 8 rows from n slots: 1.53 at four (probe-batching, measured); at two 1.40 - measured on
-           the paged-KV branch's probe_pool_speed "2 K=3,3" arm at 4k (int8 1.38, bf16 1.42; plan: "1.4 estimated")
-  DRAFT    the batched DFlash draft pass: 0.217 (re-measured one-card pass; 0.29 before it)
-  MTP      0.15 a draft index (the row draft; 0.136 measured at 4k, same arm) + 0.05 the head's KV fill
-DFlash / MTP = (DFlash ids a step / DFlash cost) / (MTP ids a step / MTP cost). Gate (plan): geometric mean over the
-corpora >= 0.95 at two requests and >= 0.90 at four; below - stop and ask the operator.
+  ROW[n]   the row step of 8 rows from n slots: 1.53 at four, 1.40 at two (4k keys)
+  DRAFT    the batched DFlash draft pass: 0.217
+  MTP      0.15 a draft index (the row draft; 0.136 measured at 4k) + 0.05 the head's KV fill
+DFlash / MTP = (DFlash ids a step / DFlash cost) / (MTP ids a step / MTP cost), with the geometric mean over the
+corpora against 0.95 at two requests and 0.90 at four.
 """
 import glob
 import json

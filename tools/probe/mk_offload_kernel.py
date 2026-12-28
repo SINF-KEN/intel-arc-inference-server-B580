@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""tools/probe/mk_offload_kernel.py - (P0.3): the expert kernels read through a pointer table.
+"""tools/probe/mk_offload_kernel.py: the expert kernels read through a pointer table.
 
 Writes tools/probe/probe_offload_moe.cl from src/kernels/qwen4exp/q4_moe.cl with EXACTLY the two expert-address
-lines replaced - indirection table in the form engine will bind:
+lines replaced by an indirection table:
 
     #define Q4_EXPERT_GU(base, id) ((base) + (size_t)(id) * UP_BLK_U32)
     #define Q4_EXPERT_DN(base, id) ((base) + (size_t)(id) * DN_BLK_U32)

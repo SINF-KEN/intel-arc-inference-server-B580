@@ -272,21 +272,23 @@ uint32_t Qwen4ExpDesc::router_n() const { return (experts + 1 + 15) / 16 * 16; }
 Q4Linear Qwen4ExpDesc::linear(Q4LinearId id) const {
   const bool di4 = forms.dense == Q4Form::Int4;
   const WeightKind dk = di4 ? WeightKind::Int4 : WeightKind::Bf16;
+  // the GPTQ layout: 0 (int4 [K/8][N]) or, on the int8 export, 4 (int8 [K/4][N]; gemv.cl / gemm_sm.cl LAYOUT 4)
+  const uint32_t dl = di4 && forms.int8() ? 4u : 0u;
   switch (id) {
     case Q4LinearId::GdnQkvz:
-      return {id, {hidden, qkvz_n(), 1, 0}, dk, Fuse::Concat, {"linear_attn.in_proj_qkv", "linear_attn.in_proj_z"}};
+      return {id, {hidden, qkvz_n(), 1, dl}, dk, Fuse::Concat, {"linear_attn.in_proj_qkv", "linear_attn.in_proj_z"}};
     case Q4LinearId::GdnAb:
       return {id, {hidden, kAbPaddedN, 1, 0}, WeightKind::Bf16, Fuse::Concat,
               {"linear_attn.in_proj_a", "linear_attn.in_proj_b"}};
     case Q4LinearId::GdnOut:
-      return {id, {gdn_z_n(), hidden, di4 ? gdn_out_s : 1u, 0}, dk, Fuse::Single, {"linear_attn.out_proj"}};
+      return {id, {gdn_z_n(), hidden, di4 ? gdn_out_s : 1u, dl}, dk, Fuse::Single, {"linear_attn.out_proj"}};
     case Q4LinearId::QsaQkvg:
-      return {id, {hidden, qkvg_n(), di4 ? qkvg_s : 1u, 0}, dk, Fuse::Concat,
+      return {id, {hidden, qkvg_n(), di4 ? qkvg_s : 1u, dl}, dk, Fuse::Concat,
               {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"}};
     case Q4LinearId::QsaIdx:
       return {id, {hidden, idx_n(), 1, 0}, WeightKind::Bf16, Fuse::Single, {"self_attn.indexer.index_qk_proj"}};
     case Q4LinearId::QsaO:
-      return {id, {q_n(), hidden, di4 ? o_s : 1u, 0}, dk, Fuse::Single, {"self_attn.o_proj"}};
+      return {id, {q_n(), hidden, di4 ? o_s : 1u, dl}, dk, Fuse::Single, {"self_attn.o_proj"}};
     case Q4LinearId::Router:
       return {id, {hidden, router_n(), 1, 0}, WeightKind::Bf16, Fuse::Concat, {"mlp.gate", "mlp.shared_expert_gate"}};
     case Q4LinearId::PleKv:
@@ -294,10 +296,10 @@ Q4Linear Qwen4ExpDesc::linear(Q4LinearId id) const {
     case Q4LinearId::LmHead:
       return {id, {hidden, vocab, 1, 0}, WeightKind::Bf16, Fuse::Single, {"lm_head"}};
     case Q4LinearId::MlpGateUp:
-      return {id, {hidden, 2 * dense_inter, di4 ? dense_gu_s : 1u, 0}, dk, Fuse::Interleave16,
+      return {id, {hidden, 2 * dense_inter, di4 ? dense_gu_s : 1u, dl}, dk, Fuse::Interleave16,
               {"mlp.gate_proj", "mlp.up_proj"}};
     case Q4LinearId::MlpDown:
-      return {id, {dense_inter, hidden, di4 ? dense_dn_s : 1u, 0}, dk, Fuse::Single, {"mlp.down_proj"}};
+      return {id, {dense_inter, hidden, di4 ? dense_dn_s : 1u, dl}, dk, Fuse::Single, {"mlp.down_proj"}};
     case Q4LinearId::kCount:
       break;
   }
@@ -429,7 +431,10 @@ Qwen4ExpDesc qwen4exp_desc(const common::json::Value& config, const Q4Forms& for
     // The name in messages and in the shape set: the family's one published model (Qwen4-27B, Qwen4-35B-A3B), or
     // Flash-Next's at its widths (qwen4_exp at other widths: the family's type, below).
     if (d.model_type == "qwen4") d.name = "qwen4-27b";
-    if (d.model_type == "qwen4_moe") d.name = "qwen4-35b-a3b";
+    if (d.model_type == "qwen4_moe") {
+      d.name = "qwen4-35b-a3b";
+      d.gdn_intra_i8 = true;
+    }
   }
   // Every width from the config (Flash-Next's descriptor supplies the keys a config may leave out and the
   // engine's choices: the split-K cells, the PLE dilation = ngram).
@@ -460,7 +465,7 @@ Qwen4ExpDesc qwen4exp_desc(const common::json::Value& config, const Q4Forms& for
       bad(d, "'intermediate_size' is " + std::to_string(d.dense_inter) + ", not a positive multiple of 256 (int4 "
                  "groups of 64 over the down projection's 4 split-K slices)");
     d.experts = d.top_k = d.moe_inter = d.shared_inter = 0;
-    const bool qwen38_cells = d.hidden == 5120 && d.dense_inter == 17408;   // Qwen3.8-27B's measured gate||up / down
+    const bool qwen38_cells = d.hidden == 5120 && d.dense_inter == 17408;   // Qwen3.8-27B's gate||up / down
     d.dense_gu_s = qwen38_cells ? 8 : 1;
     d.dense_dn_s = qwen38_cells ? 4 : 8;   // down at out_proj's S8 (its tp half S4, the crossing's kTpOutS)
     d.ple_layer = Qwen4ExpDesc::kNoPle;

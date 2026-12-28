@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Byte accounting for a HF snapshot: the W behind every t/s ceiling (doc 03, 05).
+"""Byte accounting for a HF snapshot: the W behind every t/s ceiling.
 
 Reads model.safetensors.index.json as the manifest and the safetensors headers
 (no tensor data), groups bytes by role, and prints W = bytes read per decode
 token: int4 qweight + f16 scales + bf16 lm_head + small bf16 tensors. qzeros and
 g_idx are dropped at load, the embedding is gathered, the vision tower is
-skipped, the MTP head is phase 2.
+skipped, and the MTP head has its own line.
 
 usage: checkpoint_bytes.py <snapshot_dir>
 """

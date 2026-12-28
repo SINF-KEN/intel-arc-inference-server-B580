@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Layer-streamed weights for the CPU oracle (the Mac path).
+"""Layer-streamed weights for the CPU oracle.
 
-A 27B-class checkpoint dequantised to bf16 is 54-62 GB; a Mac's Docker VM is 34-64 GB.
+A 27B-class checkpoint dequantised to bf16 is 54-62 GB, more than many hosts' or Docker VMs' free memory.
 So the model is built on `meta` exactly as dump.py builds it, the small
 non-layer tensors (embedding, final norm, lm_head) are made resident, and each
 decoder layer's weights are materialised by a forward PRE-hook and dropped back
@@ -115,11 +115,9 @@ def dequant_t(qweight: torch.Tensor, scales: torch.Tensor, group_size: int = 64,
 def conv1d_single_thread() -> None:
     """Run grouped bf16 conv1d (the GDN's causal conv) on one thread.
 
-    On the Mac's Docker VM (i9-9980HK, AVX2, 16 vCPUs, torch 2.14 CPU) a depthwise
-    bf16 F.conv1d is pathologically slow multi-threaded: 512 channels x 7 positions
-    takes 28 s on 16 threads and 8 ms on one; a 10240-channel conv did not finish
-    in 10 minutes. Outputs are bitwise equal across thread counts (checked at 256 x 42,
-    256 x 1, 512 x 7) - each output element is one channel's 4-tap dot product - so this
+    With 16 threads (AVX2, 16 vCPUs, torch 2.14 CPU) a depthwise
+    bf16 F.conv1d is pathologically slow: 512 channels x 7 positions
+    takes 28 s on 16 threads and 8 ms on one. Outputs are bitwise equal across thread counts (checked at 256 x 42,
     changes time only. Patched on torch.nn.functional, which modeling_qwen3_5.py calls
     through `F`."""
     import torch.nn.functional as F

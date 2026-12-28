@@ -1,26 +1,21 @@
 // flash_long_test - long context end to end.
 //
 //   flash_long_test <snapshot> <long32k.ids> [<oracle last_logits.safetensors>]
-//       K3a, as redefined on 2026-09-26: at max_len 32768, on l0-int8
+//       At max_len 32768, on l0-int8
 //       and on l0, prefill each prefix length the oracle file holds (4096, 8192, 16384,
 //       32704; tools/oracle/last_logits.py, the CPU oracle chunked through one cache) in
 //       FLASH and in COMPOSED mode, and take the last-row logits cosine against the oracle.
 //       Bar, per backend: mean(flash) >= mean(composed) - 1e-6, i.e. flash is no further from
 //       the oracle than the composed reference. Every logit finite. Printed as INFORMATION,
-//       no longer a bar: the flash-vs-composed cosine at 32704 and the first differing step
-//       of 64 greedy tokens (the original K3a; measured 0.999662 on l0-int8, split at step
-//       10 -- the bf16 rounding of unnormalised exp(s - m) against normalised P
-//       amplified by the model, the near-tie class).
+//       not a bar: the flash-vs-composed cosine at 32704 and the first differing step
+//       of 64 greedy tokens (flash rounds unnormalised exp(s - m) to bf16, composed the normalised P).
 //       WITHOUT the oracle file (the registered form): the 32704-id prefill in both modes on
 //       both backends, every logit finite, the flash-vs-composed figures printed. The 32k
-//       CPU oracle is not affordable on the GPU machine: tools/oracle/last_logits.py measured 3799 s
-//       to reach 4096 ids and 11359 s to reach 8192 (2026-09-26), so 32704 is a day-class
-//       run (the golden-set bar, flash_vs_oracle_test, went with B70_PREFILL_ATTN).
+//       CPU oracle takes about a day (tools/oracle/last_logits.py).
 //   flash_long_test <snapshot> --128k <ids>
-//       K3b: max_len 131072, flash mode (not registered; run by hand). The prompt (131000
+//       max_len 131072, flash mode (not registered; run by hand). The prompt (131000
 //       ids, tools/probe/mk_long_ids.py) prefilled in two fresh engines: last-row logits
-//       bitwise equal and finite. (Its prefill replay arm went with the experimental replay,
-//       zero-config cleanup.)
+//       bitwise equal and finite.
 //
 // The 32k CPU oracle is last-row logits only (tools/oracle/last_logits.py); at 128k there
 // is none, and determinism and passkey retrieval carry the gate.
@@ -177,7 +172,7 @@ int k3a(const std::string& snap, const std::string& ids_path, const std::string&
     if (have_oracle) std::printf("  %s: mean cos vs oracle flash %.9f, composed %.9f (flash - composed %+.3e) -- %s\n",
                 runtime::prefill_backend_name(b), mean[0], mean[1], mean[0] - mean[1],
                 pass ? "PASS" : "FAIL");
-    // Information, not a bar (dropped on 2026-09-26): flash against composed directly.
+    // Information, not a bar: flash against composed directly.
     size_t div = last[0].gen.size();
     for (size_t i = 0; i < last[0].gen.size(); ++i)
       if (last[0].gen[i] != last[1].gen[i]) { div = i; break; }

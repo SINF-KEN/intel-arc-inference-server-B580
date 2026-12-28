@@ -1,7 +1,7 @@
-// 3, 6; B2 / B4 on the host: the server's scheduler path over HTTP -
+// The server's scheduler path over HTTP -
 // server::Server with a cli::ReplicaEngine over two mock cards (tests/server/mock.h StateMockEngine, whose ids
-// depend on its state AND its KV cache) - against today's serial server on one such card. Every response under
-// the replica server must be the serial server's for the same request (content, ids, finish reason), alone and
+// depend on its state AND its KV cache) - against the one-request server on one such card. Every response under
+// the replica server must be the one-request server's for the same request (content, ids, finish reason), alone and
 // with two clients at once, streamed or not, the prefix cache on (with --prefix-split-last) and off; a client that
 // disconnects frees its card; a full queue is a 503; a stop mid-request returns at once; --log-requests writes one
 // record per request with t_start the arrival. Host only.
@@ -24,6 +24,7 @@
 
 #include "check.h"
 #include "cli/replica_engine.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/prefix_cache.h"
 #include "server/server.h"
@@ -95,7 +96,7 @@ struct Reply {
   std::string body;
 };
 
-// One server: `replica` = two mock cards behind the scheduler; otherwise the serial server on one card.
+// One server: `replica` = two mock cards behind the scheduler; otherwise the one-request server on one card.
 struct Fixture {
   Fixture(bool replica, size_t cache_bytes, bool split, const std::string& log_dir = "", size_t queue = 4,
           uint32_t pairs = 1) {
@@ -115,7 +116,7 @@ struct Fixture {
           std::vector<cli::ReplicaEngine::Card>{{&c0, 8}, {&c1, 8}}, cache_bytes != 0, true, std::nullopt, pairs);
       server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options, engine.get());
     } else {
-      server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options);
+      server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options, &slots);
     }
     CHECK(server->start());
   }
@@ -198,6 +199,7 @@ struct Fixture {
   FlakyTok tok;
   MockTemplate tmpl;
   Card c0, c1;
+  EngineSlots slots{c0};
   MallocAlloc alloc;
   server::Options options;
   std::unique_ptr<cli::ReplicaEngine> engine;
@@ -221,7 +223,7 @@ void same(const char* what, const Reply& got, const Reply& want) {
   }
 }
 
-// A conversation of turns and side requests, sequential: the replica server answers as the serial one, cache on
+// A conversation of turns and side requests, sequential: the replica server answers as the one-request one, cache on
 // (split-last) and off.
 void test_sequential(size_t cache, bool split) {
   Fixture rep(true, cache, split), ser(false, cache, split);
@@ -241,11 +243,11 @@ void test_sequential(size_t cache, bool split) {
     conv.push_back(msg("assistant", a.content));
     conv.push_back(msg("user", "next " + std::to_string(turn)));
   }
-  std::printf("sequential (cache %s%s): every reply equals the serial server's\n", cache ? "on" : "off",
+  std::printf("sequential (cache %s%s): every reply equals the one-request server's\n", cache ? "on" : "off",
               split ? ", split-last" : "");
 }
 
-// B2 on the host: two clients at once; each reply equals the same request on a fresh serial server.
+// B2 on the host: two clients at once; each reply equals the same request on a fresh one-request server.
 void test_concurrent() {
   Fixture rep(true, size_t(1) << 20, true);
   rep.c0.step_us = rep.c1.step_us = 300;
@@ -274,7 +276,7 @@ void test_concurrent() {
   CHECK(sb.content == plain_b.content && sb.finish == plain_b.finish);
   // Both cards did work.
   CHECK(rep.c0.steps > 0 && rep.c1.steps > 0);
-  std::printf("concurrent: two clients at once, each reply the serial server's (streamed too)\n");
+  std::printf("concurrent: two clients at once, each reply the one-request server's (streamed too)\n");
 }
 
 // a client that hangs up mid-stream frees its card; a full queue is a 503.
@@ -349,12 +351,9 @@ void test_hang_up(bool replica) {
   for (const bool stream : {false, true}) {
     const uint64_t steps0 = f.steps(), ids0 = f.prefill_ids();
     f.hang_up(stream ? long_b : long_a, 50, stream, 300);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1700));   // the serial server's one prefill call ends
+    std::this_thread::sleep_for(std::chrono::milliseconds(1700));   // a pass that went on would have ended
     CHECK_EQ(f.steps(), steps0);   // not a step for the dead request
-    // Under the scheduler the prefill stops at the chunk in flight; the serial server's one call is given the whole
-    // prompt (the mock sleeps before its first id; the pass then stops at its first snapshot point: test_stop).
-    if (replica) CHECK(f.prefill_ids() - ids0 < long_ids);
-    else CHECK_EQ(f.prefill_ids() - ids0, uint64_t(long_ids));
+    CHECK(f.prefill_ids() - ids0 < long_ids);   // the prefill stops at the chunk in flight
   }
   f.c0.prefill_us_per_id = f.c1.prefill_us_per_id = 0;
 
@@ -367,7 +366,7 @@ void test_hang_up(bool replica) {
 }
 
 // Server::stop() mid-request (b70-serve's Ctrl-C / SIGTERM) while the client stays connected: the request stops at its
-// next decode step or prompt chunk and stop() returns at once, on the serial server and under the scheduler. Before,
+// next decode step or prompt chunk and stop() returns at once, on the one-request server and under the scheduler. Before,
 // stop() waited for the request's last id: 3 s here.
 void test_stop(bool replica, bool in_prompt) {
   std::atomic<uint64_t> serial_ids{0};   // the serial prompt pass's ids written
@@ -442,7 +441,7 @@ void test_pairs() {
   CHECK_EQ(e.status, 503);
   for (std::thread* t : {&ta, &tb, &tc, &td}) t->join();
   for (const Reply* r : {&a, &b, &c, &d}) CHECK_EQ(r->status, 200);
-  std::printf("pairs: two requests at once use both pairs and answer as the serial server; one waiting a pair, the "
+  std::printf("pairs: two requests at once use both pairs and answer as the one-request server; one waiting a pair, the "
               "fifth is a 503\n");
 }
 
@@ -483,9 +482,95 @@ void test_request_log() {
   std::printf("request log: one record per request, t_start <= t_first_token <= t_end\n");
 }
 
+// The same prompt again starts from its end's head image, without a prompt pass: on two cards of one request each, and
+// on two of two requests each.
+void test_same_prompt(bool several) {
+  FlakyTok tok;
+  MockTemplate tmpl;
+  Card c[4];
+  for (Card& x : c) {
+    x.heads = true;
+    for (int i = 0; i < 24; ++i) x.words.push_back(tok.id_of("w" + std::to_string(i)));
+  }
+  EngineSlots s0({&c[0], &c[1]}, /*hooked=*/true), s1({&c[2], &c[3]}, /*hooked=*/true);
+  std::vector<cli::ReplicaEngine::Card> cards(2);
+  if (several) {
+    cards[0].slots = &s0;
+    cards[1].slots = &s1;
+  } else {
+    cards[0].engine = &c[0];
+    cards[1].engine = &c[1];
+  }
+  cli::ReplicaEngine engine(cards, /*hooked=*/true, /*wide_stride=*/false);
+  MallocAlloc alloc;
+  server::Options o;
+  o.host = "127.0.0.1";
+  o.port = 0;
+  o.served_model = "mock-model";
+  o.eos_ids = {248046};
+  o.prefix_cache_bytes = size_t(1) << 20;
+  o.prefix_alloc = &alloc;
+  server::Server server({tok, tmpl, c[0]}, o, &engine);
+  CHECK(server.start());
+  const auto ask = [&] {
+    httplib::Client client("127.0.0.1", server.bound_port());
+    const json b = {{"messages", json::array({msg("user", words("same", 27))})}, {"max_tokens", 9}, {"return_token_ids", true}};
+    const auto r = client.Post("/v1/chat/completions", b.dump(), "application/json");
+    CHECK(r);
+    CHECK_EQ(r->status, 200);
+    return json::parse(r->body);
+  };
+  const auto read = [&] { return c[0].prefilled + c[1].prefilled + c[2].prefilled + c[3].prefilled; };
+  const json first = ask();
+  const size_t ids = first.at("prompt_token_ids").size();
+  CHECK_EQ(read(), ids);
+  const json again = ask();
+  CHECK_EQ(again.at("usage").at("prompt_tokens_details").at("cached_tokens").get<size_t>(), ids);
+  CHECK_EQ(read(), ids);
+  CHECK(again.at("choices")[0].at("token_ids") == first.at("choices")[0].at("token_ids"));
+  server.stop();
+  std::printf("same prompt (%s): %zu ids from the cache, none read again, the same answer\n",
+              several ? "two requests a card" : "one request a card", ids);
+}
+
+// The engine knows whether the server has a prefix cache before the first prompt, whatever it was built with (an engine
+// may be built before the cache is sized): one engine, two cards and two pairs, of one request and of several.
+void test_cache_known_at_start(bool cache) {
+  constexpr uint32_t kPrompt = 500, kPoint = 448;   // its grid point: 64 x 7
+  FlakyTok tok;
+  MockTemplate tmpl;
+  Card c[4];
+  for (Card& x : c) {
+    x.grid = 64;
+    x.blk = 512;
+  }
+  EngineSlots one(c[0], !cache), s0({&c[0], &c[1]}, !cache), s1({&c[2], &c[3]}, !cache);
+  using Cards = std::vector<cli::ReplicaEngine::Card>;
+  const Cards lone{{&c[0], 4096}, {&c[2], 4096}}, several{{nullptr, 4096, &s0}, {nullptr, 4096, &s1}};
+  cli::ReplicaEngine lone_cards(lone, !cache, true), cards(several, !cache, true),
+      lone_pairs(lone, !cache, true, std::nullopt, 2), pairs(several, !cache, true, std::nullopt, 2);
+  MallocAlloc alloc;
+  server::Options o;
+  o.host = "127.0.0.1";
+  o.port = 0;
+  o.served_model = "mock-model";
+  o.eos_ids = {248046};
+  o.prefix_cache_bytes = cache ? size_t(1) << 20 : 0;
+  o.prefix_alloc = cache ? &alloc : nullptr;
+  for (server::BatchEngineIface* e : std::initializer_list<server::BatchEngineIface*>{&one, &s0, &lone_cards, &cards,
+                                                                                       &lone_pairs, &pairs}) {
+    server::Server server({tok, tmpl, c[0]}, o, e);
+    for (uint32_t s = 0; s < e->slots(); ++s) CHECK_EQ(e->prefill_cut(s, 0, kPrompt), cache ? kPoint : kPrompt);
+    if (e == &cards || e == &pairs)   // and each card's own engine
+      for (EngineSlots* own : {&s0, &s1}) CHECK_EQ(own->prefill_cut(0, 0, kPrompt), cache ? kPoint : kPrompt);
+    for (EngineSlots* own : {&s0, &s1}) own->set_hooked(!cache);
+  }
+  std::printf("prefix cache %s: every engine knows it before the first prompt\n", cache ? "on" : "off");
+}
+
 }  // namespace
 
-// Review: a request whose text rules throw - mid-generation (on_token) or at its end (on_done) - fails
+// A request whose text rules throw - mid-generation (on_token) or at its end (on_done) - fails
 // with a 500 instead of hanging its client; the other card's request and the next requests are served.
 void test_text_rules_throw() {
   Fixture rep(true, size_t(1) << 20, false);
@@ -518,6 +603,9 @@ void test_text_rules_throw() {
 }
 
 int main() {
+  for (const bool cache : {true, false}) test_cache_known_at_start(cache);
+  test_same_prompt(false);
+  test_same_prompt(true);
   test_sequential(0, false);
   test_sequential(size_t(1) << 20, false);
   test_sequential(size_t(1) << 20, true);

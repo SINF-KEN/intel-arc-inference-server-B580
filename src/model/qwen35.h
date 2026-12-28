@@ -14,7 +14,7 @@
 // cannot drift apart.
 namespace model {
 
-// One GEMV's compiled configuration. layout/S are measured values; the table
+// One GEMV's compiled configuration. layout/S are tuned values; the table
 // below is the single place they live. Layout 0 is GPTQ-native
 // `w[K/8][N]` plus a separate `scales[K/64][N]` allocation. Layout 1 is the
 // subgroup-tiled repack with scales inline. `loader::load_linear` implements
@@ -61,7 +61,7 @@ enum class SmallBake {
 enum class SmallBlock { Norms, Kind };
 
 // One per-layer tensor that is not a GEMV weight - the **single source of
-// truth** for the loader (fix I3, 2026-08-25): `loader::load_small` walks this
+// truth** for the loader: `loader::load_small` walks this
 // table and hardcodes no name, no dtype and no offset.
 struct SmallTensor {
   std::string name;      // layer-relative checkpoint name

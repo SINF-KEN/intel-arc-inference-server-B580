@@ -155,9 +155,9 @@ def test_walk_near_tie():
 
 
 def test_walk_near_tie_noise_factor():
-    # The prepared widening (dflash_d1.WALK_TIE_NOISE_X): row 0's engine scores sit 0.2 off the
+    # dflash_d1.WALK_TIE_NOISE_X: row 0's engine scores sit 0.2 off the
     # reference's (the row noise), the reference's margin is 0.3 (> 1 bf16 ulp of 20.0 = 0.125): beyond the 1x window,
-    # within the 2x one. The shipped factor is 1 (the 2026-10-29 rule) until the measurement confirms the widening.
+    # within the 2x one.
     from types import SimpleNamespace
     assert d1.WALK_TIE_NOISE_X in (1.0, 2.0), d1.WALK_TIE_NOISE_X
     cand = torch.arange(32).view(2, 16)

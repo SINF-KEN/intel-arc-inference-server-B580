@@ -38,7 +38,7 @@
 
 // KV_PAGED (the KV page in positions, runtime::kKvPage; undefined on every other command line): a full visit's K / V
 // row (and KV8 scale) for position p is cache row pages[p / KV_PAGED] x KV_PAGED + p % KV_PAGED - `pages` the
-// request's page table, the last argument (null for the window visits, whose ring is written as before).
+// request's page table, the last argument (null for the window visits, which write the ring).
 // BATCH_ROWS (the decode builds; undefined elsewhere): rows of several requests (runtime::BatchRowTable `rows`, words
 // BROW_*; a request's rows one run at consecutive positions). Row r takes its position and request from the table:
 // its tau and slot at that position, its convolution over its run's earlier rows then its request's history (kh / vh

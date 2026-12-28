@@ -97,7 +97,7 @@
 
 // prep_silu_mul's shapes are the model's and never vary (M is its whole variant
 // space): gate‖up is 2 × 17408 columns interleaved in 16-column blocks, split-K
-// S = 8 (measured production map, model::Qwen35's table).
+// S = 8 (model::Qwen35's table).
 // SILU_S is a *copy* of GateUp.S and this file cannot see the table it copies.
 // runtime::Capture::check_sizes (src/runtime/capture.cc) asserts the pair at
 // capture time, so a retune in model/qwen35.cc throws there rather than making
@@ -121,9 +121,8 @@
 #else
 #error "INTERMEDIATE: only 17408 (Qwen3.8), 12288 (Qwen3-8B) and 8704 (Qwen3.8 per TP card) are built"
 #endif
-// One output a lane - 68 work-groups cover 17408 (34 at the TP card's 8704). 4096 (5 work-groups, 16 outputs
-// a lane) measured 11.8 us a launch on Qwen3.8 at M = 1; the per-element chain is unchanged, so every output keeps its
-// bits. runtime/capture.cc's kSiluChunk is the host's copy.
+// One output a lane - 68 work-groups cover 17408 (34 at the TP card's 8704).
+// runtime/capture.cc's kSiluChunk is the host's copy.
 #define SILU_CHUNK 256
 
 // prep_gated_head's shapes, likewise fixed: qkv‖z is 16384 wide with z at
@@ -162,8 +161,7 @@ inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
 // where Qwen3.5 / Qwen3.8 multiply by silu(z): -DGDN_GATE_SIGMOID=1 builds prep_gated_head_M<M>_SIG with the
 // sigmoid as 1 / (1 + exp_torch(-z)) (Sleef's expf u10 step for step, eager_attn_ref.h's - the host twin is
 // tests/kernels/qwen4exp_ref.h gated_head_sig, bitwise) and FP_CONTRACT off from here on in that binary only.
-// Unset (every other binary), GATED_ACT(z) is `silu_f32(z)`: the preprocessed source of every existing binary is
-// token for token what it was (commit 6499948's rule).
+// Unset (every other binary), GATED_ACT(z) is `silu_f32(z)`.
 #ifdef GDN_GATE_SIGMOID
 #pragma OPENCL FP_CONTRACT OFF
 inline float exp_torch(float d) {
@@ -242,41 +240,29 @@ __kernel void prep_res_norm(__global const float* restrict partials,
 
 // ---------------------------------------------------------------------------
 // prep_res_fold / prep_norm_finish - prep_res_norm in two launches.
-// Same maths, one Σ apart, and 320 subgroups instead of 16.
+// Same maths, one Σ apart, on 320 subgroups where the single kernel has 16.
 //
 // **Why two kernels.** RMSNorm's mean is over the whole row, so a single kernel
 // cannot split the row across work-groups: the work-group IS the reduction
-// domain, and at M = 1 that is ONE work-group - 16 subgroups on one Xe-core,
-// measured at 22.3 µs and 17.0 GB/s in situ (docs/12 `prep_res_fold` +
-// `prep_norm_finish`). What the measurement says is scarce is the **subgroup**
-// (docs/15, "What the measurement says that nothing else did": 8 → 32 → 128 subgroups took the `a‖b` GEMV 48.8 → 13.1 →
-// 5.3 µs, while spreading the same 8 over 4× the work-groups bought zero). A
-// grid-wide reduction needs a second launch, and a second launch is what this
-// pair is.
+// domain, and at M = 1 that is ONE work-group - 16 subgroups on one Xe-core.
+// The reduction over the whole grid takes the second launch.
 //
 //   stage A  prep_res_fold(partials, resid, sumsq)      grid (FOLD_G, M)
 //   stage B  prep_norm_finish(sumsq, resid, norm_w, x)  grid (NORM_WGS, M)
 //
-// **The numerics contract, which is the whole point of this shape.** Stage A
+// **The numerics contract.** Stage A
 // walks its chunk with the SAME per-element chain the single-WG kernel uses -
 // the same s = 0…S_PREV-1 partial order, the same two bf16 RNE steps - and the
 // per-element chain is independent of who runs it. So **`resid` out of one
 // launch, given the same inputs, is bit-identical** to prep_res_norm's, which
-// `prep_test` asserts. The ONE thing that changes is the global Σx² tree:
+// `prep_test` asserts. What differs is the global Σx² tree:
 // instead of 256 lane accumulators over the whole row collapsed by one pairwise
 // tree, it is FOLD_G chunk trees (each 256 → 128 → … → 1 over lanes holding
 // their own chunk's terms) summed by stage B in ascending `g`.
 //
-// **That does NOT mean the engine's tensors are unchanged, and the first draft
-// of this comment claimed it did.** The reordered Σ moves `x` in the last bf16
-// ulp somewhere in a real row; the next GEMV consumes that `x`; 60-odd layers
-// amplify it. Measured, before and after this lever on the same machine: the golden
-// gate's per-layer tap cosines **do move, in both directions** - `code`'s worst
-// tap 0.829 → 0.914, `prose`'s 0.99945 → 0.99481 - while the token ids stayed
-// 96/96 element-exact. The arbiter is the gate, not a tolerance and not a
-// bit-identity argument, and the standing rule is that every lever which
-// reorders a sum runs it **before as well as after** (docs/14, "How the tap is compared";
-// docs/12 "Rounding discipline").
+// **The engine's tensors are therefore not bitwise the single kernel's.** The reordered Σ can move `x` in
+// the last bf16 ulp, and the layers after it amplify that. The golden gate decides whether a
+// reordered sum is accepted (docs/14-golden-gate.md; docs/12-kernels.md, "Rounding discipline").
 //
 // Nothing here is data-dependent, there is no atomic, FOLD_G is fixed at
 // compile time and the `g` loop is in index order, so two replays of the
@@ -291,9 +277,8 @@ __kernel void prep_res_norm(__global const float* restrict partials,
 //   sumsq[g][m] = tree_{lanes}(Σ_{k in chunk g} f32(r_b)²)
 //
 // No SLM row staging: at FOLD_CHUNK = 256 and WG_FOLD = 256 a lane owns exactly
-// one element, so the value it squares is the one it just wrote and the 20 KB
-// `row[K]` array the single-WG kernel needs is gone with it. That drops this
-// kernel's SLM from 21 KB to 1 KB, which is the other half of what lets 20
+// one element, so the value it squares is the one it just wrote. This
+// kernel's SLM is 1 KB, which lets 20
 // work-groups be resident at once.
 __attribute__((reqd_work_group_size(WG_FOLD, 1, 1)))
 __kernel void prep_res_fold(__global const float* restrict partials,
@@ -361,12 +346,10 @@ __kernel void prep_res_fold(__global const float* restrict partials,
 // same ascending-`g` order, so every work-group computes bit-identical `rstd`
 // from bit-identical inputs and the grid is free of any cross-work-group
 // dependency. NORM_G is 20 floats: 80 bytes, the same 80 bytes for every lane
-// of the subgroup, and one cache line after the first lane touches it. That is
-// what buys the second half of the lever - the rescale phase is the OTHER
-// serialised pass over the row (10 KB of `resid` + 20 KB of `norm_w` + 10 KB of
-// `x` through one Xe-core), and NORM_WGS spreads it exactly as stage A spreads
-// the fold. NORM_WGS = 1 is the plan's literal design and is kept compiled so
-// the two can be measured against each other.
+// of the subgroup, and one cache line after the first lane touches it. The
+// rescale is the other serial pass over the row (10 KB of `resid` + 20 KB of `norm_w` + 10 KB of
+// `x`), and NORM_WGS spreads it over the grid as stage A spreads
+// the fold. NORM_WGS = 1 is the single-work-group build.
 //
 // `resid` is re-widened from DRAM here rather than handed over in SLM - SLM
 // does not survive a launch boundary. The bytes are the ones stage A just
@@ -452,7 +435,7 @@ __kernel void prep_silu_mul(__global const float* restrict partials,
 }
 
 // ---------------------------------------------------------------------------
-// prep_gated_head - `Qwen3_5RMSNormGated` over one GDN v-head (doc 03: norm →
+// prep_gated_head - `Qwen3_5RMSNormGated` over one GDN v-head (docs/03-models.md: norm →
 // cast → ×w → ×silu(z.float()) → cast). One work-group of 128 per (head, token),
 // so lane i owns channel i and the variance tree is exactly the 128 lanes:
 //

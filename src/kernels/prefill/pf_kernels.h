@@ -7,35 +7,26 @@
 // Every prefill variant name. `M` is NEVER in a
 // name and never a `-D`: the prefill path takes the row count as a **runtime**
 // kernel argument, grids are `ceil(M / tile)` and the tail tile masks itself
-// on the device (interfaces.md, "Layout conventions"). What stays in a name is
+// on the device. What stays in a name is
 // what the binary bakes as a stride or a grid: `K`, the previous GEMV's
 // split-K width `S_PREV`, and the norm's group counts.
 //
 // **S_PREV is 0 or 1 here and nothing else.** The prefill
 // path runs every linear at S = 1 -- decode's split-K exists to buy hardware
-// threads at M = 1, and at M = C the M tile axis already saturates the grid.
-// The consequence is that every consumer folds ONE slice, which is the whole
-// reason these variants are cheaper than decode's widened naively (the
-// small-kernel term was measured at decode's S and was 5x overstated).
+// threads at M = 1, and at M = C the M tile axis already saturates the grid -
+// so every consumer folds ONE slice.
 //
-// Deliberately absent: `pf_gemv_variant` / `pf_gemv_int4_M`. A
-// temporary int4 GEMV is skipped -- sycl-tla's
-// real `gemm_bf16` + `dequant_to_bf16`, which is what will feed these kernels
-// their fp32 `[M][N]` partials at S = 1 by construction.
-//
-// the kernels that bake a MODEL shape their parameters do not name -
+// The kernels that bake a MODEL shape their parameters do not name -
 // hidden (pf_embed_gather, pf_ab_proj), the GDN heads (pf_gated_head and the
 // pf_gdn_* chain), the FA heads (pf_attn_prep*, pf_attn, pf_flash_attn) - take
 // it as arguments and append kernels/shape_suffix.h's suffix, which is empty
-// at Qwen3.8's shapes, so no existing binary is renamed. The
+// at Qwen3.8's shapes. The
 // defaults are those reference shapes; the runtime passes the descriptor's.
 namespace kernels {
 
 // One int4 linear expanded into the bf16 [K][N] scratch (P3's kernel).
 // `TRANSPOSED` is 0 on the production path: `gemm_bf16` takes B row-major
-// [K][N] with ldb = N (the two-pass dequant->GEMM stays THE
-// GEMM path, so this is the only orientation the walk ever asks for; T1 stays
-// built because the probe measures the contrast).
+// [K][N] with ldb = N, the only orientation the walk asks for (T1 is built for the probe).
 inline std::string pf_dequant_variant(unsigned K, unsigned N, unsigned layout,
                                       unsigned transposed = 0) {
   return "pf_dequant_tile_K" + std::to_string(K) + "_N" + std::to_string(N) + "_L" +
@@ -130,11 +121,8 @@ inline std::string pf_flash_attn_pair_variant(unsigned q = kRefFaQHeads, unsigne
 // `--kv-cache int8`, src/kernels/kv8.cl: the prefill path over the int8 KV
 // cache - the writer (pf_attn_prep_q16's chain, then rotate and quantise), the flash
 // attention reading int8 + scales, and the gate that un-rotates first. Additive.
-// `own` names the l0-int8 prompt pass's twins for a split chunk (kv8.cl KV8_OWN): the writer also stores the
-// chunk's rows as bf16 into the widened scratch, the split readers take those rows from it.
-inline std::string pf_attn_prep_kv8_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads, bool own = false,
-                                            bool mr = false) {
-  return "pf_attn_prep_kv8" + std::string(own ? "_own" : "") + fa_suffix(q, kv) + (mr ? "_MR" : "");
+inline std::string pf_attn_prep_kv8_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads, bool mr = false) {
+  return "pf_attn_prep_kv8" + fa_suffix(q, kv) + (mr ? "_MR" : "");
 }
 inline std::string pf_flash_attn_kv8_variant(unsigned q = kRefFaQHeads,
                                              unsigned kv = kRefFaKvHeads) {
@@ -170,9 +158,8 @@ inline std::string pf_flash_attn_split_variant(unsigned q = kRefFaQHeads, unsign
 inline std::string pf_flash_attn_kv8_split_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_flash_attn_kv8_split" + fa_suffix(q, kv);
 }
-inline std::string pf_flash_attn_kv8_raw_split_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads,
-                                                       bool own = false) {
-  return "pf_flash_attn_kv8_raw_split" + std::string(own ? "_own" : "") + fa_suffix(q, kv);
+inline std::string pf_flash_attn_kv8_raw_split_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
+  return "pf_flash_attn_kv8_raw_split" + fa_suffix(q, kv);
 }
 inline std::string pf_flash_merge_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_flash_merge" + fa_suffix(q, kv);
@@ -200,6 +187,13 @@ inline std::string pf_ab_proj_variant(unsigned hidden = kRefHidden) {
 inline std::string pf_tp_res_fold_variant(unsigned K, unsigned G) {
   return "pf_tp_res_fold_K" + std::to_string(K) + "_G" + std::to_string(G);
 }
+
+// The two cards' partial sums as int8 rows (pf_tp_i8.cl: pf_tp_pack_i8, pf_tp_sum_i8) at the model's width K: `in_f32`
+// the packed rows' source fp32 for bf16, `out_f32` the added rows fp32 for bf16. kPfTpI8Rows rows a work-group.
+inline std::string pf_tp_i8_variant(unsigned K, bool in_f32 = false, bool out_f32 = false) {
+  return "pf_tp_i8_K" + std::to_string(K) + (in_f32 ? "_IF32" : "") + (out_f32 ? "_OF32" : "");
+}
+inline constexpr unsigned kPfTpI8Rows = 4;
 
 // --- gdn_chunk's nine kernels, three files --------------
 // One variant per .cl file, several entry points each, because they share the
@@ -254,7 +248,7 @@ inline std::string pf_probe_chain_variant() { return "pf_probe_chain"; }
 inline std::string pf_gemm_variant(bool transB, bool raster = false) {
   return transB ? "pf_gemm_T1" : raster ? "pf_gemm_T0_R" : "pf_gemm_T0";
 }
-// Parity program S2(a): the same GEMM with pf_silu_mul fused into its epilogue.
+// The same GEMM with pf_silu_mul fused into its epilogue.
 // Only gate||up is ever launched with it -- the fusion is a statement about that
 // linear's INTERLEAVED gate/up column layout, not about the GEMM.
 inline std::string pf_gemm_silu_variant(bool raster = false) {
@@ -425,8 +419,7 @@ inline constexpr unsigned kItemM = 64;           // MI: rows per fused-GEMM work
 inline constexpr unsigned kQ4WgN = 256;          // columns per pf_moe_q4gemm work-group (16 NB WGN)
 inline constexpr unsigned kQ4AixWgN = 1024;      // the _AIX gate||up's columns per work-group (WGN 32: all of N 1024)
 inline constexpr unsigned kQ4AixMinRows = 2048;  // the _AIX gate||up replaces the gather + _SHX from this chunk up
-                                                 // (2048 rows: 1.213 against 1.225 ms; 37: 0.441 against 0.418;
-                                                 // Flash-Next's N 1280 at WGN 8, 4096 rows: 4.834 against 5.061 ms)
+                                                 // (faster from there, slower on short chunks)
 inline constexpr unsigned kNone = 0xFFFFFFFFu;   // a padding tile's block / row's token
 inline constexpr unsigned kHdrTiles = 0, kHdrSharedRow = 1, kHdrRows = 2, kHdrC = 3,
                           kHdrCount = 4;         // [kHdrCount + e]: expert e's rows

@@ -1,5 +1,4 @@
 // probe_batch_step - a decode step whose rows belong to DIFFERENT sequences, on one card.
-// Built by default since (tools/probe/CMakeLists.txt)
 //
 //   probe_batch_step <snapshot> [--kv bf16|int8] [--mtp on|off] [--slots L0,L1,..] [--deep 32768] [--shallow 4096]
 //                    [--calls 32] [--rounds 3] [--arms a,b,..] [--no-check] [--no-time] [--no-chunks]
@@ -409,8 +408,8 @@ struct Probe {
       replay(list(ta), ta);
       const std::vector<RowOut> alone = outputs(ta);
       // A one-row run alone is the M = 1 list (the GEMV); inside a step of several rows its linears are
-      // gemm_sm - a different rounding, which the f32 judge grades (pool_test
-      // S4, r78.batch), not here: counted and printed, not failed. Runs of two or more rows stay bitwise.
+      // gemm_sm - a different rounding, which the f32 judge grades (pool_test), not here: counted and printed, not
+      // failed. Runs of two or more rows stay bitwise.
       if (ta.size() == 1 && t.size() > 1) {
         const RowOut &x = batch[m0], &y = alone[0];
         rounding += std::memcmp(x.logits.data(), y.logits.data(), x.logits.size() * 4) != 0 || x.id != y.id;

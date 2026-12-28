@@ -19,6 +19,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
 #include "server/trace.h"
@@ -172,14 +173,16 @@ void test_off() {
   MockEngine engine;
   bool refused = false;
   try {
-    server::Server srv({tok, tmpl, engine}, options(false, stub.url()));
+    EngineSlots srv_slots(engine);
+    server::Server srv({tok, tmpl, engine}, options(false, stub.url()), &srv_slots);
   } catch (const std::invalid_argument& e) {
     refused = std::string(e.what()).find("only with --metrics") != std::string::npos;
   }
   CHECK(refused);
   CHECK_EQ(server::Tracer::threads(), 0);
   {
-    server::Server srv({tok, tmpl, engine}, options(true, ""));
+    EngineSlots srv_slots(engine);
+    server::Server srv({tok, tmpl, engine}, options(true, ""), &srv_slots);
     CHECK(srv.start());
     CHECK_EQ(server::Tracer::threads(), 0);
     engine.script = tok.encode("a b c");
@@ -192,7 +195,7 @@ void test_off() {
   std::printf("off: the endpoint refused without --metrics, no exporter thread with --metrics alone, nothing sent\n");
 }
 
-// The serial server with MTP bursts: the header's trace and parent, then a request that starts its own trace.
+// The one-request server with MTP bursts: the header's trace and parent, then a request that starts its own trace.
 void test_serial() {
   Collector stub;
   MockTok tok;
@@ -202,7 +205,8 @@ void test_serial() {
   engine.bursts = {2};   // every K = 3 iteration keeps one draft
   server::Options o = options(true, stub.url());
   o.parallel_desc = "1 card";
-  server::Server srv({tok, tmpl, engine}, o);
+  EngineSlots srv_slots(engine);
+  server::Server srv({tok, tmpl, engine}, o, &srv_slots);
   CHECK(srv.start());
   CHECK_EQ(server::Tracer::threads(), 1);
   engine.script = tok.encode("a b c d e f");
@@ -277,7 +281,8 @@ void test_prefix() {
   server::Options o = options(true, stub.url());
   o.prefix_cache_bytes = size_t(1) << 20;
   o.prefix_alloc = &alloc;
-  server::Server srv({tok, tmpl, engine}, o);
+  EngineSlots srv_slots(engine, /*hooked=*/true);
+  server::Server srv({tok, tmpl, engine}, o, &srv_slots);
   CHECK(srv.start());
   (void)chat(srv.bound_port(), "one two three four five six seven eight nine", 4);
   const json again = chat(srv.bound_port(), "one two three four five six seven eight nine", 4,
@@ -324,6 +329,42 @@ void test_scheduler() {
               static_cast<long long>(int_of(decode, "b70.spec.rounds")));
 }
 
+// Three requests at once on a server of `n`: each one's spans in its own trace, under its own parent, with its own counts.
+void test_beside(uint32_t n) {
+  Collector stub;
+  MockTok tok;
+  MockTemplate tmpl;
+  StateMockEngine e[3];
+  for (int i = 0; i < 24; ++i)
+    for (StateMockEngine& x : e) x.words.push_back(tok.id_of("w" + std::to_string(i)));
+  EngineSlots slots = n == 1 ? EngineSlots(e[0]) : EngineSlots({&e[0], &e[1], &e[2]});
+  server::Server srv({tok, tmpl, e[0]}, options(true, stub.url()), &slots);
+  CHECK(srv.start());
+  const auto trace = [](int i) { return std::string(31, '0') + std::to_string(i + 1); };
+  const auto parent = [](int i) { return std::string(15, 'a') + std::to_string(i + 1); };
+  json done[3];
+  std::vector<std::thread> clients;
+  for (int i = 0; i < 3; ++i)
+    clients.emplace_back([&, i] {
+      done[i] = chat(srv.bound_port(), "request " + std::string(size_t(i + 1) * 2, 'x') + (i == 2 ? " and more" : ""),
+                     uint32_t(200 + 50 * i), "00-" + trace(i) + "-" + parent(i) + "-01");
+    });
+  for (std::thread& t : clients) t.join();
+  const std::vector<json> spans = stub.wait_spans(12);
+  CHECK_EQ(spans.size(), size_t(12));
+  for (int i = 0; i < 3; ++i) {
+    const json req = named(spans, trace(i), "chat mock-model");
+    CHECK_EQ(req.at("parentSpanId").get<std::string>(), parent(i));
+    for (const char* name : {"queue", "prompt", "decode"})
+      CHECK(named(spans, trace(i), name).at("parentSpanId") == req.at("spanId"));
+    CHECK_EQ(int_of(named(spans, trace(i), "prompt"), "b70.prompt.ids"), done[i]["usage"]["prompt_tokens"].get<int64_t>());
+    CHECK_EQ(int_of(named(spans, trace(i), "decode"), "b70.decode.ids"), int64_t(200 + 50 * i));
+    CHECK(int_of(req, "b70.slot") >= 0 && int_of(req, "b70.slot") < int64_t(n));
+  }
+  srv.stop();
+  std::printf("three requests at once on a server of %u: each its own trace\n", n);
+}
+
 // A collector that stalls: the queue (8 spans, two requests') fills and the next request's spans are dropped and
 // counted; the request itself is answered as ever. Once it answers, what was queued arrives.
 void test_drops() {
@@ -335,7 +376,8 @@ void test_drops() {
   server::Options o = options(true, stub.url());
   o.otlp_queue_spans = 8;
   {
-    server::Server srv({tok, tmpl, engine}, o);
+    EngineSlots srv_slots(engine);
+    server::Server srv({tok, tmpl, engine}, o, &srv_slots);
     CHECK(srv.start());
     const auto one = [&] {
       engine.reset();
@@ -365,6 +407,8 @@ int main() {
   test_parse();
   test_off();
   test_serial();
+  test_beside(1);
+  test_beside(3);
   test_prefix();
   test_scheduler();
   test_drops();

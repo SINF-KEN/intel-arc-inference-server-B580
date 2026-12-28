@@ -1,6 +1,6 @@
 """score.py's readers: Qwen XML,
 Kolibri-1's hermes JSON calls behind the reasoning the model opens (`--format hermes`) and
-Inkling 2 Mini's <|content_invoke_tool_json|> blocks (`--format inkling`).
+Inkling 2 Mini's <|content_invoke_tool_json|> blocks (`--format inkling`), Muse Glimmer 1.5's messages (`--format muse`).
 
     python3 tools/toolcall/test_score.py     (pytest also collects it, where installed)
 
@@ -167,7 +167,7 @@ def edit_call(old: str, new: str, path: str = LL) -> str:
             f"{old}\n</parameter>\n<parameter=newString>\n{new}\n</parameter>\n</function>\n</tool_call><|im_end|>")
 
 
-# r11.a4's t3_rename-linear_l0 under l0-int8 prefill + int8 KV on 2026-11-10 (uint32_t copied as uint3_t),
+# A t3_rename-linear_l0 answer with a wrong digit (uint32_t copied as uint3_t),
 # and the bf16 reference's call: the same edit with the right digit.
 T3_OLD = ("  const void* scales = sh.layout == 0 ? w.scales->ptr() : nullptr;\n  float* out = s.partials.as<float>();\n"
           "  for (uint32_t n0 = 0; n0 < sh.N; n0 += kNs) {\n    cx.launch(dq, kNs / 16, sh.K / 64, 1,\n"
@@ -275,6 +275,117 @@ def test_inkling_scores_row_by_row():
             open(os.path.join(d, f"{n}.ref.txt"), "w").write(good)
             open(os.path.join(d, f"{n}.kv8.txt"), "w").write(cand)
         sys.argv = ["score.py", "--format", "inkling", "--min", "1", d, "ref", "kv8"]
+        out = io.StringIO()
+        try:
+            with redirect_stdout(out):
+                main()
+            rc = None
+        except SystemExit as e:
+            rc = e.code
+        o = out.getvalue()
+        assert rc == 1, o
+        for row in ("| a | edit | match |", "| b | edit | invalid |", "| c | edit | mismatch |",
+                    "kv8: 1 / 3 match ref", "kv8: 1 invalid call(s)", "ref: 0 parse failure(s)"):
+            assert row in o, (row, o)
+
+
+# ---- Muse Glimmer 1.5: messages to a recipient, a call as <atem:function_calls> ---------------
+
+def muse_call(name: str, args: dict, to: str | None = None, end: str = "<|eot|>") -> str:
+    """A call message as the checkpoint's template writes it: strings as they are, other values as JSON."""
+    params = "".join(f'<atem:parameter name="{k}">{v if isinstance(v, str) else json.dumps(v)}</atem:parameter>\n'
+                     for k, v in args.items())
+    return (f"<|start|>assistant to={to or name}<|message|><atem:function_calls>\n"
+            f'<atem:invoke name="{name}">\n{params}</atem:invoke>\n</atem:function_calls>{end}')
+
+
+def test_muse_first_call():
+    """The output starts in the header the prompt left open; reasoning and a commentary are skipped."""
+    t = (" to=self<|message|>Read it first.<|eom|><|start|>assistant to=commentary<|message|>Looking.<|eom|>"
+         + muse_call("read", {"filePath": "/work/a.cc", "limit": 40}, end="<|eom|>") + muse_call("grep", {"pattern": "x"}))
+    assert parse_first_call(t, "muse") == ("call", "read", {"filePath": "/work/a.cc", "limit": 40}, 2)
+    headless = muse_call("read", {"filePath": "/work/a.cc", "limit": 40})[len("<|start|>assistant"):]
+    assert parse_first_call(headless, "muse")[:3] == ("call", "read", {"filePath": "/work/a.cc", "limit": 40})
+    # two invokes in one block are two calls; the first wins
+    two = muse_call("read", {"filePath": "/work/a.cc"}).replace(
+        "</atem:invoke>\n", '</atem:invoke>\n<atem:invoke name="grep">\n</atem:invoke>\n')
+    assert parse_first_call(two, "muse") == ("call", "read", {"filePath": "/work/a.cc"}, 2)
+
+
+def test_muse_values_as_written():
+    old = 'if (a < b && c > "d") {\n  x</atem:parameter>y\n}\n'
+    got = parse_first_call(muse_call("edit", {"filePath": LL, "oldString": old, "newString": " x "}), "muse")
+    assert got[2] == {"filePath": LL, "oldString": old, "newString": " x "}
+    typed = parse_first_call(muse_call("read", {"filePath": LL, "offset": 10, "all": True, "o": {"a": [1]}}), "muse")
+    assert typed[2] == {"filePath": LL, "offset": 10, "all": True, "o": {"a": [1]}}
+
+
+def test_muse_reasoning_quoted_and_broken():
+    quoted = "<atem:function_calls>\n<atem:invoke name=\"read\">\n</atem:invoke>\n</atem:function_calls>"
+    assert parse_first_call(" to=self<|message|>still thinking " + quoted, "muse")[0] == "reasoning"
+    assert parse_first_call(" to=self<|message|>" + quoted + "<|eom|><|start|>assistant to=user<|message|>Like this: "
+                            + quoted + "<|eot|>", "muse")[0] == "no call"
+    assert parse_first_call(" to=user<|message|>Done.<|eot|>", "muse")[0] == "no call"
+    assert parse_first_call("Done.", "muse")[0] == "no call"            # the prompt opened the answer's message
+    cut = muse_call("edit", {"filePath": LL, "oldString": "a"})
+    assert parse_first_call(cut[:cut.index("</atem:parameter>\n</atem:invoke>")], "muse")[0] == "incomplete"
+    assert parse_first_call(muse_call("read", {"a": 1}).replace('name="read"', 'name="re ad"'), "muse")[0] == "incomplete"
+    # a call after the reasoning is a call; a message without a recipient that opens a call block is one too
+    assert parse_first_call(" to=self<|message|>ok<|eom|>" + muse_call("read", {"a": 1}), "muse")[0] == "call"
+    assert parse_first_call("<|message|>" + quoted, "muse")[:2] == ("call", "read")
+
+
+def test_muse_strings_as_typed_and_every_call():
+    """A string parameter is compared as written (JSON spellings and JSON-looking texts stay apart), and a turn's
+    later calls count."""
+    from score import parse_calls_muse
+    a = parse_first_call(muse_call("edit", {"filePath": "/work/x", "oldString": '{"a":1}', "newString": "1"}), "muse")
+    b = parse_first_call(muse_call("edit", {"filePath": "/work/x", "oldString": '{"a": 1}', "newString": "1.0"}), "muse")
+    assert a[2]["oldString"] == '{"a":1}' and a[2]["newString"] == "1" and a[1:3] != b[1:3]
+    t = parse_first_call(muse_call("edit", {"filePath": "/work/x", "oldString": "true", "newString": "y"}), "muse")
+    o = parse_first_call(muse_call("edit", {"filePath": "/work/x", "oldString": "1", "newString": "y"}), "muse")
+    assert t[2]["oldString"] == "true" and t[1:3] != o[1:3]
+    assert parse_first_call(muse_call("read", {"filePath": LL, "offset": "10"}), "muse")[2]["offset"] == 10
+    one = muse_call("read", {"filePath": "/work/x"}, end="<|eom|>")
+    two = one + muse_call("grep", {"pattern": "q"})
+    assert parse_first_call(one, "muse")[1:3] == parse_first_call(two, "muse")[1:3]
+    assert parse_calls_muse(one) != parse_calls_muse(two) and len(parse_calls_muse(two)[1]) == 2
+
+
+def test_muse_scores_a_lost_second_call():
+    import io
+    import tempfile
+    from contextlib import redirect_stdout
+    one = muse_call("read", {"filePath": LL}, end="<|eom|>")
+    two = one + muse_call("grep", {"pattern": "q", "path": "/work"})
+    with tempfile.TemporaryDirectory() as d:
+        for n, cand in (("a", two), ("b", one)):
+            open(os.path.join(d, f"{n}.ref.txt"), "w").write(two)
+            open(os.path.join(d, f"{n}.kv8.txt"), "w").write(cand)
+        sys.argv = ["score.py", "--format", "muse", d, "ref", "kv8"]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            main()
+        o = out.getvalue()
+        for row in ("| a | read (2 calls) | match (2 calls) |", "| b | read (2 calls) | mismatch |", "kv8: 1 / 2 match ref"):
+            assert row in o, (row, o)
+
+
+def test_muse_scores_row_by_row():
+    """--format muse: the tree's validity rules apply (Muse's set re-renders the same 36 conversations)."""
+    import io
+    import tempfile
+    from contextlib import redirect_stdout
+    think = " to=self<|message|>Rename it.<|eom|>"
+    good = think + muse_call("edit", {"filePath": LL, "oldString": T3_OLD, "newString": T3_NEW})
+    typo = think + muse_call("edit", {"filePath": LL, "oldString": T3_OLD.replace("uint32_t", "uint3_t"),
+                                      "newString": T3_NEW})
+    other = muse_call("read", {"filePath": LL, "offset": 10})
+    with tempfile.TemporaryDirectory() as d:
+        for n, cand in (("a", good), ("b", typo), ("c", other)):
+            open(os.path.join(d, f"{n}.ref.txt"), "w").write(good)
+            open(os.path.join(d, f"{n}.kv8.txt"), "w").write(cand)
+        sys.argv = ["score.py", "--format", "muse", "--min", "1", d, "ref", "kv8"]
         out = io.StringIO()
         try:
             with redirect_stdout(out):

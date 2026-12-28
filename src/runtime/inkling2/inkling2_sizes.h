@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include "loader/inkling2_loader.h"
+#include "runtime/draft_pass.h"
 #include "runtime/gpu_state.h"
 #include "runtime/memory_plan.h"
 #include "runtime/prefill/fp32_operands.h"
@@ -10,8 +11,7 @@ namespace runtime::inkling2 {
 inline constexpr uint32_t kRows = 8, kRing = 4096, kDraftRing = 2048, kPartitions = 32;
 // ink_glue.cl INK_GLUE_SPLIT's fused mixes and controller norms: a work-group of FUSED_WG a (row, stream)
 inline constexpr uint32_t kGlueFused = 768;
-// The drafter's full layer: its key spans a kv head (df_attn FULL_TARGETS; 32 / 64 / 128 / 256 spans: 13.9 / 7.1 / 5.0 /
-// 4.7 ms at 128k keys, 54.6 / 27.8 / 19.1 / 19.2 at 512k - probe_ink_draft_attn).
+// The drafter's full layer: its key spans a kv head (df_attn FULL_TARGETS).
 inline constexpr uint32_t kDraftPartitions = 128;
 // candidate head (head_cand.cl): C candidates a row from the 2-bit pass, NC = 8 C columns rescored by the
 // int8 head; df_candidate's 4096-logit chunks.
@@ -121,7 +121,7 @@ struct ScratchSizes {
   [[=gs::scratch]] size_t head_candidates = 0;
   // The plain and drafted steps' host side (host memory, StepIo): their inputs copied into Control and the draft
   // control at the list's head, their outputs copied back at its end, so the host never touches those shared pages
-  // in a step (a host write there migrates the page: ~0.2-0.28 ms a step).
+  // in a step (a host write there migrates the page).
   [[=gs::scratch]] size_t step_io = 0;
 };
 struct DraftSizes {
@@ -253,10 +253,35 @@ uint32_t tp_max_len_that_fits(const model::Inkling2Desc& d, const loader::Inklin
 // are pages of kKvPage positions any request may grow into up to the cap; each request owns its window rings,
 // convolution histories, Control and DFlash 2 session (its rings and draft control). A step of several requests
 // carries up to kStepRows rows (a request's run at most kRows); the DFlash 2 drafter drafts up to kDraftSeqs blocks
-// of kRows rows in one pass.
-inline constexpr uint32_t kMaxSeqs = 4, kMaxTpSeqs = 8, kDraftSeqs = 4, kStepRows = 16;
+// of kRows rows in one pass, and past kDraftSeqs requests in two passes (kDraftGroups; each pass binds its own
+// requests' rings), up to kMaxSeqs requests one a fixed group of them. More are any requests a pass: its list is
+// recorded over the rings of a set of them (runtime/request_sets.h).
+inline constexpr uint32_t kMaxSeqs = 8, kMaxTpSeqs = 16, kDraftSeqs = 4, kDraftGroups = 2, kStepRows = 16;
 inline constexpr uint32_t kDraftSeqsRows = kDraftSeqs * kRows;   // the batched draft's rows: a block of kRows a request
 inline constexpr size_t kSeqsTableBytes = (kDraftSeqsRows + 8 * kDraftSeqs) * sizeof(uint32_t);
+// the tables of that size an engine of `requests` keeps: a draft pass's each, then the rows commit's, one a kDraftSeqs
+// requests whose rings one launch of it writes
+constexpr uint32_t seqs_tables(uint32_t requests) {
+  return kDraftGroups + std::max(kDraftGroups, (requests + kDraftSeqs - 1) / kDraftSeqs);
+}
+// The batched draft's lists as the draft pass's table (runtime/draft_pass.h), on one card and on two (each card runs its
+// half of every list): up to kDraftSeqs requests one group, more two groups of (requests + 1) / 2 and the rest, a list
+// of kDraftSeqsRows rows each; past kMaxSeqs one list over any kDraftSeqs of them. A request's block is kRows rows.
+// Throws for another number of cards.
+constexpr DraftTable draft_table(uint32_t cards, uint32_t requests) {
+  if (cards != 1 && cards != 2)
+    throw std::invalid_argument("Inkling: the batched draft's lists are built over one card or two, not over " +
+                                std::to_string(cards));
+  DraftTable t{.cards = cards, .edge = kRows, .deepest = kRows, .lists = {}};
+  if (requests > kMaxSeqs) {
+    t.lists.push_back({kDraftSeqsRows, 0, requests, kDraftSeqs});
+    return t;
+  }
+  const uint32_t group1 = requests > kDraftSeqs ? (requests + 1) / 2 : 0;
+  t.lists.push_back({kDraftSeqsRows, 0, group1 ? group1 : requests, group1 ? group1 : requests});
+  if (group1) t.lists.push_back({kDraftSeqsRows, group1, requests - group1, requests - group1});
+  return t;
+}
 // sizes() for `pool` (2..kMaxTpSeqs requests, the drafter DFlash 2 or off): the full visits' K / V (and scales) at
 // pool.pages x kKvPage positions, every request's own state x seqs (rings, histories, its Control and StepIo, one
 // more of each for the row step; the drafter's rings and draft control), the page and row tables, the verify scratch
@@ -282,8 +307,8 @@ PoolShape tp_pool_that_fits(const model::Inkling2Desc& d, const loader::Inkling2
 
 // The int8 prompt pass's linears, (name under the layer's prefix, K, N), and one layer's rotated bytes: an int8
 // [K / 4][Np] word array, then Np fp32 column scales, a linear after another; Np = N rounded up to the int8 GEMM's
-// 256-column work-group (wr's 384), the columns past N zero. The sinks' projection (N 64, 24 live) stays bf16: at
-// the int8 GEMM's 256 columns it was slower (4k 1.5 -> 3.6 ms).
+// 256-column work-group (wr's 384), the columns past N zero. The sinks' projection (N 64, 24 live) stays bf16,
+// faster there.
 struct Int8Linear {
   const char* name;
   uint32_t K, N;

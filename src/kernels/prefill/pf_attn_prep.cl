@@ -3,28 +3,20 @@
 // (24 q-heads + 4 kv-heads, C), work-group 256; work-item `i` owns dim `i`, so
 // the norm's reduction domain is exactly the work-group.
 //
-// `src/kernels/attn.cl:307-393` transcribed with three edits and nothing else:
+// `src/kernels/attn.cl`'s attn_prep with three differences:
 //
-//   1. `#ifndef M / #define M 1` is gone, and **so is every use of it**. There
-//      were two: `qkv_sum`'s split-K stride, which disappears at QKV_S = 1,
-//      and the `if (n_act > M) n_act = M;` clamp, which
-//      existed because the compiled variant was the ceiling. There is no
-//      compiled ceiling here -- every output stride this kernel writes is
+//   1. **No `M` in the build.** Every output stride this kernel writes is
 //      M-independent (`attn_q`/`attn_gate` are `[.][24*256]`, the KV caches are
 //      indexed by absolute position, and the partials row base is
-//      `m * QKV_N`), which is why this file needs no `-D M` at all and no
-//      `m_count` argument either.
-//   2. `QKV_S` is **1**, not decode's 2. Same reason: the prefill linears run
+//      `m * QKV_N`), so the row count is the grid's alone.
+//   2. `QKV_S` is **1**, not decode's 2: the prefill linears run
 //      unsplit, so the fold before the linear's bf16 rounding is one term.
-//   3. `ATTN_BLOCK` / `MAXLEN` and their `#error` guards are dropped.
-//      `attn_prep` expands neither (docs: the define is inert in that binary
-//      and only present because it shares a file with the two kernels whose
-//      buffer stride depends on it); this file does not share.
+//   3. No `ATTN_BLOCK` / `MAXLEN`: `attn_prep` expands neither.
 //
-// `if (m >= n_act) return;` is KEPT. It is the kernel's own contract -- the
+// `if (m >= n_act) return;` is the kernel's own contract -- the
 // caller may round the grid up -- and it is uniform across the work-group.
 //
-// The rounding discipline is attn.cl's, unchanged and inherited: the norm
+// The rounding discipline is attn.cl's: the norm
 // widens to fp32, sums squares in fp32 (the 256-lane pairwise tree), uses
 // `1.0f / sqrt(mean + 1e-6f)` and never `rsqrt`, multiplies by the fp32
 // `(1 + w)` weight the loader baked, rounds back to bf16 and widens again;
@@ -32,33 +24,21 @@
 // `attn_q` keeps the fp32 result and the cached k is `rne_bf16` of it; `kv_v`
 // is `rne_bf16(partials)` and is never normed or roped.
 //
-// **`attn_q` and `attn_gate` are fp32 here** because L1 route feeds
-// decode's unmodified `attn_decode`/`attn_reduce`, which read them as fp32.
-// Interfaces.md makes q **bf16** on the final prefill path, where
-// composed attention needs DPAS operands. That is a
-// change of consumer, not of this kernel's arithmetic: the value written is the
-// same fp32 `outv`, and A9's extra rounding is one `rne_bf16` at the store.
+// **`attn_q` and `attn_gate` are fp32 here**, as decode's `attn_decode`/`attn_reduce` read them.
 //
-// **`Q_BF16` is that store, and it is a SECOND BINARY rather than an edit.**
-// `-D Q_BF16=1` builds `pf_attn_prep_q16`, which the composed path binds; the
-// unflagged `pf_attn_prep` keeps writing fp32 `attn_q` and fp32 `attn_gate` and
-// keeps its bit-identity to `attn_prep_M{M}` in tests/prefill/pf_attn_test.cc.
-// Two binaries rather than one edited kernel because that identity is the
-// evidence that the widening of `attn_prep` changed no arithmetic, and an edit
-// would delete the evidence to save a 40 KB binary. Everything above the store
-// -- the norm, its tree, the rstd, the RoPE -- is ONE piece of text and is
-// therefore provably the same in both.
+// **`Q_BF16` is a SECOND BINARY.**
+// `-D Q_BF16=1` builds `pf_attn_prep_q16`, which the composed path binds (its attention takes bf16 DPAS operands: one
+// more `rne_bf16` at the store); the
+// unflagged `pf_attn_prep` writes fp32 `attn_q` and fp32 `attn_gate`,
+// bit-identical to `attn_prep_M{M}` (tests/prefill/pf_attn_test.cc). Everything above the store
+// -- the norm, its tree, the rstd, the RoPE -- is ONE piece of text in both.
 //
 // Two consequences of `Q_BF16` that are contract, not detail:
 //   * `attn_q` is a bf16 `[C][24][256]` buffer (`PrefillScratch::pf_q`), passed
-//     through the unchanged `__global float*` parameter and cast at the store.
-//     The pointer type in the signature is a lie the ABI cannot see (both are
-//     8-byte device pointers) and it keeps ONE argument list for both binaries;
-//     the cast is at the single line where the dtype is decided.
+//     through the `__global float*` parameter and cast at the store, so both binaries share ONE argument list.
 //   * **the gate is not written at all.** `pf_attn_gate` (pf_attn.cl) reads it
 //     straight out of `qkv_partials`, which is still the qkv linear's output at
-//     that point in the walk, so `attn_gate` is dead weight on this path and
-//     `PrefillScratch` has no field for it. The argument stays in the signature
+//     that point in the walk. The argument stays in the signature
 //     (the caller passes a null pointer) so the two binaries keep one ABI.
 
 #ifndef CTRL_POS
@@ -74,8 +54,7 @@
 #error "pf_attn_prep: KNORM_OFF must be defined (loader/small_layout.h kFaOffKNorm / 4)"
 #endif
 
-// The model's dimensions (model::Qwen35). Unset FA_Q_HEADS / FA_KV_HEADS (every
-// Qwen3.8 and Agnes command line) they are Qwen3.8's, token for token.
+// The model's dimensions (model::Qwen35). Unset FA_Q_HEADS / FA_KV_HEADS they are Qwen3.8's.
 // Another model's heads (attn.cl's pair), named `_Q<q>KV<kv>` (16 / 2:
 // q||k||v 9216).
 #ifndef FA_Q_HEADS
@@ -330,7 +309,7 @@ __kernel void pf_attn_prep(__global const uint* restrict ctrl,
   nrm[i] = bf16f(rne_bf16(xf * rstd * nw[i]));
   barrier(CLK_LOCAL_MEM_FENCE);
 
-  // Partial RoPE, rotate_half over the 64-slice (doc 03: non-interleaved
+  // Partial RoPE, rotate_half over the 64-slice (docs/03-models.md: non-interleaved
   // halves, dims 64..255 untouched):
   //   out_i      = x_i.cos_i     - x_{i+32}.sin_i
   //   out_{i+32} = x_{i+32}.cos_i + x_i.sin_i

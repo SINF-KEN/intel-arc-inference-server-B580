@@ -1,7 +1,7 @@
 #pragma once
 // attn_verify_ref.h - host reference for the verify step's attention at M rows
 //: what `attn_verify_dpas` + `attn_reduce_v2` (or `_kv8`) must compute, in fp64,
-// from the inputs today's v2 pair reads:
+// from the inputs the v2 pair reads:
 //
 //   q     fp32 [M][24][256]   attn_q as attn_prep leaves it (bf16 KV), or rotated as attn_prep_kv8
 //                             leaves it (int8 KV) - the values the kernel reads, used as is

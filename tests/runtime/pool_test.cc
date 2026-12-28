@@ -4,8 +4,9 @@
 // 20 pages (40960 positions; a request up to 36864), the KV form B70_KV_CACHE's (pool_kv8_test: int8).
 // Prompts: long32k / code / prose / long, cut per slot.
 //
-//   S1  a slot alone is today's engine: the same session (prefill, 32 plain steps, 8 MTP iterations at K = 3) in slot 0
-//       and in slot 2 gives the same ids and every step's logits bitwise (each slot's lists are today's kernels over
+//   S1  a slot alone is the one-request engine: the same session (prefill, 32 plain steps, 8 MTP iterations at K = 3)
+//   in slot 0
+//       and in slot 2 gives the same ids and every step's logits bitwise (each slot's lists are the kernels over
 //       its own state and KV pages).
 //   S2  isolation: a slot's prefill, decode, reset, and a snapshot restored into it leave every
 //       other slot's bytes - its GDN states (the speculative ones too), conv ring, hh rows, Control and the KV rows it
@@ -48,6 +49,8 @@
 //   P3  a request grows past 32768 while the others are empty, the same ids in sequence 3 as in sequence 0.
 //   P4  with no page free, max_verify_k() stops at the page's end and a verify that needs the next page is refused
 //       with nothing of the sequence written; it then continues as an uninterrupted request does.
+// `--pause` (pool_pause_test): a request paused in its answer and resumed through cli::SlotsEngine, the MTP head
+// drafting (pause_check.h).
 // `--one-slot` adds S0: S1's session in a one-request engine of 16384 positions first (loaded, run and freed before the
 // pool's engine) - slot 0's session of the pool's engine gives its ids bitwise (the lists differ: the one-request
 // engine's deferred delta-net rows and contiguous KV against the slots' state slots and pages).
@@ -62,6 +65,7 @@
 #include <vector>
 
 #include "check.h"
+#include "cli/slots_engine.h"
 #include "contract_death.h"
 #include "golden_common.h"
 #include "greedy_tie.h"
@@ -71,6 +75,7 @@
 #include "model/qwen35.h"
 #include "runtime/control.h"
 #include "runtime/engine.h"
+#include "runtime/pause_check.h"
 #include "spec_judge.h"
 
 namespace {
@@ -985,6 +990,12 @@ int main(int argc, char** argv) {
   std::printf("pool_test: %u sequences up to %u sharing %u KV pages, %s KV; %s\n", e.slots(), kCap, e.kv_pool_pages(),
               runtime::kv_cache_name(e.kv_cache()), e.memory_line().c_str());
   CHECK_EQ(e.slots(), kSeqs);
+  if (argc > 2 && std::string(argv[2]) == "--pause") {
+    cli::SlotsEngine se(e, e.model().desc->vocab_used, 3, false, false);
+    const bool ok = pause_check::run(se, p1, cut(golden::read_ids("tests/golden/prompts/prose.ids"), 0, 700), 3);
+    std::printf("pool_test --pause: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+  }
   // plan == allocation before the first prefill (no prefill term): the decode state plan_pool counts - with the MTP
   // head one GDN state a sequence and one snapshot staging (EngineSizes::snap_stage)
   const runtime::MemoryPlan pp = runtime::plan_pool(*e.model().desc, {kSeqs, kPoolPages, kCap}, mtp, 0,

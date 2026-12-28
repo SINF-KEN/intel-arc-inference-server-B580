@@ -1,7 +1,7 @@
 // q4_moe_union.cl - Qwen3.8-Flash-Next's 11-slot MoE block at a verify's M rows
 // with each distinct expert read ONCE for every row that chose it, and the shared expert once for all M rows - bitwise
 // q4_moe.cl's per-row form at the same M (the same products in the same order per row; only who reads the weights
-// changes). Ported from the cancelled Bolt's nb_moe_union.cl (git e7937cec^) to gated SiLU experts. The two entry
+// differs). The two entry
 // points keep q4_moe.cl's names, arguments and grids (the down's work-group is 16 x 11 at any DN_KS:
 // kernels::qwen4exp::moe_down_union_wg), so a list binds this binary in place of the per-row one:
 //
@@ -29,6 +29,9 @@
 // int3 (q4_exp3.h: the same nibble words, so every dot below is unchanged) and its gate||up reads the rotated x - a
 // last argument x_rot of q4_moe_gate_up, the shared expert keeps x and its int4 tiles; the down's h rows of the routed
 // slots come rotated (q4_exp_rot.cl q4_rot_h, between the two launches). No CPU route, no UNION_COUNT.
+// EXP_BITS 8 (the `_X8` binaries, the W8A16 export under tp): every expert's tiles, the shared one's too, are int8
+// (TILE_U32 264: word j of the lane's column holds k 4j .. 4j + 3, code + 128 in byte k % 4, the f16 scales at word 256);
+// the scalar chain is q4_moe.cl's int8 tile_dot (4 products a word), the DPAS's B pairs the codes - 128 (exact in bf16).
 #pragma OPENCL FP_CONTRACT OFF
 
 #ifndef M
@@ -36,7 +39,13 @@
 #endif
 #define SG 16
 #define GROUP 64
+#if defined(EXP_BITS) && EXP_BITS == 8
+#define TILE_U32 264                /* int8 layout 1: 256 u32 of codes + 8 u32 of f16 scales */
+#define WPG 16                      /* a tile's words a lane */
+#else
 #define TILE_U32 136                /* layout 1: 128 u32 of nibbles + 8 u32 of f16 scales */
+#define WPG 8
+#endif
 #define RW 32                       /* route row words (kernels::qwen4exp::route::kWords) */
 #define R_IDS 0
 #define R_W 16
@@ -76,8 +85,8 @@ inline float silu_t(float x) { return x / (1.0f + exp_torch(-x)); }
 #if SHARED_BF16
 #error "q4_moe_union: the shared expert is int4 layout-1 blocks (SHARED_BF16 0); the bf16 one is q4_moe.cl's at M = 1"
 #endif
-#if MOE_K < 1 || MOE_K > 15 || M < 1 || M > (UNION_PLAN && PL_ROWS ? 32 : 16)
-#error "q4_moe_union: MOE_K is 1..15 (the route row's ids), M 1..16 (1..32 the rows list's forms)"
+#if MOE_K < 1 || MOE_K > 15 || M < 1 || M > (UNION_PLAN && PL_ROWS ? 64 : 16)
+#error "q4_moe_union: MOE_K is 1..15 (the route row's ids), M 1..16 (1..64 the rows list's forms)"
 #endif
 #define M16 (M < 16 ? M : 16)       /* the rows one DPAS pass holds (the rows list's past 16 rows: 8-row chunks) */
 #define SLOTS (MOE_K + 1)
@@ -109,12 +118,23 @@ inline float silu_t(float x) { return x / (1.0f + exp_torch(-x)); }
 #define X_ROUTED x_rot
 #define X_SEL(shared) ((shared) ? x : x_rot)
 #else
+#if EXP_BITS == 8 && (CPU_ROUTE || EXP_ROT)
+#error "q4_moe_union EXP_BITS 8: no CPU route, no rotation"
+#endif
+#if EXP_BITS != 4 && EXP_BITS != 3 && EXP_BITS != 8
+#error "q4_moe_union: EXP_BITS 4, 3 or 8"
+#endif
 #define RT_U32 TILE_U32
 #define T3_ARG
 #define T3_PASS(b)
 #define T_STRIDE TILE_U32
+#if EXP_BITS == 8
+#define T_SCALE 256
+#define LOAD_TILE(tile, lane, wv) load_tile16(tile, wv)
+#else
 #define T_SCALE 128
 #define LOAD_TILE(tile, lane, wv) load_tile8(tile, lane, wv)
+#endif
 #define XR_ARG
 #define X_ROUTED x
 #define X_SEL(shared) x
@@ -154,6 +174,21 @@ inline void load_tile8(const __global uint* restrict tile, uint lane, uint* wv) 
   wv[0] = b.s0; wv[1] = b.s1; wv[2] = b.s2; wv[3] = b.s3;
   wv[4] = b.s4; wv[5] = b.s5; wv[6] = b.s6; wv[7] = b.s7;
 }
+#if EXP_BITS == 8
+// An int8 tile's 16 words of the lane's column: two block reads of 8 rows.
+inline void load_tile16(const __global uint* restrict tile, uint* wv) {
+  const uint8 b0 = intel_sub_group_block_read8(tile), b1 = intel_sub_group_block_read8(tile + 128);
+  wv[0] = b0.s0; wv[1] = b0.s1; wv[2] = b0.s2; wv[3] = b0.s3; wv[4] = b0.s4; wv[5] = b0.s5; wv[6] = b0.s6;
+  wv[7] = b0.s7; wv[8] = b1.s0; wv[9] = b1.s1; wv[10] = b1.s2; wv[11] = b1.s3; wv[12] = b1.s4; wv[13] = b1.s5;
+  wv[14] = b1.s6; wv[15] = b1.s7;
+}
+// int8 codes 2p (low k) and 2p + 1 of a word as one bf16 pair of q - 128 (the DPAS B operand's dword).
+inline int pair_i8(uint word, uint p) {
+  const uint u = word ^ 0x80808080u;
+  const int lo = ((int)(u << (24u - 16u * p))) >> 24, hi = ((int)(u << (16u - 16u * p))) >> 24;
+  return (int)((as_uint((float)hi) & 0xFFFF0000u) | (as_uint((float)lo) >> 16));
+}
+#endif
 // q4_moe.cl's tile_dot over nr rows at once: the tile and its scale loaded once a k-group and each word's 8 weights
 // decoded once, then per row r < nr exactly tile_dot's chain (per word dot8's sum from 0 over the 8 products in order,
 // gacc from 0 over the 8 words, acc += gacc x scale). Row r's activations start at x + xo[r]. nr is a constant at each
@@ -161,14 +196,13 @@ inline void load_tile8(const __global uint* restrict tile, uint lane, uint* wv) 
 inline void tile_dot_nr(const __global uint* restrict tile, const __global ushort* restrict x, __private const uint* xo,
                         const uint nr, uint g0, uint g1, uint lane, __private float* acc T3_ARG) {
   for (uint g = g0; g < g1; ++g, tile += T_STRIDE) {
-    uint wv[8];
+    uint wv[WPG];
     LOAD_TILE(tile, lane, wv);
     const float scale = vload_half(lane, (const __global half*)(tile + T_SCALE));
     // Each row's 64 activations of the k-group in one block read (lane l holds k l, 16 + l, 32 + l, 48 + l), made fp32
     // once; k 8 j + i is component j / 2 of lane 8 (j % 2) + i (sub_group_broadcast at a constant lane) - not a
-    // uniform load and a conversion a product. With the fma below, the chain is the down's cost at 5..16 rows, not its
-    // bytes: Qwen4-35B-A3B's 8-row down 34.9 -> 12.9 us every row the same experts, 63.6 -> 43.8 random routes
-    // (qwen4exp_moe_plan_test --time, the down alone), the same partials bit for bit.
+    // uniform load and a conversion a product. With the fma below, the chain, not its bytes, is the down's cost at
+    // 5..16 rows. The same partials bit for bit.
     float4 xf[M];
     #pragma unroll
     for (uint r = 0; r < nr; ++r) {
@@ -178,6 +212,26 @@ inline void tile_dot_nr(const __global uint* restrict tile, const __global ushor
     float gacc[M];
     #pragma unroll
     for (uint r = 0; r < nr; ++r) gacc[r] = 0.f;
+#if EXP_BITS == 8
+    // q4_moe.cl's int8 dot4 a word: k 4 j + i is component j / 4 of lane 4 (j % 4) + i; f (-128..127) x a bf16 is
+    // exact in fp32, so the fma is dot4's product then add
+    #pragma unroll
+    for (uint j = 0; j < 16; ++j) {
+      float f[4];
+      const uint u = wv[j] ^ 0x80808080u;
+      #pragma unroll
+      for (uint k = 0; k < 4; ++k) f[k] = (float)(((int)(u << (24 - 8 * k))) >> 24);
+      #pragma unroll
+      for (uint r = 0; r < nr; ++r) {
+        const float xc = j < 4 ? xf[r].s0 : j < 8 ? xf[r].s1 : j < 12 ? xf[r].s2 : xf[r].s3;
+        const uint l0 = (j % 4) * 4;
+        float a = 0.f;
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) a = fma(f[i], sub_group_broadcast(xc, l0 + i), a);
+        gacc[r] += a;
+      }
+    }
+#else
     #pragma unroll
     for (uint j = 0; j < 8; ++j) {
 #if Q4_VECTOR_UNPACK
@@ -204,6 +258,7 @@ inline void tile_dot_nr(const __global uint* restrict tile, const __global ushor
         gacc[r] += a;
       }
     }
+#endif
     #pragma unroll
     for (uint r = 0; r < nr; ++r) acc[r] += gacc[r] * scale;
   }
@@ -238,8 +293,7 @@ inline void tile_dot_rows(const __global uint* restrict tile, const __global ush
 #endif
 #if M > 4
   // M 5..16: n 4..8 their own constants; past 8 all M rows (the rows past n repeat the last pair's row: xo, unread) -
-  // a row's chain is the same at any nr, and a count known only at run time puts the row arrays in memory (on
-  // Qwen4-35B-A3B's 16-row list over 4 requests: gate||up 14.2 ms a list, down 8.1)
+  // a row's chain is the same at any nr, and a count known only at run time puts the row arrays in memory
   else if (n == 4) tile_dot_nr(tile, x, xo, 4, g0, g1, lane, acc T3_PASS(t3));
 #if M > 5
   else if (n == 5) tile_dot_nr(tile, x, xo, 5, g0, g1, lane, acc T3_PASS(t3));
@@ -385,7 +439,7 @@ inline void tile_dot_dpas(const __global uint* restrict tile, const __global ush
 #endif
 #if M <= 5 || (M > 8 && !PL_ROWS) || PL_HOLD
   for (uint g = g0; g < g1; ++g, tile += T_STRIDE) {
-    uint wv[8];
+    uint wv[WPG];
     LOAD_TILE(tile, lane, wv);
     const float scale = vload_half(lane, (const __global half*)(tile + T_SCALE));
     short xa[16][4];
@@ -400,7 +454,11 @@ inline void tile_dot_dpas(const __global uint* restrict tile, const __global ush
     for (uint d = 0; d < 4; ++d) {
       uint p[8];
       #pragma unroll
+#if EXP_BITS == 8
+      for (uint i = 0; i < 8; ++i) p[i] = (uint)pair_i8(wv[4 * d + i / 2], i % 2);
+#else
       for (uint i = 0; i < 8; ++i) p[i] = lut[(wv[2 * d + i / 4] >> (8 * (i % 4))) & 255u];
+#endif
       const int8 b = as_int8(vload8(0, p));
       const short8 a = (short8)(xa[0][d], xa[1][d], xa[2][d], xa[3][d], xa[4][d], xa[5][d], xa[6][d], xa[7][d]);
       s0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, s0);
@@ -415,11 +473,10 @@ inline void tile_dot_dpas(const __global uint* restrict tile, const __global ush
   }
 #else
   // 6..8 rows (and the rows list's 8-row chunks): each k16 step's rows read where the DPAS takes them (a lane's element
-  // d of the 4-wide block read is step d's) - holding all four spilled at 128 GRF a thread (q4m's 896 / 1856 B at 7 /
-  // 8 rows, Flash-Next's 512 / 1408 / 2368 at 6..8); q4m's 8-row block 227 -> 204 us, its tp card's 124 -> 112
-  // (qwen4exp_moe_plan_test --time). At 16 rows this form spilled more and ran slower.
+  // d of the 4-wide block read is step d's) - holding all four spills at 128 GRF a thread. At 16 rows this form spills
+  // more and is slower.
   for (uint g = g0; g < g1; ++g, tile += T_STRIDE) {
-    uint wv[8];
+    uint wv[WPG];
     LOAD_TILE(tile, lane, wv);
     const float scale = vload_half(lane, (const __global half*)(tile + T_SCALE));
     float8 s0 = (float8)(0.f), s1 = (float8)(0.f);
@@ -427,7 +484,11 @@ inline void tile_dot_dpas(const __global uint* restrict tile, const __global ush
     for (uint d = 0; d < 4; ++d) {
       uint p[8];
       #pragma unroll
+#if EXP_BITS == 8
+      for (uint i = 0; i < 8; ++i) p[i] = (uint)pair_i8(wv[4 * d + i / 2], i % 2);
+#else
       for (uint i = 0; i < 8; ++i) p[i] = lut[(wv[2 * d + i / 4] >> (8 * (i % 4))) & 255u];
+#endif
       const int8 b = as_int8(vload8(0, p));
       short xa[16];
       #pragma unroll
@@ -781,8 +842,7 @@ __kernel void q4_moe_finish_mail(__global const uint* restrict route, __global c
 
 #else  // UNION_PLAN
 // UNION_PLAN (the 16-row verify list, and the 8-row ones at M 5..8; `_PL`): at 16 rows every work-group (gate||up)
-// and sub-group (the down) deriving the union alone cost more than the experts' reads (2026-11-29, pp, whole model:
-// gate||up 1.17 and down 1.02 ms a layer for 80 experts against 0.32 / 0.17 for the 4-row list's 29). So one launch
+// and sub-group (the down) deriving the union alone costs more than the experts' reads. So one launch
 // writes the schedule once a layer and the down is spread over its sets: the same products in the same order per pair,
 // bitwise the form above (the gate||up's matrix-engine dots are not).
 //   q4_moe_plan(route, plan, cut [, w_gu, mlo, msz, dec])   grid (1), WG 256: plan u32 - [0] the distinct count nd;
@@ -792,12 +852,11 @@ __kernel void q4_moe_finish_mail(__global const uint* restrict route, __global c
 //     its run's rows past its drafts), so none of its pairs is planned: its experts are not read, its h / part rows
 //     not written (its y the finish's of stale partials, read by no kept row). Every planned pair's products and order
 //     are the same, so a kept row is bitwise whatever rows are cut. A _CPU build plans every row (the host's own copy
-//     of the plan does not see the bits).
+//     of the plan does not see the bits). Past 32 rows the mask is two words: cut[1] holds rows 32..63.
 //   q4_moe_gate_up(plan, x, w, w_sh, h)                grid (11 x NT_UP / 4, M), WG 64 x UP_KS - as above, each
 //     dot on the bf16 DPAS (tile_dot_dpas, below: not bitwise the form above); PL_ROWS (`_PLR`, the list over several
 //     requests' 4-row verifies; Flash-Next's 8- and 16-row lists' _PL) each pair's scalar tile_dot_rows chain instead,
-//     so every row's h, part and y are the 4-row _U form's bitwise whatever rows share the list (on Qwen4-35B-A3B, 4 requests at 2048: the 16-row form
-//     without the schedule cost 28.3 + 20.8 ms a list against 6.9 + 9.3 ms for four 4-row lists).
+//     so every row's h, part and y are the 4-row _U form's bitwise whatever rows share the list.
 //   q4_moe_down(plan, h, w, w_sh, part [, cpu_y])      grid (HIDDEN / 16, ceil((10 M + 1) / 11)), WG 16 x 11: sub-group
 //     s of work-group (n_tile, y) the set 11 y + s - each pair's K-slice tree into part fp32 [M][SLOTS][HIDDEN] (a
 //     CPU set's: its cpu_y sum, the tree's value with the -0 slices).
@@ -810,9 +869,10 @@ __kernel void q4_moe_finish_mail(__global const uint* restrict route, __global c
 // PL_ROWS: a set's pairs in chunks (the gate||up's 4, 8 under PL_DPAS: one DPAS of 8 rows; the down's 4), each chunk
 // its own work-group (gate||up) or sub-group (the down) - the grids' y x PL_UNITS (unit = set x PL_UNITS + chunk) - so
 // no work-group carries the shared expert's 16 rows alone. PL_DPAS: the gate||up on the DPAS (tile_dot_dpas), the
-// rows list of a shape set whose 4-row _U is U_DPAS. The scalar chain at 17..32 rows keeps the 4-pair chunks: unit ch
-// takes a set's pairs 4 ch .. 4 ch + 3 and then 16 + 4 ch .. (a second pass of the same work-group or sub-group), so
-// the rows past 16 are further chunks of the same chain and the grids are the 16-row build's but for M.
+// rows list of a shape set whose 4-row _U is U_DPAS. The scalar chain at 17..64 rows keeps the 4-pair chunks: unit ch
+// takes a set's pairs 4 ch .. 4 ch + 3 and then 16 + 4 ch .., 32 + 4 ch .., 48 + 4 ch .. (further passes of the same
+// work-group or sub-group; the DPAS chunks 8 ch .. and 32 + 8 ch ..), so the rows past 16 are further chunks of the
+// same chain and the grids are the 16-row build's but for M.
 #if PL_ROWS
 #define PL_UNITS 4
 #if PL_DPAS
@@ -837,9 +897,13 @@ __kernel void q4_moe_finish_mail(__global const uint* restrict route, __global c
 #define PL_SET(d) (1u + 4u * (d))
 #define PL_PAIRS (1u + 4u * (NPAIR + 1u))
 #define PL_MASK (PL_PAIRS + NPAIR + M)
+#if NPAIR >= 512                    /* the 64-row list: 640 pairs at Flash-Next's 10 slots, 512 at 8 */
+#define WG_PLAN 1024
+#else
 #define WG_PLAN (NPAIR < 256 ? 256 : 512)   /* kernels::qwen4exp::wide_moe_plan_wg */
+#endif
 #if NPAIR >= WG_PLAN
-#error "q4_moe_union UNION_PLAN: q4_moe_plan holds a pair a work-item and set 0 .. nd a work-item (NPAIR < 512)"
+#error "q4_moe_union UNION_PLAN: q4_moe_plan holds a pair a work-item and set 0 .. nd a work-item (NPAIR < 1024)"
 #endif
 // The work-group's exclusive prefix sum of v in work-item order (sub-group scans, then the sub-groups' totals in SLM);
 // *total the sum. Every work-item calls it.
@@ -861,10 +925,9 @@ inline uint plan_scan(uint v, __local uint* s_sg, uint* total) {
 #if !HC_TAIL   // an _HCT build holds only the finish (its other entries are the plain build's)
 // A pair a work-item (p = the local id): its id, its owner (the first pair with its id) and its place among that set's
 // pairs (the earlier pairs with its id), the first pairs ranked by work-group scans; the same plan words as the union
-// derived in one sub-group's registers, without every sub-group repeating that derivation (kernels test, 48 plans,
-// random routes: q4m 16 rows 18.4 -> 8.0 us, 8 rows 9.4 -> 5.3). Each set's count from its first pair's later pairs,
-// not a local atomic: with one in the module IGC compiled q4m's one-card 16-row gate||up another way (2548 -> 2126
-// instructions, its block 346 -> 380 us).
+// derived in one sub-group's registers, without every sub-group repeating that derivation. Each set's count comes from
+// its first pair's later pairs, not from a local atomic: with one in the module IGC compiles the one-card 16-row
+// gate||up to a slower binary.
 __attribute__((reqd_work_group_size(WG_PLAN, 1, 1)))
 Q4_SG16
 __kernel void q4_moe_plan(__global const uint* restrict route, __global uint* restrict plan,
@@ -876,9 +939,13 @@ __kernel void q4_moe_plan(__global const uint* restrict route, __global uint* re
   __local uint s_id[NPAIR], s_rk[NPAIR + 1], s_e[NPAIR + 1], s_cnt[NPAIR + 1], s_cpu[NPAIR + 1], s_sg[WG_PLAN / SG];
 #if CPU_ROUTE
   __local uint s_pcpu[NPAIR];
+  const uint skip = 0;
+#elif M > 32   // two words: cut[1] holds rows 32..63
+  const ulong skip = ((ulong)cut[1] << 32 | (ulong)cut[0]) & (M < 64 ? ((ulong)1 << M) - 1 : ~(ulong)0);
+#else
+  const uint skip = cut[0] & (M < 32 ? (1u << M) - 1u : ~0u);
 #endif
   const uint p = get_local_id(0);
-  const uint skip = cut[0] & (M < 32 ? (1u << M) - 1u : ~0u);
   const bool live = p < NPAIR && ((skip >> (p / MOE_K)) & 1u) == 0;
   uint id = 0;
   if (live) id = min(route[(size_t)(p / MOE_K) * RW + R_IDS + p % MOE_K], (uint)(MOE_E - 1));
@@ -932,7 +999,11 @@ __kernel void q4_moe_plan(__global const uint* restrict route, __global uint* re
   }
   if (p == 0) plan[PL_ND] = nd;
   if (p < M && ((skip >> p) & 1u) == 0)   // set 0, the shared expert: every row not cut, in row order
+#if M > 32   // the rows below p in a 64-bit mask (a _CPU build's skip is 0)
+    plan[PL_PAIRS + p - (uint)popcount((ulong)skip & (((ulong)1 << p) - 1))] = p * SLOTS + SHARED_SLOT;
+#else
     plan[PL_PAIRS + p - popcount(skip & ((1u << p) - 1u))] = p * SLOTS + SHARED_SLOT;
+#endif
   barrier(CLK_LOCAL_MEM_FENCE);
   if (live) plan[PL_PAIRS + s_rk[d] + k] = (p / MOE_K) * SLOTS + p % MOE_K;
 #if CPU_ROUTE
@@ -1030,11 +1101,9 @@ __kernel void q4_moe_down(__global const uint* restrict plan, __global const ush
       rs[r] = plan[PL_PAIRS + off + base + min(r, n - 1)];
       xo[r] = rs[r] * INTER;
     }
-    // Three row counts, not tile_dot_rows' nine: its chain kept v, xo and rs in private memory (scratch: 1152-1536 B a
-    // thread at 6..8 rows, 2048 at 16). Rows n.. of the chunk's form repeat the last pair's row and are not stored; a
-    // row's chain is the same at any count, so the partials are bitwise (q4m 16-row block 528 -> 394 us). PL_ROWS: the
-    // chunk's 4 rows, not M (q4m's 16-row rows list, every row the same experts: down 88.4 -> 34.4 us with the fma
-    // chain).
+    // Three row counts, not tile_dot_rows' nine: its chain keeps v, xo and rs in private memory at 6 rows and more.
+    // Rows n.. of the chunk's form repeat the last pair's row and are not stored; a
+    // row's chain is the same at any count, so the partials are bitwise. PL_ROWS: the chunk's 4 rows, not M.
     float v[DN_KS][PL_N(PL_CH_DN)];
     for (uint q = 0; q < DN_KS; ++q) {   // K slice q: q4_moe_down's sub-group (slot, q) chain
       const uint g0 = q * (G_DN / DN_KS), g1 = g0 + G_DN / DN_KS;

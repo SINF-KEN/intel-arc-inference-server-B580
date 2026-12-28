@@ -1,11 +1,8 @@
-// pf_gemm - the prefill GEMM on the Level Zero list. It is probe P-A's
-// pf_gemm_bf16 (tools/probe/pf_gemm_bf16.cl, measured 156.53 TFLOP/s and bitwise equal to
-// sycl-tla, docs/08-decode-vs-prefill.md ("How prefill got here")) with the tile,
-// the 32-dpas k-tile body, the 2D block loads, the 2-deep prefetch and the split barrier
-// UNCHANGED, generalised in three ways:
-//   * lda / ldb / ldc are runtime arguments (the probe fixed them to K, N, N);
+// pf_gemm - the prefill GEMM on the Level Zero list: 256 x 256 tiles,
+// a 32-dpas k-tile body, 2D block loads, a 2-deep prefetch and a split barrier.
+//   * lda / ldb / ldc are runtime arguments;
 //   * a batch index l = get_group_id(2) offsets A, B and C by strideA/B/C elements
-//     (one launch per batched GEMM, as sycl-tla's gemm_bf16_batched);
+//     (one launch per batched GEMM);
 //   * TRANSB=1 reads B stored [N][K] (K contiguous: the KV cache) with transposed 32-bit
 //     loads instead of the VNNI-transform loads of a [K][N] B.
 //
@@ -29,11 +26,9 @@
 // (intel_sub_group_2d_block_read_transpose_32b_16r8x1c: 16 rows x 8 dwords, lane = row =
 // n, registers = dword columns = k-pairs) delivers lane n's 8 k-pairs = one k half-tile of
 // one n-atom. Eight of them (four n-atoms x two k-halves) cover the subgroup's 64 n for a
-// whole 32-k tile, against two transform loads on the T0 side. (S0's build gate found the
-// spec's originally-assumed 16-dword-wide read, `..._16r16x1c`, undeclared on this driver;
-// only the 8-dword row is exposed, so each n-atom's fragment is two 8-dword loads instead
-// of one 16-dword load -- same coverage, same k order.) Same dpas instructions, same k
-// order, so the two variants are expected to be bitwise equal.
+// whole 32-k tile, against two transform loads on the T0 side. (The driver declares
+// only the 8-dword row, so each n-atom's fragment is two 8-dword loads.) Same dpas instructions, same k
+// order, so the two variants are bitwise equal.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_split_work_group_barrier : enable
@@ -42,10 +37,8 @@
 #error "pf_gemm: TRANSB must be defined (0: B is [K][N]; 1: B is [N][K])"
 #endif
 
-// Parity-program S2(a): the gate||up epilogue. Built as a THIRD variant
-// (pf_gemm_T0_SILU) so the two production binaries stay the same text they
-// were -- at SILU_EPI = 0 the preprocessed source is character for character
-// what it was before this block existed.
+// SILU_EPI: the gate||up epilogue, a THIRD variant
+// (pf_gemm_T0_SILU).
 //
 // `pf_silu_mul` (pf_prep.cl) reads the fp32 [M][34816] `partials` this GEMM
 // writes and emits bf16 x [M][17408]. Its two operands are 16 columns apart --
@@ -67,6 +60,9 @@
 #endif
 #ifndef RASTER
 #define RASTER 0
+#endif
+#ifndef RASTER_G
+#define RASTER_G 1
 #endif
 #if SILU_EPI && TRANSB
 #error "pf_gemm: the SiLU epilogue belongs to the gate||up slab GEMM, whose B is [K][N]"
@@ -102,12 +98,11 @@
 #endif
 // HC_SIG 1 (with HC_FIN): the gate rf(sigmoid_t(rf(sum))) read from `sig`, a 65536-entry table over every bf16 input
 // (sig[h] = rne(sigmoid_t(bf16f(h))): loader::q4_hc_sig_table, held word for word by probe_hc_fin to pf_hc_sig_table,
-// the card's own): bitwise the inline form, one gather in place of the exp chain and the divide (0.65-0.74x the
-// launch at 4096-16384 rows).
+// the card's own): bitwise the inline form, one gather in place of the exp chain and the divide.
 // SILU_SIG 1 (with SILU_EPI): the same for the SiLU, sig[h] = rne(silu_f32(bf16f(h))) - the table pf_silu_table
 // below writes on the card itself (OpenCL's `exp` has no host copy; KernelCache::silu_table runs it once a device),
 // the one every SiLU epilogue built with SILU_SIG reads (pf_int8.cl, pf_moe_q4gemm.cl, pf_moe_w4a8.cl): equal word
-// for word to the inline chain at every non-NaN input (pf_prep_test), 0.963-0.966x Qwen3.8-27B's gate||up slab launch.
+// for word to the inline chain at every non-NaN input (pf_prep_test).
 #ifndef HC_SIG
 #define HC_SIG 0
 #endif
@@ -144,21 +139,10 @@
 #error "pf_gemm: the SiLU table is the SiLU epilogue's"
 #endif
 //
-// **Storing `rne_bf16(acc)` for the OTHER linears was measured and rejected**
-// (parity program S2(b)). Every
-// consumer opens with that same round, so it is bitwise free, but it does not
-// pay: this driver declares no 16-bit block write wider or taller than
+// **The other linears store fp32.** The driver declares no 16-bit block write wider or taller than
 // `..._16b_8r16x1c`, so a bf16 C tile needs exactly as MANY store messages as
-// the fp32 one, each carrying half the bytes -- and this epilogue is bound by
-// the message count, not the bytes (the two SiLU store forms below measure the
-// same for the same reason). Measured +9.3 ms on `slab_gemm` against -7.3 on
-// `slab_dequant` and -1.7 on `norm`: a wash, five runs an arm. Recorded here so
-// the next reader does not re-derive the idea and re-measure it.
-// **The residual add in this store was measured and dropped as well** (2026-11-28): out_proj / o_proj /
-// down folding rne(f32(resid) + f32(rne(acc))) into the bf16 residual in place - 2 16-bit 32 x 32 reads and C_BF16's 8
-// packed stores a sub-group, bitwise - took pf_res_norm 67 -> 48 ms at 4k but this GEMM +25-35 ms (a 2D prefetch of
-// the residual 8 k-tiles ahead, or both reads before the first store, did not recover it); the slab walk's
-// 64-work-group launches end on the reads. pf_gemm_i8 (pf_int8.cl RESID_EPI) carries it.
+// the fp32 one, and this epilogue is bound by
+// the message count, not the bytes. The residual add in the store is pf_gemm_i8's alone (pf_int8.cl RESID_EPI).
 #define SG 16
 // WG_M 128 (the up-mix's _HCFIN builds, the hyper-connection down's _M128): 16 sub-groups a work-group, so two work-groups share a core and one's
 // epilogue (the fin's four sigmoids an output) runs beside the other's DPAS; the same tiles a sub-group, the same chain.
@@ -258,10 +242,8 @@ __kernel void pf_hc_sig_table(__global ushort* restrict sig) {
 // The down GEMM normalises each A value once: per k-tile, main sub-group (sm, sn) reads rows 32 sm + 8 sn .. + 7 of the
 // tile (raw[c x 8 + r] = A[row r][k0 + 16 c + lane]), normalises them and stores them to SLM in three buffers
 // [buf][32-row stripe][k half c][8-row group g][lane][8 rows], a tile ahead of its DPAS; every sub-group (the tail
-// atom's too) feeds DPAS from its 32-row stripe in SLM (afrag[c x 32 + 8 g + i] = A[8 g + i][k0 + 16 c + lane]). The
-// in-register form - each sub-group normalising its own 32 x 32 afrag, the four column sub-groups and the tail atom
-// redoing a stripe's - took the q4m down 185 -> 758 us; SLM with one buffer 394, three 361, the rstd and weights
-// loaded a tile ahead 285.
+// atom's too) feeds DPAS from its 32-row stripe in SLM (afrag[c x 32 + 8 g + i] = A[8 g + i][k0 + 16 c + lane]).
+// The rstd and the weights are loaded a tile ahead.
 // rv: lane l's row 8 g + l % 8 rstd at the k-tile's stream; w0 / w1 the norm weight at k0 + lane / k0 + 16 + lane
 inline void an_write(__local ushort* p, uint g, const ushort* raw, float rv, float w0, float w1) {
   const uint l = get_sub_group_local_id();
@@ -303,6 +285,17 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
                       ulong strideA, ulong strideB, ulong strideC NORM_ARGS) {
 #endif
 #if RASTER
+#if RASTER_G > 1
+  // Grouped 2D raster: groups of RASTER_G row blocks walked M-fastest inside each group and N-outer, so a 32-WG wave
+  // over a wide full-N launch holds RASTER_G row blocks x (32 / RASTER_G) column blocks inside L2 without slabs.
+  const uint wid = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+  const uint nn = (uint)get_num_groups(1), nm = (uint)get_num_groups(0);
+  const uint g0 = wid / ((uint)RASTER_G * nn) * (uint)RASTER_G;
+  const uint gm = min((uint)RASTER_G, nm - g0);
+  const uint t = wid - g0 * nn;
+  const uint gx = g0 + t % gm;
+  const uint gy = t / gm;
+#else
   // The work-group order with the N axis fastest: the dispatch walks group ids x-first, so
   // consecutive work-groups take the same row block's column blocks (a 1024-column slab is 4
   // of them) and a wave of 32 holds 8 row blocks x 4 column blocks of the tile grid instead
@@ -310,6 +303,7 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
   const uint wid = get_group_id(0) + get_num_groups(0) * get_group_id(1);
   const uint gx = wid / get_num_groups(1);   // M axis
   const uint gy = wid % get_num_groups(1);   // N axis
+#endif
 #else
   const uint gx = get_group_id(0);   // M axis: consecutive ids share a B column block
   const uint gy = get_group_id(1);   // N axis
@@ -585,15 +579,6 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
   // reads the same registers before storing them.
   // Eight stores per subgroup, 8 rows x 32 B each -- the SAME 2D block write
   // shape the fp32 epilogue uses, one element size down.
-  //
-  // **The store is not what this epilogue costs.** Both forms were built and
-  // measured against the same control (device 1, 4096 ids, `slab_gemm` L0 GPU
-  // ms): 64 scalar ushort stores per subgroup gave a median of 1410.2 and these
-  // eight block messages 1409.3, against 1373.6 for the plain fp32 epilogue.
-  // The +36 ms is the ARITHMETIC -- one `exp` and four `rne_bf16` per output
-  // element, 4.56 G of them per request -- and it buys the 99.1 ms
-  // `pf_silu_mul` row outright, plus 19.6 ms off `slab_dequant`. The block form
-  // is kept because it is the file's own idiom, not because it was faster.
 #if SILU_SIG
 #define PF_SILU(g) sig[g]
 #else

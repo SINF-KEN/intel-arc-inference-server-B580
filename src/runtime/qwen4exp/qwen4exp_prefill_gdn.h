@@ -1,6 +1,8 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <span>
+#include <string>
 
 #include "runtime/prefill/context.h"
 #include "runtime/prefill/kernels.h"
@@ -34,6 +36,7 @@ namespace runtime::qwen4exp {
 struct GdnChunkBuffers {
   uint32_t k_heads = 16, v_heads = 48;   // a tensor-parallel card's 8 / 24 (its 5120 conv channels)
   bool gate_silu = false;                // the head's silu output gate (pf_gated_head _OB), else sigmoid (_SIG_OB)
+  std::string intra;                     // the intra-chunk launch's binary (prefill::gdn_intra_variant); empty: pf_gdn_intra
   const void* qkvz = nullptr;
   bool qkvz_bf16 = false;
   const float* ab = nullptr;
@@ -56,5 +59,13 @@ struct GdnChunkBuffers {
 
 // gdn_chunk_q4_launches() (6) launches on cx, in order; C in (0, kPfCMax]; throws otherwise or on a missing buffer.
 void gdn_chunk_q4(prefill::Context& cx, prefill::KernelCache& kc, const GdnChunkBuffers& b, uint32_t pos, uint32_t C);
+
+// gdn_chunk_q4 over consecutive rows of one layer, call after call with one scratch, state and ring (each call its own
+// rows of qkvz, ab and y or xq / xs): the same launches and bits, those that do not depend on each other side by side.
+struct GdnCall {
+  GdnChunkBuffers b;
+  uint32_t pos = 0, C = 0;
+};
+void gdn_calls_q4(prefill::Context& cx, prefill::KernelCache& kc, std::span<const GdnCall> calls);
 
 }  // namespace runtime::qwen4exp

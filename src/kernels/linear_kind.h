@@ -4,7 +4,7 @@
 namespace kernels {
 
 enum class LinearKind : unsigned char { Gemv, SmallM };
-// Gemv (gemv / gemv_i8w, today's binaries) at M = 1, SmallM (gemm_sm) at M >= 2.
+// Gemv (gemv / gemv_i8w) at M = 1, SmallM (gemm_sm) at M >= 2.
 constexpr LinearKind gemv_kind(unsigned M) { return M >= 2 ? LinearKind::SmallM : LinearKind::Gemv; }
 
 }  // namespace kernels

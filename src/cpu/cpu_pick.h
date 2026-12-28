@@ -10,7 +10,7 @@
 
 namespace cpu {
 
-// The box shares its CPU with other jobs, and a spinning barrier waits for its slowest thread. Sample /proc/stat for
+// The CPU may be shared with other jobs, and a spinning barrier waits for its slowest thread. Sample /proc/stat for
 // `sample_ms` and order the cpus: both hyperthreads of a core idle (one cpu of each such core) first, then the other idle
 // cpus, then busy ones; the hyperthread siblings last. physical_cores() is the count of the first group of entries.
 inline std::vector<int> pick_cpus(unsigned sample_ms = 200) {

@@ -10,8 +10,7 @@
 //   3. pf_norm_finish's arithmetic: the group sums added in ascending g from 0.0f, mean = total / K,
 //      rstd = 1 / sqrt(mean + 1e-6f), x = rne(f32(r) * rstd * w[k]).
 // No sum is re-associated and no rounding point moves, so x and the residual are the two-launch walk's
-// bytes; tests/prefill/pf_prep_test.cc compares every byte. The group sums are not written: the
-// pipeline-parallel hand-off, which ships them, keeps the two-launch walk.
+// bytes; tests/prefill/pf_prep_test.cc compares every byte. The group sums are not written.
 //
 // the MTP head's prompt pass (runtime/prefill/step.cc step_mtp_kv), two more forms of the same text:
 //   ZERO_RESID (S_PREV 1): pf_res_fold's _Z fold - the residual starts at the partials, rne(0.0f + partials) -

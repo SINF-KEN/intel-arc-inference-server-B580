@@ -41,10 +41,10 @@
 // rows, one expert's blocks over the actual PCIe link, the hand-off's own cost - gives each M's per-expert costs; dec
 // splits a layer's n misses between the CPU and the link to finish soonest (the CPU's share runs while the card reads
 // the rest), and the CPU-route lists run at M where an expert on the CPU plus a hand-off costs less than one over the link
-// (2026-11-25: a rule on misses a layer turned 1 row off, and forcing it on measured +7.9 % decode). While decoding,
+// While decoding,
 // the observed CPU time an expert (an EWMA; the CPU is shared) re-splits the misses between steps, the row counts that
-// hand off staying the startup measurement's (2026-12-03: a drift that turned one row off cost a two-card plain step
-// 15.2 -> 22.2 ms); a change prints one line. b70-decode / b70-serve --host-experts: auto (the default) = Mode::Adaptive, cpu = Mode::All (every
+// hand off staying the startup measurement's; a change prints one line. b70-decode / b70-serve --host-experts: auto
+// (the default) = Mode::Adaptive, cpu = Mode::All (every
 // host expert on the CPU at every M; also qwen4exp_tier_test's `cpu`), gpu = none of this (the PCIe reads).
 namespace runtime::qwen4exp {
 
@@ -97,8 +97,8 @@ class CpuExperts {
   // After a failed or abandoned step: every event reset, every card back at its first layer.
   void reset();
   // The engine back to the state the load left (reset_to_load): the startup measurement's CPU costs and their route,
-  // the observations since dropped (one line when the route changes). Without it a bench after a long --ids pass
-  // timed the route that pass's steps had drifted to (tp 4k: 13.6 -> 16.3 ms a token).
+  // the observations since dropped (one line when the route changes), so a bench after a long --ids pass times the
+  // startup's route.
   void restore_startup();
   // Between steps (b70-serve's reconfigure in place): the route for `mode` from the costs it holds (the startup
   // measurement, as auto's observations updated it); Off reads every host expert over PCIe. Silent - the caller says what changed.

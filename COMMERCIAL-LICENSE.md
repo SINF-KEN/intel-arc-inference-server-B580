@@ -48,7 +48,7 @@ publish source code.
 - Either party may terminate it in writing if the other materially breaches it and does not cure the breach within
   30 days of written notice.
 - On termination the Licensee stops using and distributing the Software under this agreement. Copies already
-  delivered to the Licensee's customers stay licensed. [Adjust if needed.]
+  delivered to the Licensee's customers stay licensed.
 
 ## 5. Fees
 
@@ -80,10 +80,6 @@ The Licensor's warranty follows the statutory law, with these limits:
   are not warranted.
 
 This section does not limit section 10.
-
-<!-- This clause is the one most worth a lawyer's review when a real deal appears. -->
-
-
 
 ## 10. Liability
 

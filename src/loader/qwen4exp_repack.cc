@@ -110,6 +110,18 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
   };
   int4_only(f.dense, d0, "dense projections");
   if (!d.dense()) int4_only(f.shared, s0, "shared experts");
+  // The export's width from the first dense projection's qweight rows: K / 8 int4 (W4A16), K / 4 int8 (W8A16); every
+  // other quantised linear is held to it (here the routed experts, at load each linear's K through LinearSrc::classify).
+  {
+    const auto qw = ts.find(d0 + ".qweight");
+    const uint64_t rows = qw != ts.end() && qw->second.shape.size() == 2 ? qw->second.shape[0] : 0;
+    if (rows * 4 == d.hidden)
+      f.bits = 8;
+    else if (rows * 8 != d.hidden)
+      throw std::runtime_error("load_qwen4exp: '" + d0 + ".qweight' has " + std::to_string(rows) + " rows for K = " +
+                               std::to_string(d.hidden) + " - neither int4 (" + std::to_string(d.hidden / 8) +
+                               ") nor int8 (" + std::to_string(d.hidden / 4) + ")");
+  }
   for (uint32_t l = 0; l < d.layers; ++l) {
     const std::string lp = Qwen4ExpDesc::layer_prefix(l);
     if (d.is_qsa(l))
@@ -143,11 +155,16 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
         if (qw == ts.end() || sc == ts.end() || qw->second.shape.size() != 2 || sc->second.shape.empty()) continue;
         const uint64_t want_k = std::strcmp(m, "down_proj") == 0 ? d.moe_inter : d.hidden;
         const uint64_t qrows = qw->second.shape[0];
-        const uint8_t bits = qrows * 8 == want_k ? 4 : qrows * 32 == want_k * 3 ? 3 : 0;
+        const uint8_t bits = qrows * 8 == want_k ? 4 : qrows * 32 == want_k * 3 ? 3 : qrows * 4 == want_k ? 8 : 0;
         if (bits == 0)
           throw std::runtime_error("load_qwen4exp: '" + b + ".qweight' has " + std::to_string(qrows) + " rows for K = " +
                                    std::to_string(want_k) + " - neither int4 (" + std::to_string(want_k / 8) +
-                                   ") nor int3 (" + std::to_string(want_k * 3 / 32) + ")");
+                                   "), int3 (" + std::to_string(want_k * 3 / 32) + ") nor int8 (" +
+                                   std::to_string(want_k / 4) + ")");
+        if ((bits == 8) != f.int8())
+          throw std::runtime_error("load_qwen4exp: '" + b + ".qweight' is int" + std::to_string(bits) + " where " + d0 +
+                                   " is int" + std::to_string(f.bits) + " - the int8 export quantises every linear "
+                                   "int8, the int4 one its routed experts int4 or int3");
         if (e == 0 && std::strcmp(m, "gate_proj") == 0)
           f.routed_bits[l] = bits;
         else if (bits != f.routed_bits[l])
@@ -161,7 +178,7 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
                                    std::to_string(want_k / 64) + " rows)");
       }
   }
-  if (!f.any_int3()) f.routed_bits.clear();
+  if (!f.any_int3()) f.routed_bits.clear();   // int4 or int8 everywhere: the export's width (bits) says it
   // The MTP head's experts (Bf16 when the checkpoint has no head).
   const std::string m0 = "mtp.layers.0.mlp.experts.0.gate_proj";
   f.mtp_experts = ts.contains(m0 + ".qweight") ? Q4Form::Int4 : Q4Form::Bf16;
@@ -169,6 +186,9 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
     for (uint32_t e = 0; e < d.experts; ++e)
       for (const char* m : kMlp)
         agree(st, "mtp.layers.0.mlp.experts." + std::to_string(e) + "." + m, f.mtp_experts, "MTP expert", m0.c_str());
+  if (f.int8() && ts.contains(m0 + ".weight"))
+    throw std::runtime_error("load_qwen4exp: '" + m0 + ".weight' is a bf16 MTP expert in the int8 export - its head's "
+                             "experts are shipped int8 g64 (the load-time RTN makes int4 g64 only)");
   return f;
 }
 
@@ -287,16 +307,17 @@ void Q4Checkpoint::check_names(bool mtp) const {
 }
 
 LinearSrc Q4Checkpoint::int4(const std::string& prefix, uint32_t K, uint32_t N) {
-  LinearSrc s = LinearSrc::classify(set_, prefix);
+  const uint32_t bits = d_.forms.bits;   // the export's width (q4_forms): GPTQ int4, or int8 on the W8A16 export
+  LinearSrc s = LinearSrc::classify(set_, prefix, bits);
   if (s.kind != WKind::Int4 || s.packing != Int4Packing::Gptq)
-    throw std::runtime_error("load_qwen4exp: '" + prefix + "' is not an int4 GPTQ linear; " + d_.name +
-                             " reads it as int4 (auto_round:auto_gptq)");
+    throw std::runtime_error("load_qwen4exp: '" + prefix + "' is not an int" + std::to_string(bits) + " GPTQ linear; " +
+                             d_.name + " reads it as int" + std::to_string(bits) + " (auto_round:auto_gptq)");
   if (s.K != K || s.N != N)
     throw std::runtime_error("load_qwen4exp: '" + prefix + "' is K=" + std::to_string(s.K) + " N=" + std::to_string(s.N) +
                              ", the descriptor says K=" + std::to_string(K) + " N=" + std::to_string(N));
   if (s.group != 64)
     throw std::runtime_error("load_qwen4exp: '" + prefix + ".scales' is g" + std::to_string(s.group) +
-                             ", expected g64 (the export is int4 g64 everywhere)");
+                             ", expected g64 (the export is int" + std::to_string(bits) + " g64 everywhere)");
   for (const std::string& suffix : s.suffixes()) consumed_.insert(prefix + suffix);
   return s;
 }
@@ -376,13 +397,17 @@ void Q4Checkpoint::dense(const Qwen4ExpDesc& d, const std::string& lp, Q4LinearI
       parts.push_back({srcs.back().qweight, srcs.back().scales, srcs.back().N});
       L.src_int4_bytes += int4_src_bytes(srcs.back());
     }
-    out.words.resize(size_t(sh.K / 8) * sh.N);
+    const bool i8 = sh.layout == 4;   // the int8 export's layout 4: [K/4][N] words
+    out.words.resize(size_t(sh.K / (i8 ? 4 : 8)) * sh.N);
     out.scales.resize(size_t(sh.K / 64) * sh.N);
     // gate||up: Qwen3.8-27B's 16-column interleave (prep_silu_mul's gflat / uflat), the rest in column order
-    common::repack_int4_layout0_cols(sh.K, sh.N,
-                                     fl.fuse == model::Fuse::Interleave16 ? common::cols_interleave16(parts[0], parts[1])
-                                                                          : common::cols_concat(parts),
-                                     out.words.data(), out.scales.data());
+    const std::vector<common::ColSource> cols = fl.fuse == model::Fuse::Interleave16
+                                                    ? common::cols_interleave16(parts[0], parts[1])
+                                                    : common::cols_concat(parts);
+    if (i8)
+      common::repack_int8_layout0_cols(sh.K, sh.N, cols, out.words.data(), out.scales.data());
+    else
+      common::repack_int4_layout0_cols(sh.K, sh.N, cols, out.words.data(), out.scales.data());
     return;
   }
   if (fl.fuse == model::Fuse::Interleave16) {   // the MTP head's bf16 gate||up
@@ -454,11 +479,10 @@ void Q4Checkpoint::moe(const Qwen4ExpDesc& d, uint32_t layer, const std::string&
     if (d.forms.shared == Q4Form::Int4) {
       const LinearSrc g = int4(sp + "gate_proj", H, SI), u = int4(sp + "up_proj", H, SI);
       const LinearSrc dn = int4(sp + "down_proj", SI, H);
-      common::repack_int4_layout1_cols(H, 2 * SI,
-                                       common::cols_interleave16({g.qweight, g.scales, g.N}, {u.qweight, u.scales, u.N}),
-                                       reinterpret_cast<uint32_t*>(L.shared.data()));
-      common::repack_int4_layout1_cols(SI, H, common::cols_concat({{dn.qweight, dn.scales, dn.N}}),
-                                       reinterpret_cast<uint32_t*>(L.shared.data() + gu));
+      const auto l1 = d.forms.int8() ? common::repack_int8_layout1_cols : common::repack_int4_layout1_cols;
+      l1(H, 2 * SI, common::cols_interleave16({g.qweight, g.scales, g.N}, {u.qweight, u.scales, u.N}),
+         reinterpret_cast<uint32_t*>(L.shared.data()));
+      l1(SI, H, common::cols_concat({{dn.qweight, dn.scales, dn.N}}), reinterpret_cast<uint32_t*>(L.shared.data() + gu));
       L.src_int4_bytes += int4_src_bytes(g) + int4_src_bytes(u) + int4_src_bytes(dn);
     } else {
       const LinearSrc g = bf16(sp + "gate_proj", H, SI), u = bf16(sp + "up_proj", H, SI);
@@ -528,13 +552,13 @@ void Q4Checkpoint::moe(const Qwen4ExpDesc& d, uint32_t layer, const std::string&
       src.push_back({int4(ep + "gate_proj", H, I), int4(ep + "up_proj", H, I), int4(ep + "down_proj", I, H)});
       for (const LinearSrc& x : src.back()) L.src_int4_bytes += int4_src_bytes(x);
     }
+    // the int8 export's blocks (the MTP head's too) in its 264-u32 tiles
+    const auto l1 = d.forms.int8() ? common::repack_int8_layout1_cols : common::repack_int4_layout1_cols;
     common::parallel_for(E, 0, [&](size_t e) {
       const auto& [g, u, dn] = src[e];
-      common::repack_int4_layout1_cols(H, 2 * I,
-                                       common::cols_interleave16({g.qweight, g.scales, g.N}, {u.qweight, u.scales, u.N}),
-                                       L.gate_up.data() + e * gu_words);
-      common::repack_int4_layout1_cols(I, H, common::cols_concat({{dn.qweight, dn.scales, dn.N}}),
-                                       L.down.data() + e * dn_words);
+      l1(H, 2 * I, common::cols_interleave16({g.qweight, g.scales, g.N}, {u.qweight, u.scales, u.N}),
+         L.gate_up.data() + e * gu_words);
+      l1(I, H, common::cols_concat({{dn.qweight, dn.scales, dn.N}}), L.down.data() + e * dn_words);
     });
     return;
   }
@@ -735,9 +759,55 @@ size_t Q4Checkpoint::unconsumed(std::string* names) const {
   return n;
 }
 
+// The W8A16 export (quantization_config bits 8, the quantizer repo's tools/quantize/quantize_qwen4.sh BITS=8): group
+// 64, sym, no int3 rule or rotation, every extra_config entry bits 16 (left bf16) or bits 8 at g64 sym; read as
+// parse's int4 form with the bits 8 entries taken out, then bits 8.
+namespace {
+QuantConfig check_int8_config(const common::json::Value& config) {
+  using common::json::Value;
+  const Value& qcv = config.at("quantization_config");
+  const Value* gs = qcv.find("group_size");
+  const Value* sy = qcv.find("sym");
+  if (!gs || !gs->is_number() || gs->num() != 64 || !sy || !sy->is_bool() || !sy->boolean())
+    throw std::runtime_error("quantization_config is bits 8 but not group_size 64 sym - this engine reads the int8 "
+                             "export at g64, symmetric (the quantizer repo's tools/quantize/quantize_qwen4.sh BITS=8)");
+  if (qcv.find("expert_rotation"))
+    throw std::runtime_error("quantization_config.expert_rotation on a bits 8 export - the rotation belongs to the int3 "
+                             "routed experts only");
+  Value::Object rules;
+  size_t int8 = 0;
+  if (const Value* ec = qcv.find("extra_config"); ec && ec->is_object())
+    for (const auto& [key, rule] : ec->obj()) {
+      const Value* b = rule.is_object() ? rule.find("bits") : nullptr;
+      const double mb = b && b->is_number() ? b->num() : 8;
+      if (mb == 16) {
+        rules.emplace(key, rule);
+        continue;
+      }
+      const Value* rg = rule.is_object() ? rule.find("group_size") : nullptr;
+      const Value* rs = rule.is_object() ? rule.find("sym") : nullptr;
+      if (mb != 8 || (rg && (!rg->is_number() || rg->num() != 64)) || (rs && (!rs->is_bool() || !rs->boolean())))
+        throw std::runtime_error("quantization_config.extra_config['" + key + "'] is not bits 16 nor int8 g64 sym - "
+                                 "the int8 export quantises every module it packs at int8 g64 symmetric");
+      ++int8;
+    }
+  Value::Object q = qcv.obj();
+  q["bits"] = Value::make_num(4);
+  q["extra_config"] = Value::make_obj(std::move(rules));
+  Value::Object c = config.obj();
+  c["quantization_config"] = Value::make_obj(std::move(q));
+  QuantConfig out = QuantConfig::parse(Value::make_obj(std::move(c)));
+  out.bits = 8;
+  out.extra_int8 = int8;
+  return out;
+}
+}  // namespace
+
 QuantConfig check_qwen4exp_checkpoint_config(const common::json::Value& config) {
   using common::json::Value;
   const Value* qcv = config.find("quantization_config");
+  if (qcv && qcv->is_object())
+    if (const Value* b = qcv->find("bits"); b && b->is_number() && b->num() == 8) return check_int8_config(config);
   const Value* ec = qcv && qcv->is_object() ? qcv->find("extra_config") : nullptr;
   if (!ec || !ec->is_object()) {
     if (qcv && qcv->is_object() && qcv->find("expert_rotation"))

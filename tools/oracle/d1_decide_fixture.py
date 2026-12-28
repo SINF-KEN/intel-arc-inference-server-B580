@@ -25,7 +25,7 @@ and its processor expands each clip's markup (`<|vision_start|>`, `<|audio|>` x 
 
 The model is the snapshot's (d1_ref.model_of); d1's code, tokenizer and calibration come from the Hugging Face
 cache at the pinned revision (d1_ref.d1_code, no weights). Needs transformers 5.19.0 for the tokenizer; torch only
-for d1's pointer and readout tensors. With a transformers that runs without torch (a Mac's x86_64 Python: torch
+for d1's pointer and readout tensors. With a transformers that runs without torch (macOS on x86_64: torch
 2.2), the attention module's registrations (never called here) are stubbed.
 """
 

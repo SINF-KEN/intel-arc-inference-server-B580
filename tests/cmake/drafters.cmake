@@ -51,7 +51,7 @@ if(B70_Q4EXP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
     b70_target_kernel_dir(qwen4exp_dflash_seqs_test)
     target_include_directories(qwen4exp_dflash_seqs_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
     target_link_libraries(qwen4exp_dflash_seqs_test PRIVATE b70_qwen4exp_runtime b70_qwen4exp_prefill b70_dflash_runtime
-      b70_l0)
+      b70_server b70_l0)
     target_compile_options(qwen4exp_dflash_seqs_test PRIVATE -freflection)
     get_property(_q4df_kernels DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels PROPERTY BUILDSYSTEM_TARGETS)
     get_property(_q4df_pf DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels/prefill PROPERTY BUILDSYSTEM_TARGETS)
@@ -61,14 +61,56 @@ if(B70_Q4EXP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
       set(_q4df_cache "$ENV{B70_DATA}/cache/weights")
     endif()
     # floor 8 %: request 0 keeps 16.1 % of its drafts alone (27 of 168)
-    add_test(NAME qwen4exp_dflash_seqs_tp_test COMMAND qwen4exp_dflash_seqs_test ${B70_Q4EXP_SNAPSHOT}
+    add_test(NAME qwen4exp_dflash_seqs_tp_test COMMAND qwen4exp_dflash_seqs_test ${B70_FLASH_NEXT_SNAPSHOT}
       urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids
       tp ${_q4df_cache} floor=8)
     set_tests_properties(qwen4exp_dflash_seqs_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
       SKIP_RETURN_CODE 77 TIMEOUT 3600)
-    # the int3-experts export at 4 and 8 requests: the batched draft (four blocks in 32 rows, eight in 64) and the
-    # row lists (a group's 16-row list; a step over both groups past 4 requests the 32-row list)
-    foreach(_n 4 8)
+    # one card's submit refused in the split drafts and in the verify over two requests; a verify that outlasts its wait
+    add_test(NAME qwen4exp_int3_dflash_refused_tp_test COMMAND qwen4exp_dflash_seqs_test
+      urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound
+      ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp ${_q4df_cache} refused)
+    set_tests_properties(qwen4exp_int3_dflash_refused_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+      SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    # a request paused in its answer and resumed: the ids it writes without the pause
+    add_test(NAME qwen4exp_int3_pause_tp_test COMMAND qwen4exp_dflash_seqs_test
+      urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound
+      ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp ${_q4df_cache} pause)
+    set_tests_properties(qwen4exp_int3_pause_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+      SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    # n-gram rows the drive holds back too long: the requests computed again, the same ids
+    add_test(NAME qwen4exp_int3_drive_tp_test COMMAND qwen4exp_dflash_seqs_test
+      urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound
+      ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp ${_q4df_cache} drive)
+    set_tests_properties(qwen4exp_int3_drive_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+      SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    # a prompt read in cut calls beside a decoding request is the prompt alone, both prompt passes
+    foreach(_pass bf16 int8)
+      string(REPLACE "bf16" "" _arg ${_pass})
+      add_test(NAME qwen4exp_int3_cut_calls_${_pass}_tp_test COMMAND qwen4exp_dflash_seqs_test
+        urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound
+        ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp ${_q4df_cache} cuts ${_arg})
+      set_tests_properties(qwen4exp_int3_cut_calls_${_pass}_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+        SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    endforeach()
+    # a step of several requests with no KV page free for the rows a request's list pads it to
+    foreach(_n 3 16)
+      add_test(NAME qwen4exp_int3_dflash_full_pool${_n}_tp_test COMMAND qwen4exp_dflash_seqs_test
+        urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound
+        ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp ${_q4df_cache} seqs:${_n} full)
+      set_tests_properties(qwen4exp_int3_dflash_full_pool${_n}_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+        SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    endforeach()
+    # the next round's draft submitted behind the running verify
+    add_test(NAME qwen4exp_int3_dflash_behind16_tp_test COMMAND qwen4exp_dflash_seqs_test
+      urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound
+      ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp ${_q4df_cache} seqs:16 behind)
+    set_tests_properties(qwen4exp_int3_dflash_behind16_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+      SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    # the int3-experts export at 4, 8 and 16 requests: the batched draft (four blocks in 32 rows, eight in 64; past 8
+    # requests one pass of 64 rows over all of them, a group of up to eight alone its own) and the row lists (a group's
+    # 16-row list; a step over both groups past 4 requests the 32-row list; past 8 every step of several the 64-row list)
+    foreach(_n 4 8 16)
       add_test(NAME qwen4exp_int3_dflash_seqs${_n}_tp_test COMMAND qwen4exp_dflash_seqs_test
         urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound
         ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp ${_q4df_cache} seqs:${_n} floor=8)
@@ -130,13 +172,15 @@ if(B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES AND B70_DFLASH AND B70_VERIFY_M8 AN
   add_test(NAME qwen4exp_media_test COMMAND qwen4exp_media_test "${B70_QWEN4_MOE_SNAPSHOT}"
     ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids)
   set_tests_properties(qwen4exp_media_test PROPERTIES LABELS "checkpoint;qwen4exp;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
-  # Qwen3.8-Flash-Next's: its export (B70_Q4EXP_SNAPSHOT), the whole model on tp (a load of about 80 s), and 18 layers
-  # on tp with the int8 KV cache and the int8 prompt pass (the _KV8 and _I8S twins).
-  add_test(NAME qwen4exp_media_flash_next_test COMMAND qwen4exp_media_test "${B70_Q4EXP_SNAPSHOT}"
+  # Qwen3.8-Flash-Next's: its export (B70_FLASH_NEXT_SNAPSHOT), the whole model on tp (a load of about 80 s), and again
+  # with the int8 KV cache and the int8 prompt pass (the _KV8 and _I8S twins). Whole, not --layers 18: the int3 experts'
+  # 18-layer truncation picks other first ids at a cut by a near tie the logits' distance does not show (0.0032 against
+  # the 0.005 bar)
+  add_test(NAME qwen4exp_media_flash_next_test COMMAND qwen4exp_media_test "${B70_FLASH_NEXT_SNAPSHOT}"
     ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp)
-  add_test(NAME qwen4exp_media_flash_next_layers_test COMMAND qwen4exp_media_test "${B70_Q4EXP_SNAPSHOT}"
-    ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp kv8 l0-int8 --layers 18)
-  set_tests_properties(qwen4exp_media_flash_next_test qwen4exp_media_flash_next_layers_test
+  add_test(NAME qwen4exp_media_flash_next_int8_test COMMAND qwen4exp_media_test "${B70_FLASH_NEXT_SNAPSHOT}"
+    ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp kv8 l0-int8)
+  set_tests_properties(qwen4exp_media_flash_next_test qwen4exp_media_flash_next_int8_test
     PROPERTIES LABELS "checkpoint;qwen4exp;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
   # Host: a request's images as the qwen4exp walks read them (runtime/qwen4exp/qwen4exp_media.h): each token's (t, h, w),
   # every chunk start's lead rows and staged rows, where a decode list may run, set_media's refusals.
@@ -174,6 +218,11 @@ if(B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES AND B70_DFLASH AND B70_VERIFY_M8 AN
         RadixArk/Qwen4-35B-A3B-Dflash2 ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode})
       set_tests_properties(qwen4_moe_dflash_seqs_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
         SKIP_RETURN_CODE 77 TIMEOUT 1800)
+      # n-gram rows the drive holds back too long: the requests computed again, the same ids
+      add_test(NAME qwen4_moe_drive_${mode}_test COMMAND qwen4exp_dflash_seqs_test "${B70_QWEN4_MOE_SNAPSHOT}"
+        RadixArk/Qwen4-35B-A3B-Dflash2 ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} drive)
+      set_tests_properties(qwen4_moe_drive_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+        SKIP_RETURN_CODE 77 TIMEOUT 1800)
       # three requests in a step: at K 3, then one at 8 rows and two at 4
       add_test(NAME qwen4_moe_dflash_seqs3_${mode}_test COMMAND qwen4exp_dflash_seqs_test "${B70_QWEN4_MOE_SNAPSHOT}"
         RadixArk/Qwen4-35B-A3B-Dflash2 ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} seqs:3)
@@ -185,11 +234,83 @@ if(B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES AND B70_DFLASH AND B70_VERIFY_M8 AN
       set_tests_properties(qwen4_moe_dflash_seqs_kv8_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
         SKIP_RETURN_CODE 77 TIMEOUT 1800)
     endforeach()
-    # tp at eight requests: two row groups, a step over both on the 32-row list with requests idle in it
+    # the next round's draft submitted behind the running verify
+    foreach(_form one:2 one:8 tp:2 tp:16)
+      string(REPLACE ":" ";" _form ${_form})
+      list(GET _form 0 mode)
+      list(GET _form 1 _n)
+      if(mode STREQUAL "tp" AND NOT B70_TP)
+        continue()
+      endif()
+      add_test(NAME qwen4_moe_dflash_behind${_n}_${mode}_test COMMAND qwen4exp_dflash_seqs_test
+        "${B70_QWEN4_MOE_SNAPSHOT}" urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound
+        ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} seqs:${_n} behind)
+      set_tests_properties(qwen4_moe_dflash_behind${_n}_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+        SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    endforeach()
+    # a prompt read in cut calls beside a decoding request is the prompt alone, both prompt passes
+    foreach(_form one:bf16 one:int8 tp:bf16 tp:int8)
+      string(REPLACE ":" ";" _mp ${_form})
+      list(GET _mp 0 mode)
+      list(GET _mp 1 _pass)
+      string(REPLACE "bf16" "" _arg ${_pass})
+      add_test(NAME qwen4_moe_cut_calls_${_pass}_${mode}_test COMMAND qwen4exp_dflash_seqs_test
+        "${B70_QWEN4_MOE_SNAPSHOT}" RadixArk/Qwen4-35B-A3B-Dflash2 ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids
+        ${mode} cuts ${_arg})
+      set_tests_properties(qwen4_moe_cut_calls_${_pass}_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+        SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    endforeach()
+    # a step of several requests with no KV page free for the rows a request's list pads it to
+    foreach(_form one:3 one:8 tp:3 tp:16)
+      string(REPLACE ":" ";" _mn ${_form})
+      list(GET _mn 0 mode)
+      list(GET _mn 1 _n)
+      if(mode STREQUAL "tp" AND NOT B70_TP)
+        continue()
+      endif()
+      add_test(NAME qwen4_moe_dflash_full_pool${_n}_${mode}_test COMMAND qwen4exp_dflash_seqs_test
+        "${B70_QWEN4_MOE_SNAPSHOT}" urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound
+        ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} seqs:${_n} full)
+      set_tests_properties(qwen4_moe_dflash_full_pool${_n}_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+        SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    endforeach()
+    # the same on tp with --prefill-backend l0-int8 (the prompt pass's int8 linears: each request's pass bitwise itself
+    # alone within the backend)
+    if(B70_TP)
+      add_test(NAME qwen4_moe_dflash_seqs_int8_tp_test COMMAND qwen4exp_dflash_seqs_test "${B70_QWEN4_MOE_SNAPSHOT}"
+        RadixArk/Qwen4-35B-A3B-Dflash2 ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp int8)
+      set_tests_properties(qwen4_moe_dflash_seqs_int8_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+        SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    endif()
+    # a request paused in its answer and resumed: the ids it writes without the pause
+    foreach(mode one tp)
+      if(mode STREQUAL "tp" AND NOT B70_TP)
+        continue()
+      endif()
+      add_test(NAME qwen4_moe_pause_${mode}_test COMMAND qwen4exp_dflash_seqs_test "${B70_QWEN4_MOE_SNAPSHOT}"
+        urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode}
+        pause)
+      set_tests_properties(qwen4_moe_pause_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+        SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    endforeach()
+    # one card at eight requests: a step over both groups on the 32-row list, and at K 0 / K <= 1 on the narrow lists (1 or
+    # 2 rows a request)
+    add_test(NAME qwen4_moe_dflash_seqs8_one_test COMMAND qwen4exp_dflash_seqs_test "${B70_QWEN4_MOE_SNAPSHOT}"
+      RadixArk/Qwen4-35B-A3B-Dflash2 ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids one seqs:8)
+    set_tests_properties(qwen4_moe_dflash_seqs8_one_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+      SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    # tp at eight requests: two row groups, a step over both on the 32-row list with requests idle in it; at 16 (our int4
+    # drafter: its passes over every request) every step of several on the 64-row list (both: at K 0 / K <= 1 the narrow
+    # lists)
     if(B70_TP)
       add_test(NAME qwen4_moe_dflash_seqs8_tp_test COMMAND qwen4exp_dflash_seqs_test "${B70_QWEN4_MOE_SNAPSHOT}"
         RadixArk/Qwen4-35B-A3B-Dflash2 ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp seqs:8)
       set_tests_properties(qwen4_moe_dflash_seqs8_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+        SKIP_RETURN_CODE 77 TIMEOUT 1800)
+      add_test(NAME qwen4_moe_dflash_seqs16_tp_test COMMAND qwen4exp_dflash_seqs_test "${B70_QWEN4_MOE_SNAPSHOT}"
+        urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp
+        seqs:16)
+      set_tests_properties(qwen4_moe_dflash_seqs16_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
         SKIP_RETURN_CODE 77 TIMEOUT 1800)
     endif()
   endif()
@@ -272,11 +393,11 @@ if(B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES AND B70_DFLASH AND B70_VERIFY_M8 AN
       set(_fn_cache --weights-cache "$ENV{B70_DATA}/cache/weights")
     endif()
     add_test(NAME qwen4exp_verify_rows_bitwise_flash_next_tp_test COMMAND qwen4exp_verify_rows_bitwise_test
-      ${B70_Q4EXP_SNAPSHOT} urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound tp ${_fn_cache})
+      ${B70_FLASH_NEXT_SNAPSHOT} urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound tp ${_fn_cache})
     add_test(NAME qwen4exp_verify_rows_bitwise_images_flash_next_tp_test COMMAND qwen4exp_verify_rows_bitwise_test
-      ${B70_Q4EXP_SNAPSHOT} urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound tp --prompts images ${_fn_cache})
+      ${B70_FLASH_NEXT_SNAPSHOT} urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound tp --prompts images ${_fn_cache})
     add_test(NAME qwen4exp_verify_rows_bitwise_flash_next_mtp_tp_test COMMAND qwen4exp_verify_rows_bitwise_test
-      ${B70_Q4EXP_SNAPSHOT} mtp tp ${_fn_cache})
+      ${B70_FLASH_NEXT_SNAPSHOT} mtp tp ${_fn_cache})
     set_tests_properties(qwen4exp_verify_rows_bitwise_flash_next_tp_test
       qwen4exp_verify_rows_bitwise_flash_next_mtp_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
     set_tests_properties(qwen4exp_verify_rows_bitwise_images_flash_next_tp_test PROPERTIES
@@ -286,8 +407,7 @@ endif()
 # ==== Qwen4-35B-A3B's DFlash 2 drafter ==== (end) ====
 
 # ==== Kolibri DSpark: speculative decoding for Kolibri-1 (label kolibri) ==== (begin) ====
-# intuit/Kolibri-1-dspark beside Kolibri-1 (docs/17-running-models.md "Kolibri-1 with DSpark"). Host tests run on the Mac's
-# build tree and the test machine's; the card tests wait for the first run (after Flash-Next).
+# intuit/Kolibri-1-dspark beside Kolibri-1. Host tests, then the card's.
 # The descriptor: the speculators config -> the DSpark form, held to its kernels and to Kolibri-1. Host only.
 add_executable(dspark_desc_test model/dspark_desc_test.cc)
 target_include_directories(dspark_desc_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)

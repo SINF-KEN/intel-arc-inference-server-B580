@@ -6,6 +6,8 @@
 #include <numeric>
 #include <string>
 
+#include "common/parallel_for.h"
+
 namespace audio {
 
 std::vector<float> mono(const Clip& clip) {
@@ -57,7 +59,7 @@ std::vector<float> resample(std::span<const float> samples, uint32_t rate, uint3
   // p (output sample f x new + p) is the sum over k of padded[f x old + k] x kernel[p][k]
   const size_t n = samples.size(), out_len = resampled_length(n, rate, target);
   std::vector<float> out(out_len);
-  for (size_t j = 0; j < out_len; ++j) {
+  const auto sample = [&](size_t j) {
     const size_t f = j / nw, p = j % nw;
     const int64_t start = int64_t(f) * old - width;   // the input sample under tap 0
     const float* h = &kernel[p * taps];
@@ -69,7 +71,11 @@ std::vector<float> resample(std::span<const float> samples, uint32_t rate, uint3
       for (size_t u = 0; u < 4; ++u) acc[u] += double(samples[size_t(start + int64_t(k + u))]) * double(h[k + u]);
     for (; k < k1; ++k) acc[0] += double(samples[size_t(start + int64_t(k))]) * double(h[k]);
     out[j] = float((acc[0] + acc[1]) + (acc[2] + acc[3]));
-  }
+  };
+  constexpr size_t kSamplesPerTask = 8192;   // the output samples share nothing
+  common::parallel_for((out_len + kSamplesPerTask - 1) / kSamplesPerTask, 0, [&](size_t task) {
+    for (size_t j = task * kSamplesPerTask; j < std::min(out_len, (task + 1) * kSamplesPerTask); ++j) sample(j);
+  });
   return out;
 }
 

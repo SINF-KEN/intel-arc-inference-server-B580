@@ -6,7 +6,7 @@
 // Three things are pinned here:
 //   1. the sizes reproduce buffers_test's hand-computed table byte for byte (the
 //      device test pins the same numbers against real allocations);
-//   2. the plan reproduces measured 131072 line wherever the formula
+//   2. the plan reproduces the card's measured 131072 line wherever the formula
 //      covers it - KV, decode state, prefill scratch and int8 exactly, the model as
 //      the measured load total with its RoPE table re-sized;
 //   3. max_len_that_fits's contract: a multiple of 256, at most the cap, fits with the
@@ -86,7 +86,7 @@ void check_sizes_qwen38() {
   CHECK_EQ(m.gdn_spec, size_t{3} * 150994944);
   CHECK_EQ(m.kv_k, size_t{33554432});
   // hh at 64 + 1 rows, hctl 832 B; the deferred GDN rows and the deep lists' chain scratch are Engine's own
-  // (EngineSizes, no longer a `deep` term of MtpSizes without an MtpBuffers member)
+  // (EngineSizes).
   CHECK_EQ(m.total(), size_t{523176128 + 81920 + 491520 + 640});
   const runtime::EngineSizes e = runtime::EngineDims::sizes(q, runtime::KvCache::Bf16, 1, true, false);
   CHECK_EQ(e.gdn_pend + e.gdn_x + e.conv_x, size_t{103022592 + 150994944 + 47185920});
@@ -117,20 +117,15 @@ void check_sizes_qwen38() {
   CHECK_EQ(runtime::int8_scratch_sizes(17408, runtime::PrefillScratchDims::kCDefault).total(), size_t{35651584 + 8192 + 17825792});
   CHECK_EQ(runtime::int8_scale_bytes(q),
            size_t{8} * (64 * (34816 + 5120) + 48 * (16384 + 5120) + 16 * (14336 + 5120)));
-  // = 84,680,704 B, measured "int8 0.085 GB" with all four int4 linears h8.
+  // = 84,680,704 B, "int8 0.085 GB" in the memory line, with all four int4 linears h8.
   CHECK_EQ(runtime::int8_scratch_sizes(17408, runtime::PrefillScratchDims::kCDefault).total() + runtime::int8_scale_bytes(q),
            size_t{84680704});
 }
 
-// measured on the card at 131072 (bf16 head, l0-int8, no MTP, before the
-// first prefill): "memory: model 18.116 GB, kv 8.590 GB, decode state 0.590 GB,
-// prefill scratch 0.700 GB, int8 0.085 GB, total 28.081 GB of 32.530 GB".
+// The memory plan at 131072 (bf16 head, l0-int8, no MTP, before the first prefill).
 void check_spec6_line() {
-  // Measured before decode attention v2, with decode attention v1's attn_part (405,798,912 B at 131072, decode
-  // state 0.590 GB, total 28.081 GB); v1 is gone (zero-config cleanup), so the plan is v2's: the
-  // same engine with 0.399 GB less decode state.
-  const runtime::PrefillPath i8{true, PrefillBackend::L0Int8};   // measured on l0-int8, then the default
-  // measured with the down's operand from bf16 rows (B70_FP32_OPS=none: no fp32 SwiGLU rows in the int8 term)
+  const runtime::PrefillPath i8{true, PrefillBackend::L0Int8};
+  // the down's operand from bf16 rows (B70_FP32_OPS=none: no fp32 SwiGLU rows in the int8 term)
   runtime::prefill::testing::set_fp32_ops(0);
   const runtime::MemoryPlan p = runtime::plan(model::qwen38(), 131072, false, kQwenBf16Weights, i8);
   runtime::prefill::testing::set_fp32_ops(runtime::prefill::kFp32OpsDefaults);
@@ -143,10 +138,9 @@ void check_spec6_line() {
   // gdn_state + conv_ring + control + DecodeScratch with v2's attn_part.
   CHECK_EQ(p.decode_state, size_t{150994944 + 31457280 + 832} + 2 * (68652864 - 50724864 + 6340608));
   CHECK_EQ(p.decode_state, size_t{230990272});
-  // l0-int8's short chunks walk the slab (lazy) - prefill scratch 0.700 -> 0.735 GB against the measured
-  // line; int8 0.085 GB as measured (every prompt linear's column scales).
-  // + a pass's 8 head rows and the split flash's partials (64 spans x 24 q-heads x 128 rows x 258 floats)
-  CHECK_EQ(p.prefill_scratch, size_t{700563352} + 35651584 + 125829120 + 8 * 5120 * 2 + 202899456);
+  // l0-int8's short chunks walk the slab (lazy); int8 0.085 GB (every prompt linear's column scales).
+  // + a pass's head rows and the split flash's partials (64 spans x 24 q-heads x 128 rows x 258 floats)
+  CHECK_EQ(p.prefill_scratch, size_t{700563352} + 35651584 + 125829120 + runtime::kMaxPassRuns * 5120 * 2 + 202899456);
   // flash attention, no MTP: the slab, a||b's GEMM slabs and the split's partials
   CHECK_EQ(p.prefill_lazy, size_t{35651584} + 125829120 + 202899456);
   CHECK_EQ(p.int8, size_t{84680704});
@@ -167,9 +161,9 @@ void check_paths() {
   // no GDN slots (the lists keep the rows pending); one snapshot staging instead (EngineSizes::snap_stage)
   CHECK_EQ(mtp.mtp_buffers, runtime::MtpDims::sizes(65536, q).total() - size_t{3} * 150994944);
   const size_t stage = runtime::EngineDims::sizes(q, runtime::default_kv_cache(), 1, true, false).snap_stage;
-  // + a prompt pass's further runs' rows 0 (runtime::kMaxPassRuns - 1)
+  // + a prompt pass's further parts' rows 0 (runtime::kMaxPassParts - 1)
   CHECK_EQ(mtp.mtp_hidden, runtime::mtp_prefill_hidden_bytes(q, runtime::PrefillScratchDims::kCDefault) +
-                               (runtime::kMaxPassRuns - 1) * size_t{q.hidden} * 2);
+                               (runtime::kMaxPassParts - 1) * size_t{q.hidden} * 2);
   // with the head on bf16 KV the decode scratch holds the deep verify lists' 64 rows, not 16.
   CHECK_EQ(mtp.deep, size_t{103022592 + 150994944 + 47185920});   // Engine's, with the head
   // + the verify lists' head choice word (64 B, EngineSizes::head_gate) and the snapshot staging
@@ -488,7 +482,7 @@ void check_chunk_cap() {
                runtime::plan(q, 65536, false, kQwenInt8Weights, i8c2, runtime::KvCache::Bf16, dr).drafter_taps,
            size_t{104857600});
 
-  // Ruling (i), context first: --max-len auto plans at 2048, and 4096 is taken only
+  // Context first: --max-len auto plans at 2048, and 4096 is taken only
   // when the plan at the session's max_len has room for it anyway.
   struct Row {
     const model::ModelDesc* d;
@@ -538,7 +532,7 @@ void check_chunk_cap() {
       }
     }
 
-  // The 2026-11-24 decision (cli::planned_chunk_cap): --max-len auto on the bf16 prompt pass plans at 4096 - a shorter
+  // cli::planned_chunk_cap: --max-len auto on the bf16 prompt pass plans at 4096 - a shorter
   // auto context below the trained one, and the chunk cap chosen at it is 4096.
   for (const Row& r : rows) {
     const runtime::PrefillPath at2{true, PrefillBackend::L0, 2048}, at4{true, PrefillBackend::L0, 4096};

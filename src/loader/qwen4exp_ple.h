@@ -12,15 +12,15 @@
 #include "loader/safetensors.h"
 #include "model/qwen4exp.h"
 
-// Qwen3.8-Flash-Next's PLE n-gram table on the host - the int8 file (tools/quantize/
-// qwen4exp/ple_int8.py, proposal as built) read by mmap, checked against the descriptor, and
+// Qwen3.8-Flash-Next's PLE n-gram table on the host - the int8 file (the quantizer repo's
+// tools/quantize/qwen4exp/ple_int8.py) read by mmap, checked against the descriptor, and
 // copied into 16 + 16 host-USM ranges the device reads zero-copy (q4_ple_gather
 // dereferences them through the device pointer table `ptrs`, by an index it computes itself).
 //
-// **Why per head.** One 51.8 GB allocation would exceed the largest pinned allocation ever measured (48 GiB,
-// the prefix-cache probe of 2026-09-27); head h's rows [offset_h, offset_h + prime_h) are contiguous in
-// the hash's id space, so each head is one ~3.2 GB range (+ its scales), the "PLE table's shards" - and the allocation, the pointer passing and the load-time checks below are the mechanism
-// expert mirror reuses.
+// **Why per head.** The table is 51.8 GB, more than one pinned allocation is relied on to hold; head h's rows
+// [offset_h, offset_h + prime_h) are contiguous in the hash's id space, so each head is one ~3.2 GB range (+ its
+// scales), the "PLE table's shards" - and the allocation, the pointer passing and the load-time checks below are the
+// mechanism the expert mirror reuses.
 //
 // The file (one safetensors set, an index json): per head h `ple.h<h>.q` I8 [prime_h][dim] and
 // `ple.h<h>.s` F32 or BF16 [prime_h] (one dtype for all heads), `ple.layer_multipliers` I64 [3],
@@ -71,7 +71,7 @@ struct Q4PleHost {
 // its size. Throws naming the tensor and both values.
 void check_q4_ple(const model::Qwen4ExpDesc& d, const Q4PleHost& h);
 
-// The host-memory rule (the measured pinned cap's): the table must fit in MemAvailable less a margin,
+// The host-memory rule: the table must fit in MemAvailable less a margin,
 // q4_host_margin_bytes(): 16 GiB, or B70_HOST_MARGIN_GB (an integer 1..64, GiB; any other value throws). Throws naming
 // both numbers; `mem_available` 0 = unknown (no /proc/meminfo): passes.
 inline constexpr size_t kQ4PleHostMargin = size_t(16) << 30;
@@ -84,11 +84,12 @@ bool q4_host_fits(size_t pinned_bytes, size_t mem_available);
 // The PLE table's pinned host bytes: the whole table, or under --n-gram-location ssd its scales and the reader's row cache.
 size_t q4_ple_pinned_bytes(const Q4PleHost& h, bool ssd);
 void check_q4_host_fit(size_t ple_bytes, size_t mirror_bytes, size_t prefix_bytes, size_t mem_available);
-// MemAvailable from /proc/meminfo in bytes; 0 when unreadable (not Linux).
+// The host memory the process may still take (common/host_memory.h: MemAvailable, less under a cgroup limit) in bytes; 0
+// when unknown.
 size_t q4_mem_available();
 
 // "<snapshot>/ple-int8/" (shipped inside our model repo), else "<snapshot>-ple-int8/" (the snapshot path without its
-// trailing slash; made once by ple_int8.py; the zero-config cleanup removed B70_Q4_PLE and --ple-dir). Throws,
+// trailing slash; made once by ple_int8.py). Throws,
 // naming the directory and ple_int8.py's command line, when it holds no model.safetensors.index.json.
 std::string q4_ple_dir(const std::string& snapshot_dir);
 

@@ -52,7 +52,7 @@ void check_split_planned(const runtime::MemoryPlan& p, const model::ModelDesc& d
 
 void check_one_sequence() {
   const model::ModelDesc& q = model::qwen38();
-  // SlotDims and MtpDims at one sequence: nothing more than today.
+  // SlotDims and MtpDims at one sequence: nothing more.
   CHECK_EQ(runtime::SlotDims::sizes(q, 1, true).total(), size_t{0});
   CHECK_EQ(runtime::MtpDims::hh_rows(1), runtime::DecodeScratchDims::kDeepM + 1);
   CHECK_EQ(runtime::MtpDims::sizes(16384, q, KvCache::Bf16, 4, 1).total(),
@@ -72,7 +72,8 @@ void check_decided_layout() {
   // one sequence's hh rows (65) now outnumber four slots' (60)
   const int64_t hh = (int64_t(runtime::MtpDims::hh_rows(4)) - runtime::MtpDims::hh_rows(1)) * q.hidden * 2;
   const size_t ctl = runtime::SlotDims::sizes(q, 4, true).controls;
-  CHECK_EQ(ctl, size_t{10} * 832 + 3 * 1024);   // Control 832 B, a row table 32 rows
+  // 10 Controls of 832 B, 4 tables of 32 rows x 32 B: the main rows', their draft trees', the head's and the row draft's
+  CHECK_EQ(ctl, size_t{10} * 832 + 4 * 1024);
   // the decode scratch at the 32-row lists' rows, not the 16 one sequence's int8 plan has
   const size_t wide = runtime::DecodeScratchDims::sizes(229376, q, 32).total() - runtime::DecodeScratchDims::sizes(229376, q).total();
   const size_t pages = size_t(runtime::pool_table_pages(s)) * 4;   // the page table, 4 x 64 entries
@@ -125,7 +126,7 @@ void check_decided_layout() {
 }
 
 // the KV page pool. Its KV is plan()'s at the pool's positions; the pool that fits is the
-// most pages that fit; the sizes at 2 / 3 / 4 requests, bf16 and int8, are printed (the startup lines' numbers).
+// most pages that fit; the sizes at 2 .. 8 requests, bf16 and int8, are printed (the startup lines' numbers).
 void check_pool() {
   const model::ModelDesc& q = model::qwen38();
   const size_t w = kQwenInt8Weights + kMtpWeights;
@@ -159,8 +160,8 @@ void check_pool() {
   const std::string line = runtime::describe(runtime::plan_pool(q, {4, 70, 143360}, true, w, {}, KvCache::Bf16), kDevice,
                                              kReserve);
   CHECK(line.find("4 requests sharing a KV pool of 70 pages of 2048, one up to 143360") != std::string::npos);
-  // Caller bugs: one sequence (plan() itself), five, a cap off the grid or past the pool. Refused: a limit below one
-  // quantum.
+  // Caller bugs: one sequence (plan() itself), one past a card's slots, a cap off the grid or past the pool. Refused: a
+  // limit below one quantum.
   const auto throws = [](auto f) {
     try {
       f();
@@ -170,7 +171,7 @@ void check_pool() {
     return false;
   };
   CHECK(dies([&] { runtime::plan_pool(q, {1, 64, 131072}, true, w); }));
-  CHECK(dies([&] { runtime::plan_pool(q, {5, 64, 131072}, true, w); }));
+  CHECK(dies([&] { runtime::plan_pool(q, {runtime::SlotDims::kMaxSeqs + 1, 64, 131072}, true, w); }));
   CHECK(dies([&] { runtime::plan_pool(q, {4, 64, 131000}, true, w); }));
   CHECK(dies([&] { runtime::plan_pool(q, {4, 64, 131072 + 256}, true, w); }));
   CHECK(throws([&] { runtime::pool_that_fits(q, 4, true, w, kDevice, kReserve, 255); }));
@@ -217,9 +218,11 @@ void check_mtp_combinations() {
             CHECK_EQ(pp.mtp_buffers,
                      runtime::MtpDims::sizes(pp.max_len, q, kv, runtime::MtpDims::kSlots, n, true).total());
             CHECK_EQ(runtime::SlotDims::sizes(q, n, false).states, size_t(n - 1) * state);
-            if (limit == 32768) {   // the explicit default: n requests of it
-              CHECK_EQ(s.cap, 32768u);
-              CHECK_EQ(s.pages, n * (32768 / runtime::kKvPage));
+            if (limit == 32768) {   // the explicit default: n requests of it, or the pool that fits (8 on bf16 KV: 71
+              CHECK_EQ(s.cap, 32768u);                                          // pages, the requests share them)
+              CHECK(s.pages >= 32768 / runtime::kKvPage && s.pages <= n * (32768 / runtime::kKvPage));
+              if (s.pages < n * (32768 / runtime::kKvPage))
+                CHECK(s.pages >= runtime::pool_that_fits(q, n, true, w, kDevice, kReserve, kTrained, path, kv).pages);
               continue;
             }
             const runtime::PoolShape old =

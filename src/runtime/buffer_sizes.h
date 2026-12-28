@@ -9,9 +9,8 @@
 // device-free arithmetic (the max_len auto amendment). There is ONE
 // source for each size: the buffer constructors in buffers.cc and int8.cc allocate
 // exactly what these functions return, and runtime/memory_plan.h adds them up before
-// anything is allocated. A planner that kept its own copy of the formulas would agree
-// with the allocations until the first buffer change, and then plan a context that
-// does not fit - so it does not keep one.
+// anything is allocated. The planner keeps no copy of the formulas: a copy that differed
+// would plan a context that does not fit.
 //
 // The constants the sizes are built from live here for the same reason: the buffer
 // classes in buffers.h inherit them from the `*Dims` bases below, so
@@ -30,7 +29,7 @@ using EngSnap = gs::Snapshot<EngineSnap>;
 
 // --- the KV cache's form --------------------------------------------------
 
-// `--kv-cache bf16|int8`. bf16 is today's cache, bit for bit. int8 is the
+// `--kv-cache bf16|int8`. bf16 stores the rows as computed. int8 is the
 // `rotkv` scheme (src/common/kv8.h, src/kernels/kv8.cl): every K and V row
 // rotated by the same 256-point Hadamard and stored as int8 with one fp16 scale per
 // (position, kv head). `B70_KV_CACHE=bf16|int8` sets the default (read at each call,
@@ -58,8 +57,7 @@ struct KvLayer {
 //   rows    [layers][max_len][kv_heads][256]   bf16 (2 B) or int8 (1 B)
 //   scales  [layers][max_len][kv_heads]        fp16, int8 only, after EVERY layer's rows
 //
-// At bf16 the scale region is empty and the rows are exactly today's allocation, so a
-// layer's rows start where they always did. At int8 a position of one layer is
+// At bf16 the scale region is empty. At int8 a position of one layer is
 // kv_heads x (256 + 2) B: 1032 B on Qwen3.8 against 2048.
 struct KvLayout {
   KvCache form = KvCache::Bf16;
@@ -137,14 +135,13 @@ struct DecodeScratchDims {
   // the one-card deep verify lists' rows (32 and 64): what one sequence's hh rows are sized for, and the
   // decode scratch on an engine that can build those lists (rows()); every other engine's scratch keeps kWideM.
   static constexpr uint32_t kDeepM = 64;
-  // the row lists across sequences reach 32 rows (16 and 32 beside today's 2..8) on Qwen3.8 with a
+  // the row lists across sequences reach 32 rows (16 and 32 beside 2..8) on Qwen3.8 with a
   // proposer - the decode scratch of such an engine (rows()), its row tables, the rows' hh and tap rows.
   static constexpr uint32_t kWideRowsM = 32;
-  // KV positions per `attn_decode` work-group - cut
-  // from 256 to 64. Since the zero-config cleanup (2026-11-06) decode attention v1
-  // (attn.cl's attn_decode / attn_reduce) is no engine's: it survives only as the
+  // KV positions per `attn_decode` work-group. Decode attention v1
+  // (attn.cl's attn_decode / attn_reduce) is the
   // test-only reference attn_v2_test grades v2 against (and attn_test grades it), at
-  // max_len 4096 / 131072, and this is its block size. The text below is its history. It is the ONE home for the number on the host: `attn_part`
+  // max_len 4096 / 131072, and this is its block size. It is the ONE home for the number on the host: `attn_part`
   // below is strided by `max_len / kAttnBlock` blocks, capture.cc launches
   // `attn_decode` with exactly that many, and it is the `_B64` half of both
   // compiled variant names (`kernels::attn_decode_variant`), so a value here
@@ -161,26 +158,9 @@ struct DecodeScratchDims {
   // built kernel set, so a CPU-only build or a host-side review sees a
   // disagreement not at all. `kNormGroups` below has exactly the same shape
   // (here, CMake's `FOLD_G`/`NORM_G`, and `prep.cl`'s own `#define FOLD_G 20`
-  // fallback). A device-free cross-check - a static_assert or a generated
-  // header - is recorded as spec-1.6 work and is deliberately NOT added here.
+  // fallback).
   //
-  // **64 is measured, not derived - but it is not a knee either.** docs/15 part 2's
-  // `F + fill·P` fit predicted 214.5 µs/launch at a 128-position block; the
-  // retile measured 296.684. So the block size was swept in situ at depth 4096
-  // instead - `attn_decode` µs/launch, then the attn family's ms/token:
-  //
-  //     B256 369.988 / 6.058   B128 296.684 / 4.931
-  //     B64  224.046 / 3.839   B32  203.837 / 3.769
-  //
-  // B32's family total is **0.070 ms/token better than B64**, so there is no
-  // crossover to point at: the step-Σ difference that once looked like one
-  // (+19.5 µs) is inside the +0.283% drift the untouched launches showed
-  // between those two runs. 64 is chosen because the marginal gain has
-  // collapsed (−1.127, −1.092, −0.070 ms/token for the three halvings, the last
-  // about a third of one run's drift), because `attn_reduce` is on a steep ramp
-  // (80 → 127 → 196 → 450 µs/step), and because B32 would double `attn_part`
-  // again - 50.7 → 101.4 MB, per-step scratch 77.6 → 128.3 MB - to buy that
-  // 0.070 ms. docs/12 "Decode attention" → Measured carries the arithmetic.
+  // 64: a smaller block costs `attn_reduce` more than it saves in `attn_decode`, and doubles `attn_part`.
   static constexpr uint32_t kAttnBlock = 64;
   // decode attention v2's work-groups per kv head, TGT in
   // src/kernels/attn_v2.cl and `_T32` in its variant name. v2 walks a row of L keys in
@@ -199,7 +179,7 @@ struct DecodeScratchDims {
   //
   // 20 at kHidden = 5120 is one element per lane in a 256-lane work-group:
   // 320 subgroups against the single-work-group kernel's 16, which is the axis
-  // docs/15, "What the measurement says that nothing else did" measured as the one that pays.
+  // a norm launch scales on.
   static constexpr uint32_t kNormGroups = 20;
 
   // the decode scratch's rows - kDeepM where the deep verify lists can be built (one sequence, the MTP head
@@ -255,8 +235,10 @@ static_assert(gs::sizes_problem<PrefillLazySizes, EngineSnap>().empty(),
 static_assert(gs::sizes_problem<PrefillScratchSizes, EngineSnap>().empty(),
               gs::sizes_problem<PrefillScratchSizes, EngineSnap>());
 
-// The prompt pass's GDN a||b on the dense GEMM (prefill::ab_on_gemm): Qwen3.8 at
-// its one-card GDN heads (16 / 48; a tensor-parallel card's 8 / 24 keep the GEMV).
+// Qwen3.8's GDN heads: 16 / 48 on one card, 8 / 24 on a tensor-parallel one. Both run the prompt pass's bundled GDN
+// forms (prefill::gdn_chunk).
+bool prefill_gdn_bundle(const model::ModelDesc& desc);
+// The prompt pass's GDN a||b on the dense GEMM (prefill::ab_on_gemm): Qwen3.8 at those heads.
 bool prefill_ab_on_gemm(const model::ModelDesc& desc);
 // the persistent pf_gemm B slabs of layers [first, last) - every GDN layer's a||b, bf16
 // [hidden][pf_route_slab_pitch(N)] (PrefillScratch::gemm_slab; Qwen3.8 48 x 2.5 MiB). 0 when prefill_ab_on_gemm
@@ -265,10 +247,9 @@ size_t route_slab_bytes(const model::ModelDesc& desc, uint32_t first, uint32_t l
 
 struct PrefillScratchDims {
   // the chunk's row count is a SESSION value, the chunk cap - kCDefault (2048
-  // by default), kCMax (4096), kCLong (8192) or kCHuge (16384) - and every per-chunk buffer is sized by it. There is no
-  // single kC any more: a site that bounds a chunk asks the scratch it writes
-  // (PrefillScratch::chunk_cap(), Int8State::chunk_cap()).
-  static constexpr uint32_t kCDefault = 2048;        // (was 4096)
+  // by default), kCMax (4096), kCLong (8192) or kCHuge (16384) - and every per-chunk buffer is sized by it. A site that
+  // bounds a chunk asks the scratch it writes (PrefillScratch::chunk_cap(), Int8State::chunk_cap()).
+  static constexpr uint32_t kCDefault = 2048;
   static constexpr uint32_t kCMax = 4096;
   static constexpr uint32_t kCLong = 8192, kCHuge = 16384;   // the wider caps (--prefill-chunk 8k, 16k)
   static constexpr uint32_t kGdnChunk = 64;          // the FLA intra-chunk size
@@ -293,8 +274,8 @@ uint32_t prefill_chunk_cap_for(uint32_t chunk, const model::ModelDesc& desc);
 // The cap an engine uses when nobody set one (Engine::set_prefill_chunk_cap):
 // kCDefault. Only a test moves it, for its whole process (testing:: below, through the
 // `--chunk-cap N` argument of tests/chunk_cap_arg.h) - how the gate tests run the same
-// binaries at 4096. No CLI flag, server option or environment variable reaches it
-// 2026-11-03: no new engine env vars): the CLIs choose the cap themselves (cli/max_len.h).
+// binaries at 4096. No CLI flag, server option or environment variable reaches it: the CLIs choose the cap
+// themselves (cli/max_len.h).
 uint32_t default_prefill_chunk_cap();
 namespace testing {
 // Test-only seam: kCDefault or kCMax, else std::invalid_argument. Never called by src/.
@@ -333,8 +314,8 @@ struct MtpDims {
   // `slots`: the GDN state slots, kSlots for every engine; only
   // tools/probe/probe_mtp_steps' M = 5..8 lists ask for more (gdn_spec grows by one
   // gdn_state per slot). Must be in [kSlots, kMaxSlots].
-  // `seqs`: the engine's sequence slots (SlotDims below; 1 = today's engine, every
-  // size unchanged). Each further sequence adds its kSlots GDN states to gdn_spec (after the
+  // `seqs`: the engine's sequence slots (SlotDims below; 1 = one request).
+  // Each further sequence adds its kSlots GDN states to gdn_spec (after the
   // first sequence's kSlots - 1: sequence q's state k is GDN index q x kSlots + k, index 0 being
   // PersistentBuffers::gdn_state and index i > 0 gdn_spec's state i - 1 - the row lists' GDN
   // index) and its hh rows (hh_rows).
@@ -398,13 +379,11 @@ struct SlotSizes {
 };
 static_assert(gs::sizes_problem<SlotSizes, EngineSnap>().empty(), gs::sizes_problem<SlotSizes, EngineSnap>());
 struct SlotDims {
-  static constexpr uint32_t kMaxSeqs = 4;         // the sequences of one card
-  // the sequences of a tensor-parallel pair (runtime::TpEngine): the row lists' 8 rows hold 8 plain rows, and each
-  // card holds half of every sequence's KV
-  static constexpr uint32_t kMaxTpSeqs = 8;
-  // ... beside the DFlash drafter (runtime::TpTapDrafter's sessions; each slot drafts on its own lists)
-  static constexpr uint32_t kMaxTpDflashSeqs = 4;
-  // All zero at seqs = 1. `seqs` in [1, kMaxTpSeqs] (one card's engine holds kMaxSeqs). `kv_pages`: the page table's entries -
+  static constexpr uint32_t kMaxSeqs = 8;         // the sequences of one card
+  // the sequences of a tensor-parallel pair (runtime::TpEngine): the 16-row list holds a row of each, and each card
+  // holds half of every sequence's KV
+  static constexpr uint32_t kMaxTpSeqs = 16;
+  // At seqs = 1 the row lists' Control and tables beside a page table of `kv_pages` entries, or without one nothing. `seqs` in [1, kMaxTpSeqs] (one card's engine holds kMaxSeqs). `kv_pages`: the page table's entries -
   // every sequence's table as long as the per-request cap, runtime::pool_table_pages. Without MTP a further slot holds one GDN state (
   // beside a drafter too - its committed rows stay pending, EngineSizes::gdn_pend).
   static SlotSizes sizes(const model::ModelDesc& desc, uint32_t seqs, bool mtp, uint32_t kv_pages = 0)
@@ -419,6 +398,8 @@ struct SlotDims {
   static size_t gather_control_at(uint32_t seqs);     // the head's input gather (MTP)
   static size_t draft_control_at(uint32_t seqs);      // the row draft list's head Control (MTP)
   static size_t rows_table_at(uint32_t seqs);         // runtime::BatchRowTable, the main rows
+  // the main rows' TreeRow of a list of draft trees, in the allocation the card already takes over for the row table
+  static size_t tree_table_at(uint32_t seqs);
   static size_t head_table_at(uint32_t seqs);         // the head's rows (MTP)
   static size_t draft_table_at(uint32_t seqs);        // the row draft list's head rows (MTP)
 };
@@ -492,8 +473,10 @@ struct EngineDims {
 // non-empty, strictly ascending and every entry < desc.layers. Host only (tests/runtime/dflash_engine_host_test).
 std::vector<std::vector<uint32_t>> tap_sites(const model::ModelDesc& desc, const std::vector<uint32_t>& layers);
 
-// The most runs one prompt pass carries (Engine::prefill_runs): a card's sequence slots.
-inline constexpr uint32_t kMaxPassRuns = 8;
+// The most runs one prompt pass carries (Engine::prefill_runs): every request of the largest server.
+inline constexpr uint32_t kMaxPassRuns = SlotDims::kMaxTpSeqs;
+// ... and its parts: a run with a snapshot point inside is two, its state copied between them.
+inline constexpr uint32_t kMaxPassParts = 2 * kMaxPassRuns;
 // `Engine::prefill`'s MTP hidden rows, bf16 [chunk_cap + 1][hidden],
 // allocated on the first prefill of an engine that carries the head.
 size_t mtp_prefill_hidden_bytes(const model::ModelDesc& desc, uint32_t chunk_cap);
@@ -501,7 +484,7 @@ size_t mtp_prefill_hidden_bytes(const model::ModelDesc& desc, uint32_t chunk_cap
 // each: the MTP head's hidden rows (mtp_prefill_hidden_bytes; row 0 carries the last chunk's row into the next - a
 // restore's prefill starts again from the head's hh row 0) and a drafter's tap staging (TapVerifyDims::
 // prefill_taps_bytes; written for the chunk's rows before they are projected).
-// A prompt pass of several runs (Engine::prefill_runs) holds one more MTP hidden row a run (each run's row 0 is its
+// A prompt pass of several runs (Engine::prefill_runs) holds one more MTP hidden row a part (each part's row 0 is its
 // own h_{pos-1}), and without the head one normed head row a run (head_rows).
 struct EnginePrefillSizes {
   [[=gs::scratch]] size_t mtp_hid = 0;

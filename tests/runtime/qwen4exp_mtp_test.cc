@@ -8,13 +8,13 @@
 //                     MoE, the pair against the union-read one)
 //
 // (no mode: all but seqs). <fixture dir> holds tools/oracle/qwen4exp_mtp_fixture.py's mtp_single.safetensors
-// for this checkpoint (validation: r34.fixture); without it M1 SKIPs and the rest runs.
+// for this checkpoint; without it M1 SKIPs and the rest runs.
 //   M1  the head against port (tools/oracle/qwen4exp_mtp.py MtpHead, vLLM's form, the engine-format experts:
 //       RTN int4 g64 dequantised): per fixture sample i the engine
 //       at pos 1 (one id prefilled), R_0 replaced by the fixture's R_i (write_mtp_R), the pending id t_i, draft(3) -
 //       steps at positions 0, 1, 2, steps 1 and 2 on step 0's list - against chain(R_i, [t_i], 3):
-//       every step's logits cosine >= 0.9999 (PROPOSED), its id tie-aware equal (golden_decision; the comparison
-//       stops at the first legitimate divergence), the last step's pre-mixer H cosine >= 0.9999 (PROPOSED);
+//       every step's logits cosine >= 0.9999, its id tie-aware equal (golden_decision; the comparison
+//       stops at the first legitimate divergence), the last step's pre-mixer H cosine >= 0.9999;
 //       with mtp_single.f32.safetensors beside it (the fixture's --dtype fp32 --R-from: the head in fp32 on the same R
 //       and t_i) the reference is the fp32 chain and the bar the bf16 chain's distance from it, as the golden test's
 //       baseline: the engine's worst step logits cosine and worst pre-mixer H cosine at least the bf16 chain's, and
@@ -23,27 +23,27 @@
 //       rounding alone moves a step's logits that far (Qwen4-35B-A3B's RTN export: the bf16 chain at cosine 0.9746
 //       against fp32, its top-8 logits shifted up to 31.9 ulps, median 1.0; the engine at 0.9935, its one id apart
 //       0.96 ulp below fp32's top);
-//   M2  (F5) verify rows are decode rows: from S0 (a prompt prefilled - a short one, and 2100 ids so
+//   M2  verify rows are decode rows: from S0 (a prompt prefilled - a short one, and 2100 ids so
 //       the selection is active) the reference is 4 plain steps (verify(0) + commit(0)); for k = 1..3 the restored S0
 //       verifies the true greedy drafts at M = k + 1 and row r is BITWISE step r: logits, route rows, every QSA
 //       layer's selection, K / V written at pos + r, the GDN state after commit(r) (the verify writes no
 //       per-row state - row r's is the committed state of a verify(k) + commit(r) from S0, against the plain step's
 //       after its commit); then commit(k) and 8 more plain ids equal the reference's;
-//   M3  (F5) greedy lossless: 64 ids by draft / verify / commit at K = 1, 2, 3 (greedy acceptance) equal
+//   M3  greedy lossless: 64 ids by draft / verify / commit at K = 1, 2, 3 (greedy acceptance) equal
 //       generate(64) with the head - and with the head off (a second engine): the short and the 2100-id prompts;
 //   cost the verify's cost: ms a draft step and a verify at K = 0..3 (median of 16 iterations, interleaved), and per
 //       layer the union of experts over the verify rows at K = 3 (read_verify_routes.6's MTP term) -
 //       recorded, no bar.
 // the verify lists' dense int4 projections and int8 head run gemm_sm at M = 2..4 (runtime::gemv_kind), so
-// their rows are no longer bitwise the M = 1 steps. M2, M3 and cost run twice: the `gemv` arm (the lists
-// forced onto gemv / gemv_i8w, CaptureOptions::force_linear - the earlier gates above, BITWISE, unchanged) and the
-// `gemm_sm` arm (the default) under rules as ruled 2026-11-03 for a context without an f32 judge (none
+// their rows are not bitwise the M = 1 steps. M2, M3 and cost run twice: the `gemv` arm (the lists
+// forced onto gemv / gemv_i8w, CaptureOptions::force_linear - the gates above, BITWISE) and the
+// `gemm_sm` arm (the default) under the rules for a context without an f32 judge (none
 // exists for the synthetics): N4 - every verify row's logits cosine >= 0.99999 against the plain step's; N6 - the ids
 // (a verify row's argmax, the 8 after commit, M3's 64) identical to the plain run's or first differing at a near-tie
 // by the golden tie rule (tests/server/greedy_tie.h, widened to ids within 3 bf16 ulps of the top - Qwen4-35B-A3B's
-// real weights: its measured spread, set_bars - tie_set; the
+// real weights: its precision spread, set_bars - tie_set; the
 // comparison stops there). Routes, selections, K / V and the GDN states are printed (differing rows, cosine), not
-// gated: they follow from the rows' last bits. The cost line of each arm is the speed before / after.
+// gated: they follow from the rows' last bits. The cost line of each arm is its speed.
 //   wide  the 16-row verify list (the gemm_sm arm only; its linears have no gemv rows), from S0 of the short and the
 //       2100-id prompts with the plain run's ids g as drafts: W1 every row's logits cosine >= 0.998 against its
 //       plain step and its argmax the plain id or a near-tie (whether rows 0..3 are bitwise the 4-row list's is
@@ -92,7 +92,7 @@ namespace {
 namespace rq = runtime::qwen4exp;
 using Ids = std::vector<uint32_t>;
 constexpr uint32_t kMaxLen = 8192;
-constexpr double kCos = 0.9999;   // PROPOSED
+constexpr double kCos = 0.9999;   // the logits rows' cosine bar
 
 double cosine(const float* a, const float* b, size_t n) {
   double ab = 0, aa = 0, bb = 0;
@@ -125,8 +125,8 @@ Ids cycle(const Ids& base, size_t n) {
 }
 
 // `ingest` (a test flag) fills the prompts one replay per id (Engine::ingest: the plain step with the head's
-// KV pass) instead of prefill - for when the prefill is the thing under repair (r33.prefill: the head pass's launch
-// count throws on main as of 2026-11-04). M2 / M3 / cost compare runs filled the same way, so the gates hold either way.
+// KV pass) instead of prefill - for when the prefill is the thing under repair.
+// M2 / M3 / cost compare runs filled the same way, so the gates hold either way.
 bool g_ingest = false;
 template <class E>
 void fill(E& e, const Ids& ids) {
@@ -374,28 +374,23 @@ greedy_tie::Result tie_verdict(rq::Qwen4ExpEngine& e, const Ids& prompt, size_t 
   }
   return greedy_tie::classify(want, steps, got);
 }
-// On our export a verify row may take a plain row's rank-3 id where the top three sit within a few bf16 ulps: measured
-// 1.374 ulp below the top (prompt 2100, W3 and M3) and 2.661 (prompt 120, M3, before any sparse selection - so not the
-// int4 indexer: the gemm_sm verify rows' rounding). A divergence passes when the id taken is within kTieSetUlps of the
+// On our export a verify row may take a plain row's rank-3 id where the top three sit within a few bf16 ulps (up to
+// 2.661 ulp below the top: the gemm_sm verify rows' rounding). A divergence passes when the id taken is within
+// kTieSetUlps of the
 // plain row's top-1; greedy_tie's rule (the runner-up within 1 ulp) is the first case of it.
 //
-// Qwen4-35B-A3B on real weights takes its bars from its own measured precision spread instead (its RTN export: the
+// Qwen4-35B-A3B on real weights takes its bars from its own precision spread instead (its RTN export: the
 // bf16 CPU golden against an fp32 card golden on the same weights, tools/oracle/qwen4exp_ref.py): bf16 rounding alone
-// moves fp32's top-8 logits of a decision row by up to 28.9 bf16 ulps of the top (median 7; q4exp_short, 13.8 on
-// q4exp_4k) and leaves a decision row's logits at cosine 0.936 - 0.999 (median 0.986 on q4exp_short, 0.988 on
+// moves fp32's top-8 logits of a decision row by up to 28.9 bf16 ulps of the top
+// and leaves a decision row's logits at cosine 0.936 - 0.999 (median 0.986 on q4exp_short, 0.988 on
 // q4exp_4k). A verify / speculative id within that shift of the plain row's top is as far as the reference's own
-// rounding moves it (the speculative run parts from plain at id 40 of prompt 120, rank 5, 13.8 ulps below the top, after
-// gemm_sm rows bitwise to 7 digits: the 35B's routing flips on last-bit differences - half its expert sets differ
+// rounding moves it (the 35B's routing flips on last-bit differences - half its expert sets differ
 // between bf16 and fp32), and the 16-row list's rows past 2048 positions (the M-row and one-row int4 scores selecting
 // apart, as on Flash-Next) are held to the median decision row's cosine.
 //
-// Qwen3.8-Flash-Next on real weights (our export, --layers 18): the gemm_sm rows parting from the M = 1 steps reach past
-// 3 ulps since the prompt pass's hyper-connection up-mix runs on the matrix engine (adce69df, kept by the f32 judge at
-// 11.84 ulp of a bar of 20): from the state that prompt pass leaves after 120 ids, the speculative run parts from plain
-// at id 17, rank 3, 5.891 ulps below the top (2.661 before it), and the 16-row list's rows 12..15 read cosine 0.9972334 -
-// 0.9986004 (1.0000000 before): every row's ids the plain steps', its rows 0..11 with routes bitwise at every layer,
-// each later row's first differing route weights at another layer (a last-bit rounding carried through near-tie
-// routes; 1.0000000 at 64, 1000 and 2100 ids). Its ids are held to the golden near-miss bar (kNearMissUlp, 10 ulps)
+// Qwen3.8-Flash-Next on real weights (our export, --layers 18): the gemm_sm rows part from the M = 1 steps past
+// 3 ulps from the state the prompt pass leaves (its hyper-connection up-mix runs on the matrix engine): a last-bit
+// rounding carried through near-tie routes. Its ids are held to the golden near-miss bar (kNearMissUlp, 10 ulps)
 // and the 16-row rows to cosine 0.997. The synthetics keep the bars above.
 struct Bars {
   double tie_ulps = 3.0;    // kTieSetUlps
@@ -899,8 +894,8 @@ int run_wide(rq::Qwen4ExpEngine& e, const Ids& base, uint32_t W = rq::kWideRows)
       ties += tv.v == greedy_tie::Verdict::Tie;
       diverged += !tie_set(tv);
     }
-    // >= 0.998 since the int4 Hadamard indexer (fa067c3c, 2026-11-22): past 2048 positions the M-row and one-row
-    // queries' int4 scores select apart; measured 0.9982488 (16 rows) / 0.9986121 (8 rows) at 2100, 1.0 at 120.
+    // >= 0.998: past 2048 positions the M-row and one-row
+    // queries' int4 scores select apart (0.99825 at 16 rows and 0.99861 at 8 rows at position 2100, 1.0 at 120).
     const bool w1 = worst >= g_bars.wide_cos && diverged == 0;
     std::printf("W1 prompt %zu (pos %u): rows 0..3 %s the 4-row list's; %u rows' logits worst cosine %.7f against "
                 "the plain steps (>= %.3f), argmax %u near-tie(s), %u diverged%s\n", len, n,

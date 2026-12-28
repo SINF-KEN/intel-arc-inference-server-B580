@@ -1,7 +1,7 @@
-// probe_tp_pf - (Review 2026-11-10 point 3): the rate of tensor-
+// probe_tp_pf - the rate of tensor-
 // parallel prefill's crossing on two B70s. A TP prefill chunk of C rows adds the two cards' halves after every
 // out_proj / o_proj / down: 128 crossings a Qwen3.8 chunk, each C x 5120 fp32 (40 MiB at C = 2048) each way, or half
-// that in bf16. The decode probe measured M <= 8 only; this measures the chunk-sized crossing.
+// that in bf16.
 //
 //   probe_tp_pf [--rows 1024,2048] [--reps 8] [--rounds 5] [--gemms 24] [--timeout 20]
 //

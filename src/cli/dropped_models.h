@@ -1,5 +1,5 @@
 #pragma once
-// b70-serve's and b70-decode's first check of the model argument: a model the engine no longer runs is refused at
+// b70-serve's and b70-decode's first check of the model argument: a model the engine does not serve is refused at
 // startup with one line (model::kQwen35MoeRefusal, kKolibriRefusal), by its name or by its config.json's
 // architectures[0] / model_type, before any flag check, download or device. The name is the repo id, or a directory's own name (a Hugging Face cache snapshot's
 // models--<org>--<name> folder); the folders above it are not read, so a checkout path naming the model refuses nothing.
@@ -14,11 +14,9 @@
 
 namespace cli {
 
-// Kolibri-1 ran only with its layers split over two cards (pipeline parallel), which is gone; its kernels and engine
-// stay for a tensor-parallel engine.
+// Kolibri-1's kernels and engine are in the tree; b70-serve and b70-decode have no mode that runs it.
 inline constexpr const char* kKolibriRefusal =
-    "Kolibri-1 is not served for now: it ran only with its layers split over two cards, a mode this engine no longer "
-    "has; it returns with a tensor-parallel engine";
+    "Kolibri-1 is not supported";
 
 inline void refuse_dropped_model(const std::string& path) {
   std::string name = path;

@@ -1,6 +1,6 @@
 // the Kolibri-1 prefill references (tests/kernels/kolibri_pf_ref.h) against independent
 // formulas, against Kolibri's decode references (kolibri_ref.h) and against kolibri_ref.py's own outputs
-// (tests/kernels/kolibri_fixture.h) - host only, so the Mac runs it.
+// (tests/kernels/kolibri_fixture.h) - host only.
 //
 //   (a) the sort: random routes from kolibri_ref::route at C 1 / 37 / 300 / 2048, routes
 //       with exact selection TIES at the cut (coarse logits and biases), and the adversaries - every token

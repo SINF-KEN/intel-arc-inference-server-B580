@@ -1,6 +1,6 @@
 apiVersion: v2
 name: b70-serve
-description: b70-serve on Intel Arc Pro B70 cards - one model, its OpenAI and Anthropic Messages APIs, one or two cards a pod
+description: b70-serve on Intel Arc Pro B70, B65 and B60 cards - one model, its OpenAI and Anthropic Messages APIs, one or two cards a pod
 type: application
-version: 1.12.0
-appVersion: "1.12.0"
+version: 1.15.0
+appVersion: "1.15.0"

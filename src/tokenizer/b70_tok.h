@@ -16,7 +16,7 @@ typedef struct b70_tok b70_tok;
 int b70_tok_new(const char* tokenizer_json_path, b70_tok** out);
 void b70_tok_free(b70_tok* t);
 
-// Vocab INCLUDING added tokens (248,077 for the checkpoint - docs/11).
+// Vocab INCLUDING added tokens (248,077 for the checkpoint - docs/11-tokenizer-and-chat-template.md).
 uint32_t b70_tok_vocab_size(const b70_tok* t);
 
 // text: UTF-8, `len` bytes (no NUL needed). add_special=0 is what the golden
@@ -39,6 +39,9 @@ int b70_tok_encode_offsets(const b70_tok* t, const char* text, size_t len,
 uint32_t b70_tok_longest_added(const b70_tok* t);
 // Encode every text on one thread from here on (a long text is otherwise encoded in pieces on several, to the same ids).
 void b70_tok_serial(b70_tok* t);
+// 1 when a decode is the ids' bytes end to end (the byte-level decoder): after ids whose text ends on a whole
+// character, the next ids decode alone to the text they add.
+int b70_tok_byte_level(const b70_tok* t);
 int b70_tok_decode(const b70_tok* t, const uint32_t* ids, size_t n,
                    int skip_special, char** out_utf8, size_t* out_len);
 

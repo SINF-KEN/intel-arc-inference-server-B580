@@ -50,6 +50,26 @@
 #define OUT_CAND (OUT_CHOSEN + MAXR)
 #define OUT_UNARY (OUT_CAND + MAXR * TOPK)
 #define OUT_SCORES (OUT_UNARY + MAXR * TOPK)
+#if MAXR > 8 && !defined(DSPINE)
+#if MAXR > 16 || !defined(CTRL_CUR8)
+#error "V2 MAXR > 8 requires MAXR <= 16 and CTRL_CUR8"
+#endif
+#undef OUT_CHOSEN
+#undef OUT_CAND
+#undef OUT_UNARY
+#undef OUT_SCORES
+#define OUT_CHOSEN (OUT_IDS + 8)
+#define OUT_CAND (OUT_CHOSEN + 8)
+#define OUT_UNARY (OUT_CAND + 8 * TOPK)
+#define OUT_SCORES (OUT_UNARY + 8 * TOPK)
+#define OUT_X (OUT_SCORES + 8 * TOPK)
+#define OUT_XIDS OUT_X
+#define OUT_XCHOSEN (OUT_X + 8)
+#define OUT_XCAND (OUT_X + 16)
+#define OUT_XUNARY (OUT_XCAND + 8 * TOPK)
+#define OUT_XSCORES (OUT_XUNARY + 8 * TOPK)
+#define V2_ROW_AT(lo, hi, j, w) ((j) < 8 ? (lo) + (j) * (w) : (hi) + ((j) - 8) * (w))
+#endif
 #if TOPK != 16 || QS != 16
 #error "a candidate's QS lanes and the TOPK picking lanes are each one 16-lane sub-group"
 #endif
@@ -215,6 +235,15 @@ __kernel void df_select(__global uint* restrict ctrl, __global const uint* restr
       __global const float* hr = hid + (size_t)(RJ(j) + 1) * RANK;
 #endif
       float a = 0.0f;
+#if MAXR > 8
+      if (prev < VROWS && cid < VROWS)
+#pragma unroll
+        for (uint k = 0; k < PER; ++k) {
+          const uint r = q * PER + k;
+          const float P = bf16f(pred[(size_t)prev * RANK + r]) * hr[r];
+          a = a + P * bf16f(succ[(size_t)cid * RANK + r]);
+        }
+#else
       if (prev < VROWS)   // an engine bug (an id past the codebooks) scores 0, never reads past them
         for (uint k = 0; k < PER; ++k) {
           const uint r = q * PER + k;
@@ -222,6 +251,7 @@ __kernel void df_select(__global uint* restrict ctrl, __global const uint* restr
           const ushort sv_k = cid >= VROWS ? (ushort)0 : succ[(size_t)cid * RANK + r];
           a = a + P * bf16f(sv_k);
         }
+#endif
       part[c * (QS + 1) + q] = a;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -253,6 +283,18 @@ __kernel void df_select(__global uint* restrict ctrl, __global const uint* restr
       const uint low = sub_group_reduce_min(!isnan(x) && x == m ? lid : (uint)TOPK);
       const uint best = low == TOPK ? 0 : low;
       const uint id = sub_group_broadcast(pc_j, best);
+#if MAXR > 8
+      out[V2_ROW_AT(OUT_CAND, OUT_XCAND, j, TOPK) + lid] = pc_j;
+      out[V2_ROW_AT(OUT_UNARY, OUT_XUNARY, j, TOPK) + lid] = as_uint(pu_j);
+      out[V2_ROW_AT(OUT_SCORES, OUT_XSCORES, j, TOPK) + lid] = as_uint(sc);
+      if (lid == 0) {
+        out[V2_ROW_AT(OUT_IDS, OUT_XIDS, j, 1)] = id;
+        out[V2_ROW_AT(OUT_CHOSEN, OUT_XCHOSEN, j, 1)] = best;
+        ctrl[CTRL_CUR + 1 + j] = id;
+        if (j < 7) ctrl[CTRL_CUR8 + 1 + j] = id;
+        prev_l = id;
+      }
+#else
       out[OUT_CAND + j * TOPK + lid] = pc_j;
       out[OUT_UNARY + j * TOPK + lid] = as_uint(pu_j);
       out[OUT_SCORES + j * TOPK + lid] = as_uint(sc);
@@ -262,6 +304,7 @@ __kernel void df_select(__global uint* restrict ctrl, __global const uint* restr
         ctrl[CTRL_CUR + 1 + j] = id;
         prev_l = id;
       }
+#endif
     }
     barrier(CLK_LOCAL_MEM_FENCE);
   }

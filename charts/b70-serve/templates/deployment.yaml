@@ -1,6 +1,9 @@
 {{- if not (has (int .Values.cards) (list 1 2)) }}
 {{- fail "cards: a pod takes 1 or 2 cards" }}
 {{- end }}
+{{- if and .Values.apiKeySecret.name .Values.apiKeysSecret.name }}
+{{- fail "apiKeySecret and apiKeysSecret both give keys: set one of them" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -48,6 +51,9 @@ spec:
             - --request-timeout
             - {{ .Values.requestTimeout | int | quote }}
             {{- end }}
+            {{- if .Values.serviceMonitor.enabled }}
+            - --metrics
+            {{- end }}
             {{- range .Values.extraArgs }}
             - {{ . | quote }}
             {{- end }}
@@ -62,6 +68,10 @@ spec:
                   name: {{ .name | quote }}
                   key: {{ .key | quote }}
             {{- end }}
+            {{- end }}
+            {{- if .Values.apiKeysSecret.name }}
+            - name: B70_API_KEYS_FILE
+              value: /etc/b70-serve/keys/api-keys
             {{- end }}
           ports:
             - name: http
@@ -99,6 +109,12 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: {{ .Values.hfCache.mountPath | quote }}
+            {{- if .Values.apiKeysSecret.name }}
+            # the whole directory, not a subPath: Kubernetes updates a Secret's files in place only then
+            - name: api-keys
+              mountPath: /etc/b70-serve/keys
+              readOnly: true
+            {{- end }}
       volumes:
         - name: hf-cache
           {{- if .Values.hfCache.existingClaim }}
@@ -109,6 +125,14 @@ spec:
             path: {{ .Values.hfCache.hostPath | quote }}
             type: Directory
           {{- end }}
+        {{- if .Values.apiKeysSecret.name }}
+        - name: api-keys
+          secret:
+            secretName: {{ .Values.apiKeysSecret.name | quote }}
+            items:
+              - key: {{ .Values.apiKeysSecret.key | quote }}
+                path: api-keys
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

@@ -40,8 +40,8 @@
 //
 // **the int8 form** (loader::Q4HcOffsets; the only form the lists bind): each
 // linear's weights are int8 tiles [N/16][K/16][16 k][16 n] (element (k, n) at (n / 16) x 16K + 16k + n % 16; n-major,
-// kept so: the output heads' k-major order, is not carried here - these kernels split a tile's K across
-// sub-groups over only 20-21 tiles (N 320 / 336), a shape the order was never measured on) and its
+// not the output heads' k-major order: these kernels split a tile's K across
+// sub-groups over only 20-21 tiles, N 320 / 336) and its
 // fp16 scales [K/32][N] follow the tiles directly (one per 32 k of a column: loader::quantise_int8_g32_tiled). Judged,
 // not bitwise against the bf16 form; each kernel below is bitwise its host twin (tests/kernels/qwen4exp_ref.h). With
 // g = a group of 32 k:  t_g = fma chain over the group's k ascending of f32(q) x v (exact products), then
@@ -72,11 +72,8 @@
 //   _KR8 _A          at 5..8 and 16 rows: the UP_KSL form below with every k-group its own sub-group and eight rows a
 //                    work-group (UP_KR), each weight tile read once for the rows and their chains run side by side,
 //                    over the activations the down wrote (_A, read straight from down_f32: no SLM copy, no barrier).
-//                    The 8-row up-mix was bound neither by its bytes (eight rows a work-group alone 1.04-1.06x) nor
-//                    by the 320 SiLUs a work-group (_A alone 0.99-1.04x a pair) but by each work-group's serial path;
-//                    the pair down + up-mix 24.3 -> 21.0 us at q4m's 8 rows (bench-hc-rows)
-//   The lists bind _B (one work-group a row) and the down's raw sums at 2..4 rows: _R<M>C16 alone lost to _B
-//   (0.64-0.84x); _R<M>C16 with _A is the bench's candidate pair only
+//   The lists bind _B (one work-group a row) and the down's raw sums at 2..4 rows; _R<M>C16 with _A is the bench's
+//   pair only
 //
 // Plain OpenCL C (no sub-group functions) but q4_hc_down_i8 and the up-mix's _B (its chain's activations taken by
 // sub_group_broadcast: fma32b).
@@ -166,17 +163,11 @@ inline uint n_rows(__global const uint* restrict ctrl) {
 // 128 e puts value 128 e + 16 c + l of the slice in lane l, component c, so each i's fma chain over j is the 256-lane
 // form's; the tree's stride 128 pairs the two sub-groups (SLM), 64 / 32 / 16 components inside a lane, 8 .. 1 lanes
 // (shuffles): bitwise the 256-lane form, with 256-byte block reads and writes in place of 32-byte ones, the row's H
-// kept in registers for the norm. Bench (qwen4exp_kernels_test --bench-hc-norm, 4096 rows), 256-lane form ->
-// this: Qwen4-35B-A3B's widths _S1 513 -> 453 us (458 -> 518 GB/s), _Y 473 -> 422, _E 490 -> 285, _X 334 -> 257;
-// Flash-Next's _S1 647 -> 573, _Y 587 -> 536 - about the ~530 GB/s a device copy reaches. One sub-group a (stream, row)
-// was 1.10x at Qwen4-35B-A3B's widths but 0.91x at Flash-Next's (its 2560-value row in one sub-group's registers).
+// kept in registers for the norm.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 inline float8 bf16f8(ushort8 v) { return as_float8(convert_uint8(v) << 16); }
-inline ushort8 rne8(float8 f) {
-  const uint8 u = as_uint8(f);
-  return convert_ushort8((u + (((u >> 16) & 1u) + 0x7FFFu)) >> 16);
-}
+inline ushort8 rne8(float8 f) { return intel_convert_bfloat168_as_ushort8(f); }   // bf16.h's rne_bf16
 inline ushort8 rd8(__global const ushort* p) { return intel_sub_group_block_read_us8(p); }
 inline float8 rd8f(__global const float* p) { return as_float8(intel_sub_group_block_read8((__global const uint*)p)); }
 #if HC_MOE_K
@@ -612,7 +603,7 @@ inline float fma8(__local const float* a, float8 w, float t) {
 }
 // t = the fma chain over one 32-k group (k ascending, the four fma8 calls' arithmetic and order): lane l reads
 // activations k = l and 16 + l from SLM and each product takes its value by sub_group_broadcast at a constant lane -
-// two SLM reads a lane for the group in place of 32 uniform ones (bench-hc-rows, q4m 8 rows: 12.9 -> 12.5 us)
+// two SLM reads a lane for the group in place of 32 uniform ones
 inline float fma32b(__local const float* ak, float16 w0, float16 w1, float t) {
   const uint l = get_sub_group_local_id();
   const float a0 = ak[l], a1 = ak[16 + l];
@@ -753,9 +744,7 @@ __kernel void q4_hc_up_mix(__global const uint* restrict ctrl, __global const fl
 // UP_KSL (the int8 _B form, one work-group a row): UP_KSL sub-groups a (stream, 16 columns) split its 10 k-groups -
 // sub-group q takes groups q, q + UP_KSL, ... and reads them, and the row's xn value, before the 320 activations are
 // computed - so the launch has UP_KSL x 640 sub-groups. Each group's t_g and scale go to SLM and slice 0 runs the
-// chain acc = fma(t_g, s_g, acc) over g ascending: the _B form's arithmetic and order (bitwise). Measured at one row
-// (bench, A B interleaved): 2 / 5 / 10 slices 0.97x / 1.03x / 0.88x the three-groups-ahead form it replaced; in a tp
-// 4k plain step 9.6 -> 9.0 us a launch.
+// chain acc = fma(t_g, s_g, acc) over g ascending: the _B form's arithmetic and order (bitwise).
 // UP_KR (_KR<n>, the verify rows): a work-group owns UP_KR rows, grid (hidden / 16, M / UP_KR) - each sub-group's
 // weight tiles are read once for the UP_KR rows and multiplied into each row's activations (from SLM, or under _A
 // straight from down_f32), the rows' chains side by side, and slice q finishes rows q, q + UP_KSL, ...; every row's

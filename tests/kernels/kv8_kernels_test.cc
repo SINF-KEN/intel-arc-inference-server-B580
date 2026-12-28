@@ -1,5 +1,4 @@
 // kv8_kernels_test - src/kernels/kv8.cl on the card against tests/kernels/kv8_ref.h.
-// Written blind on the Mac (2026-10-05); the test machine runs it first.
 //
 //   W   the writers, BITWISE: attn_prep_kv8 at M = 1..8 (QKV_S = 2; n_active < M too), the
 //       MTP head's S1 build (B70_MTP), and the prefill build (PF = 1) at C = 37 - attn_q
@@ -11,9 +10,9 @@
 //       M = 2..4 rows BITWISE the M = 1 step at pos + m (M2 with the int8 cache).
 //   F   prefill over int8 (pf_flash_attn_kv8 then pf_attn_gate_kv8): sampled rows x 24 heads
 //       against the same reference - pf_o (still rotated) cosine >= 0.99999 as
-//       pf_flash_attn_test's bar, the gated rows >= 0.9999 (PROVISIONAL until the card's first run: the flash rounds
+//       pf_flash_attn_test's bar, the gated rows >= 0.9999 (the flash rounds
 //       P x scale to bf16 where the bf16 kernel rounds P - kernel rounding against the same
-//       dequantised reference, which the CPU repeat of the rotation probe does not measure); finite, padding rows finite.
+//       dequantised reference); finite, padding rows finite.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

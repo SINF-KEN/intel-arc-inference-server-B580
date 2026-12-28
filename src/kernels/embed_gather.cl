@@ -57,7 +57,7 @@ __kernel void embed_gather(__global uint* restrict ctrl,
   // clamping would hide it behind a plausible-looking token. Write nothing,
   // leave the residual stream as it was, and report through Control::debug_flag
   // (the same channel check_finite uses in debug builds) so the host can see
-  // *which* step went wrong instead of chasing a garbage continuation.
+  // *which* step went wrong directly.
   if (row >= VOCAB) {
     if (lid == 0) ctrl[CTRL_DEBUG] = 0xDEAD0001u;
     return;

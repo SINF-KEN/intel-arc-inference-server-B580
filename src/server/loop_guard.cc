@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "server/toolcall_muse.h"
+
 namespace server {
 namespace {
 
@@ -14,7 +16,7 @@ constexpr uint64_t kFnvBasis = 14695981039346656037ull, kFnvPrime = 109951162821
 
 }  // namespace
 
-GuardTags guard_tags(const ChatFormat& format, const std::string& prompt) {
+GuardTags guard_tags(const ChatFormat& format, const std::string& prompt, bool calls) {
   GuardTags t;
   switch (format.kind) {
     case ChatFormat::Kind::Inkling:
@@ -22,6 +24,15 @@ GuardTags guard_tags(const ChatFormat& format, const std::string& prompt) {
       t.sections = {{GuardSection::Think, "<|content_thinking|>", "<|end_message|>"},
                     {GuardSection::Call, "<|content_invoke_tool_json|>", "<|end_message|>"}};
       t.close_text = "<|end_message|>";
+      return t;
+    case ChatFormat::Kind::Muse:
+      // the markers as the server hands them on: codes of their ids (server/toolcall_muse.h), never their text
+      t.sections = {{GuardSection::Think, "to=self" + std::string(muse_mark::kMessage), std::string(muse_mark::kEom)},
+                    {GuardSection::Call, "<atem:function_calls>", "</atem:function_calls>"}};
+      // A message to the user ends the turn, so no call could follow a close that opens one: where the request may
+      // call a tool the close leaves the next header to the model, and only a second close opens the answer.
+      t.close_again = "<|eom|><|start|>assistant to=user<|message|>";
+      t.close_text = calls ? "<|eom|><|start|>assistant" : t.close_again;
       return t;
     case ChatFormat::Kind::Qwen4:
       t.starts_thinking = ends_with(prompt, "<think>");

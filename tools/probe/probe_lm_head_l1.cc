@@ -6,7 +6,7 @@
 // The engine runs with the checkpoint's bf16 head, teacher-forced: each golden prompt
 // followed by its 32 golden tokens (the golden file's `tokens`) and, with the last two
 // arguments, each A4 tool-call scenario (tests/golden/toolcall/<name>.ids) followed by
-// the bf16 oracle's own output (<toolcall out>/<name>.bf16.ids) - sources, all
+// the bf16 oracle's own output (<toolcall out>/<name>.bf16.ids) - all
 // 36 scenarios here. The context minus its last id is prefilled; every later id is one
 // decode replay, and each replay is a decision row (rows: the last context id
 // through the last continuation id). After each replay gemv_i8w runs on that step's own
@@ -17,7 +17,7 @@
 // Reported, over ids < vocab_used:
 //   cosine min/mean; argmax mismatches and how many are bf16 near-ties (the int8 pick
 //   within one bf16 ulp of the bf16 top-1); top-20 set equality, raw and under the
-//   amendment's rule (a difference counts only if the bf16 rank-20/21 gap is >= 0.05);
+//   near-tie rule (a difference counts only if the bf16 rank-20/21 gap is >= 0.05);
 //   KL(p_bf16 || p_int8) unfiltered at T 1.0 and 0.6 (mean, p99, max; bars 1e-4 / 1e-3);
 //   and the dropped mass under generation_config's filter (top-k 20, top-p 0.95).
 // hybrid head question: the bf16 argmax's rank in the int8 head's order (the smallest top-K of int8

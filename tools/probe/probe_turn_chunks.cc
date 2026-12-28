@@ -1,5 +1,5 @@
 // probe_turn_chunks - the whole-chunk wall time of one short turn deep in a session, the split-K
-// prefill attention (runtime::prefill::FlashSplit::Auto, the engine's rule) against today's one-pass launch
+// prefill attention (runtime::prefill::FlashSplit::Auto, the engine's rule) against the one-pass launch
 // (FlashSplit::Off, the test seam), on one engine.
 //
 //   probe_turn_chunks SNAPSHOT KV [depths=2048,8192,32768,131072] [rows=16,64,128,2048] [rounds=3]
@@ -74,7 +74,7 @@ int main(int argc, char** argv) try {
   for (uint32_t depth : depths) {
     std::vector<uint32_t> ids;
     for (uint32_t p = engine.pos(); p < depth; ++p) ids.push_back(base[p % base.size()]);
-    runtime::prefill::set_flash_split_for_test(FlashSplit::Off);   // the prefix as today, every arm alike
+    runtime::prefill::set_flash_split_for_test(FlashSplit::Off);   // the prefix is unsplit, every arm alike
     if (!ids.empty()) engine.prefill(ids);
     if (engine.pos() != depth) throw std::runtime_error("unexpected depth");
     engine.save_state(state.ptr());

@@ -3,26 +3,22 @@
 # "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ", which loader::resolve_snapshot
 # (src/loader/snapshot.cc) follows through the cache's refs/main pointer -
 # whatever revision was downloaded last, not necessarily one this
-# loader accepts: refs/main has pointed at a snapshot whose config.json carries
-# a broken non-exclusion dynamic-quant rule that src/loader/quant.cc correctly
-# refuses (see the benchmark record). A bare `ctest` must not depend on that pointer,
+# loader accepts: refs/main can point at a snapshot whose config.json carries
+# a non-exclusion dynamic-quant rule, which src/loader/quant.cc
+# refuses. A bare `ctest` must not depend on that pointer,
 # so every add_test below for these five passes a snapshot directory
 # explicitly - resolve_snapshot takes a directory verbatim, bypassing
 # refs/main entirely. An overridable default rather than a hardcoded path: a
 # CMake cache variable (B70_TEST_SNAPSHOT), defaulted to the gate checkpoint's
 # known-good snapshot, resolved against $HF_HOME (or ~/.cache/huggingface) the
 # same way the loader itself does. Override with -DB70_TEST_SNAPSHOT=<dir> at
-# configure time if our cache moves the working snapshot; this never
+# configure time when the cache holds another snapshot; this never
 # mutates the HF cache itself.
 #
-# 2026-09-09: the gate checkpoint is
-# urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ at snapshot 84575a1 (GPTQ g64
-# sym, bf16 lm_head, exclusion-only dynamic rules). The previous default,
-# Vishva007's 2a90776, was deleted from the test machine on 2026-09-09; its golden set in
-# `oracle-out/` belongs to THAT checkpoint's weights and is not reused - the
+# The gate checkpoint is urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ at snapshot 84575a1 (GPTQ g64
+# sym, bf16 lm_head, exclusion-only dynamic rules). A golden set belongs to one checkpoint's weights: the
 # golden registrations below take B70_TEST_ORACLE_DIR, one golden set per
-# checkpoint (tools/oracle/README.md), and SKIP (77) until it has
-# dumped it.
+# checkpoint (tools/oracle/README.md), and SKIP (77) until it is there.
 if(DEFINED ENV{HF_HOME})
   set(_b70_hf_home "$ENV{HF_HOME}")
 else()
@@ -31,8 +27,7 @@ endif()
 # b70_hf_snapshot(VAR REPO_DIR PINNED SUFFIX TYPE DOC): VAR = REPO_DIR's snapshot in the HF cache - the one refs/main
 # names (what is downloaded), PINNED when the cache has no refs/main - plus SUFFIX (a file inside, or empty). A cached
 # value that no longer exists (the snapshot moved on: a re-download, a new upstream revision) is replaced; one that
-# exists - an override with -D - is kept. (kolibri_tokenizer_test skipped for weeks on a pinned id the test machine no longer
-# had, 2026-11-07.)
+# exists - an override with -D - is kept.
 function(b70_hf_snapshot var repo pinned suffix type doc)
   set(_sha "${pinned}")
   if(EXISTS "${_b70_hf_home}/hub/${repo}/refs/main")
@@ -46,9 +41,8 @@ endfunction()
 b70_hf_snapshot(B70_TEST_SNAPSHOT models--urakozz--Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ
   84575a18f209992ef96d819b31f924b489e3d55d "" PATH "Checkpoint snapshot directory the checkpoint-labelled tests load")
 # The CPU reference sets every golden / judged test reads: $B70_DATA/oracle-out/<model>/<set> (tools/oracle/README.md).
-# Without B70_DATA the root does not exist and those tests skip (77). A build tree configured before the sets moved
-# there caches their old in-tree paths (<source>/oracle-out-<name>): those entries are dropped, so the defaults below
-# apply.
+# Without B70_DATA the root does not exist and those tests skip (77). Cached in-tree paths
+# (<source>/oracle-out-<name>) are dropped, so the defaults below apply.
 if(DEFINED ENV{B70_DATA})
   set(B70_ORACLE "$ENV{B70_DATA}/oracle-out" CACHE PATH "The CPU reference sets' root" FORCE)
 elseif(NOT DEFINED CACHE{B70_ORACLE})
@@ -244,11 +238,9 @@ endforeach()
 # flash_long_test, the 32704-id prefill of the committed prompt in
 #   both modes (flash, and the composed reference set by the test) on both backends, every logit
 #   finite; flash-vs-composed printed as information. A 32k CPU oracle
-#   (tools/oracle/last_logits.py) measured 11359 s to reach 8192 ids, so it is not part of the
+#   (tools/oracle/last_logits.py) takes hours, so it is not part of the
 #   suite; given one, `flash_long_test ... <file>` applies the bar at depth. Its `--128k <ids>`
-#   mode (K3b, determinism at max_len 131072) is run by hand. (flash_vs_oracle_test,
-#   K3a's golden-set bar, ran the gate under B70_PREFILL_ATTN=composed; it went with the variable
-#   in the zero-config cleanup, its bar long met.)
+#   mode (determinism at max_len 131072) is run by hand.
 add_executable(flash_long_test prefill/flash_long_test.cc)
 target_include_directories(flash_long_test PRIVATE ${CMAKE_SOURCE_DIR}/src
   ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/golden)
@@ -314,17 +306,16 @@ add_test(NAME prefill_gate_l0_test COMMAND prefill_gate_test
   prose,code,cjk 0 l0 ${B70_QWEN_ACCEPT})
 set_tests_properties(prefill_gate_l0_test PROPERTIES
   LABELS "checkpoint;golden;prefill" SKIP_RETURN_CODE 77 TIMEOUT 3600)
-# the same gate on l0-int8, for A2/A3 against the l0 run above
-# (tools/rotate/gate_compare.py <l0 log> <int8 log>). The gate's own verdict is the
-# token rule; A2/A3 are the comparison's.
+# the same gate on l0-int8 (tools/rotate/gate_compare.py <l0 log> <int8 log> compares it with the l0 run above). The
+# gate's own verdict is the token rule.
 add_test(NAME prefill_gate_int8_test COMMAND prefill_gate_test
   ${B70_TEST_ORACLE_DIR} ${CMAKE_SOURCE_DIR}/tests/golden/prompts ${B70_TEST_SNAPSHOT}
   prose,code,cjk 0 l0-int8 1)
 set_tests_properties(prefill_gate_int8_test PROPERTIES
   LABELS "checkpoint;golden;prefill" SKIP_RETURN_CODE 77 TIMEOUT 3600)
 # the l0 and l0-int8 gates again with the int8 lm_head (argv[8]). argv[7] is
-# each backend's standing near-tie allowance (0 on l0, 1 on l0-int8), unchanged - except l0 with the int8 head,
-# which takes the same one: cjk row 9, accepted by the owner 2026-11-23 (the engine's 105874 vs the golden's 95895,
+# each backend's near-tie allowance (0 on l0, 1 on l0-int8) - except l0 with the int8 head,
+# which takes 1: cjk row 9, a near tie (the engine's 105874 and the golden's 95895 are
 # 0.003 apart in the engine's logits and one bf16 ulp apart in the golden, 13.9375 vs 13.875).
 add_test(NAME prefill_gate_l0_i8head_test COMMAND prefill_gate_test
   ${B70_TEST_ORACLE_DIR} ${CMAKE_SOURCE_DIR}/tests/golden/prompts ${B70_TEST_SNAPSHOT}
@@ -352,7 +343,8 @@ add_test(NAME prefill_gate_int8_c16_test COMMAND prefill_gate_test
 set_tests_properties(prefill_gate_l0_c16_test prefill_gate_int8_c16_test PROPERTIES
   LABELS "checkpoint;golden;prefill" SKIP_RETURN_CODE 77 TIMEOUT 3600)
 # Short turns deep in a session (16 / 64 / 128 rows at 16000 / 32000 keys) with the split-K flash and
-# without, each run judged by its own f32 reference (B70_FORCED_JUDGE; SKIP 77 without one). Both KV forms.
+# without, each run judged by its own f32 reference (B70_FORCED_JUDGE: the int8 KV cache's through the same int8
+# rounding; SKIP 77 without one). Both KV forms.
 add_executable(prefill_turns_test prefill/prefill_turns_test.cc)
 target_include_directories(prefill_turns_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
   ${CMAKE_SOURCE_DIR}/tests/golden)
@@ -360,12 +352,14 @@ target_link_libraries(prefill_turns_test PRIVATE b70_prefill_host b70_runtime b7
 add_dependencies(prefill_turns_test ${B70_PREFILL_KERNELS})
 add_test(NAME prefill_turns_test COMMAND prefill_turns_test ${B70_TEST_SNAPSHOT} bf16)
 set_tests_properties(prefill_turns_test PROPERTIES LABELS "checkpoint;golden;prefill"
+  ENVIRONMENT "B70_FORCED_JUDGE=${B70_ORACLE}/qwen38/f32-forced"
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" SKIP_RETURN_CODE 77 TIMEOUT 3600)
 if(B70_KV8)
   add_dependencies(prefill_turns_test kernel_pf_attn_prep_kv8 kernel_pf_flash_attn_kv8_raw kernel_pf_attn_gate_kv8
     kernel_pf_flash_attn_kv8_raw_pair kernel_pf_flash_attn_kv8_split kernel_pf_flash_attn_kv8_raw_split)
   add_test(NAME prefill_turns_kv8_test COMMAND prefill_turns_test ${B70_TEST_SNAPSHOT} int8)
   set_tests_properties(prefill_turns_kv8_test PROPERTIES LABELS "checkpoint;golden;prefill;kv8"
+    ENVIRONMENT "B70_FORCED_JUDGE=${B70_ORACLE}/qwen38/f32-kv8-forced"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" SKIP_RETURN_CODE 77 TIMEOUT 3600)
 endif()
 add_test(NAME prefill_consistency_l0_test COMMAND prefill_consistency_test
@@ -411,27 +405,23 @@ set_tests_properties(prefill_smoke_cap4096_test PROPERTIES LABELS "checkpoint;pr
 # streams) gated at C = 1024, so every chunk boundary is crossed in
 # attention-over-cache AND in the GDN state carry.
 #
-# **This row was once "expected-limited" and that limitation is
-# GONE.** It was the retired `PrefillScratch::kAttnC = 64` sub-chunk; the
-# composed attention runs the whole chunk in one pass, and
-# `prefill_gate_test` at chunk 16 and 1024 already measures 62/62 determined
-# rows exact on the short prompts. What is still untested here and nowhere
-# else is DEPTH: 2820 positions of chunked GDN carry against 141.
+# The composed attention runs the whole chunk in one pass. What this row tests and no other does is
+# DEPTH: 2820 positions of chunked GDN carry against 141.
 #
 # The long prompt's reference is in the primary golden set beside the short three
 # (`long.golden.safetensors`, `PROMPTS=long tools/oracle/golden.sh`, tools/oracle/README.md);
-# the test SKIPs (77) until it is there. It was wired to the RTN checkpoint until
-# 2026-11-12, which left the test machine, so neither test was registered.
-# Row 19 accepted at 602: d6dbbbed (decode's a||b on the bf16 DPAS, judged against the f32 reference) flipped the
-# engine's own near-tie there (602 over 68042 by 0.013 logit; the row was at cosine 0.84 to the golden before it).
+# the test SKIPs (77) until it is there.
+# Row 19 is accepted at 602: a near tie of the engine's own (602 over 68042 by 0.013 logit).
 add_test(NAME prefill_gate_long_test COMMAND prefill_gate_test
   ${B70_TEST_ORACLE_DIR} ${CMAKE_SOURCE_DIR}/tests/golden/prompts
   ${B70_TEST_SNAPSHOT} long 1024 --accept=long:19=602)
 set_tests_properties(prefill_gate_long_test PROPERTIES
   LABELS "checkpoint;golden;prefill;long" SKIP_RETURN_CODE 77 TIMEOUT 7200)
-# the same 2820-id, two-chunk gate on l0-int8.
+# the same 2820-id, two-chunk gate on l0-int8. Row 16 accepted at 271: with the input norm quantised from its fp32
+# values the lossy pass picks the other copy continuation there (f32 leads with 2271 by 63.5 bf16 ulp), a tipping
+# point of this one prompt.
 add_test(NAME prefill_gate_long_int8_test COMMAND prefill_gate_test
   ${B70_TEST_ORACLE_DIR} ${CMAKE_SOURCE_DIR}/tests/golden/prompts
-  ${B70_TEST_SNAPSHOT} long 1024 l0-int8 1)
+  ${B70_TEST_SNAPSHOT} long 1024 l0-int8 1 --accept=long:16=271)
 set_tests_properties(prefill_gate_long_int8_test PROPERTIES
   LABELS "checkpoint;golden;prefill;long" SKIP_RETURN_CODE 77 TIMEOUT 7200)

@@ -1,6 +1,10 @@
 b70_unit_test(spin_wait_test l0/spin_wait_test.cc)
 
+# no card: a command list goes to a queue again only once its last submission was waited for (l0/in_flight.h).
+b70_unit_test(in_flight_test l0/in_flight_test.cc)
 b70_unit_test(copy_test l0/copy_test.cc b70_l0)
+b70_unit_test(arrivals_test l0/arrivals_test.cc b70_l0)
+set_tests_properties(arrivals_test PROPERTIES LABELS "tp" SKIP_RETURN_CODE 77 TIMEOUT 120)
 
 add_executable(launch_test l0/launch_test.cc)
 target_include_directories(launch_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -8,6 +12,23 @@ target_link_libraries(launch_test PRIVATE b70_l0)
 b70_target_kernel_dir(launch_test)
 add_dependencies(launch_test kernel_noop)
 add_test(NAME launch_test COMMAND launch_test)
+
+# The scratch buffer the driver keeps a card: brought to its final size by a context's first launch
+# (l0::Context::reserve_scratch), and no kernel the engine launches needs more (read from the binaries, no card).
+add_executable(scratch_reserve_test l0/scratch_reserve_test.cc)
+target_include_directories(scratch_reserve_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(scratch_reserve_test PRIVATE b70_l0)
+b70_target_kernel_dir(scratch_reserve_test)
+add_dependencies(scratch_reserve_test kernel_noop kernel_pf_gemm_i8_G)
+if(TARGET kernel_df_candidate_R7_N100032_U100032_K64)
+  add_dependencies(scratch_reserve_test kernel_df_candidate_R7_N100032_U100032_K64)
+  add_test(NAME scratch_reserve_test COMMAND scratch_reserve_test)
+endif()
+add_executable(scratch_size_test kernels/scratch_size_test.cc)
+target_include_directories(scratch_size_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(scratch_size_test PRIVATE b70_l0)
+b70_target_kernel_dir(scratch_size_test)
+add_test(NAME scratch_size_test COMMAND scratch_size_test ${CMAKE_BINARY_DIR}/engine_kernels.txt)
 
 add_executable(arg_capture_test l0/arg_capture_test.cc)
 target_include_directories(arg_capture_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -54,8 +75,11 @@ add_dependencies(bf16_stream_test kernel_pf_gemm_T1 kernel_pf_gemm_small_T1 kern
                  kernel_pf_silu_mul_separate kernel_pf_unpack_bf16_3bit)
 add_test(NAME bf16_stream_test COMMAND bf16_stream_test)
 
-# pf_gemm at every prefill shape against a host fp64 reference (bar 1, re-stated
-# 2026-10-27 as a cos / max-ulp bound: tests/prefill/pf_gemm_test.cc).
+# The buffers a group of launches may not share (Context::group's check; host only).
+b70_unit_test(group_args_test prefill/group_args_test.cc)
+
+# pf_gemm at every prefill shape against a host fp64 reference (a cosine and a max-ulp bound:
+# tests/prefill/pf_gemm_test.cc).
 add_executable(pf_gemm_test prefill/pf_gemm_test.cc)
 target_include_directories(pf_gemm_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(pf_gemm_test PRIVATE b70_prefill_host b70_l0)
@@ -113,6 +137,20 @@ foreach(_k pf_quant_had_K2048_F32 pf_quant_had_K2560_F32)
 endforeach()
 target_include_directories(pf_int8_test PRIVATE ${CMAKE_SOURCE_DIR}/tests/kernels)
 add_test(NAME pf_int8_test COMMAND pf_int8_test)
+
+# the two cards' partial sums as int8 rows (pf_tp_i8.cl), every built width and form against a CPU reference
+add_executable(pf_tp_i8_test kernels/pf_tp_i8_test.cc)
+target_include_directories(pf_tp_i8_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+                           ${CMAKE_SOURCE_DIR}/tests/kernels)
+target_link_libraries(pf_tp_i8_test PRIVATE b70_l0)
+b70_target_kernel_dir(pf_tp_i8_test)
+foreach(_k pf_tp_i8_K2048 pf_tp_i8_K2560 pf_tp_i8_K5120_OF32 pf_tp_i8_K2304_IF32_OF32 pf_moe_i8gu_K2048_N512
+           pf_moe_i8gu_K2560_N640)
+  if(TARGET kernel_${_k})
+    add_dependencies(pf_tp_i8_test kernel_${_k})
+  endif()
+endforeach()
+add_test(NAME pf_tp_i8_test COMMAND pf_tp_i8_test)
 
 # pf_flash_attn against an fp64 reference.
 add_executable(pf_flash_attn_test prefill/pf_flash_attn_test.cc)

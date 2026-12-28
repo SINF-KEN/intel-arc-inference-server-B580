@@ -94,6 +94,13 @@ int main(int argc, char** argv) {
     const auto wide = kd::seqs_variants(M, true);
     bound.insert(wide.begin(), wide.end());
   }
+  {   // past four requests on one card: the pass over eight blocks in 32 rows, the rows projection over eight rings
+    const auto eight = kd::seqs_variants(kd::kSeqsRows, true, kd::kQwen38, kd::kSeqsWide);
+    bound.insert(eight.begin(), eight.end());
+    bound.insert(kd::prep_seqs_wide_variant(kd::kM, false));
+    bound.insert(kd::prep_seqs_wide_variant(kd::kM, true));
+    bound.insert(kd::prep_seqs_wide_variant(kd::kSeqsRows, true));
+  }
   const auto spine = kd::spine_draft_variants();   // DSpine's 16-row draft and projection lists
   bound.insert(spine.begin(), spine.end());
   int bad = 0;
@@ -112,6 +119,7 @@ int main(int argc, char** argv) {
   for (unsigned rank : {0u, 1u})   // the batched draft under tp, at 16 and 32 rows
     for (unsigned M : {kd::kSeqsRowsHalf, kd::kSeqsRows})
       for (const auto& v : kd::tp_seqs_variants(rank, M)) all.insert(v);
+  all.insert(kd::prep_seqs_wide_variant(kd::kSeqsRows, true, kd::kQwen38Tp.NH));   // and past four requests its projection
   for (unsigned rank : {0u, 1u})   // DSpine's halves under tp
     for (const auto& v : kd::tp_spine_draft_variants(rank)) all.insert(v);
   for (bool int8 : {false, true})
@@ -131,6 +139,9 @@ int main(int argc, char** argv) {
   for (const auto& v : kd::seqs_variants(kd::kSeqsRows, false, kd::kFlashNext, kd::kSeqsWide)) all.insert(v);
   for (unsigned M : {kd::kM, kd::kSeqsRows})
     all.insert(kd::prep_seqs_wide_variant(M, false, kd::kFlashNext.NH, kd::kFlashNext.H));
+  // both drafters' pass over nine to sixteen requests in 64 rows
+  for (const kd::Shape* s : {&kd::kQwen4Moe, &kd::kFlashNext})
+    for (const auto& v : kd::seqs_variants(kd::kSeqsRowsWide, false, *s, kd::kSeqsMost)) all.insert(v);
   // the head split by the cards' vocabulary halves under tp (Flash-Next's and Qwen4-35B-A3B's drafters): each half's
   // rerank and the merge of the two halves' lists
   for (unsigned H : {kd::kFlashNext.H, kd::kQwen4Moe.H})

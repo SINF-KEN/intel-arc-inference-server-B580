@@ -156,6 +156,11 @@
    "expected": "1.0 0.45 2.5 0.0 1.5 1.0 True"
   },
   {
+   "name": "unique_sort",
+   "template": "{{ ['zeta.*', 'Alpha.*', 'f', 'alpha.*', 'zeta.*'] | unique(case_sensitive=true) | sort(case_sensitive=true) | join(',') }}|{{ ['b', 'A', 'a', 'b', 'B'] | unique | join(',') }}|{{ ['b', 'A', 'a', 'B'] | sort | join(',') }}|{{ [3, 1, 2] | sort(reverse=true) | join(',') }}",
+   "expected": "Alpha.*,alpha.*,f,zeta.*|b,A|A,a,b,B|3,2,1"
+  },
+  {
    "name": "empty_mapping",
    "template": "{% if e %}T{% else %}F{% endif %}{% if d %}T{% else %}F{% endif %}{{ 'yes' if e else 'no' }}{{ (e or 'fallback') }}",
    "expected": "FTnofallback"

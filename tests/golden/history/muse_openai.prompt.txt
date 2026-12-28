@@ -1,0 +1,23 @@
+<|start|>user<|message|>Count. Now.<|eot|><|start|>assistant to=count<|message|><atem:function_calls>
+<atem:invoke name="count">
+<atem:parameter name="n">18446744073709551615</atem:parameter>
+<atem:parameter name="big">100000000000000000000</atem:parameter>
+<atem:parameter name="neg">-100000000000000000000</atem:parameter>
+<atem:parameter name="f">1000000000000000.0</atem:parameter>
+<atem:parameter name="g">1.1</atem:parameter>
+<atem:parameter name="nested">{"big": [100000000000000000000], "u": 18446744073709551615}</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eom|><|start|>assistant to=count<|message|><atem:function_calls>
+<atem:invoke name="count">
+</atem:invoke>
+</atem:function_calls><|eot|><|start|>tool count<|message|><tool_output name="count">
+2
+</tool_output><|eot|><|start|>tool count<|message|><tool_output name="count">
+1
+</tool_output><|eot|><|start|>assistant to=count<|message|><atem:function_calls>
+<atem:invoke name="count">
+<atem:parameter name="n">1</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eot|><|start|>tool count<|message|><tool_output name="count">
+3
+</tool_output><|eot|><|start|>developer<|message|>Mid-chat note.<|eot|><|start|>user<|message|>Go on.<|eot|><|start|>assistant

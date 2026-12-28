@@ -23,7 +23,7 @@ static void run_case(l0::Context& ctx, l0::Queue& q, l0::Fence& f, GemvCase c) {
 
 // The tuned out/o_proj path combines layout 0, one 8-row block2D read, and the
 // xor+arithmetic-shift dequant. Alternate two words so all 16 signed nibbles
-// are exercised, then require device bit-identity with the old subtract/mask
+// are exercised, then require device bit-identity with the subtract/mask
 // control at the same layout and S.
 static void run_tuned_identity(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
   common::Int4Gptq w;

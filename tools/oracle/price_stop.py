@@ -5,11 +5,11 @@
     price_stop.py [accept.json] [--variant int8h-c64]
 
 Reads the CPU job's per-anchor records (variants[<variant>][<set>]["_extra"]["anchors"]: per anchor
-`q`, the greedy accepted `length`, `censored`) and prices, per set (corpus) and mode (one card, pp,
-tp at depth 4096 - runtime/inkling2/inkling2_window.h's tables, MtpCost::inkling_dflash2*), the stop
+`q`, the greedy accepted `length`, `censored`) and prices, per set (corpus) and mode (at depth 4096 -
+runtime/inkling2/inkling2_window.h's tables, MtpCost::inkling_dflash2*), the stop
 variants in ids per plain step:
 
-- `today`: the cost stop on the stated-probability prior (server::DraftCalib as it stands: prior
+- `today`: the cost stop on the stated-probability prior (server::DraftCalib: prior
   10 * p, decay 0.98), at each decay in --decays;
 - `seed<W>`: the same stop with the measured per-(position, bin) rates as the prior at weight W
   (cells with too few samples fall back to the stated probability), at each decay;

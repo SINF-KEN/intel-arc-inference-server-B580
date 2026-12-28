@@ -1,12 +1,6 @@
-// The W8A8 SPEED probe (2026-09-23): i8 x i8 k32 DPAS, per-channel int8
-// weights requantised per slab from the checkpoint's int4 g64.
-//
-// Why this exists: the CPU accuracy study
-// rejected every int4-weight W4A8 variant on accuracy and left exactly one
-// candidate: per-channel int8 weights + per-token int8 activations after a
-// 1024-block Hadamard rotation. The earlier 1.75x per-channel rate was the
-// i8 x i4 instruction; this measures the i8 x i8 one, which loads twice the
-// weight bytes, plus the two costs the path adds: the int4 -> int8 slab
+// The W8A8 probe: i8 x i8 k32 DPAS, per-channel int8
+// weights requantised per slab from the checkpoint's int4 g64, per-token int8 activations after a
+// 1024-block Hadamard rotation: the GEMM's rate and the two costs of the path, the int4 -> int8 slab
 // requant and the rotating activation quantiser.
 //
 // Inputs: a capture file from `probe_w4a8 --capture` (gate||up, K 5120,
@@ -25,13 +19,10 @@
 //   * pw8_gemm equals an integer-exact CPU oracle on a 32 x 32 slice at full K
 //   * two_pass equals gemm_full on every output word
 //   * pw8_quant_had equals a CPU Walsh-Hadamard + quant within 1 LSB on 64 rows
-//   * two_pass against the bf16 control has the relative L2 the CPU study
-//     predicts for this variant (no rotation): about 2.8 % on gate||up
-// Later additions (section 14 of the doc): v2 helpers, the rotating weight
+//   * two_pass against the bf16 control: relative L2 (no rotation) about 2.8 % on gate||up
+// Also: the rotating weight
 // requant (rot1..rot4), interleaved paired timing, and the end-to-end check of
 // the rotated path against the bf16 control.
-//
-// PROBE-ONLY: no production file is edited.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -70,7 +61,7 @@ constexpr uint32_t kNs = 1024;              // kernels::kPfSlabWidth
 constexpr uint32_t kTile = 256;             // pf_gemm WG_M / WG_N, pw8_gemm WG_M
 constexpr uint32_t kW8Tile = 128;           // pw8_gemm WG_N
 constexpr int kReplays = 5;
-constexpr double kStudyMult = 1.53;         // the bar the W4A8 probe pre-registered
+constexpr double kStudyMult = 1.53;         // probe_w4a8's bar
 
 struct Header {
   char magic[8];
@@ -330,7 +321,7 @@ int main(int argc, char** argv) {
     const char* rot_env = std::getenv("B70_W8A8_ROT");
     const int rot_ver = rot_env ? std::atoi(rot_env) : 3;
     const bool rot_v1 = rot_ver == 1;
-    const int rv = rot_env ? rot_ver : 2;   // rot2 measured fastest (rot3/rot4: DPAS factorisation)
+    const int rv = rot_env ? rot_ver : 2;   // rot2 is the fastest (rot3/rot4: DPAS factorisation)
     const char* rot_name = rv == 1 ? "pw8_requant_rot" : rv == 2 ? "pw8_requant_rot2"
                            : rv == 3 ? "pw8_requant_rot3" : "pw8_requant_rot4";
     std::printf("# rotating requant: %s\n", rot_name);
@@ -723,7 +714,7 @@ int main(int argc, char** argv) {
 
     // --- rates --------------------------------------------------------------
     // Warm-up burst: the CPU checks above leave the GPU idle for seconds, and the
-    // first arm timed after them (the control) measured up to 35 % slow with a
+    // first arm timed after them (the control) runs up to 35 % slow with a
     // single discarded warm-up. ~0.5 s of control launches first, and the
     // control is timed again LAST; the table uses the faster of the two.
     for (int i = 0; i < 100; ++i) run_control();

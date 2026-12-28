@@ -1,10 +1,9 @@
 THIRD-PARTY NOTICES
 
-The engine's own code is under AGPL-3.0-only OR LicenseRef-Commercial (see LICENSING.md). The components below
-come from other projects and keep their own licenses. This list is what the released Docker image and Linux
-tarball (version 1.2.3) bundle or load, as inspected on the build machine. It is not legal advice.
-
-Where a license is marked "unverified", the author has not checked it against the shipped package.
+The engine's own code is under AGPL-3.0-only OR LicenseRef-Commercial (see LICENSING.md); the official builds also
+hold additional proprietary components (section 6). The components in sections 1 to 4 come from other projects and
+keep their own licenses. This list is what the released Docker image and Linux tarball bundle or load. The licenses of
+the packages in the image are those their own copyright files state. It is not legal advice.
 
 1. Linked into b70-serve and b70-decode
 
@@ -33,22 +32,27 @@ Where a license is marked "unverified", the author has not checked it against th
 
 2. Loaded at run time through Level Zero (Docker image only)
 
-   Intel GPU driver libze-intel-gpu1 26.40.40196.15 (Intel compute-runtime).
-     License of compute-runtime: MIT.
-     It depends on the Intel Graphics Compiler (IGC) and gmmlib libraries, shipped as their own packages.
-     License of IGC: unverified (believed MIT).
-     License of gmmlib: unverified (believed MIT).
-     Any other library these packages pull in: unverified.
-     Source: the source packages in Intel's graphics PPA (ppa:kobuk-team/intel-graphics), upstream
-     https://github.com/intel/compute-runtime, https://github.com/intel/intel-graphics-compiler,
-     https://github.com/intel/gmmlib
+   Intel GPU driver, package libze-intel-gpu1 26.44.40734.11 (Intel compute-runtime).
+     License: MIT; parts under BSD-3-Clause and the SGI Free Software License B.
+
+   Intel Graphics Compiler (IGC), packages libigc2 and libigdfcl2 2.43.10.
+     License: MIT; the LLVM it contains under Apache-2.0 with LLVM exceptions; parts under BSD-3-Clause.
+
+   gmmlib, package libigdgmm12 22.10.2.
+     License: MIT.
+
+   The full license texts are in the image, at /usr/share/doc/<package>/copyright. The other libraries these packages
+   need are Ubuntu packages (section 3).
+   Source: the source packages in Intel's graphics PPA (ppa:kobuk-team/intel-graphics), upstream
+   https://github.com/intel/compute-runtime, https://github.com/intel/intel-graphics-compiler,
+   https://github.com/intel/gmmlib
 
    The tarball does not bring these. The host provides them (see README.md in the tarball).
 
 3. Ubuntu 26.04 base (Docker image only)
 
-   The runtime image holds 126 Ubuntu packages. Each keeps its own license text in the image, at
-   /usr/share/doc/<package>/copyright. Their source is available through Ubuntu (apt source <package>).
+   Each Ubuntu package keeps its own license text in the image, at /usr/share/doc/<package>/copyright. Their
+   source is available through Ubuntu (apt source <package>).
 
 4. Compiled into the binaries (third_party/ in the repository)
 
@@ -60,9 +64,20 @@ Where a license is marked "unverified", the author has not checked it against th
 
    Each keeps its copyright and license notice in its source header under third_party/.
 
+   SLEEF         BSL-1.0   https://github.com/shibatch/sleef
+     Copyright Naoki Shibata and contributors 2010 - 2025.
+     Not in third_party/: the function exp_torch, in the programs and the device kernels, follows SLEEF's single
+     precision exp (xexpf). The license text is LICENSES/BSL-1.0.txt in the repository.
+
 5. The project's own code
 
-   The compiled device kernels in kernels/ are built from this project's own OpenCL C sources and carry the
-   project's license, not a third-party one.
+   The programs and the compiled files built from this project's public sources carry the project's license, not a
+   third-party one.
+
+6. Additional proprietary components (official Docker image and tarball)
+
+   Compiled components of the copyright holder whose source is not published. Free to use as part of an official
+   build: LICENSES/LicenseRef-Proprietary-Components.txt, shipped as LicenseRef-Proprietary-Components.txt beside
+   this file.
 
 Model weights are not part of the image or the tarball and carry the licenses of their publishers.

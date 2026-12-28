@@ -15,8 +15,7 @@ inline uint16_t f32_to_bf16(float f) {
   return uint16_t((u + rounding) >> 16);
 }
 // IEEE half -> float, exact for every input including subnormals. The 27B's
-// scales really do go subnormal (measured 2026-08-25 by
-// loader::assert_quant_invariants, which counts them), and the device reads
+// scales really do go subnormal (loader::assert_quant_invariants counts them), and the device reads
 // those f16 words natively - so flushing them to zero here would make the host
 // reference disagree with both the kernel and the oracle on those groups.
 inline float f16_to_f32(uint16_t h) {

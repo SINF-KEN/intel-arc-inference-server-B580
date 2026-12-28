@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <type_traits>
 
 namespace server {
 
@@ -148,50 +149,63 @@ Metrics::Series::Series(uint32_t max_model_len)
       prefill(request_latency_buckets()),
       decode(request_latency_buckets()) {}
 
-Metrics::Metrics(std::string model_name, uint32_t max_model_len, std::string parallel)
+Metrics::Metrics(std::string model_name, uint32_t max_model_len, std::string parallel, bool keyed)
     : labels_(label("model_name", model_name) + "," + label("engine", "0")),
       parallel_(std::move(parallel)),
-      s_(max_model_len) {}
+      max_model_len_(max_model_len),
+      keyed_(keyed) {
+  if (!keyed_) series_.emplace_back("", std::make_unique<Series>(max_model_len_));
+}
+
+Metrics::Series& Metrics::of(const std::string& key) {
+  if (!keyed_) return *series_[0].second;
+  std::lock_guard<std::mutex> lock(mu_);
+  for (auto& [name, s] : series_)
+    if (name == key) return *s;
+  return *series_.emplace_back(key, std::make_unique<Series>(max_model_len_)).second;
+}
 
 void Metrics::finished(const Request& r) {
-  s_.success.add(r.reason);
-  s_.prompt_tokens.add(r.prompt_tokens);
-  s_.generation_tokens.add(r.generation_tokens);
+  Series& s = of(r.key);
+  s.success.add(r.reason);
+  s.prompt_tokens.add(r.prompt_tokens);
+  s.generation_tokens.add(r.generation_tokens);
   if (r.prefix_cache) {
-    s_.prefix_queries.add(r.prompt_tokens);
-    s_.prefix_hits.add(std::min(r.cached_tokens, r.prompt_tokens));
+    s.prefix_queries.add(r.prompt_tokens);
+    s.prefix_hits.add(std::min(r.cached_tokens, r.prompt_tokens));
   }
   // vLLM's intervals: queued to scheduled, scheduled to the first token (prefill), the first token to the last
   // (decode), scheduled to the last (inference); a request with no token ends its prefill at its end.
   const double first = r.first_token != 0 ? r.first_token : r.finished;
-  if (r.first_token != 0) s_.ttft.observe(r.first_token - r.arrived);
-  s_.e2e.observe(r.finished - r.arrived);
-  s_.queue.observe(r.scheduled - r.arrived);
-  s_.prefill.observe(first - r.scheduled);
-  s_.decode.observe(r.finished - first);
-  s_.inference.observe(r.finished - r.scheduled);
-  s_.tpot.observe(r.generation_tokens > 1 ? (r.finished - first) / (r.generation_tokens - 1) : 0.0);
-  s_.prompt_len.observe(r.prompt_tokens);
-  s_.generation_len.observe(r.generation_tokens);
-  s_.max_generation.observe(r.generation_tokens);   // vLLM's: the most of a request's n choices (n is always 1 here)
-  if (r.max_tokens) s_.max_tokens_param.observe(*r.max_tokens);
-  s_.n_param.observe(1);
+  if (r.first_token != 0) s.ttft.observe(r.first_token - r.arrived);
+  s.e2e.observe(r.finished - r.arrived);
+  s.queue.observe(r.scheduled - r.arrived);
+  s.prefill.observe(first - r.scheduled);
+  s.decode.observe(r.finished - first);
+  s.inference.observe(r.finished - r.scheduled);
+  s.tpot.observe(r.generation_tokens > 1 ? (r.finished - first) / (r.generation_tokens - 1) : 0.0);
+  s.prompt_len.observe(r.prompt_tokens);
+  s.generation_len.observe(r.generation_tokens);
+  s.max_generation.observe(r.generation_tokens);   // vLLM's: the most of a request's n choices (n is always 1 here)
+  if (r.max_tokens) s.max_tokens_param.observe(*r.max_tokens);
+  s.n_param.observe(1);
 }
 
-void Metrics::failed(const char* reason) {
-  s_.success.add(reason);
+void Metrics::failed(const char* reason, const std::string& key) {
+  of(key).success.add(reason);
 }
 
-void Metrics::spec_step(uint32_t drafted, uint32_t kept) {
+void Metrics::spec_step(uint32_t drafted, uint32_t kept, const std::string& key) {
   if (drafted == 0) return;   // vLLM counts a draft only where tokens were proposed
+  Series& s = of(key);
   const uint32_t accepted = std::min(kept, drafted);
-  s_.drafts.add(1);
-  s_.draft_tokens.add(drafted);
-  s_.accepted.add(accepted);
-  s_.accepted_at.add(drafted, accepted);
+  s.drafts.add(1);
+  s.draft_tokens.add(drafted);
+  s.accepted.add(accepted);
+  s.accepted_at.add(drafted, accepted);
 }
 
-void Metrics::inter_token(double seconds) { s_.itl.observe(seconds); }
+void Metrics::inter_token(double seconds, const std::string& key) { of(key).itl.observe(seconds); }
 
 std::string Metrics::text(const State& s, std::optional<uint64_t> trace_spans_dropped) const {
   std::string out;
@@ -202,12 +216,18 @@ std::string Metrics::text(const State& s, std::optional<uint64_t> trace_spans_dr
   gauge("vllm:num_requests_running", "Number of requests in model execution batches.", s.running);
   gauge("vllm:num_requests_waiting", "Number of requests waiting to be processed.", s.waiting);
   gauge("vllm:kv_cache_usage_perc", "KV-cache usage. 1 means 100 percent usage.", s.kv_usage);
+  // each set with its labels; the lock held only to copy the list, not while the text is written
+  std::vector<std::pair<std::string, const Series*>> sets;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& [name, set] : series_)
+      sets.emplace_back(keyed_ ? labels_ + "," + label("key", name) : labels_, set.get());
+  }
   template for (constexpr std::meta::info m : std::define_static_array(
                     std::meta::nonstatic_data_members_of(^^Series, std::meta::access_context::unchecked()))) {
     constexpr Metric metric = std::meta::extract<Metric>(std::meta::annotations_of_with_type(m, ^^Metric)[0]);
-    const auto& series = s_.[:m:];
-    write_head(out, metric.name, metric.help, series.kType);
-    series.write(out, metric.name, labels_);
+    write_head(out, metric.name, metric.help, std::remove_cvref_t<decltype(sets[0].second->[:m:])>::kType);
+    for (const auto& [labels, set] : sets) set->[:m:].write(out, metric.name, labels);
   }
   if (trace_spans_dropped) {
     write_head(out, "b70:trace_spans_dropped_total", "Trace spans dropped: the OTLP export queue was full.", "counter");

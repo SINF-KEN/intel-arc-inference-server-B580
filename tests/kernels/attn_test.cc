@@ -29,7 +29,7 @@
 //   * `attn_out` - two bars, because neither alone is honest about a bf16
 //     tensor built by cancellation.
 //     **(a) Relative error ≤ 8e-3, floored at the tensor's RMS.** The floor is
-//     the deviation from the plan's plain relative bar: `acc/sm` is a weighted
+//     there because `acc/sm` is a weighted
 //     average of *signed* v values, so individual dims cancel to near zero and
 //     an unfloored ratio there would measure the cancellation, not the kernel.
 //     **(b) ≤ 2 bf16 ulp on every element with `|ref| >= rms/8`.** The floor in
@@ -51,65 +51,35 @@
 //     twice, and `exp`'s 3 ulp can push a boundary value one ulp at each of
 //     those roundings and no further.
 //
-//     **(a) read 1e-3 until the block cut, and 1e-3 was never consistent
-//     with (b).** One ulp on a gated element reaches 7.8e-3, so (a) at 1e-3
-//     could only ever pass while the device happened to reproduce the host bit
-//     for bit on every gated element. At `ATTN_BLOCK` 256 it did, at every
-//     depth. L5 reassociates the softmax partials (4 waves per block accumulate
-//     where 16 did, and `attn_reduce` merges 4x as many), which moves the fp32
-//     `acc/sm` in its last bits, and the first gated word to land the far side
-//     of a bf16 rounding boundary took (a) with it - **1 ulp, against (b)'s
-//     ruled 2**, with `attn_part` agreeing to ~6e-07 (fp32) underneath it. The
-//     tripping element was **above** the rms/8 gate in both configurations
-//     observed: at the intermediate `ATTN_BLOCK` 128 it was `pos = 254` index
-//     504, |ref| in [0.0312, 0.0625) against rms 7.194e-02 and rms/8 8.99e-03;
-//     at the shipped 64 it is L16384 `pos = 16383`, |ref| in [0.00195, 0.00391)
-//     against rms 9.45e-03 and rms/8 1.18e-03. So the warrant is the
-//     contradiction with (b), NOT the "below the gate a ulp is not a unit of
-//     error" argument - these words carry real signal.
-//
-//     **(a) is now 8e-3 = 2^-7, one gated ulp at its worst. That narrows the
-//     contradiction ~8x; it does NOT remove it.** A legitimate 2-ulp gated
-//     difference lands anywhere in (7.8e-3, 1.5625e-2], so one in the residual
-//     band **(8e-3, 1.5625e-2] would still trip (a) while (b) passes**. Nothing
-//     measured is within 5x of that band (worst (a) anywhere is the L16384
-//     case's 1.615e-3), and (b) is the arbiter, so the bar stays at 8e-3 rather
-//     than being raised to 1.5625e-2 where it would stop covering anything.
-//     (a)'s remaining job is the elements BELOW (b)'s `rms/8` gate, where it
-//     still catches any absolute error over 2 ulp of the RMS.
+//     (a) is 8e-3 = 2^-7: one gated ulp at its worst. A legitimate 2-ulp gated
+//     difference lands anywhere in (7.8e-3, 1.5625e-2], so one in the band
+//     **(8e-3, 1.5625e-2] trips (a) while (b) passes**; (b) is the arbiter
+//     there, and at 1.5625e-2 (a) would stop covering anything. (a)'s own job is
+//     the elements BELOW (b)'s `rms/8` gate, where it catches any absolute
+//     error over 2 ulp of the RMS.
 //
 // Eight depths pin the block edges and the early-out at `max_len = 4096`
-// (64 blocks of `attn_ref::kBlock` = 64 - the block was quartered, the
-// block; every geometry below is stated against the CURRENT `kBlock`, and the
-// three cases marked (L5) were added because the retile moved the block edge
-// out from under the ones that were here):
+// (64 blocks of `attn_ref::kBlock` = 64):
 //
 //   * `pos = 0`   - one valid position in the whole cache; 63 of the 64 blocks
 //                   early-out, and the softmax's `mx` starts at −INF with a
 //                   single finite score to find.
-//   * `pos = 63`  - **(L5)** block 0 exactly full at the NEW block size: the
+//   * `pos = 63`  - block 0 exactly full: the
 //                   last position of a block is the last valid one, and block 1
-//                   must still early-out. This is what `pos = 255` used to test
-//                   and no longer does.
-//   * `pos = 127` - **(L5)** the second block exactly full - two live blocks
-//                   and a two-step merge where 256-blocking had one block and
-//                   no merge at all.
-//   * `pos = 129` - **(L5)** the odd geometry the retile creates: three live
-//                   blocks where 256-blocking had one, the third holding
+//                   must still early-out.
+//   * `pos = 127` - the second block exactly full - two live blocks
+//                   and a two-step merge.
+//   * `pos = 129` - three live blocks, the third holding
 //                   exactly TWO valid positions (wave 0, subgroups 0 and 1) and
-//                   3 empty waves - the ragged tail `attn_reduce` now merges
-//                   four times as often as it used to.
+//                   3 empty waves - the ragged tail `attn_reduce` merges.
 //   * `pos = 254` - block 3 partially valid, the 255th position masked.
-//   * `pos = 255` - block 3 exactly full and block 4 early-outs. (Still a block
-//                   edge after the retile: 256 = 4·64.)
+//   * `pos = 255` - block 3 exactly full and block 4 early-outs (256 = 4·64).
 //   * `pos = 256` - the first five-block case, block 4 holding exactly ONE
 //                   valid position (its wave 0, subgroup 0) and 3 empty waves.
 //   * `pos = 4095`- the cache full to `max_len`: all 64 blocks live, `nb = 64`
 //                   merge steps, and the last position of the last block.
 //
-// Two M = 2 cases are **run**, not merely compiled (the plan asks only that the
-// M loop compile; the gdn_step precedent is to run it when it covers something
-// nothing else does). They cover per-`m` causal masking, which no M = 1 case
+// Two M = 2 cases are **run**, not merely compiled. They cover per-`m` causal masking, which no M = 1 case
 // can reach because at M = 1 the causal bound is the same for every position in
 // flight:
 //
@@ -165,10 +135,8 @@ using attn_ref::kRotDim;
 
 constexpr uint32_t kWG = 256;
 // One compiled cache is exercised: 64 blocks of 64, a 4 MB KV cache, a whole sweep of
-// block edges for the price of one. Since the zero-config cleanup (2026-11-06) this
-// decode attention (v1) is no engine's - it is the reference attn_v2_test grades v2
-// against, so this test keeps it honest; the L16384 case that covered the binary the
-// product used to bind went with v1's runtime path.
+// block edges for the price of one. No engine binds this decode attention (v1): it is the
+// reference attn_v2_test grades v2 against, and this test checks it.
 constexpr uint32_t kMaxLen = 4096;
 constexpr uint32_t kFaSmallFloats = 2048 / 4;       // loader::kFaBlockBytes / 4
 constexpr float kCanary = 1.0e30f;
@@ -664,18 +632,15 @@ int main() {
   Dev d;
   // pos = 0: one valid position in the entire cache; 63 of 64 blocks early-out.
   run_case(d, 0, 1, 1, 1000);
-  // pos = 63 / 127 / 129: the block edges created by quartering kBlock
-  // to 64 - block 0 exactly full with block 1 still early-outing, block 1
-  // exactly full (a two-step merge where 256-blocking merged nothing), and then
-  // the odd geometry the retile creates: three live blocks where 256-blocking
-  // had one, the third holding just two valid positions (wave 0, subgroups 0
-  // and 1). None of the three was a block boundary before L5.
+  // pos = 63 / 127 / 129: block 0 exactly full with block 1 still early-outing, block 1
+  // exactly full (a two-step merge), and three live blocks, the third holding just two
+  // valid positions (wave 0, subgroups 0 and 1).
   run_case(d, 63, 1, 1, 1300);
   run_case(d, 127, 1, 1, 1500);
   run_case(d, 129, 1, 1, 1700);
   // pos = 254 / 255 / 256: a later block edge from both sides - partially
   // valid, exactly full, and the first five-block case with one valid position
-  // in it. 256 = 4·kBlock, so these three still straddle an edge after L5.
+  // in it (256 = 4·kBlock).
   run_case(d, 254, 1, 1, 2000);
   run_case(d, 255, 1, 1, 3000);
   run_case(d, 256, 1, 1, 4000);

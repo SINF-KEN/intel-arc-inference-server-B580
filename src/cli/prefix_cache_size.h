@@ -3,9 +3,9 @@
 //
 // The prefix cache is pinned host memory, not GPU memory: every prefill writes through to it
 // and a restore copies back from it, so the card's size never limits it - the machine's RAM
-// does. Pinned pages cannot be swapped, so a cache sized past what the machine can spare
-// starves everything else on it rather than paging. `auto` therefore takes the smallest of
-//   - 32 GiB (the old fixed default, enough for ~500k positions of Qwen3.8 KV + snapshots),
+// does. A cache sized past what the machine can spare starves everything else on it, and where its pages
+// can be swapped it stops the cards (common/host_memory.h). `auto` therefore takes the smallest of
+//   - 32 GiB (enough for ~500k positions of Qwen3.8 KV + snapshots),
 //   - half of the machine's RAM,
 //   - the RAM available when the cache is allocated (after the model is loaded) minus 8 GiB
 //     of headroom for the server, the tokenizer, the OS and whatever else runs there,
@@ -14,60 +14,16 @@
 // text.
 #include <algorithm>
 #include <cstdint>
-#include <cstdio>
 #include <format>
-#include <fstream>
-#include <sstream>
 #include <string>
-#include <unistd.h>
+
+#include "common/host_memory.h"
 
 namespace cli {
 
-struct HostMemory {
-  uint64_t total = 0;       // bytes; MemTotal
-  uint64_t available = 0;   // bytes; MemAvailable (Linux), else `total`
-  bool known = false;
-};
-
-// MemTotal / MemAvailable from /proc/meminfo's text ("MemTotal:  131900000 kB").
-inline HostMemory parse_meminfo(const std::string& text) {
-  HostMemory m;
-  std::istringstream in(text);
-  std::string key, unit;
-  uint64_t kb = 0;
-  bool have_total = false, have_avail = false;
-  while (in >> key >> kb) {
-    std::getline(in, unit);
-    if (key == "MemTotal:") {
-      m.total = kb * 1024;
-      have_total = true;
-    } else if (key == "MemAvailable:") {
-      m.available = kb * 1024;
-      have_avail = true;
-    }
-  }
-  m.known = have_total && have_avail;
-  return m;
-}
-
-inline HostMemory host_memory() {
-  std::ifstream f("/proc/meminfo");
-  if (f) {
-    std::stringstream s;
-    s << f.rdbuf();
-    const HostMemory m = parse_meminfo(s.str());
-    if (m.known) return m;
-  }
-  // Not Linux (a host build): the total only, and nothing about what is free.
-  const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
-  HostMemory m;
-  if (pages > 0 && page > 0) {
-    m.total = uint64_t(pages) * uint64_t(page);
-    m.available = m.total;
-    m.known = true;
-  }
-  return m;
-}
+using common::HostMemory;
+using common::host_memory;
+using common::parse_meminfo;
 
 struct PrefixCacheChoice {
   uint32_t gib = 0;   // 0 = off
@@ -77,20 +33,32 @@ struct PrefixCacheChoice {
 constexpr uint64_t kGiB = uint64_t(1) << 30;
 constexpr uint32_t kPrefixCacheMaxGiB = 32;
 constexpr uint32_t kPrefixCacheMinGiB = 4;
-constexpr uint64_t kPrefixCacheHeadroom = 8 * kGiB;
+constexpr uint64_t kPrefixCacheHeadroom = common::kHostKept;
 
 inline PrefixCacheChoice auto_prefix_cache(const HostMemory& m) {
   if (!m.known) return {0, "auto: host RAM unknown, off"};
   const uint64_t half = m.total / 2;
   const uint64_t spare = m.available > kPrefixCacheHeadroom ? m.available - kPrefixCacheHeadroom : 0;
-  const uint64_t pick = std::min<uint64_t>({kPrefixCacheMaxGiB * kGiB, half, spare}) / kGiB;
-  std::string buf;
-  buf = std::format("auto: {:.0f} GiB RAM, {:.0f} GiB available", double(m.total) / kGiB,
-     double(m.available) / kGiB);
-  std::string why = buf;
+  const uint64_t most = std::min<uint64_t>(kPrefixCacheMaxGiB * kGiB, half);
+  const uint64_t pick = std::min(most, spare) / kGiB;
+  std::string why = std::format("auto: {:.0f} GiB RAM, {:.0f} GiB available", double(m.total) / kGiB,
+                                double(m.available) / kGiB);
   if (pick < kPrefixCacheMinGiB) return {0, why + "; under " + std::to_string(kPrefixCacheMinGiB) +
                                                 " GiB to spare, off"};
+  if (spare < most)
+    why += std::format("; {:d} instead of {:d} GiB, {:d} GiB stay free for the machine", pick, most / kGiB,
+                       kPrefixCacheHeadroom / kGiB);
   return {uint32_t(pick), why};
+}
+
+// The warning about an explicit --prefix-cache-gb the machine cannot spare, with the size that it can (empty: it fits).
+inline std::string prefix_cache_warning(uint32_t gib, const HostMemory& m) {
+  if (gib == 0 || !m.known || uint64_t(gib) * kGiB + kPrefixCacheHeadroom <= m.available) return {};
+  const uint64_t fits = m.available > kPrefixCacheHeadroom ? (m.available - kPrefixCacheHeadroom) / kGiB : 0;
+  return std::format("--prefix-cache-gb {:d}: only {:.0f} GiB of host memory are available, and {:d} GiB should stay free "
+                     "for the machine: --prefix-cache-gb {:d} fits. Short of memory the machine swaps, the cards stop "
+                     "while it does, and the server gives parts of the cache back",
+                     gib, double(m.available) / kGiB, kPrefixCacheHeadroom / kGiB, fits);
 }
 
 }  // namespace cli

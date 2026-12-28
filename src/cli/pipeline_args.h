@@ -3,9 +3,8 @@
 // (tests/cli/pipeline_args_test.cc runs them on any host):
 //
 //   --parallel auto|1|tp|replica|replica-tp
-//                               auto (default): the faster choice by fit - one card when the model
-//                               and the asked context fit it, else tensor parallel on two cards
-//                               (each model family's rule); 1: one card.
+//                               auto (default): tensor parallel on two usable cards where the model
+//                               runs on two, else one card (cli/parallel_auto.h); 1: one card.
 //                               tp: tensor parallel, every layer's linears
 //                               split over GPUs 0 and 1 (half the heads, half the MLP, half the
 //                               head's vocabulary a card), the two halves added after each layer
@@ -16,11 +15,7 @@
 //                               requests served at once (each bitwise what it is alone on its card);
 //                               b70-decode refuses it by name, one visible card is refused.
 //                               replica-tp (b70-serve, four cards): two tp pairs behind one router.
-//   --max-num-seqs N            b70-serve: requests at once (check_max_num_seqs / resolve_max_num_seqs below).
-//
-// Pipeline parallel (`pp`, `replica-pp`, `--pipeline-split`) was removed: tp measured faster or level on every
-// model once both were tuned (Qwen4-35B-A3B served code 301 against 266 t/s, its 4k prompt pass 11,443 against
-// 10,090 t/s), and replica beats it at several requests (598 against 403 t/s at 8).
+//   --max-num-seqs N            b70-serve: requests at once (check_max_num_seqs below).
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -42,10 +37,10 @@ enum class Parallel {
   Replica [[=common::Name("replica")]],
   ReplicaTp [[=common::Name("replica-tp")]],
 };
-// --parallel pp and replica-pp, before the list of what it takes (cli::flags::parse_enum).
+// The refused spellings of --parallel, before the list of what it takes (cli::flags::parse_enum).
 inline void refuse_value(Parallel, const std::string&, const std::string& v) {
   if (v == "pp" || v == "replica-pp")
-    throw std::runtime_error("--parallel " + v + " was removed - use tp, replica or replica-tp");
+    throw std::runtime_error("--parallel " + v + " is not supported - use tp, replica or replica-tp");
 }
 
 struct PipelineArgs {
@@ -80,7 +75,7 @@ inline void check_tp(const PipelineArgs& a, const TpContext& c) {
 // descriptor is the one built, model::tp_card_desc).
 inline void check_tp_model(const std::string& architecture, const std::string& model) {
   if (architecture == "Qwen3_5ForConditionalGeneration") return;
-  throw std::runtime_error("--parallel tp supports Qwen3.8-27B only; " +
+  throw std::runtime_error("--parallel tp does not run this model: " +
                            (model.empty() ? std::string("this checkpoint (no readable config.json)") : model) +
                            " runs --parallel auto or 1");
 }
@@ -118,8 +113,7 @@ inline bool replica_architecture(const std::string& architecture) { return slots
 // `model` names the checkpoint in the refusal ("" when its config.json could not be read).
 inline void check_replica_model(const std::string& architecture, const std::string& model) {
   if (replica_architecture(architecture)) return;
-  throw std::runtime_error("--parallel replica serves Qwen3.8 only (one engine per card, its requests "
-                           "sharing the card); " +
+  throw std::runtime_error("--parallel replica does not run this model: " +
                            (model.empty() ? std::string("this checkpoint (no readable config.json)") : model) +
                            " has no replica engine - --parallel auto, 1 or tp");
 }
@@ -138,8 +132,8 @@ inline void require_two_devices_for_replica(uint32_t gpus) {
 }
 
 // --max-num-seqs N (vLLM's flag, the same meaning): how many requests run at once - the user's
-// choice, and the context follows (the card's KV page pool, shared by its requests: cli::settle_pool). N = 1 (the default): one slot. N > 1: two cards run replica, each card its slots (card 0 the
-// odd one), one card its slots; at most kSlotsPerCard slots a card. Several slots a card are Qwen3.8's
+// choice, and the context follows (the KV page pool, shared by the requests: cli::settle_pool). N = 1 (the default): one slot.
+// N > 1: two cards run tp, one card its slots; replica, each card its slots (card 0 the odd one), only when asked; at most kSlotsPerCard slots a card. Several slots a card are Qwen3.8's
 // (b70_serve.cc refuses the others by config.json). --parallel tp takes up to kTpSlots: one model copy over
 // both cards, the requests on one KV page pool split by heads over them (Qwen3.8).
 inline constexpr uint32_t kSlotsPerCard = runtime::SlotDims::kMaxSeqs;
@@ -155,7 +149,7 @@ inline void check_slot_limit(const PipelineArgs& a, uint32_t n, uint32_t cards) 
   if (a.tp()) {
     if (n > kTpSlots)
       throw std::runtime_error("--max-num-seqs " + std::to_string(n) + ": --parallel tp runs at most " +
-                               std::to_string(kTpSlots) + " requests at once (its row step's 8 rows)");
+                               std::to_string(kTpSlots) + " requests at once");
     return;
   }
   const uint32_t limit = a.replica() ? 2 * kSlotsPerCard : kSlotsPerCard;
@@ -164,12 +158,12 @@ inline void check_slot_limit(const PipelineArgs& a, uint32_t n, uint32_t cards) 
                              (a.replica() ? std::string("two cards run") : std::string("one card runs")) + " at most " +
                              std::to_string(limit) + " requests at once (" + std::to_string(kSlotsPerCard) +
                              " slots a card)" +
-                             (!a.replica() && cards >= 2 ? "; --parallel replica runs up to " +
-                                                               std::to_string(2 * kSlotsPerCard) + " on two"
+                             (!a.replica() && cards >= 2 ? "; --parallel tp runs up to " + std::to_string(kTpSlots) +
+                                                               " on two, replica " + std::to_string(2 * kSlotsPerCard)
                                                          : std::string()));
 }
 // Before the device: --parallel tp takes 1 to kTpSlots; replica runs a request on each card,
-// so N is 2 to 8 there and 2 (one slot a card) when not given. Returns N.
+// so N is 2 to 16 there and 2 (one slot a card) when not given. Returns N.
 inline uint32_t check_max_num_seqs(const PipelineArgs& a, uint32_t n, bool given) {
   if (a.mode == Parallel::ReplicaTp) {   // one request keeps the second pair idle
     check_slot_limit(a, n, 4);
@@ -187,14 +181,4 @@ inline uint32_t check_max_num_seqs(const PipelineArgs& a, uint32_t n, bool given
   if (a.tp()) check_slot_limit(a, n, 2);
   return n;
 }
-// After the hardware gate (`cards` visible): --parallel auto with N > 1 is replica on two cards, two tp pairs on four,
-// one card's slots on one; then the limit - kSlotsPerCard a card, kTpSlots a pair.
-inline void resolve_max_num_seqs(PipelineArgs& a, uint32_t n, uint32_t cards) {
-  if (n <= 1) return;
-  if (a.mode == Parallel::Auto) {
-    a.mode = cards == 4 ? Parallel::ReplicaTp : cards >= 2 ? Parallel::Replica : Parallel::One;
-  }
-  check_slot_limit(a, n, cards);
-}
-
 }  // namespace cli

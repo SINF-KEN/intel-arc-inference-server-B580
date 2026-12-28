@@ -6,8 +6,8 @@ Qwen4-35B-A3B ship this tower; only the merger's output width differs (5,120, 2,
     qwen4_vision_ref.py --weights <snapshot dir | visual.safetensors> --config <snapshot dir | config.json>
                         [--out DIR] [--cases small,screen,wide,tall] [--image FILE ...] [--threads N]
 
-Needs torch, torchvision, transformers >= 5.26 (qwen3_5, qwen4_exp, qwen4_moe), pillow, safetensors, numpy (the
-b70-vis venv or the b70:vref image); no card. `--weights` is a snapshot directory (its model.safetensors.index.json
+Needs torch, torchvision, transformers >= 5.26 (qwen3_5, qwen4_exp, qwen4_moe), pillow, safetensors, numpy;
+no card. `--weights` is a snapshot directory (its model.safetensors.index.json
 names the shards holding model.visual.*; only those tensors are read) or one safetensors file holding them.
 `--config` is the snapshot directory (or its config.json). The model is the one the checkpoint's own code builds:
 AutoConfig reads config.json into the checkpoint's config class, and AutoModel.from_config(config.vision_config) is

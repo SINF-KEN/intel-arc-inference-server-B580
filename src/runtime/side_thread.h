@@ -37,6 +37,22 @@ class SideThread {
       std::rethrow_exception(e);
     }
   }
+  // f(card) for both cards, card 1's here and card 0's on the caller; returns when both have ended and throws what one
+  // of them threw, card 0's first. For work that shares nothing it changes: each card's command lists are recorded so.
+  template <class F>
+  void both(F&& f) {
+    start([&f] { f(1u); });
+    try {
+      f(0u);
+    } catch (...) {
+      try {
+        join();
+      } catch (...) {
+      }
+      throw;
+    }
+    join();
+  }
 
  private:
   void loop() {

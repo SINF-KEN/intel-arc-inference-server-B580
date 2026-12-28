@@ -12,6 +12,7 @@
 #include "cli/replica_engine.h"
 #include "cli/tp_pair.h"
 #include "l0/context.h"
+#include "runtime/memory_plan.h"
 #include "server/scheduler.h"
 
 namespace {
@@ -69,7 +70,7 @@ int main(int argc, char** argv) {
   a.snapshot_dir += a.snapshot_dir.back() == '/' ? "" : "/";
   a.max_len_arg.is_auto = false;
   a.max_len_arg.value = kMaxLen;
-  a.mem_reserve = size_t(1.5e9);
+  a.mem_reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   a.trained = 262144;
   a.max_num_seqs = kSlotsPerPair;
   a.backend = runtime::PrefillBackend::L0;

@@ -1,25 +1,18 @@
 // probe_attn: what does `attn_decode`'s 224 µs/launch buy?
 //
-// re-assessment memo ranks this measurement above every
-// design on its menu: `attn_decode` is 3.585 ms/token - 9.9% of the step and
-// the largest non-GEMV row - and **four pre-registered cost models have died on
-// it** (docs/15, "What the measurement says that nothing else did", the four models). Nobody knows what the
-// launch spends. This probe does not fit a fifth model. It transplants the
-// launch out of the engine and then removes ONE term at a time, so that what
-// each term costs is a subtraction between two measurements rather than a
-// parameter.
+// It transplants the launch out of the engine and removes ONE term at a time, so that what
+// each term costs is a subtraction between two measurements.
 //
-// **The base variant is the experiment's control and its first job is to fail
-// falsifiably**: `tools/probe/probe_attn.cl` at every switch default is
-// `attn_decode` line for line, and if it does not reproduce the in-situ
-// 224.046 µs/launch at depth 4096 then the transplant is invalid and no
+// **The base variant is the control**: `tools/probe/probe_attn.cl` at every switch default is
+// `attn_decode` line for line; if it does not reproduce the in-situ
+// 224.046 µs/launch at depth 4096, no
 // ablation below means anything. The report says which happened.
 //
-// Two properties of the transplant are deliberate and both matter:
+// Two properties of the transplant matter:
 //
 //   * **The KV is incompressible.** The B70 compresses device-local memory
 //     losslessly, so a constant-filled cache reads back far above peak
-//     bandwidth (docs/01, and probe_bw says the same). The caches here are
+//     bandwidth (docs/01-hardware.md). The caches here are
 //     filled with random bf16 in a model-like range.
 //   * **The L2 is not allowed to stay warm.** One FA layer's live KV at depth
 //     4096 is 16.8 MB against 24 MB of L2, so back-to-back launches over ONE
@@ -29,7 +22,7 @@
 //     50 MB of other traffic between two launches of the same one. `--kvsets 1`
 //     is kept because the difference between the two IS one of the terms.
 //
-// Nothing here is a shipped code path: `src/kernels/attn.cl` is untouched, the
+// Nothing here is an engine code path: the
 // ablations deliberately compute wrong answers, and the outputs are read only
 // so that the compiler cannot delete the work.
 #include <algorithm>
@@ -54,7 +47,7 @@
 
 namespace {
 
-// The shape. These are the model's (docs/03) and the loader's default max_len;
+// The shape. These are the model's (docs/03-models.md) and the loader's default max_len;
 // a probe that measures a different shape measures nothing.
 constexpr uint32_t kKvHeads = 4;
 constexpr uint32_t kQHeads = 24;
@@ -248,7 +241,7 @@ int main(int argc, char** argv) {
   l0::Mem attn_part(ctx, l0::MemKind::Device,
                     size_t(kQHeads) * max_blocks * kPart * sizeof(float));
 
-  // Output byte-check. Most variants here compute a wrong answer on purpose, so
+  // Output byte-check. Most variants here compute a wrong answer by design, so
   // this is a COLUMN and not a gate -- except for `b2d`/`b2d1`, which are the
   // only variants that claim the same values in the same order as `base`. That
   // claim rests on a guess about how a 2D block read distributes its rows over
@@ -301,12 +294,9 @@ int main(int argc, char** argv) {
 
     // **Replay the closed list `kReplays` times and drop the first `kWarmup`** -
     // tests/kernels/gemv_harness.h's convention (8 and 3) and probe_gemv's, and
-    // it is not a formality here. MEASURED 2026-08-25: with one warm-up replay
-    // of 40 launches this variant read 264.167 µs on one invocation and
-    // 206.458 µs on the next; from ~100 warm-up launches onward it locks to
-    // 207.2-207.6 µs across reps 100/200/400/800 and two invocations each,
-    // i.e. 0.2%. The swing is the device's clock ramp, and a probe that does
-    // not out-wait it reports the ramp instead of the kernel.
+    // the clock ramp needs it: from ~100 warm-up launches onward this variant holds
+    // to 0.2 % across reps and invocations, where one warm-up replay
+    // of 40 launches moves it by 25 %.
     std::vector<double> us;
     us.reserve(size_t(reps) * (kReplays - kWarmup));
     double timed_wall_us = 0.0;

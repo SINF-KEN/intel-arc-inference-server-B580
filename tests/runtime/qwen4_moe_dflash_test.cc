@@ -138,7 +138,7 @@ int main(int argc, char** argv) {
   CHECK(base.size() >= 2000);
   const Ids prompt(base.begin(), base.begin() + 2000);
   const loader::Q4PleHost ple(loader::q4_ple_dir(snap));
-  a.cards = mode == "one" ? 1 : cli::hardware_gate().cards;
+  a.cards = mode == "one" ? 1 : cli::hardware_gate(cli::Parallel::Tp).cards;
   if (a.cards < 2 && mode != "one") {
     std::printf("SKIP: two cards\n");
     return 77;

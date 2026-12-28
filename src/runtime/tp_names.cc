@@ -11,6 +11,7 @@
 #include "loader/loader.h"
 #include "model/model_desc.h"
 #include "runtime/buffer_sizes.h"
+#include "runtime/capture.h"
 #include "runtime/gemv_kind.h"
 #include "runtime/prefill/fp32_operands.h"
 #include "runtime/verify_attn.h"
@@ -223,6 +224,9 @@ Names decode_names(bool mrope) {
           out.insert(kernels::gdn_step_defer_variant(M, folded.gdn_layers, folded.gdn_k_heads, folded.gdn_v_heads));
         for (uint32_t M = 2; M <= kTpDraftRows; ++M) draft(out, folded, h, kv8, rank, M, true, true);
       }
+  // the row lists of draft trees, in a build that has them
+  for (bool kv8 : {false, true})
+    if (rows_trees_built(folded, kv8)) out.insert_range(rows_tree_names(folded, kv8));
   return out;
 }
 
@@ -237,6 +241,8 @@ Names prefill_names(bool mrope) {
   out.insert(kernels::pf_res_fold_variant(H, 0, G));
   out.insert(kernels::pf_norm_finish_variant(H, G, G));
   out.insert(kernels::pf_tp_res_fold_variant(H, G));
+  out.insert(kernels::pf_tp_i8_variant(H, false, true));   // the halves as int8 rows, their sum folded by S_PREV 1
+  out.insert(kernels::pf_res_fold_variant(H, 1, G));
   out.insert(kernels::pf_norm_finish_quant_variant(H, G));   // the int8 walk's MLP norm
   // The linears: the bf16 walk's dequantised slabs (both stores), the int8 walk's quantiser and requantiser.
   for (LinearId id : {LinearId::QkvZ, LinearId::OutProj, LinearId::Qkv, LinearId::OProj, LinearId::GateUp,
@@ -247,13 +253,18 @@ Names prefill_names(bool mrope) {
     out.insert(kernels::pf_quant_had_variant(s.K));
     out.insert(kernels::pf_requant_rot_variant(s.layout, s.K != int8_padded_k(s.K)));
   }
-  // The GDN chunk at the card's 8 / 24 heads: the separate conv and l2norm, the four-launch chunk, the 16-column scan
-  // on bf16 o and its sub-group head (the one-card bundle's other forms are 16 / 48's).
-  out.insert(kernels::pf_ab_proj_variant(H));
+  // The GDN chunk at the card's 8 / 24 heads: a||b on the dense GEMM and its gate, the ring's seed, the conv + l2norm
+  // and the intra-chunk stages in one launch each, the 16-column scan on bf16 o and its sub-group head.
+  const unsigned ab_n = d.shape(LinearId::AB).N;
+  out.insert(kernels::pf_route_slab_variant(H, ab_n));
+  out.insert(kernels::pf_gdn_gate_gemm_variant(k, v, kernels::pf_route_slab_pitch(ab_n)));
   out.insert(kernels::pf_gdn_conv_variant(k, v));
-  out.insert(kernels::pf_gdn_wy_variant(k, v));
+  out.insert(kernels::pf_gdn_front_variant(k, v) + "_PL");
+  out.insert(kernels::pf_gdn_front_variant(k, v) + "_PL_PB");
+  out.insert(kernels::pf_gdn_intra_variant(k, v));
   out.insert(kernels::pf_gdn_scan_variant(k, v) + "_OB_V16");
   out.insert(kernels::pf_gated_head_variant(k, v) + "_OB");
+  out.insert(kernels::pf_gated_head_variant(k, v) + "_PB");
   // The attention at 12 / 2, every flash form its span-fold build (runtime/prefill/attn.cc): bf16 KV (the flash, or
   // the split and its merge, then the gate) and int8 KV (the writer plain or with int8 q; the raw flash, the split in
   // place or over the widened rows, the int8-score pair and its two splits; the gate).
@@ -263,7 +274,7 @@ Names prefill_names(bool mrope) {
   out.insert(span_fold(kernels::pf_flash_attn_split_variant(q, kv)));
   out.insert(span_fold(kernels::pf_flash_merge_variant(q, kv)));
   out.insert(kernels::pf_attn_variant(q, kv));
-  out.insert(kernels::pf_attn_prep_kv8_variant(q, kv, false, mrope));
+  out.insert(kernels::pf_attn_prep_kv8_variant(q, kv, mrope));
   out.insert(span_fold(kernels::pf_flash_attn_kv8_split_variant(q, kv)));
   out.insert(span_fold(kernels::pf_flash_attn_kv8_raw_split_variant(q, kv)));
   out.insert(kernels::pf_attn_prep_kv8_i8s_variant(q, kv, mrope));
@@ -280,7 +291,7 @@ Names prefill_names(bool mrope) {
   // a TpEngine with sequence slots: the writers and flash forms over a slot's KV pages (attn.h's paged twins), the
   // head's writers too.
   for (const std::string& n : {kernels::pf_attn_prep_q16_variant(q, kv, mrope),
-                               kernels::pf_attn_prep_kv8_variant(q, kv, false, mrope),
+                               kernels::pf_attn_prep_kv8_variant(q, kv, mrope),
                                kernels::pf_attn_prep_kv8_i8s_variant(q, kv, mrope),
                                kernels::pf_attn_prep_q16_variant(h.fa_q_heads, h.fa_kv_heads),
                                kernels::pf_attn_prep_kv8_variant(h.fa_q_heads, h.fa_kv_heads)})
@@ -304,6 +315,7 @@ Names prefill_names(bool mrope) {
   if (prefill::fp32_operands()) {
     out.insert(kernels::fp32_form(nq, true));
     out.insert(kernels::fp32_form(kernels::pf_gated_head_variant(k, v) + "_OB", true));
+    out.insert(kernels::fp32_form(kernels::pf_gated_head_variant(k, v) + "_PB", true));
     out.insert(kernels::fp32_form(kernels::pf_attn_variant(q, kv), true));
     out.insert(kernels::fp32_form(kernels::pf_attn_gate_kv8_variant(q, kv), true));
   }

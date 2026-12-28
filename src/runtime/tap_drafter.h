@@ -13,6 +13,7 @@
 #include "l0/memory.h"
 #include "runtime/buffer_sizes.h"
 #include "runtime/dflash/dflash_control.h"   // DFlashDraftOut: a plain struct, no link dependency
+#include "runtime/dflash/pair_scores.h"
 
 // a speculative proposer fed by the target's own hidden states - DFlash. The Engine
 // (runtime/engine.h) knows a drafter only through this interface, because the drafter's code (runtime/dflash,
@@ -29,7 +30,7 @@
 //     rows at once (project_wide), or where that is not built at most kernels' 8 rows a replay through the same
 //     projection(pos, n) with taps() refilled per group;
 //   - Engine::reset() calls reset(): the drafter's ring holds no position afterwards (a cold drafter);
-//   - (as ruled there): Engine::save_state / load_state carry the ring - save_ring / load_ring,
+//   - Engine::save_state / load_state carry the ring - save_ring / load_ring,
 //     ring_bytes() of it after the target's state - so a prefix-cache restore resumes the drafter exactly where the
 //     snapshot left it; and key() names the drafter in the prefix store's keys (server::store_root).
 // Everything runs on the Engine's queue. A deferred commit's projection may precede the next draft and verify
@@ -56,7 +57,7 @@ class TapSink {
   // verify on the 16-row tap list.
   virtual bool wide_block() const { return false; }
   // The target layers whose OUTPUT is tapped (ascending, each < the target's layer count), and the tap buffer:
-  // bf16 [8][tap_layers().size()][target hidden].
+  // bf16 [16][tap_layers().size()][target hidden].
   virtual const std::vector<uint32_t>& tap_layers() const = 0;
   virtual l0::Mem& taps() = 0;
   // Positions the drafter reads back from the newest one (its ring); prefill taps only the prompt's last window().
@@ -64,6 +65,9 @@ class TapSink {
   // Rows 0..n-1 of taps() are positions pos .. pos + n - 1 (1 <= n <= 8): writes the projection's control block and
   // returns its captured list, which the caller replays next (and before anything rewrites taps()).
   virtual l0::CmdList& projection(uint32_t pos, uint32_t n) = 0;
+  // The same list with no rows: it stores nothing. For a list submitted before its rows are known, which projection()
+  // then names.
+  virtual l0::CmdList& projection_none() { throw std::logic_error("runtime::TapDrafter: no projection of no rows"); }
   // A cold drafter: the ring and the scratch zeroed (Engine::reset).
   virtual void reset(l0::CmdList& imm) = 0;
   // Device bytes the drafter holds - its weights and its buffers (Engine::memory_use's `drafter`).
@@ -91,6 +95,12 @@ class TapDrafter : public TapSink {
   // A block of 16 whose draft carries a tree's table (DSpine: DFlashDraftOut::pair) holds the target's tree list's
   // saved GDN states (TapVerify::tree_scratch); null: no tree list.
   virtual const l0::Mem* tree_scratch() const { return nullptr; }
+  // What scores the last draft of `slot` after any sender (dflash::pair_row), for a draft tree: DFlash 2's where the
+  // engine verifies trees (Engine::takes_trees), else empty. DSpine's scores are in its readback (DFlashDraftOut::pair).
+  virtual dflash::PairView slot_pairs(uint32_t slot) {
+    (void)slot;
+    return {};
+  }
 
   // the same proposer beside a target that is not a runtime::Engine.
   // attach_target captures the draft list once against `target` (its embedding and head on the drafter's device) and
@@ -140,7 +150,7 @@ class TapDrafter : public TapSink {
   // a drafter beside n sequence slots (runtime::Engine's): add_sessions(n) gives it a session per slot -
   // its own ring, taps, control block, readback and lists, the weights and scratch shared - and select(q) makes slot q's
   // the one every call above acts on (Engine::select forwards; reset() then zeroes that session only). One session
-  // (never added to) is today's drafter.
+  // (never added to) is the one-request drafter.
   virtual void add_sessions(l0::Context& ctx, uint32_t n) = 0;
   // The same sessions beside a target whose requests take turns, each drafting and verifying its own block
   // (Qwen3.8-Flash-Next): no row lists and no batched draft.
@@ -161,6 +171,17 @@ class TapDrafter : public TapSink {
   // engine's greedy verify lists read too (loader::LoadedModel::cand_head); null otherwise.
   virtual std::shared_ptr<const loader::DeviceWeight> candidate_head2() const { return nullptr; }
   virtual std::vector<l0::CmdList*> rows_projection(const std::vector<RowsCommit>& commits) = 0;
+  // rows_projection in two halves, for lists submitted before their commits are known: the lists that take commits of at
+  // most `most`'s rows (each slot's first row there), and before those lists run their tables for the rows `commits`
+  // kept of them - a slot of `most` that is not in `commits` stores nothing.
+  virtual std::vector<l0::CmdList*> rows_projection_lists(const std::vector<RowsCommit>& most) {
+    (void)most;
+    throw std::logic_error("runtime::TapDrafter: this drafter has no rows projection");
+  }
+  virtual void rows_projection_fill(const std::vector<RowsCommit>& most, const std::vector<RowsCommit>& commits) {
+    (void)most, (void)commits;
+    throw std::logic_error("runtime::TapDrafter: this drafter has no rows projection");
+  }
   // the rows of rows_taps() the rows projection reaches (0: none built): a commit past them takes its session's own
   // projection (its rows copied into taps() first)
   virtual uint32_t rows_projection_rows() const { return 0; }
@@ -188,19 +209,40 @@ class TapDrafter : public TapSink {
     (void)runs, (void)at, (void)replay;
     throw std::logic_error("runtime::TapDrafter: this drafter has no batched draft beside this target");
   }
-  // the same split over two cards (split(), after attach_split_rows): `layers` runs the layers' list, then `head` the
-  // head's, each waiting for it
-  virtual void draft_rows_with(const std::vector<DraftRun>& runs, std::function_ref<SlotAt(uint32_t)> at,
-                               std::function_ref<void(l0::CmdList&)> layers,
-                               std::function_ref<void(l0::CmdList&)> head) {
-    (void)runs, (void)at, (void)layers, (void)head;
+  // the same split over two cards (split(), after attach_split_rows): one pass over `runs` written into its row tables
+  // and its pair of lists, `layers` for the drafter's card and `head` for the other, which waits on the device for the
+  // layers' rows - both submitted at once. Two passes of different session groups may be on the cards together (the
+  // second's layers beside the first's head): each group has its own tables and hand-off. split_rows_done(runs) after
+  // both cards' waits: each run drafted its k.
+  struct SplitRows {
+    l0::CmdList *layers = nullptr, *head = nullptr;
+  };
+  virtual SplitRows split_rows(const std::vector<DraftRun>& runs, std::function_ref<SlotAt(uint32_t)> at) {
+    (void)runs, (void)at;
     throw std::logic_error("runtime::TapDrafter: this drafter has no split batched draft");
   }
-  // whether the split draft takes these runs (of both session groups) in one pair of lists (draft_rows_with over all
-  // of them at once) rather than one pair a group
-  virtual bool draft_rows_one_pass(const std::vector<DraftRun>& runs) const {
+  virtual void split_rows_done(const std::vector<DraftRun>& runs) { (void)runs; }
+  // One pass over `runs` in two halves, for lists submitted before the runs' positions and pending ids are known: the
+  // lists that take the runs' K (one card: `layers` is the whole draft, `head` null; both null: no one pass takes them),
+  // and before they run their tables - from `at`, or with `none` tables of no run: the lists then draft nothing.
+  // split_rows_done(runs) after both cards' waits, not with `none`. The one-request drafter's pass is its own draft list,
+  // its row taps its session's taps and its rows projection the session's own.
+  virtual SplitRows rows_lists(const std::vector<DraftRun>& runs) {
     (void)runs;
-    return false;
+    return {};
+  }
+  virtual void rows_fill(const std::vector<DraftRun>& runs, std::function_ref<SlotAt(uint32_t)> at, bool none) {
+    (void)runs, (void)at, (void)none;
+    throw std::logic_error("runtime::TapDrafter: this drafter has no batched draft");
+  }
+  // The passes a batched draft of `runs` takes (runtime/draft_pass.h), each the runs of one draft_rows_with, split_rows
+  // or rows_lists call, in the order they run.
+  virtual std::vector<std::vector<DraftRun>> draft_passes_of(const std::vector<DraftRun>& runs) const { return {runs}; }
+  // The rows of the batched lists `runs` take: session group 0's, group 1's, the one over both. Zeros: no lists, or none
+  // that take the runs.
+  virtual std::array<uint32_t, 3> lists_of(const std::vector<DraftRun>& runs) const {
+    (void)runs;
+    return {};
   }
   virtual uint32_t draft_rows_max() const = 0;
   virtual const dflash::DFlashDraftOut& readback(uint32_t slot) = 0;
@@ -232,7 +274,6 @@ class TapDrafter : public TapSink {
 // session's taps before its projection.
 class TpTapDrafter {
  public:
-  static constexpr uint32_t kMaxSlots = SlotDims::kMaxTpDflashSeqs;   // a TpEngine's slots beside the drafter
   virtual ~TpTapDrafter() = default;
   virtual TapSink& card(uint32_t r) = 0;
   virtual bool project_wide(uint32_t r, prefill::Context& cx, prefill::KernelCache& kc, PrefillScratch& s,
@@ -240,32 +281,75 @@ class TpTapDrafter {
   virtual std::array<l0::CmdList*, 2> draft_lists(uint32_t k, float temperature, uint64_t seed) = 0;
   virtual std::array<l0::CmdList*, 2> merge() = 0;
   virtual const dflash::DFlashDraftOut& readback() const = 0;
+  // TapDrafter::slot_pairs, after the slot's tails have run
+  virtual dflash::PairView slot_pairs(uint32_t slot) {
+    (void)slot;
+    return {};
+  }
   virtual bool samples() const = 0;
   virtual size_t ring_bytes() const = 0;
-  virtual void save_ring(void* host) const = 0;
-  virtual void load_ring(const void* host) = 0;
+  // both cards' halves into one card's layout and back, appended to each card's list; the caller waits for both
+  virtual void save_ring(std::array<l0::CmdList*, 2> lists, void* host) const = 0;
+  virtual void load_ring(std::array<l0::CmdList*, 2> lists, const void* host) = 0;
   virtual uint64_t key() const = 0;
   virtual void add_sessions(uint32_t n) = 0;
   virtual void select(uint32_t slot) = 0;
   virtual l0::Mem& rows_taps(uint32_t r) = 0;
   virtual uint32_t rows_projection_rows() const { return 0; }
-  virtual std::array<l0::CmdList*, 2> rows_projection(const std::vector<TapDrafter::RowsCommit>& commits) {
+  virtual std::vector<std::array<l0::CmdList*, 2>> rows_projection(const std::vector<TapDrafter::RowsCommit>& commits) {
     (void)commits;
+    throw std::logic_error("runtime::TpTapDrafter: this drafter has no rows projection");
+  }
+  // ... in two halves (TapDrafter's): the lists that take the rows a step may commit, `most`, each a pair of the cards'
+  // to run in order, and before they run their tables for the rows kept (none: they store nothing)
+  virtual std::vector<std::array<l0::CmdList*, 2>> rows_projection_lists(const std::vector<TapDrafter::RowsCommit>& most) {
+    (void)most;
+    return {};
+  }
+  virtual void rows_projection_fill(const std::vector<TapDrafter::RowsCommit>& most,
+                                    const std::vector<TapDrafter::RowsCommit>& commits) {
+    (void)most, (void)commits;
     throw std::logic_error("runtime::TpTapDrafter: this drafter has no rows projection");
   }
   // The batched draft beside several slots (TpEngine::draft_tap_rows), where built (batched()): every run's block in
   // ONE draft list a card - draft_seqs fills both halves' row tables and returns the lists (each card's half up to its
   // candidates), merge_seqs merges both halves' candidates of every row and returns the tails (each block's drafts into
-  // its slot's Control and its session's readback). A run's slot, K, position, anchor (its pending id), temperature
-  // and seed - draft_lists' arguments.
+  // its slot's Control and its session's readback), or none where the host made the drafts: they are in the readbacks. A run's slot, K, position, anchor (its pending id), temperature
+  // and seed - draft_lists' arguments. `pass`: which of the round's passes (passes_of) it is. Past four slots a round
+  // may be two passes: both draft lists may run before either's merge, then the tails seqs_group 0's first.
   struct SeqsRun {
     uint32_t slot = 0, k = 0, pos = 0, anchor = 0;
     float temperature = 0.0f;
     uint64_t seed = 0;
   };
   virtual bool batched() const = 0;
-  virtual std::array<l0::CmdList*, 2> draft_seqs(const std::vector<SeqsRun>& runs) = 0;
-  virtual std::array<l0::CmdList*, 2> merge_seqs() = 0;
+  // what merge_seqs knows a pass by (0 or 1): the group of its first run's `slot` (past four slots two groups of lists,
+  // four blocks each), or past eight slots, where a list binds any of them, the pass's number. One draft_seqs call
+  // takes the runs of one pass (passes_of)
+  virtual uint32_t seqs_group(uint32_t slot, uint32_t pass) const {
+    (void)slot, (void)pass;
+    return 0;
+  }
+  // TapDrafter::lists_of
+  virtual std::array<uint32_t, 3> lists_of(const std::vector<TapDrafter::DraftRun>& runs) const {
+    (void)runs;
+    return {};
+  }
+  // The most requests one pass drafts, 0 without a batched draft.
+  virtual uint32_t one_pass_requests() const { return 0; }
+  // The passes a batched draft of `runs` takes (runtime/draft_pass.h): for each, in the order they run, the indices of
+  // its runs - one draft_seqs (seqs_lists, seqs_fill) call each, its merge_seqs by its seqs_group.
+  virtual std::vector<std::vector<uint32_t>> passes_of(const std::vector<TapDrafter::DraftRun>& runs) const {
+    std::vector<uint32_t> all(runs.size());
+    for (uint32_t i = 0; i < all.size(); ++i) all[i] = i;
+    return {all};
+  }
+  virtual std::array<l0::CmdList*, 2> draft_seqs(const std::vector<SeqsRun>& runs, uint32_t pass) = 0;
+  // draft_seqs in two halves: the lists by the runs' slots and K, and before they run both row tables with the runs'
+  // positions and pending ids, or with `none` no run
+  virtual std::array<l0::CmdList*, 2> seqs_lists(const std::vector<SeqsRun>& runs, uint32_t pass) = 0;
+  virtual void seqs_fill(const std::vector<SeqsRun>& runs, uint32_t pass, bool none) = 0;
+  virtual std::array<l0::CmdList*, 2> merge_seqs(uint32_t g) = 0;   // group `g`'s
 };
 
 }  // namespace runtime

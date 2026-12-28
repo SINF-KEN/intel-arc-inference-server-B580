@@ -39,8 +39,8 @@
 //                                            600 / 4100 / 9000 / 33000 and K 15 / 5 / 0)
 //   dflash_head_kernels_test --draft-attn [<dir>]  the drafters' draft attention at every batched list (Qwen4-35B-A3B's
 //                                            8-row ring form and its batched forms at 8 / 16 / 32 / 64 rows, Qwen3.8 /
-//                                            Flash-Next's at 8 / 16 / 32, a tp card's half's at 16 / 32, packed as the
-//                                            drafters pack 1..8 requests): the binaries the drafters load against the
+//                                            Flash-Next's at 8 / 16 / 32 / 64, a tp card's half's at 16 / 32, packed as
+//                                            the drafters pack 1..16 requests): the binaries the drafters load against the
 //                                            variants' own (or the same names in <dir>), partials and outputs byte for
 //                                            byte (the default run checks it against the own binaries)
 //   dflash_head_kernels_test --bench-draft-attn [<dir>]  the same, then each list's part, reduce and pair timed: 5
@@ -333,7 +333,7 @@ void check_candidates(Env& e, unsigned C) {
 
 // The rerank reads the real head's layout (N 248320 rows: k-major tiles at that width, loader::
 // int8_tiled_index); rows 0..127 hold random weights, the rest zero. Against the host reference, and byte for byte
-// against today's n-major order (the test's own df_rerank_*_NM build over the same rows tiled n-major).
+// against the n-major order (the test's own df_rerank_*_NM build over the same rows tiled n-major).
 void check_rerank(Env& e, unsigned C) {
   constexpr unsigned K = 5120, N = 248320, ROWS = 128, USED = 248077, R = 7;
   std::mt19937 g(92);
@@ -389,7 +389,7 @@ void check_rerank(Env& e, unsigned C) {
     rerank(kd::rerank_variant(C), w, cap, got, vals);
     rerank(kd::rerank_variant(C) + "_NM", wn, cap, got_nm, vals_nm);
     CHECK(got == got_nm);
-    CHECK(std::memcmp(vals.data(), vals_nm.data(), vals.size() * 4) == 0);   // bitwise today's n-major order
+    CHECK(std::memcmp(vals.data(), vals_nm.data(), vals.size() * 4) == 0);   // bitwise the n-major order
     for (unsigned r = 0; r < R; ++r) {
       const auto want = dfref::rerank_candidates(w.data(), scale.data(), K, N, USED, x.data() + size_t(r) * K,
                                                 ids.data() + r * C, 1.5f, cap, C);
@@ -1248,12 +1248,14 @@ int draft_attn(Env& e, bool bench, const std::string& bdir) {
       {"Qwen4-35B-A3B 4 requests, K 7", q4, 32, 4, {8, 8, 8, 8}},
       {"Qwen4-35B-A3B 8 requests, K 3", q4, 32, 8, {4, 4, 4, 4, 4, 4, 4, 4}},
       {"Qwen4-35B-A3B 8 requests, K 7", q4, 64, 8, {8, 8, 8, 8, 8, 8, 8, 8}},
+      {"Qwen4-35B-A3B 16 requests, K 3", q4, 64, 16, {4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4}},
       {"Qwen4-35B-A3B 3 requests, K 0 / 6 / 7", q4, 16, 4, {1, 7, 8}},
       {"Qwen4-35B-A3B 8 requests, K 0..7", q4, 32, 8, {3, 5, 2, 6, 1, 7, 4, 4}},
       {"Qwen3.8 / Flash-Next 2 requests, K 3", q38, 8, 4, {4, 4}},
       {"Qwen3.8 / Flash-Next 4 requests, K 3", q38, 16, 4, {4, 4, 4, 4}},
       {"Qwen3.8 / Flash-Next 4 requests, K 7", q38, 32, 4, {8, 8, 8, 8}},
       {"Qwen3.8 / Flash-Next 4 requests, K 2..5", q38, 16, 4, {3, 5, 2, 6}},
+      {"Flash-Next 16 requests, K 3", q38, 64, 16, {4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4}},
       {"tp half 4 requests, K 3", tp, 16, 4, {4, 4, 4, 4}},
       {"tp half 4 requests, K 7", tp, 32, 4, {8, 8, 8, 8}},
   };
@@ -1264,7 +1266,7 @@ int draft_attn(Env& e, bool bench, const std::string& bdir) {
   for (auto& r : hring)
     for (auto& h : r) h = dfref::rne(uni());
   std::vector<l0::Mem> rk, rv;   // [layer][request]
-  for (unsigned i = 0; i < LAYERS * kd::kSeqsWide; ++i) {
+  for (unsigned i = 0; i < LAYERS * kd::kSeqsMost; ++i) {
     rk.push_back(e.up(hring[i % 3]));
     rv.push_back(e.up(hring[(i + 1) % 3]));
   }
@@ -1335,13 +1337,13 @@ int draft_attn(Env& e, bool bench, const std::string& bdir) {
             x->kp.arg_ptr(a++, ctrl.ptr());
             x->kp.arg_ptr(a++, dctl.ptr());
             x->kp.arg_ptr(a++, bq.ptr());
-            x->kp.arg_ptr(a++, rk[l * kd::kSeqsWide].ptr());
-            x->kp.arg_ptr(a++, rv[l * kd::kSeqsWide].ptr());
+            x->kp.arg_ptr(a++, rk[l * kd::kSeqsMost].ptr());
+            x->kp.arg_ptr(a++, rv[l * kd::kSeqsMost].ptr());
           } else {
             x->kp.arg_ptr(a++, tab.ptr());
             x->kp.arg_ptr(a++, bq.ptr());
-            for (unsigned z = 0; z < c.slots; ++z) x->kp.arg_ptr(a++, rk[l * kd::kSeqsWide + z].ptr());
-            for (unsigned z = 0; z < c.slots; ++z) x->kp.arg_ptr(a++, rv[l * kd::kSeqsWide + z].ptr());
+            for (unsigned z = 0; z < c.slots; ++z) x->kp.arg_ptr(a++, rk[l * kd::kSeqsMost + z].ptr());
+            for (unsigned z = 0; z < c.slots; ++z) x->kp.arg_ptr(a++, rv[l * kd::kSeqsMost + z].ptr());
           }
           x->kp.arg(a++, scale);
           x->kp.arg_ptr(a, part.ptr());
@@ -1438,6 +1440,244 @@ int draft_attn(Env& e, bool bench, const std::string& bdir) {
   return all_ok ? 0 : 1;
 }
 
+// Sixteen requests' blocks in one 64-row list (the attention part over sixteen rings, the selector walk over sixteen
+// Controls and readbacks) against the same blocks in two 32-row lists over eight, requests 0..7 and 8..15 - what the
+// drafter runs where the blocks do not fit one list: each block's partials, the reduce's outputs, its Control and its
+// readback byte for byte. Every request has its own ring, so a block that reads another's shows. Positions: a few keys,
+// a window part filled, the ring just full (no atom wraps), atoms and the block itself across the ring's end. Mixes:
+// all at K 3; K 0..7; a third of the slots without rows (their Control and readback stay as they were). True when every
+// one matches; skipped where the binaries are not built.
+bool sixteen_in_one(Env& e) {
+  namespace rd = runtime::dflash;
+  constexpr unsigned HD = 128, RING = 2048, TGT = RING / kd::kAttnPb, PART = HD + 2, S16 = kd::kSeqsMost,
+                     S8 = kd::kSeqsWide, M64 = kd::kSeqsRowsWide, M32 = kd::kSeqsRows;
+  const std::vector<std::vector<unsigned>> mixes = {   // each request's rows (K + 1), 0: none
+      std::vector<unsigned>(16, 4),
+      {3, 5, 2, 6, 1, 7, 4, 4, 2, 2, 8, 3, 1, 5, 4, 4},
+      {0, 4, 0, 4, 4, 0, 8, 1, 5, 0, 4, 3, 3, 0, 4, 4}};
+  const unsigned pos[S16] = {5,    600,   2046,  2048,  4096,  4300,  6143,  8190,
+                             9001, 12287, 16384, 20001, 33000, 40959, 65533, 100003};
+  // the three lists of a mix: [0] all sixteen at 64 rows, [1] and [2] requests 0..7 and 8..15 at 32
+  struct List {
+    unsigned M = 0, slots = 0, first = 0;
+    std::vector<unsigned> who;    // the runs' requests
+    std::vector<uint32_t> row0;   // ... and their first rows
+  };
+  const auto lists_of = [&](const std::vector<unsigned>& need) {
+    std::vector<List> ls = {{M64, S16, 0, {}, {}}, {M32, S8, 0, {}, {}}, {M32, S8, 8, {}, {}}};
+    for (List& l : ls) {
+      std::vector<uint32_t> n;
+      for (unsigned z = l.first; z < l.first + l.slots; ++z)
+        if (need[z]) {
+          l.who.push_back(z);
+          n.push_back(need[z]);
+        }
+      const std::vector<rd::SeqsList> one = {{l.M, l.slots}};
+      const rd::RowsPack p = rd::pack_rows(n, one);
+      CHECK_EQ(p.rows, l.M);
+      l.row0 = p.row0;
+    }
+    return ls;
+  };
+  const auto table = [&](const List& l, const std::vector<unsigned>& need, float T) {
+    std::vector<rd::SeqsBlock> b;
+    for (size_t i = 0; i < l.who.size(); ++i) {
+      const unsigned z = l.who[i];
+      b.push_back({z - l.first, l.row0[i], need[z], pos[z], need[z] - 1, 1000 + 37 * z, z % 2 ? T : 0.0f,
+                   0x9E3779B9u * z, z});
+    }
+    std::vector<uint32_t> t(rd::seqs_table_words(l.M, l.slots));
+    rd::fill_seqs_table(t.data(), l.M, l.slots, b);
+    return t;
+  };
+  const auto launch = [&](l0::Kernel& k, unsigned x, unsigned y, unsigned z) {
+    auto list = l0::CmdList::regular(e.ctx);
+    list.launch(k, x, y, z);
+    list.close();
+    e.q.execute(list, &e.fence);
+    e.fence.wait();
+  };
+  std::mt19937 g(1616);
+  const auto uni = [&] { return float(int(g() % 2001) - 1000) / 1000.0f; };
+  bool all_ok = true;
+
+  for (const kd::Shape* s0 : {&kd::kQwen4Moe, &kd::kFlashNext}) {
+    const unsigned NH = s0->NH, NKV = s0->NKV;
+    const auto shape = [&](unsigned M) {
+      kd::Shape s = *s0;
+      s.M = M;
+      return s;
+    };
+    const auto part_of = [&](const List& l) { return kd::attn_seqs_part_variant(shape(l.M), l.slots); };
+    const auto reduce_of = [&](const List& l) { return kd::attn_seqs_reduce_variant(shape(l.M)); };
+    bool built = true;
+    for (const List& l : {List{M64, S16, 0, {}, {}}, List{M32, S8, 0, {}, {}}})
+      for (const std::string& v : {part_of(l), reduce_of(l)}) built &= std::filesystem::exists(kernels::path(v));
+    if (!built) {
+      std::printf("sixteen in one list, %u / %u heads: not built, skipped\n", NH, NKV);
+      continue;
+    }
+    // each request's K and V: one random run read from its own offset
+    const size_t ring = size_t(RING) * NKV * HD, off = 4099;
+    std::vector<uint16_t> all(ring + 2 * S16 * off);
+    for (auto& h : all) h = dfref::rne(uni());
+    std::vector<l0::Mem> rk, rv;
+    for (unsigned z = 0; z < S16; ++z)
+      for (unsigned kv = 0; kv < 2; ++kv) {
+        const auto at = all.begin() + std::ptrdiff_t((2 * z + kv) * off);
+        (kv ? rv : rk).push_back(e.up(std::vector<uint16_t>(at, at + std::ptrdiff_t(ring))));
+      }
+    for (size_t mix = 0; mix < mixes.size(); ++mix) {
+      const std::vector<unsigned>& need = mixes[mix];
+      const size_t qrow = size_t(NH) * HD, krow = size_t(NKV) * HD;
+      std::vector<float> q(S16 * 8 * qrow), kb(S16 * 8 * krow), vb(S16 * 8 * krow);   // request z's row i at 8 z + i
+      for (auto& x : q) x = uni() * 2.0f;
+      for (auto& x : kb) x = uni();
+      for (auto& x : vb) x = uni();
+      std::vector<std::vector<uint32_t>> parts;
+      std::vector<std::vector<uint16_t>> outs;
+      const std::vector<List> ls = lists_of(need);
+      for (const List& l : ls) {
+        std::vector<float> lq(l.M * qrow), lk(l.M * krow), lv(l.M * krow);
+        for (size_t i = 0; i < l.who.size(); ++i) {
+          const size_t from = l.who[i] * 8, to = l.row0[i], n = need[l.who[i]];
+          std::copy_n(q.begin() + std::ptrdiff_t(from * qrow), n * qrow, lq.begin() + std::ptrdiff_t(to * qrow));
+          std::copy_n(kb.begin() + std::ptrdiff_t(from * krow), n * krow, lk.begin() + std::ptrdiff_t(to * krow));
+          std::copy_n(vb.begin() + std::ptrdiff_t(from * krow), n * krow, lv.begin() + std::ptrdiff_t(to * krow));
+        }
+        auto bq = e.up(dfref::q_image(lq, l.M, NH, HD)), bk = e.up(lk), bv = e.up(lv), tab = e.up(table(l, need, 0.0f));
+        const size_t pn = size_t(NH) * TGT * l.M * PART;
+        auto part = e.up(std::vector<uint32_t>(pn, 0x7FA5A5A5u));
+        auto out = e.up(std::vector<uint16_t>(l.M * qrow, 0x7FA5));
+        const float scale = 0.0883883f;
+        l0::Module mp(e.ctx, kernels::path(part_of(l))), mr(e.ctx, kernels::path(reduce_of(l)));
+        l0::Kernel kp(mp, "df_attn_part"), kr(mr, "df_attn_reduce");
+        kp.group_size(16 * (NH / NKV));
+        kp.arg_ptr(0, tab.ptr());
+        kp.arg_ptr(1, bq.ptr());
+        for (unsigned z = 0; z < l.slots; ++z) {
+          kp.arg_ptr(2 + z, rk[l.first + z].ptr());
+          kp.arg_ptr(2 + l.slots + z, rv[l.first + z].ptr());
+        }
+        kp.arg(2 + 2 * l.slots, scale);
+        kp.arg_ptr(3 + 2 * l.slots, part.ptr());
+        launch(kp, NKV, TGT, l.slots);
+        parts.push_back(e.read<uint32_t>(part, pn));
+        // the reduce over the block rows alone: the partials of unused rows hold the fill
+        kr.group_size(HD);
+        kr.arg_ptr(0, tab.ptr());
+        kr.arg_ptr(1, part.ptr());
+        kr.arg_ptr(2, bq.ptr());
+        kr.arg_ptr(3, bk.ptr());
+        kr.arg_ptr(4, bv.ptr());
+        kr.arg(5, scale);
+        kr.arg_ptr(6, out.ptr());
+        launch(kr, NH, l.M, 1);
+        outs.push_back(e.read<uint16_t>(out, l.M * qrow));
+      }
+      size_t dp = 0, dout = 0, stray = 0, live = 0;
+      std::vector<bool> used(M64, false);
+      for (size_t i = 0; i < ls[0].who.size(); ++i) {
+        const unsigned z = ls[0].who[i], w = z < 8 ? 1 : 2;
+        const size_t j = size_t(std::find(ls[w].who.begin(), ls[w].who.end(), z) - ls[w].who.begin());
+        for (unsigned r = 0; r < need[z]; ++r) {
+          const size_t a = ls[0].row0[i] + r, b = ls[w].row0[j] + r;
+          used[a] = true;
+          for (size_t hb = 0; hb < size_t(NH) * TGT; ++hb)
+            for (unsigned x = 0; x < PART; ++x) {
+              const uint32_t v = parts[0][(hb * M64 + a) * PART + x];
+              dp += v != parts[w][(hb * M32 + b) * PART + x];
+              live += v != 0 && v != 0xFF800000u && v != 0x7FA5A5A5u;
+            }
+          for (size_t x = 0; x < qrow; ++x) dout += outs[0][a * qrow + x] != outs[w][b * qrow + x];
+        }
+      }
+      for (size_t hb = 0; hb < size_t(NH) * TGT; ++hb)   // a row in no block: no partial written
+        for (unsigned r = 0; r < M64; ++r)
+          for (unsigned x = 0; x < PART && !used[r]; ++x) stray += parts[0][(hb * M64 + r) * PART + x] != 0x7FA5A5A5u;
+      const bool ok = dp == 0 && dout == 0 && stray == 0 && live != 0;
+      all_ok &= ok;
+      std::printf("sixteen in one list, %s, mix %zu (%zu requests): %zu partial words and %zu outputs differ from two "
+                  "lists of eight, %zu words written outside the blocks%s\n", part_of(ls[0]).c_str(), mix, ls[0].who.size(),
+                  dp, dout, stray, live ? "" : "; every partial zero");
+    }
+  }
+
+  const std::string one = kd::select_seqs_variant(M64, false, S16), two = kd::select_seqs_variant(M32, false, S8);
+  if (!std::filesystem::exists(kernels::path(one)) || !std::filesystem::exists(kernels::path(two))) {
+    std::printf("sixteen in one list, %s: not built, skipped\n", one.c_str());
+    return all_ok;
+  }
+  constexpr unsigned V = 248320, RK = 256, TOP = kd::kTopK;
+  std::vector<uint16_t> run(1048573), book(size_t(V) * RK);
+  for (auto& h : run) h = dfref::rne(uni() * 0.5f);
+  for (size_t i = 0; i < book.size(); ++i) book[i] = run[i % run.size()];
+  auto pred = e.up(book), succ = e.up(std::vector<uint16_t>(book.rbegin(), book.rend()));
+  for (size_t mix = 0; mix < mixes.size(); ++mix) {
+    const std::vector<unsigned>& need = mixes[mix];
+    std::vector<uint32_t> cand(S16 * 8 * TOP);   // request z's draft row j at 8 z + j, its hid row i at 8 z + i
+    std::vector<float> unary(cand.size()), hid(S16 * 8 * RK);
+    for (auto& c : cand) c = g() % V;
+    for (auto& x : unary) x = 10.0f + 3.0f * uni();
+    for (auto& x : hid) x = uni();
+    constexpr size_t CB = sizeof(runtime::Control), OB = sizeof(rd::DFlashDraftOut);
+    std::vector<std::vector<uint8_t>> got[2];   // [one list, two lists][request]: the Control's bytes, the readback's
+    for (const List& l : lists_of(need)) {
+      std::vector<uint32_t> lc((l.M - 1) * TOP, 0u);
+      std::vector<float> lu(lc.size(), 0.0f), lh(size_t(l.M) * RK, 0.0f);
+      for (size_t i = 0; i < l.who.size(); ++i) {
+        const size_t from = l.who[i] * 8, to = l.row0[i], n = need[l.who[i]];
+        std::copy_n(cand.begin() + std::ptrdiff_t(from * TOP), (n - 1) * TOP, lc.begin() + std::ptrdiff_t(to * TOP));
+        std::copy_n(unary.begin() + std::ptrdiff_t(from * TOP), (n - 1) * TOP, lu.begin() + std::ptrdiff_t(to * TOP));
+        std::copy_n(hid.begin() + std::ptrdiff_t(from * RK), n * RK, lh.begin() + std::ptrdiff_t(to * RK));
+      }
+      auto tab = e.up(table(l, need, 0.7f)), bc = e.up(lc), bu = e.up(lu), bh = e.up(lh);
+      std::vector<l0::Mem> ctrl, out;
+      for (unsigned z = 0; z < l.slots; ++z) {
+        ctrl.push_back(e.up(std::vector<uint8_t>(CB, 0xA5)));
+        out.push_back(e.up(std::vector<uint8_t>(OB, 0xA5)));
+      }
+      l0::Module m(e.ctx, kernels::path(l.slots == S16 ? one : two));
+      l0::Kernel k(m, "df_select");
+      k.group_size(kd::kWg);
+      k.arg_ptr(0, tab.ptr());
+      for (unsigned z = 0; z < l.slots; ++z) {
+        k.arg_ptr(1 + z, ctrl[z].ptr());
+        k.arg_ptr(6 + l.slots + z, out[z].ptr());
+      }
+      k.arg_ptr(1 + l.slots, bc.ptr());
+      k.arg_ptr(2 + l.slots, bu.ptr());
+      k.arg_ptr(3 + l.slots, bh.ptr());
+      k.arg_ptr(4 + l.slots, pred.ptr());
+      k.arg_ptr(5 + l.slots, succ.ptr());
+      launch(k, l.slots, 1, 1);
+      for (unsigned z = 0; z < l.slots; ++z) {
+        std::vector<uint8_t> w = e.read<uint8_t>(ctrl[z], CB);
+        const std::vector<uint8_t> o = e.read<uint8_t>(out[z], OB);
+        w.insert(w.end(), o.begin(), o.end());
+        got[l.slots == S16 ? 0 : 1].push_back(std::move(w));
+      }
+    }
+    unsigned differ = 0, idle = 0, drafted = 0;
+    const std::vector<uint8_t> untouched(CB + OB, 0xA5);
+    for (unsigned z = 0; z < S16; ++z) {
+      differ += got[0][z] != got[1][z];
+      if (need[z] == 0) idle += got[0][z] != untouched;
+      if (need[z] > 1) {   // it drafted its K
+        uint32_t k = 0;
+        std::memcpy(&k, got[0][z].data() + CB, 4);
+        drafted += k == need[z] - 1;
+      }
+    }
+    const auto drafts = unsigned(std::count_if(need.begin(), need.end(), [](unsigned n) { return n > 1; }));
+    const bool ok = differ == 0 && idle == 0 && drafted == drafts;
+    all_ok &= ok;
+    std::printf("sixteen in one list, %s, mix %zu: %u of 16 requests' Control or readback differ from two lists of eight, "
+                "%u without rows written, %u of %u drafted their K\n", one.c_str(), mix, differ, idle, drafted, drafts);
+  }
+  return all_ok;
+}
+
 const char* const kSpineRb2Tp = "df_attn_M16_Q16KV4_D128_R8192_W8192_P128_dpas_k1_g256_blk_rb2";
 
 int main(int argc, char** argv) {
@@ -1493,8 +1733,12 @@ int main(int argc, char** argv) {
   // a tp card's half (card 1's real ids end at 123917) and Kolibri-1's 128000-row head at C 128
   check_readback(e, kd::candidate_half_variant(123917, 64), kd::kTpVocabHalf, 123917, 64);
   check_readback(e, "df_candidate_R7_N128000_U127998_K128", 128000, 127998, 128);
+  // Muse Glimmer 1.5's logits rows, one card's and a tp card's half
+  check_readback(e, "muse_candidates_K64", 202048, 202048, 64);
+  check_readback(e, "muse_candidates_K64_TP", 101024, 101024, 64);
   spine_attn(e, false);
   CHECK(draft_attn(e, false, "") == 0);
+  CHECK(sixteen_in_one(e));
   spine_rb2(e, false, kd::kQwen38Spine, kd::attn_dpas_rb2_variant(kd::kQwen38Spine));
   spine_rb2(e, false, kd::kQwen38SpineTp, kSpineRb2Tp);
   std::puts("dflash_head_kernels_test: PASS");

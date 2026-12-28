@@ -16,8 +16,11 @@
 //      a Qwen XML call comes back as a call;
 //   6. image parts (a user turn, alone, a past assistant turn, a tool result): /tokenize gives the encoder's ids with
 //      each image's one pad expanded to the image's tokens (a fake vision side's: 6 an image).
+//   7. two chats with one system prompt and tool list and different user texts: server::SystemEnd ends where the user
+//      turn opens, the ids below it the same in both.
 //
 // usage: qwen4_chat_test <source dir> <tokenizer.json>   (exit 77 without the tokenizer)
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -32,6 +35,7 @@
 #include "cli/qwen4exp_chat.h"
 #include "server/chat_format.h"
 #include "server/chat_qwen4.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
 #include "tokenizer/chat_template.h"
@@ -85,7 +89,7 @@ struct FakeVision : server::VisionIface {
     d.image.grid_w = 6;
     return d;
   }
-  std::vector<uint16_t> run(const Decoded&) override { return std::vector<uint16_t>(kTokens * 8, uint16_t(0)); }
+  std::vector<uint16_t> run(Decoded&) override { return std::vector<uint16_t>(kTokens * 8, uint16_t(0)); }
 };
 
 struct NoTemplate : server::TemplateIface {
@@ -96,7 +100,7 @@ struct NoTemplate : server::TemplateIface {
 };
 
 struct Fixture {
-  explicit Fixture(const std::string& tokenizer) : tok(tokenizer), server({tok, tmpl, engine}, options()) {
+  explicit Fixture(const std::string& tokenizer) : tok(tokenizer), server({tok, tmpl, engine}, options(), &slots) {
     CHECK(server.start());
   }
   ~Fixture() { server.stop(); }
@@ -112,6 +116,7 @@ struct Fixture {
   RealTok tok;
   NoTemplate tmpl;
   MockEngine engine;
+  EngineSlots slots{engine};
   server::Server server;
 };
 
@@ -258,6 +263,23 @@ int main(int argc, char** argv) {
   const auto off = parse("<|im_start|>assistant\n<think></think>", "Listing.");
   CHECK_EQ(off[0], std::string());
   CHECK_EQ(off[1], std::string("Listing."));
+
+  // 7: the end of the system prompt and tools
+  {
+    std::vector<uint32_t> a, b;
+    std::string error;
+    ojson body = ojson::parse(R"({"messages": [{"role": "system", "content": "You are terse. <|im_start|>user"},
+        {"role": "user", "content": "Name a prime."}],
+        "tools": [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}]})");
+    CHECK_EQ(tokenize(f, body, a, error), 200);
+    body["messages"][1]["content"] = "Read the loader and say what it checks.";
+    CHECK_EQ(tokenize(f, body, b, error), 200);
+    const uint32_t end = server::SystemEnd(Fixture::options().chat_format, f.tok)(a);
+    CHECK(end != 0 && end < b.size());
+    CHECK(std::equal(a.begin(), a.begin() + end, b.begin()));
+    CHECK(f.tok.decode({a.begin() + end, a.begin() + end + 4}) == "<|im_start|>user\nName");
+    CHECK_EQ(server::SystemEnd(Fixture::options().chat_format, f.tok)(b), end);
+  }
 
   std::printf("qwen4_chat_test: %zu prompts equal the encoder's, %zu refused as it raises, %d failures\n", matched,
               refused, failures);

@@ -26,7 +26,7 @@
 //      them unrounded, the output rounded to bf16. In bf16 ulps over the elements at least 1% of the largest
 //      |reference|: at most kWalkUlp (4) at the worst element and kWalkMean (0.02) on average. An fp32 simulation of
 //      the kernel is 99.75-100 % bit-equal to the walk on these inputs, at most 3 ulps apart, 0.001 on average.
-//   2. For the record, not judged: vis_flash_attn and the walk against an fp32 attention computed here in double, and
+//   2. Printed, not judged: vis_flash_attn and the walk against an fp32 attention computed here in double, and
 //      against vis_attn (which keeps the weights fp32, 1 ulp from fp32). Rounding the weights to bf16, as torch's bf16
 //      attention does, is itself 5-11 ulps from fp32 at the worst element and 0.22-0.27 on average on these peaked
 //      softmaxes (the walk's own numbers below), so vis_flash_attn sits there too. Every head of the small frames;

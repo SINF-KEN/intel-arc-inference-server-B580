@@ -3,14 +3,13 @@
 // One list of 48 gdn_step launches (Qwen3.8's GDN layers, each at its own slice of a 48-layer state, ring and
 // slots, from live slot 0) per arm, interleaved by round after a warm-up:
 //   slots_M1   gdn_step_slots_M1_N8: the DFlash 1-row list's step (one state read, one write)
-//   plain_M8   probe_gdn_plain_M8: the shipped source without SPEC_SLOTS at M = 8 - the same chain over 8 rows,
+//   plain_M8   probe_gdn_plain_M8: the production source without SPEC_SLOTS at M = 8 - the same chain over 8 rows,
 //              the state written once at the end (the compute's share)
 //   slots_M8   gdn_step_slots_M8_N8: the verify list's step (8 snapshot writes)
 // chain = plain_M8 - slots_M1, snapshots = slots_M8 - plain_M8. Inputs are random: the step's cost does not depend
 // on the values. --ref-dir adds ref_M8: DIR's gdn_step_slots_M8_N8.bin (another build's kernel directory), the A/B
 // of a gdn_step change in the same rounds. --variant adds an M = 8 slots arm from another binary of this build,
-// compared with slots_M8 (Step 2's store forms - block writes, LSC cache controls - measured this way 2026-11-13:
-// none saved more than 0.08 ms, the uncached ones cost 8-15 ms; removed).
+// compared with slots_M8.
 // The same pair is added at 16 rows (probe builds over a 32-deep conv ring; every arm's ring slice is 32 deep):
 //   plain_M16  probe_gdn_plain_M16      the chain over 16 rows, the state written once
 //   slots_M16  probe_gdn_slots_M16_N16  16 snapshot slots

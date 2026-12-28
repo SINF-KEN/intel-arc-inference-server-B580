@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "server/engine_slots.h"
 #include "server/server.h"
 #include "server/mock.h"
 
@@ -21,8 +22,8 @@ using json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 
 struct Fixture {
-  explicit Fixture(size_t queue_depth = 4, const std::string& log_dir = "")
-      : options(make_options(queue_depth, log_dir)), server({tok, tmpl, engine}, options) {
+  explicit Fixture(size_t queue_depth = 4, const std::string& log_dir = "", uint32_t mtp = 0)
+      : options(make_options(queue_depth, log_dir)), server({tok, tmpl, engine.with_mtp(mtp)}, options, &slots) {
     CHECK(server.start());
     CHECK(server.bound_port() > 0);
   }
@@ -45,6 +46,7 @@ struct Fixture {
   MockTok tok;
   MockTemplate tmpl;
   MockEngine engine;
+  EngineSlots slots{engine};
   server::Options options;
   server::Server server;
 };
@@ -171,7 +173,8 @@ void case_health_and_version() {
     MockTok tok;
     MockTemplate tmpl;
     MockEngine engine;
-    server::Server ready({tok, tmpl, engine}, options);
+    EngineSlots ready_slots(engine);
+    server::Server ready({tok, tmpl, engine}, options, &ready_slots);
     CHECK(ready.start());
     health = client.Get("/health");
     CHECK(health);
@@ -358,7 +361,7 @@ void case_first_id_before_step() {
 }
 
 // a first id that ends the request (EOS, a stop string, max_tokens 1) ends it as before - the same body, and
-// the engine still runs the one call that consumes it (plain and MTP: the burst cut back to it).
+// the engine still runs the one call that consumes it (a plain step; without the peek MTP's burst is cut back to it).
 void case_first_id_ends() {
   struct Case {
     const char* script;
@@ -374,9 +377,8 @@ void case_first_id_ends() {
     std::vector<uint32_t> truncations[2];
     size_t at[2] = {};
     for (const bool peek : {true, false}) {
-      Fixture fixture;
+      Fixture fixture(4, "", c.mtp);
       fixture.engine.peek = peek;
-      fixture.engine.mtp = c.mtp;
       fixture.engine.script = ids(fixture, c.script);
       json request = chat_body();
       request["stop"] = c.stop;
@@ -394,7 +396,7 @@ void case_first_id_ends() {
       at[peek] = fixture.engine.at;
     }
     CHECK_EQ(bodies[1], bodies[0]);
-    CHECK_EQ(truncations[1], truncations[0]);
+    CHECK(truncations[1].empty());   // a plain step: nothing to hand back
     CHECK_EQ(at[1], at[0]);
     CHECK_EQ(at[1], 1U);
   }
@@ -447,6 +449,31 @@ void case_stop_strings() {
   const json split_body = json::parse(response->body);
   CHECK_EQ(response_text(split_body), std::string("alpha "));
   CHECK_EQ(split_body.at("choices").at(0).at("finish_reason"), std::string("stop"));
+}
+
+// The text held back for a stop string is cut between characters: every frame is valid JSON, the text whole.
+void case_stop_string_beside_wide_text() {
+  const std::string text = "caf\u00e9 \u2014 \u65e5\u672c\u8a9e \U0001f600 na\u00efve \u2014\u2014 fin ";
+  for (const std::string stop : {"4.", "END", "a longer stop string"}) {
+    Fixture fixture;
+    fixture.engine.script = ids(fixture, text + "<|im_end|>");
+    json request = chat_body();
+    request["stream"] = true;
+    request["stop"] = json::array({stop});
+    auto client = fixture.client();
+    const StreamReply reply = stream(client, "/v1/chat/completions", request);
+    CHECK_EQ(reply.status, 200);
+    CHECK(reply.body.find("\"error\"") == std::string::npos);
+    CHECK_EQ(streamed_text(sse_frames(reply.body)), text);
+    // a Messages API stream replaces a broken character instead of failing
+    fixture.engine.at = 0;
+    const json messages = {{"model", "mock-model"}, {"max_tokens", 100}, {"stream", true},
+                           {"stop_sequences", json::array({stop})}, {"messages", request["messages"]}};
+    const StreamReply blocks = stream(client, "/v1/messages", messages);
+    CHECK_EQ(blocks.status, 200);
+    CHECK(blocks.body.find("text_delta") != std::string::npos);
+    CHECK(blocks.body.find("\xEF\xBF\xBD") == std::string::npos && blocks.body.find("\\ufffd") == std::string::npos);
+  }
 }
 
 void case_min_tokens_and_ignore_eos() {
@@ -702,6 +729,80 @@ void case_tool_calls() {
   CHECK(!body.at("usage").contains("prompt_tokens_details"));
 }
 
+// The model ends inside its thinking on a complete call: a tool call, the thinking before it reasoning_content, the
+// finish_reason tool_calls - body and stream alike. Text after the call, a cut by max_tokens or tool_choice none: all of
+// it is reasoning.
+void case_open_thinking_call() {
+  const std::string call = "<tool_call>\n<function=read>\n<parameter=filePath>\n/w/x.cc\n</parameter>\n</function>\n</tool_call>";
+  struct Want {
+    std::string text;
+    json extra;
+    std::string reasoning, finish;
+    bool call;
+  };
+  for (const Want& w : {Want{"plan it\n\n" + call, json::object(), "plan it", "tool_calls", true},
+                        Want{"plan it\n" + call + "\nNo.", json::object(), "plan it\n" + call + "\nNo.", "stop", false},
+                        Want{"plan it\n" + call, json{{"tool_choice", "none"}}, "plan it\n" + call, "stop", false},
+                        Want{"plan it\n" + call, json{{"max_tokens", 34}}, "plan it\n" + call, "length", false}}) {
+    Fixture fixture;
+    fixture.tmpl.think_tag = true;
+    std::vector<uint32_t> script = fixture.tok.raw(w.text, 3);
+    const size_t generated = w.extra.contains("max_tokens") ? w.extra.at("max_tokens").get<size_t>() : script.size();
+    CHECK_EQ(generated, script.size());   // the length case ends right after the call too
+    script.push_back(248046);
+    fixture.engine.script = script;
+    auto client = fixture.client();
+    json request = tool_body();
+    request.update(w.extra);
+    const auto response = client.Post("/v1/chat/completions", request.dump(), "application/json");
+    CHECK(response);
+    CHECK_EQ(response->status, 200);
+    const json body = json::parse(response->body);
+    const json& choice = body.at("choices").at(0);
+    CHECK_EQ(choice.at("finish_reason"), json(w.finish));
+    CHECK_EQ(choice.at("message").at("reasoning_content"), json(w.reasoning));
+    CHECK_EQ(choice.at("message").contains("tool_calls"), w.call);
+    CHECK_EQ(choice.at("message").at("content"), w.call ? json(nullptr) : json(""));
+    if (w.call) {
+      CHECK_EQ(choice.at("message").at("tool_calls").size(), 1U);
+      check_call(choice.at("message").at("tool_calls").at(0), 0, false);
+    }
+    CHECK_EQ(body.at("usage").at("completion_tokens").get<size_t>(), generated);
+    const uint32_t counted = body.at("usage").at("completion_tokens_details").at("reasoning_tokens");
+    if (w.call) CHECK_EQ(counted, 3U);   // "plan it" in pieces of 3 bytes: the call's ids are not reasoning
+
+    request["stream"] = true;
+    request["stream_options"] = {{"include_usage", true}};
+    const StreamReply reply = stream(client, "/v1/chat/completions", request);
+    CHECK_EQ(reply.status, 200);
+    std::string reasoning, content, finish;
+    std::vector<json> calls;
+    uint32_t streamed_count = 0;
+    for (const std::string& frame : sse_frames(reply.body)) {
+      if (frame == "data: [DONE]") continue;
+      const json j = frame_json(frame);
+      if (j.contains("usage") && j.at("usage").is_object())
+        streamed_count = j.at("usage").at("completion_tokens_details").at("reasoning_tokens");
+      if (j.at("choices").empty()) continue;
+      const json& c = j.at("choices").at(0);
+      const json& delta = c.at("delta");
+      if (delta.contains("reasoning_content")) {
+        CHECK(calls.empty());
+        reasoning += delta.at("reasoning_content").get<std::string>();
+      }
+      if (delta.contains("content")) content += delta.at("content").get<std::string>();
+      if (delta.contains("tool_calls")) calls.push_back(delta.at("tool_calls").at(0));
+      if (!c.at("finish_reason").is_null()) finish = c.at("finish_reason").get<std::string>();
+    }
+    CHECK_EQ(reasoning, w.reasoning);
+    CHECK(content.empty());
+    CHECK_EQ(finish, w.finish);
+    CHECK_EQ(calls.size(), w.call ? size_t(1) : size_t(0));
+    if (w.call) check_call(calls[0], 0, true);
+    CHECK_EQ(streamed_count, counted);
+  }
+}
+
 // --log-requests writes each request with its ids.
 void case_request_log() {
   char dir_template[] = "/tmp/b70_reqlog_XXXXXX";
@@ -749,12 +850,14 @@ int main() {
   case_stream_usage();
   case_unbuffered_first_frame();
   case_stop_strings();
+  case_stop_string_beside_wide_text();
   case_min_tokens_and_ignore_eos();
   case_completions_token_ids();
   case_errors();
   case_fifo_and_overload();
   case_unknown_fields();
   case_tool_calls();
+  case_open_thinking_call();
   case_request_log();
   case_first_id_before_step();
   case_first_id_ends();

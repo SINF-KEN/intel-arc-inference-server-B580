@@ -53,8 +53,10 @@ struct DrafterPlan {
   // one sequence's session inside `fixed` / `per_position` - its context ring, tap buffer, control block
   // and readback (runtime/dflash/dflash_buffers.h); every further sequence slot holds its own.
   size_t session_fixed = 0, session_per_position = 0;
-  // beside several sequence slots, the batched draft's row tables and the row lists' taps (once).
-  size_t rows = 0;
+  // beside several sequence slots, the batched draft's row tables and the row lists' taps (once); past
+  // kernels::dflash::kSeqs slots the tables at eight blocks add rows_eight, past kSeqsWide those at sixteen and the
+  // second rows projection's rows_sixteen.
+  size_t rows = 0, rows_eight = 0, rows_sixteen = 0;
   // a block of 16 (DSpine): one sequence's 16-row tap list at bf16 KV - on a tp card its 32-row landing
   bool wide_block = false;
   bool on() const { return weights != 0; }
@@ -65,7 +67,7 @@ struct DrafterPlan {
 
 // "<label>: model 18.116 GB, kv 8.590 GB, decode state 0.590 GB, prefill scratch
 // 0.700 GB, int8 0.085 GB, total 28.081 GB of 32.530 GB" - memory_line()'s format
-// (GB = 1e9 B), one formatter for the measured line and the planned one.
+// (GB = 1e9 B), one formatter for the allocated line and the planned one.
 std::string format_memory(const char* label, const MemoryComponents& c, size_t device_bytes);
 
 // What a session's prefill allocates, which is a property of the backend and the
@@ -76,7 +78,7 @@ std::string format_memory(const char* label, const MemoryComponents& c, size_t d
 //   l0-int8             Int8State (xq, xs, w8, every int4 linear's column scales); the L0
 //                       slab (short chunks, MTP's bf16 linears).
 //   (the flash attention builds no pf_s / pf_p: those are the composed attention's, a test-only
-//   reference since the zero-config cleanup, and no engine plans them)
+//   reference, and no engine plans them)
 //
 // `prefill = false` is a decode-only engine (b70-decode without --prefill-length / --prefill):
 // every prefill allocation is lazy, so it plans none of them.
@@ -114,7 +116,7 @@ struct MemoryPlan : MemoryComponents {
   // the RoPE table and the head's KV are at it), every sequence's reach (the per-request cap), and the further
   // sequences' state, inside decode_state - SlotDims (rings, control blocks, the page table, the GDN states without
   // MTP or on the pending rows) and with MTP their hh rows (off the pending rows their GDN states) in MtpBuffers.
-  // Empty / 0 for one sequence: plan() itself. The MTP head's snapshot staging (EngineSizes::snap_stage) is one for
+  // One sequence (plan() itself): no slot_lens, and in slot_state only what its row lists read beside a drafter. The MTP head's snapshot staging (EngineSizes::snap_stage) is one for
   // every sequence, in decode_state.
   std::vector<uint32_t> slot_lens;
   size_t slot_state = 0;
@@ -141,14 +143,12 @@ MemoryPlan plan(const model::ModelDesc& desc, uint32_t max_len, bool mtp, size_t
 constexpr uint32_t kMaxLenQuantum = 256;
 // Below this, auto gives up instead of serving a context nobody asked for.
 constexpr uint32_t kMinAutoMaxLen = 4096;
-// The device memory the plan leaves free (the engine's constant since the zero-config cleanup removed
-// --mem-reserve-gb): device memory the plan does not count - the driver's
+// The device memory the plan leaves free: device memory the plan does not count - the driver's
 // own allocations, the kernel modules and command lists (decode, MTP draft / verify,
 // prefill), the int8 sign tables, Int8State's per-weight colmax temporaries, the
 // prompt chunks' rotary positions with a vision tower (12 B a chunk row), the
-// allocator's slack. An estimate, NOT a measurement: the test machine has to confirm or tune
-// it.
-constexpr double kDefaultReserveGb = 1;
+// allocator's slack. An estimate.
+constexpr double kDefaultReserveGb = 1.25;
 
 // The largest multiple of kMaxLenQuantum, at most `cap` (the trained context),
 // whose plan total + `reserve_bytes` <= `device_bytes`. 0 when not even
@@ -159,7 +159,7 @@ uint32_t max_len_that_fits(const model::ModelDesc& desc, bool mtp, size_t model_
                            const PrefillPath& path = {},
                            KvCache kv = default_kv_cache(), const DrafterPlan& drafter = {});
 
-// Context first (since 2026-10-27): the chunk cap a session at
+// Context first: the chunk cap a session at
 // `max_len` runs - PrefillScratchDims::kCMax when the model allows it
 // (check_prefill_chunk_cap) and the plan at max_len with that cap still fits with the
 // reserve, else kCDefault; on the int8 prompt pass the 16384 and 8192 caps first, while kWideSlabRoom stays free for

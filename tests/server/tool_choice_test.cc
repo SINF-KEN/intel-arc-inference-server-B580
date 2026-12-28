@@ -4,10 +4,11 @@
 //      forced text and the model's arguments as a call to the forced name (Qwen / Qwen3.8, Qwen4, Kolibri, Inkling);
 //   2. a banned id is never drawn, greedy or sampled, and the candidate rows are not used while one is banned;
 //   3. tool_choice as both APIs send it, and the refusals;
-//   4. the server over the mock engine, the serial loop (plain and speculative) and the scheduler: the forced ids land
+//   4. the server over the mock engine, one request (plain and speculative) and the scheduler: the forced ids land
 //      right after the reasoning's end (or first, with thinking off), the reply holds the forced call; none bans the
 //      call opener on the request's sampling; on an engine that redraws banned ids the greedy request keeps the device
-//      path and its drafter, a run is cut just before the banned id and the masked argmax takes its place.
+//      path and its drafter, a run is cut just before the banned id and the masked argmax takes its place;
+//   5. a call the thinking ends in, never closed, on the scheduler: a call with auto, reasoning with none.
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -21,6 +22,7 @@
 #include "check.h"
 #include "server/anthropic.h"
 #include "server/chat_format.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/openai.h"
 #include "server/server.h"
@@ -255,16 +257,23 @@ struct SeeingEngine : MockEngine {
 
 template <typename Tok>
 struct Fixture {
-  // `spec`: the batched engine's K, read when the server starts
-  explicit Fixture(bool batched = false, uint32_t spec = 0) : eng(2, 2048) {
+  // `spec`: the engine's K, read when the server starts
+  // `cache`: the batched engine redraws banned ids and keeps head images, behind a prefix cache
+  explicit Fixture(bool batched = false, uint32_t spec = 0, bool cache = false) : eng(2, 2048) {
     tmpl.think_tag = true;
-    eng.spec = spec;
+    eng.spec = engine.mtp = spec;
     server::Options o;
     o.host = "127.0.0.1";
     o.port = 0;
     o.served_model = "mock-model";
     o.eos_ids = {248046};
-    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, std::move(o), batched ? &eng : nullptr);
+    if (cache) {
+      eng.redraws = eng.heads = true;
+      o.prefix_cache_bytes = size_t(1) << 24;
+      o.prefix_alloc = &alloc;
+    }
+    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, std::move(o),
+                                              batched ? static_cast<server::BatchEngineIface*>(&eng) : &slots);
     CHECK(server->start());
   }
   ~Fixture() { server->stop(); }
@@ -280,7 +289,12 @@ struct Fixture {
   Tok tok;
   MockTemplate tmpl;
   SeeingEngine engine;
+  EngineSlots slots{engine};
   MockBatchEngine eng;
+  struct : server::HostAlloc {
+    void* alloc(size_t n) override { return std::malloc(n); }
+    void free(void* p, size_t) override { std::free(p); }
+  } alloc;
   std::unique_ptr<server::Server> server;
 };
 
@@ -308,11 +322,10 @@ void check_call(const json& reply, const std::string& name) {
   CHECK_EQ(json::parse(calls[0].at("function").at("arguments").get<std::string>()), (json{{"city", "Paris"}}));
 }
 
-// The serial loop: the call's ids go through ingest() right after the id that closed the reasoning; the model's
+// One request: the call's ids go through ingest() right after the id that closed the reasoning; the model's
 // arguments follow. With a speculative engine the burst's ids past the close go back first.
 void serial(uint32_t mtp) {
-  Fixture<ExactTok> f;
-  f.engine.mtp = mtp;
+  Fixture<ExactTok> f(/*batched=*/false, mtp);
   const std::vector<uint32_t> thinking = f.tok.raw("Plan it.\n</think>", 1), filler = f.tok.raw("ignored", 1),
                               args = f.tok.raw(kArgs, 1);
   const std::vector<uint32_t> call = f.tok.encode("\n\n<tool_call>\n<function=get_weather>\n");
@@ -376,6 +389,29 @@ void batched(uint32_t spec) {
               spec ? " (speculative)" : "");
 }
 
+// The scheduler, the model ending inside its thinking on a complete call.
+void batched_open_thinking(uint32_t spec) {
+  const std::string call = "<tool_call>\n<function=get_weather>\n" + kArgs;
+  for (const char* choice : {"auto", "none"}) {
+    Fixture<ExactTok> f(/*batched=*/true, spec);
+    f.eng.redraws = true;   // none keeps the request greedy: the script is what it generates
+    const std::vector<uint32_t> prompt = f.tok.encode("user: hi there\nassistant:\n<think>\n");
+    f.eng.scripts[prompt[1]] = f.tok.raw("Plan it.\n" + call, 1);
+    const json reply = f.post("/v1/chat/completions", chat_body(choice));
+    const json& c = reply.at("choices")[0];
+    if (choice == std::string("auto")) {
+      check_call(reply, "get_weather");
+      CHECK_EQ(c.at("message").at("reasoning_content"), json("Plan it."));
+    } else {
+      CHECK_EQ(c.at("finish_reason"), json("stop"));
+      CHECK(!c.at("message").contains("tool_calls"));
+      CHECK_EQ(c.at("message").at("reasoning_content"), json("Plan it.\n" + call));
+    }
+  }
+  std::printf("batched%s: a call the open thinking ends in is a call with auto, reasoning with none\n",
+              spec ? " (speculative)" : "");
+}
+
 // none: the call opener (one id) banned on every step's sampling, a greedy request taken on the host.
 void none() {
   Fixture<MockTok> f;
@@ -393,8 +429,7 @@ void none() {
 // none on an engine that redraws banned ids: the greedy request keeps the device path and the drafter; a run holding
 // the banned id is cut just before it, the redraw puts the masked argmax there, and the steps after it draft again.
 void serial_redraw(uint32_t mtp) {
-  Fixture<MockTok> f;
-  f.engine.mtp = mtp;
+  Fixture<MockTok> f(/*batched=*/false, mtp);
   f.engine.redraws = true;
   f.engine.masked_alt = f.tok.id_of("instead");
   // with K 3 the runs are ids 0-3 and 4-7: <tool_call> is the second id of the second run
@@ -447,6 +482,47 @@ void batched_redraw(uint32_t spec) {
               spec ? " (speculative)" : "", cuts, later);
 }
 
+// The same prompt twice, its first id banned: the second answer starts from the prompt's head image, whose id is redrawn
+// as after the pass.
+void banned_first_id_again(uint32_t spec) {
+  Fixture<MockTok> f(/*batched=*/true, spec, /*cache=*/true);
+  f.eng.masked_alt = f.tok.id_of("instead");
+  std::vector<uint32_t> want = f.tok.encode("<tool_call> a b c d e f g");
+  f.eng.scripts[f.tok.id_of("hi")] = want;   // keyed by the prompt's second id ("user: hi there ...")
+  want[0] = f.eng.masked_alt;
+  for (const size_t redrawn : {size_t(1), size_t(2)}) {
+    const json reply = f.post("/v1/chat/completions", chat_body("none"));
+    CHECK(reply.at("choices")[0].at("token_ids").get<std::vector<uint32_t>>() == want);
+    CHECK_EQ(f.eng.redrawn, redrawn);
+    CHECK_EQ(reply.at("usage").at("prompt_tokens_details").at("cached_tokens").get<size_t>(),
+             redrawn == 1 ? 0 : reply.at("prompt_token_ids").size());
+  }
+  std::printf("banned first id%s: redrawn after the pass and from the prompt's head image\n",
+              spec ? " (speculative)" : "");
+}
+
+// The ids a request's sampler counts (a penalty, Muse's header rules) before a step of several requests' engine are the
+// ones its slot consumed: the first id, sent before the step that consumes it, is that step's pending id, which the rows
+// add themselves.
+void batched_seen_ids(uint32_t spec) {
+  for (const bool peek : {false, true}) {
+    Fixture<ExactTok> f(/*batched=*/true, spec);
+    f.eng.peek = peek;
+    f.eng.words = f.tok.raw("abcdefghijklmnop", 1);   // a sampled request draws from these
+    std::vector<std::pair<uint32_t, uint32_t>> rows;   // ids counted, ids consumed
+    f.eng.on_row = [&](const server::Sampling& s, const MockBatchEngine::Slot& slot) {
+      CHECK(s.seen != nullptr);
+      uint32_t counted = 0;
+      for (const auto& [id, n] : s.seen->output_counts()) counted += n;
+      rows.emplace_back(counted, slot.p - slot.prompt_end);
+    };
+    (void)f.post("/v1/chat/completions", {{"messages", kHi}, {"presence_penalty", 1.0}, {"max_tokens", 24}, {"ignore_eos", true}});
+    CHECK(rows.size() > 3);
+    for (const auto& [counted, consumed] : rows) CHECK_EQ(counted, consumed);
+  }
+  std::printf("batched%s: a penalty counts the ids the slot consumed, the first id once\n", spec ? " (speculative)" : "");
+}
+
 }  // namespace
 
 int main() {
@@ -461,11 +537,17 @@ int main() {
   messages();
   batched(0);
   batched(3);
+  batched_seen_ids(0);
+  batched_seen_ids(3);
+  batched_open_thinking(0);
+  batched_open_thinking(3);
   none();
   serial_redraw(0);
   serial_redraw(3);
   batched_redraw(0);
   batched_redraw(3);
+  banned_first_id_again(0);
+  banned_first_id_again(3);
   std::printf("tool_choice_test: OK\n");
   return 0;
 }

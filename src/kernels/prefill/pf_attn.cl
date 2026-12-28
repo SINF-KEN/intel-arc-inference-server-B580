@@ -1,18 +1,11 @@
 // pf_attn.cl -- the two kernels of the COMPOSED prefill attention path
 //: the causal row softmax between the two inherited GEMMs, and the
-// output gate that `attn_reduce` used to carry.
+// output gate.
 //
 //   S = Q K^T          gemm_bf16_batched, L = one kv group (6 q-heads)
 //   P = softmax(S)     THIS FILE, pf_softmax_causal
 //   O = P V            gemm_bf16_batched, L = 6
 //   out = O . sigmoid(gate)   THIS FILE, pf_attn_gate
-//
-// **Label: L1 functional, untuned.** The tuned version and its
-// 85-100 ms/chunk pre-registration are separate; this file exists so `Engine::prefill` has a
-// correct attention at all. What is deliberately NOT done here: no head tiling
-// beyond one kv group, no fusion of the three passes over `S`, no online
-// (single-pass) softmax, no SLM staging of a row. Every one of those is a
-// performance lever and this is a correctness stage.
 //
 // ---------------------------------------------------------------------------
 // pf_softmax_causal -- grid (C rows, LH head slots), work-group 256
@@ -24,7 +17,7 @@
 // Row `m` of head slot `l` is the query at ABSOLUTE position `pos + m`, so the
 // causal bound is `j <= pos + m` -- `nvalid = pos + m + 1` columns. Columns
 // `[nvalid, npad)` are written as an exact +0.0 bf16 and never read as scores:
-// the PV GEMM's `K` is `npad` (sycl-tla wants a multiple of 8) and a zero
+// the PV GEMM's `K` is `npad` (the GEMM wants a multiple of 8) and a zero
 // weight is what makes those padded columns contribute nothing. **That is the
 // one reason this kernel writes past `nvalid` at all**, and it is why `npad`
 // is an argument rather than derived here.
@@ -32,8 +25,8 @@
 // **Three passes over `s`, and the arithmetic is deliberate**: max, then the
 // sum of exponentials, then the normalised store. Traffic is identical to the
 // two-pass-plus-rescale form (14 B/element either way) and this one rounds to
-// bf16 exactly ONCE, which is the interfaces.md discipline. The score scale
-// 1/16 = 1/sqrt(256) is attn.cl's own (doc 03) and is applied to the fp32 GEMM
+// bf16 exactly ONCE. The score scale
+// 1/16 = 1/sqrt(256) is attn.cl's own (docs/03-models.md) and is applied to the fp32 GEMM
 // output before the max, so the max, the exponent and the store all see the
 // same scaled value -- decode scales inside `attn_decode` before its own max
 // for the same reason.
@@ -90,7 +83,7 @@
 #define OUT_N (FA_Q_HEADS * HD)
 #endif
 
-// 1/sqrt(head_dim) with head_dim = 256 (doc 03). attn.cl spells the same
+// 1/sqrt(head_dim) with head_dim = 256 (docs/03-models.md). attn.cl spells the same
 // constant `SCALE` and tests/kernels/attn_ref.h `kScale`.
 #define ATTN_SCALE (1.0f / 16.0f)
 

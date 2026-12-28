@@ -8,7 +8,7 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
-# Default features keep `onig` - the regex engine the Python
+# = the reference's `tokenizers` Python package version. Default features keep `onig` - the regex engine the Python
 # wheels use - so the pre-tokenizer runs the same code path as the dumps.
 tokenizers = "=0.23.2"
 base64 = "=0.13.1"

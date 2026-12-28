@@ -33,6 +33,7 @@
 #include "audio/log_mel.h"
 #include "check.h"
 #include "common/bf16.h"
+#include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "loader/safetensors.h"
 #include "loader/snapshot.h"
@@ -158,6 +159,14 @@ std::pair<double, size_t> over(const Distance& d, const std::vector<bool>& silen
   return {cos[cos.size() / 2], past};
 }
 
+l0::Context* card = nullptr;
+std::vector<uint16_t> host(const AudioEncoder::Encoded& e) {   // the clip's rows off the card
+  CHECK_EQ(e.rows->size(), size_t(e.n) * OUT * 2);
+  std::vector<uint16_t> v(size_t(e.n) * OUT);
+  l0::CmdList::immediate(*card).copy(v.data(), e.rows->ptr(), e.rows->size());
+  return v;
+}
+
 std::vector<float> widen(const std::vector<uint16_t>& v) {
   std::vector<float> o(v.size());
   for (size_t i = 0; i < v.size(); ++i) o[i] = common::bf16_to_f32(v[i]);
@@ -170,7 +179,8 @@ void against_reference(AudioEncoder& enc, const std::string& f32_path, const std
   std::vector<std::vector<uint16_t>> taps;
   const std::vector<uint16_t> features = r16.bf16("features", T, audio::kMels);
   const AudioEncoder::Encoded e = enc.encode(features, AudioEncoder::kChunkRows, &taps);
-  CHECK_EQ(e.rows.size(), size_t(n) * OUT);
+  const std::vector<uint16_t> rows = host(e);
+  CHECK_EQ(rows.size(), size_t(n) * OUT);
   CHECK_EQ(taps.size(), size_t(AudioEncoder::kLayers + 2));
   // silent rows: row r's downsampler reads frames 8r - 7 .. 8r + 7 (three stride-2 3x3 convolutions), each at the floor
   auto lower = [](uint16_t a, uint16_t b) { return common::bf16_to_f32(a) < common::bf16_to_f32(b); };
@@ -194,7 +204,7 @@ void against_reference(AudioEncoder& enc, const std::string& f32_path, const std
                                                      : "rows";
     const size_t width = i == taps.size() ? OUT : H;
     const std::vector<float> want = r32.f32(name, n, width), ref16 = r16.f32(name, n, width),
-                             got = widen(i == taps.size() ? e.rows : taps[i]);
+                             got = widen(i == taps.size() ? rows : taps[i]);
     const Distance de = distance(got, want, width), db = distance(ref16, want, width);
     const auto [cos_e, past_e] = over(de, silent, false);
     const auto [cos_b, past_b] = over(db, silent, false);
@@ -227,6 +237,7 @@ int main(int argc, char** argv) {
     return 77;
   }
   l0::Context ctx(0);
+  card = &ctx;
   AudioEncoder enc(ctx, snapshot);
   std::printf("d1_audio_encoder_test on %s\n", ctx.name().c_str());
   CHECK_EQ(enc.weight_bytes(), AudioEncoder::weights_bytes());
@@ -235,17 +246,17 @@ int main(int argc, char** argv) {
   const std::vector<uint16_t> clip = noise_features(2100, 1);
   std::vector<std::vector<uint16_t>> chunked_taps, whole_taps;
   const AudioEncoder::Encoded chunked = enc.encode(clip, AudioEncoder::kChunkRows, &chunked_taps);
-  CHECK_EQ(chunked.rows.size(), size_t(263) * OUT);
+  CHECK_EQ(host(chunked).size(), size_t(263) * OUT);
   const AudioEncoder::Encoded whole = enc.encode(clip, 263, &whole_taps);
   CHECK(chunked_taps == whole_taps);
-  CHECK(chunked.rows == whole.rows);
+  CHECK(host(chunked) == host(whole));
   std::printf("2. 2100 frames (263 rows) in chunks of 256 rows: every tap and the projected rows bitwise one chunk\n");
 
-  CHECK(enc.encode(clip).rows == chunked.rows);
+  CHECK(host(enc.encode(clip)) == host(chunked));
   const std::vector<uint16_t> long_clip = noise_features(59999, 2);
   const AudioEncoder::Encoded big = enc.encode(long_clip);
-  CHECK_EQ(big.rows.size(), size_t(7500) * OUT);
-  CHECK(enc.encode(clip).rows == chunked.rows);
+  CHECK_EQ(host(big).size(), size_t(7500) * OUT);
+  CHECK(host(enc.encode(clip)) == host(chunked));
   std::printf("3. the clip's rows the same again and after a 600 s clip (7500 rows, %.2f ms)\n", big.ms);
 
   namespace fs = std::filesystem;

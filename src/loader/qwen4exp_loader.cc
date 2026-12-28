@@ -85,6 +85,7 @@ void read_layer(const WeightsCache& c, const std::string& piece, Q4HostLayer& h)
 
 // The routed experts' form for the cache key and the startup line: int4 g64, or the int3 layers named as ranges.
 std::string routed_form(const model::Qwen4ExpDesc& d) {
+  if (d.forms.int8()) return "routed experts int8 g64 (the W8A16 export)";
   if (!d.forms.any_int3()) return "routed experts int4 g64";
   std::string layers;
   uint32_t n = 0;
@@ -99,10 +100,15 @@ std::string routed_form(const model::Qwen4ExpDesc& d) {
                      n == d.layers ? "" : "; int4 g64 in the other layers");
 }
 
+// A group's form in the startup line and the cache key: bf16, or the export's GPTQ width (int4, int8).
+const char* form_name(const model::Qwen4ExpDesc& d, model::Q4Form f) {
+  return f == model::Q4Form::Int4 && d.forms.int8() ? "int8" : model::q4_form_name(f);
+}
+
 // The cache's layout text and line (load_qwen4exp's --weights-cache).
 std::string cache_layout(const model::Qwen4ExpDesc& d, const char* form) {
-  return std::format("{} {:d} layers, dense {}, shared {}, {}", form, d.layers, model::q4_form_name(d.forms.dense),
-                     model::q4_form_name(d.forms.shared), routed_form(d));
+  return std::format("{} {:d} layers, dense {}, shared {}, {}", form, d.layers, form_name(d, d.forms.dense),
+                     form_name(d, d.forms.shared), routed_form(d));
 }
 
 std::string cache_line(const WeightsCache& c, double s) {
@@ -191,7 +197,7 @@ void upload_experts(Uploader& up, const Q4HostLayer& h, uint32_t experts, const 
 }
 
 // One host layer onto its device (the fields of the other layer kind stay null). `res` / `row`: the expert tier
-// (upload_experts); null `res`: every expert in one VRAM range, as before the tier.
+// (upload_experts); null `res`: every expert in one VRAM range.
 Q4Layer upload_layer(Uploader& up, const Q4HostLayer& h, size_t& bytes,
                      const uint8_t* res = nullptr, uint32_t experts = 0, size_t* host_bytes = nullptr,
                      double* host_s = nullptr, uint64_t* row = nullptr, const Q4Layer* share = nullptr) {
@@ -633,7 +639,7 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
   std::print("load_qwen4exp: {}\n  model       {} ({}): {:d} of {:d} layers, tensor parallel over two cards (the "
              "embedding in host RAM), dense {}, hyper-connections int8, {}; {:d} tensors, 0 "
              "unconsumed\n", o.snap.c_str(), d.name.c_str(), d.architecture.c_str(), d.layers, full.layers,
-             model::q4_form_name(d.forms.dense), routed_form(d), set.tensors().size());
+             form_name(d, d.forms.dense), routed_form(d), set.tensors().size());
   if (d.forms.any_int3() && T[0].all() && T[1].all())
     std::print("  experts     every routed expert half resident on both cards (int3): the expert tier has nothing more "
                "to take, so the idle prefill scratch is not lent and stays scratch\n");
@@ -643,7 +649,7 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
     uint32_t nv = 0;
     for (uint32_t l = 0; l < d.layers; ++l) nv += (P.device == 0 ? T[0] : T[1]).n_vram(l);
     std::print("  card {:d}      its half of every layer: weights {:13d} B {:7.3f} GB + the {} head's half{}, {:d} of "
-               "{:d} experts' halves in VRAM (f {:.3f})\n", P.device, P.bytes, P.bytes / gb, int8 ? "int8" : "bf16", P.mtp ? " + the MTP head whole (RTN int4 g64 experts)" : "", nv,
+               "{:d} experts' halves in VRAM (f {:.3f})\n", P.device, P.bytes, P.bytes / gb, int8 ? "int8" : "bf16", P.mtp ? (d.forms.int8() ? " + the MTP head whole (int8 g64 experts)" : " + the MTP head whole (RTN int4 g64 experts)") : "", nv,
                d.layers * d.experts, d.experts ? double(nv) / (d.layers * d.experts) : 1.0);
   }
   std::print("  host        the n-gram table {:.3f} GB (pointer tables on both cards), the embedding {:.3f} GB, the experts' "
@@ -733,13 +739,23 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
     throw std::runtime_error("load_qwen4exp: the checkpoint's routed experts are 3-bit in some layers but its "
                              "quantization_config has no int3 experts rule and expert_rotation - refusing to guess "
                              "their basis");
+  if (full.forms.int8() != (qc.bits == 8))
+    throw std::runtime_error("load_qwen4exp: quantization_config says bits " + std::to_string(qc.bits) +
+                             " but the qweight tensors are int" + std::to_string(full.forms.bits) + " - refusing to "
+                             "guess which to believe");
+  if (full.forms.int8() && !placement.tp)
+    throw std::runtime_error(std::format("{}: the int8 (W8A16) export's weights are {:.1f} GB, more than one 32 GB card "
+                                         "holds - run it on two cards (--parallel tp) or four (--parallel replica-tp)",
+                                         model::q4_model_name(full),
+                                         q4_device_weight_bytes(full, model::Q4Placement::one(full), 0, true, false) / 1e9));
   if (full.forms.any_int3() && !placement.tp)
     throw std::runtime_error(full.name + ": int3 routed experts run under --parallel tp only (the int3 export does "
                              "not fit one 32 GB card with every expert resident, and the CPU route computes int4 "
                              "experts only)");
   if (full.dense() && full.forms.dense != model::Q4Form::Int4)
     throw std::runtime_error(full.name + ": its dense MLP is bf16 - this engine serves the int4 export of a dense model; "
-                             "quantise it with tools/quantize/quantize_qwen4exp.sh");
+                             "quantise it with the quantizer repo's tools/quantize/quantize_qwen4exp.sh "
+                             "(https://github.com/urakozz/intel-arc-inference-server-quantizer)");
   if (full.dense() && pf_int8)
     throw std::runtime_error(full.name + ": --prefill-backend l0-int8 is not built for a dense model's MLP; use "
                              "--prefill-backend l0, or omit it");
@@ -993,7 +1009,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
              "hyper-connections int8, {}, {:d} subnormal f16 scales; {:d} tensors, every name "
              "accounted for, 0 unconsumed\n",
              o.snap.c_str(), d.name.c_str(), d.architecture.c_str(), d.layers, full.layers, d.qsa_before(d.layers),
-             model::q4_form_name(d.forms.dense), model::q4_form_name(d.forms.shared), routed_form(d),
+             form_name(d, d.forms.dense), form_name(d, d.forms.shared), routed_form(d),
              scan.subnormal_scales, set.tensors().size());
   std::print("  skipped     by design: {:d} visual tensors, {:d} bf16 PLE shards (the int8 file replaces them){}\n", visual,
              shards, mtp ? "" : (", " + std::to_string(mtp_skipped) + " mtp.* (the head not loaded)").c_str());
@@ -1004,7 +1020,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   for (const Q4DevicePart& P : m.parts)
     std::print("  device {:d}    layers [{:d}, {:d}): weights {:13d} B {:7.3f} GB{}{}{}, RoPE {:d} B (max_len {:d})\n", P.device, P.first,
                P.end, P.bytes, P.bytes / gb, P.embed ? " (the embedding in host RAM)" : "",
-               P.lm_head ? (int8 ? " + int8 head" : " + bf16 head") : "", P.mtp ? " + MTP head (RTN int4 g64 experts)" : "",
+               P.lm_head ? (int8 ? " + int8 head" : " + bf16 head") : "", P.mtp ? (d.forms.int8() ? " + MTP head (int8 g64 experts)" : " + MTP head (RTN int4 g64 experts)") : "",
                P.rope_bytes, max_len);
   if (d.has_ple())
     std::print("  host n-gram {:d} + {:d} host-USM ranges via device {:d}: {:13d} B {:7.3f} GB ({} scales), pinned in {:.1f} s ({}); "

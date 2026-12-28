@@ -15,7 +15,8 @@
 // block's store file, so it is the reference to the store entry), the first 16 bytes of the sha256 of the block's
 // text, and the HMAC-SHA256 under the key over the model's fingerprint, the version byte, the ids hash and the text
 // hash. A block that verifies is the one this install wrote for this model: its ids come from the store while the
-// store holds them, its text otherwise (when the text the client sent back hashes to the signed one). Anything else -
+// store holds them under the signed text, its text otherwise (when the text the client sent back hashes to the signed
+// one). Every thinking block of a reply has ids of its own, so each has its own store file. Anything else -
 // an edited text with its ids gone, another model's block, another server's, a signature that does not decode - is
 // dropped.
 

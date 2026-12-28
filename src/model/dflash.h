@@ -19,13 +19,13 @@
 // **Refused by name** (each throw names the key): a quantization_config other than an AutoRound int4 export's
 // (quant_method auto-round or gptq; its arithmetic held by loader::DFlashCheckpoint), an activation other than silu,
 // a rope_type other than default or partial rotary, `sample_from_anchor` (not DFlash), `use_aux_hidden_state` false (no fc), target_layer_ids not strictly increasing,
-// a draft vocabulary of the drafter's own (`draft_vocab_size` != vocab_size: d2t - undefined for DFlash 2 upstream,
-// not built for v1), attention biases, an attention value scale or sink bias (no checkpoint we serve has one), a conv
+// a draft vocabulary of the drafter's own (`draft_vocab_size` != vocab_size: d2t, which DFlash 2 does not define),
+// attention biases, an attention value scale or sink bias (no checkpoint we serve has one), a conv
 // group that does not divide the hidden size, a block below 2 rows.
 namespace model {
 
 // Whose semantics a drafter follows. Vllm: (DFlash / DFlash 2 from vLLM's qwen3_dflash*.py - every field
-// below). (1 was Muse form, dropped with Muse-Glimmer on 2026-10-27; 2 another dropped model's form.)
+// below).
 //
 // Kolibri DSpark: DSpark (`DSparkDraftModel`, a vllm-project/speculators 0.8 checkpoint - intuit/Kolibri-1-dspark beside
 // Kolibri-1; vLLM's qwen3_dspark.py + spec_decode/dspark/speculator.py, its config through transformers_utils/configs/
@@ -158,6 +158,12 @@ inline const std::vector<uint32_t> kQwen4MoeDflashTaps = {19, 23, 27, 31, 35};
 // selector_softcap_mode after_correction, convolutions 16 x 2 taps, selector rank 256 / top 16, rms_norm_eps 1e-6,
 // vocabulary 201024 (the target's embedding rows), the mask id a live token (below 200058).
 void check_inkling_dflash2(const DFlashDesc& d);
+// Muse Glimmer 1.5's DFlash 2 drafter (meta-models/Muse-Glimmer-1.5-30B-INT4-assistant): DFlash 2, 5 layers,
+// hidden 6656, 32 / 8 heads x 128, intermediate 19968, every layer sliding at 2048 and non-causal, block 16
+// (anchor + up to 15 drafts), taps 1 / 13 / 25 / 37 / 49 against Muse's 52 layers, convolutions 16 x 2 taps,
+// selector rank 256 / top 16, output_multiplier 1, no softcap, rms_norm_eps 1e-5, vocabulary 202048, mask 201818.
+void check_muse_dflash2(const DFlashDesc& d);
+inline const std::vector<uint32_t> kMuseDflashTaps = {1, 13, 25, 37, 49};
 // Qwen3.8-27B's DSpine drafter (tencent/Qwen3.8-27B-DSpine-b16) is the one its kernels are built for
 // (kernels::dflash::kQwen38Spine) - before the device, each refusal naming the key: DSpine, hidden 5120, 32 / 8 heads x
 // 128, intermediate 17408, every layer sliding at 8192 and causal, block 16, the taps 1 / 16 / 31 / 46 / 61, the bridge's

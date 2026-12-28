@@ -36,10 +36,9 @@ void* locked_pages(size_t bytes, size_t align, size_t& mapped) {
   auto* p = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(lo) + align - 1) / align * align);
   if (p > lo) munmap(lo, size_t(p - lo));
   munmap(p + mapped, size_t(lo + align - p));
-  // 2 MiB pages only when free memory (not page cache) holds the whole range: then they are there for the taking (32 GiB
-  // locked in 3.0 s against 8.3 s on small pages). Short of it every 2 MiB fault compacts memory first - 282 s against
-  // 14 s on small pages on a box whose RAM was mostly page cache - while the prefix restore that reads it runs the same
-  // on either (66.3 ms against 65.2 ms for 1.47 GB).
+  // 2 MiB pages only when free memory (not page cache) holds the whole range: then they are there for the taking and
+  // lock faster than small pages. Short of it every 2 MiB fault compacts memory first, many times slower than small
+  // pages, while the prefix restore that reads the range runs the same on either.
   if (free_bytes() >= mapped) madvise(p, mapped, MADV_HUGEPAGE);
   if (mlock(p, mapped) != 0) {
     munmap(p, mapped);

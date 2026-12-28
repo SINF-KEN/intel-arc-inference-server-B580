@@ -2,7 +2,7 @@
 // The canonical on-device layouts as free functions - the single source of
 // truth shared by the test helpers (Int4Gptq::tiled, Bf16Tiled) and the
 // loader, which repacks per-linear straight from the mmapped checkpoint.
-// Layout definitions: docs/12-kernels.md.
+// Layout definitions: docs/02-formats.md.
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -159,6 +159,46 @@ inline void repack_int3_layout1_cols(uint32_t K, uint32_t N_total, const std::ve
 inline uint32_t int3_layout1_word(const uint32_t* tile, uint32_t lane, uint32_t j) {
   const uint32_t p = tile[(j / 2) * 16 + lane], q = tile[(4 + j / 4) * 16 + lane];
   return ((p >> (2 * (j % 2))) & 0x33333333u) + 0x44444444u + (((q >> (j % 4)) & 0x11111111u) << 2);
+}
+
+// int8 (the W8A16 g64 export): GPTQ's 8-bit qweight [K/4][N] - code k of a column in byte k % 4 of word k / 4, stored
+// as q + 128 (the symmetric zero point 128: the weight is (code - 128) x scale), f16 scales [K/64][N] as int4's.
+// Layout 0 (the dense linears, gemv.cl / gemm_sm.cl LAYOUT 4): the qweight [K/4][N_total] and the scales
+// [K/64][N_total] through the column map, as repack_int4_layout0_cols - 16 words a k-group instead of 8.
+inline void repack_int8_layout0_cols(uint32_t K, uint32_t N_total, const std::vector<ColSource>& cols,
+                                     uint32_t* qweight_out, uint16_t* scales_out) {
+  for (uint32_t r = 0; r < K / 4; ++r)
+    for (uint32_t n = 0; n < N_total; ++n) {
+      const ColSource& c = cols[n];
+      qweight_out[size_t(r) * N_total + n] = c.qweight[size_t(r) * c.n_part + c.n];
+    }
+  for (uint32_t g = 0; g < K / 64; ++g)
+    for (uint32_t n = 0; n < N_total; ++n) {
+      const ColSource& c = cols[n];
+      scales_out[size_t(g) * N_total + n] = c.scales[size_t(g) * c.n_part + c.n];
+    }
+}
+// Layout 1 (the experts, loader/qwen4exp_layout.h kQ4Tile8U32): per (n_tile of 16, k_group of 64) one 264-u32 tile,
+// ordered as layout 1's - 256 u32 codes [word j][lane l] = qweight word 16 g + j of column 16 n_tile + l (its k
+// 64 g + 4 j .. 64 g + 4 j + 3, low byte first), then the 16 f16 scales two a word (even lane in the low half).
+inline constexpr uint32_t kInt8TileU32 = 264;
+inline void repack_int8_layout1_cols(uint32_t K, uint32_t N_total, const std::vector<ColSource>& cols, uint32_t* out) {
+  const uint32_t G = K / 64, NT = N_total / 16;
+  for (uint32_t nt = 0; nt < NT; ++nt)
+    for (uint32_t g = 0; g < G; ++g) {
+      uint32_t* tile = out + (size_t(nt) * G + g) * kInt8TileU32;
+      for (uint32_t j = 0; j < 16; ++j)
+        for (uint32_t l = 0; l < 16; ++l) {
+          const ColSource& c = cols[nt * 16 + l];
+          tile[j * 16 + l] = c.qweight[size_t(g * 16 + j) * c.n_part + c.n];
+        }
+      for (uint32_t l = 0; l < 16; l += 2) {
+        const ColSource& c0 = cols[nt * 16 + l];
+        const ColSource& c1 = cols[nt * 16 + l + 1];
+        tile[256 + l / 2] = uint32_t(c0.scales[size_t(g) * c0.n_part + c0.n]) |
+                            (uint32_t(c1.scales[size_t(g) * c1.n_part + c1.n]) << 16);
+      }
+    }
 }
 
 // bf16 tiles [n_tile][k_octet][8 k][16 n] from HF row-major [N][K].

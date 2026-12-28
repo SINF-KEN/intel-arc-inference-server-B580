@@ -1,4 +1,4 @@
-// (max_len auto) on the card: the memory plan equals what the engine
+// max_len auto on the card: the memory plan equals what the engine
 // actually allocates, component by component and buffer by buffer, at two max_lens -
 // an explicit one (the loader's default 16384) and `auto` (the largest the plan fits
 // beside the weights with the default reserve, reached the way the CLIs reach it:
@@ -38,7 +38,7 @@ namespace {
 struct Opts {
   bool mtp = false;
   loader::LmHeadForm lm_head = loader::LmHeadForm::Int8;   // the serving default
-  runtime::PrefillBackend backend = runtime::PrefillBackend::L0;   // the engine's default (drop-sycl-tla)
+  runtime::PrefillBackend backend = runtime::PrefillBackend::L0;   // the engine's default
 };
 
 void check_engine(l0::Context& ctx, const std::string& arg, const Opts& o,

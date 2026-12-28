@@ -2,12 +2,12 @@
 """Tokenize a golden prompt with the checkpoint's own tokenizer.
 
 The golden prompts are RAW TEXT continuations - no chat template, no special
-tokens (doc 11: the template is a separate chat_template.jinja and is not part
+tokens (docs/11-tokenizer-and-chat-template.md: the template is a separate chat_template.jinja and is not part
 of the decode-core contract). Trailing newlines are stripped so the model
 continues the sentence rather than a blank line; interior newlines are kept
 (code.txt needs them).
 
-Usage, inside the reference container (doc 10):
+Usage, inside the reference container (tools/oracle/README.md):
     tokenize.py <snapshot> encode <text-file>   -> ids, whitespace-separated
     tokenize.py <snapshot> decode <id> [<id>..] -> the text those ids spell
 """

@@ -1,5 +1,5 @@
 #pragma once
-// spec_judge.h - under the 2026-11-03 decision: the verify rows
+// spec_judge.h - the verify rows
 // run gemm_sm and are not bitwise the M = 1 rows, so speculative output is graded by the f32 JUDGE - it passes when it
 // is no further from f32 than plain decode on the same context. The judges are tests/golden/forced_judge.h's: the
 // test writes each context it would judge (B70_DUMP_FORCED=<dir>), the f32 reference is run on exactly that context
@@ -16,8 +16,8 @@
 //                 is not graded at all (nothing dumped, nothing awaited).
 //   N4 (rows)     a verify row against the plain row of the same context and the judge's row there: the verify row's
 //                 cosine distance to f32 at most golden::kCosSlack x the plain row's (forced_judge.h's "tiny
-//                 tolerance": two bf16 paths whose rounding points differ), or the old bar (cosine >= 0.99999
-//                 against the plain row). Without a judge the old bar, and a row below it AWAITS its reference.
+//                 tolerance": two bf16 paths whose rounding points differ), or the plain bar (cosine >= 0.99999
+//                 against the plain row). Without a judge the plain bar, and a row below it AWAITS its reference.
 //
 // THE bf16-UNSTABLE RULE: at a row where standard bf16 itself lands far from f32, a speculative
 // miss is graded against how far plain decoding already is from f32 there, not against the fixed kNearMissUlp; everywhere
@@ -27,7 +27,7 @@
 //         (<B70_FORCED_BF16>/<key>.bf16top.safetensors, tools/oracle/qwen_bf16_top.py: top-k ids and logits per row
 //         plus the f32 top and the forced id), in the same unit
 //   the row is bf16-UNSTABLE when g32 - g16 > golden::kNearMissUlp - the bf16 reference moved TOWARD the speculative
-//   pick by more than the bar (one-sided, item 30 (4),  a bf16 reference more confident in the
+//   pick by more than the bar (one-sided: a bf16 reference more confident in the
 //   f32 top than f32 is says nothing for the flip); then
 //   gp  = the pair's gap in the ENGINE's plain (M = 1) row on the same context (the test's PlainRow: a plain replay
 //         of prompt + plain[0, d) + spec[d, d + r))
@@ -40,8 +40,8 @@
 // --lm-head int8 runs, f32_refs.sh's -i8head suffix).
 //
 // REVIEWED ROWS: a few chaotic turn-boundary rows of the Qwen3.8 speculative
-// tests fail every rule above although nothing is wrong (rounding amplified over 64 layers at a turn boundary; the
-// evidence is on record). Each is an explicit entry in kReviewedRows, keyed by the judge's context key, the
+// tests fail every rule above although nothing is wrong (rounding amplified over 64 layers at a turn boundary).
+// Each is an explicit entry in kReviewedRows, keyed by the judge's context key, the
 // row and the two ids (the f32 top, the speculative pick). A miss that fails the rules and matches an entry EXACTLY
 // passes as REVIEWED and is printed loudly with its numbers; any other miss - another row, other ids, another
 // context - is graded as before. The bars do not change.
@@ -53,7 +53,7 @@
 // context's fingerprint. It is printed as a REVIEWED match "by tag / row / ids / f32 gap", with both keys. An entry of a test this process ran that no miss matched is
 // printed as a "stale reviewed entry" (it can go; it does not fail the run).
 //
-// AWAITING: a divergence the old rule fails (beyond the 1-ulp tie rule; a row below 0.99999)
+// AWAITING: a divergence the tie rule fails (beyond the 1-ulp tie rule; a row below 0.99999)
 // whose context has NO f32 reference yet - B70_FORCED_JUDGE unset, or its <key>.golden.safetensors not made yet - is
 // not judged, so it is not failed either: it is reported as "awaiting f32 reference" and the test SKIPS (exit_code:
 // 77, ctest's SKIP_RETURN_CODE) when nothing else failed. Every divergence a judge grades, and every structural /
@@ -96,19 +96,19 @@ struct ReviewedRow {
   const char* key;
   size_t row;
   uint32_t f32_top, accepted;   // the f32 top, the speculative pick accepted at this row
-  double gap;                   // the f32 gap (bf16 ulps of the f32 top) measured when reviewed
+  double gap;                   // the f32 gap (bf16 ulps of the f32 top) when reviewed
   const char* date;
   const char* reason;
 };
 inline constexpr const char* kTpVerifyNarrowReason =
     "TP verify rows on a bf16-narrow row, the small-M GEMM's rounding, no defect; (item 24)";
 inline constexpr const char* kTpPrefillNarrowReason =
-    "unexplained, accepted: TP plain decode on int8 KV is further from f32 than one card on "
-    "int8 KV over long's outputs 1-62 (mean |logit - f32| 0.496 vs 0.410, beyond item 24's one-card band), and output "
-    "62 moves 4.26 logits toward 271 against one card's 2.50 (f32 lead 3.10)";
+    "a tipping point, accepted: on bf16 KV one card with a quarter of its layer norms' weights moved by one bf16 step lands as far "
+    "from plain one card as TP does over long's prompt, evenly over layers and positions, and picks 271 at output 62 in "
+    "one of two such runs";
 // How close a variant's f32 gap must be to the entry's (the entries keep two decimals) to be the same row.
 inline constexpr double kReviewedGapUlp = 0.01;
-// The graded logs of $B70_DATA/logs/spec28-int8-judge (main 0dc9b71). A key serves every K of a test
+// A key serves every K of a test
 // for the same head form. The longer bf16-head runs can have different stream keys after the row and
 // match by tag / row / ids / f32 gap.
 inline constexpr ReviewedRow kReviewedRows[] = {
@@ -117,11 +117,13 @@ inline constexpr ReviewedRow kReviewedRows[] = {
     {"tp_mtp_m2_long_44f7f924c8179828", 0, 198, 271, 22.96, "2026-11-14", kTpVerifyNarrowReason},
     {"tp_dflash_long_k1_44f7f924c8179828", 0, 198, 271, 23.30, "2026-11-14", kTpVerifyNarrowReason},
     {"tp_dflash_long_k3_44f7f924c8179828", 0, 198, 271, 23.30, "2026-11-14", kTpVerifyNarrowReason},
-    // the same row at K = 7 once a tp card's qkv||z splits K in the work-group (main has it at K = 1 / 3); 2026-11-24
+    // the same row at K = 7 once a tp card's qkv||z splits K in the work-group
     {"tp_dflash_long_k7_44f7f924c8179828", 0, 198, 271, 22.96, "2026-11-24", kTpVerifyNarrowReason},
-    // tp_prefill_kv8_test long: TP's plain decode after its int8-KV prefill takes the same flip at output 62; measured
-    // 2026-11-15 ((2)) outside one card's distance band - unexplained, accepted
+    // tp_prefill_kv8_test long: TP's plain decode after its int8-KV prefill takes the same flip at output 62,
+    // outside one card's distance band; a tipping point (the reason above)
     {"tp_prefill_kv8_long_fa12c9167b2eaa28", 62, 198, 271, 24.80, "2026-11-14", kTpPrefillNarrowReason},
+    // the same row of tp_prefill_test on bf16 KV
+    {"tp_prefill_long_fa12c9167b2eaa28", 62, 198, 271, 22.96, "2026-12-22", kTpPrefillNarrowReason},
 };
 // The process's reviewed rows (kReviewedRows; spec_judge_test adds its own), how often each matched, and the test
 // tags streams() saw - an entry whose tag ran and never matched is stale.
@@ -250,7 +252,7 @@ struct UnstableRow {
 struct StreamVerdict {
   greedy_tie::Result tie;            // the tie-rule numbers (always computed, always printed)
   bool judged = false, pass = false;
-  bool awaiting = false;             // not judged: the old rule fails it and its context has no f32 reference yet
+  bool awaiting = false;             // not judged: the tie rule fails it and its context has no f32 reference yet
   uint32_t miss_spec = 0, miss_plain = 0;
   double worst_spec_ulp = 0;         // the speculative stream's furthest miss below the f32 top
   std::vector<UnstableRow> beyond;   // the speculative misses beyond the near-miss bar, each by the bf16-unstable rule
@@ -464,8 +466,8 @@ inline RowJudge open_rows(const golden::ForcedJudge& fj, const std::string& tag,
   r.key = k;
   return r;
 }
-// N4 on one row: the verify row against the plain row of the same context (`cos_plain_vs_verify`, the old bar) and,
-// with the judge `rj`'s row `judge_row`, each one's distance to f32. Below the old bar without a judge: awaiting.
+// N4 on one row: the verify row against the plain row of the same context (`cos_plain_vs_verify`, the plain bar) and,
+// with the judge `rj`'s row `judge_row`, each one's distance to f32. Below the plain bar without a judge: awaiting.
 struct RowVerdict {
   bool judged = false, pass = false, awaiting = false;
   double cos_verify_f32 = 1, cos_plain_f32 = 1, ratio = 1;

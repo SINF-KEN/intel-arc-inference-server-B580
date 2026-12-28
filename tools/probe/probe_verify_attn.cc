@@ -1,7 +1,6 @@
-// probe_verify_attn - the verify step's attention, today's v2 pair against
-// attn_verify_dpas lever arms, on real q / KV at M rows: numerics (N1, N2a, N2b, repeatability) and
+// probe_verify_attn - the verify step's attention, the v2 pair against
+// attn_verify_dpas's settings, on real q / KV at M rows: numerics (N1, N2a, N2b, repeatability) and
 // interleaved paired timing.
-//
 //
 //   probe_verify_attn arms <dump> [--m 2,3,4,5,6,7,8,16] [--depths 512,4096,32768,130816] [--kv bf16|int8]
 //                         [--arms v2,pfa,<tags>] [--rounds 5] [--reps 10] [--time] [--device 0]
@@ -32,9 +31,7 @@
 // same in every trial.
 // --time: --rounds rounds of --reps launch pairs per arm, the arms interleaved in an order rotated per round after
 // a warm-up round, per-kernel L0 timestamps; median (range) per arm and the median paired ratio v2 / arm with its
-// range; the verdict line of (dpas when the paired median >= 1.03 and its low end > 1.00).
-//
-// PROBE-ONLY: no production file is edited.
+// range; the verdict (dpas when the paired median >= 1.03 and its low end > 1.00).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -128,7 +125,7 @@ int grf_count(const std::string& bin, const std::string& kernel) {
   return std::atoi(s.c_str() + p + 10);
 }
 
-// A lever tag K<KT>_P<g|h>_S<KS>_D<DSPLIT>_Q<QSPLIT>_G<128|256>.
+// A settings tag K<KT>_P<g|h>_S<KS>_D<DSPLIT>_Q<QSPLIT>_G<128|256>.
 struct Tag {
   std::string s;
   uint32_t kt = 0, ks = 0, dsplit = 0, q = 0, grf = 0;

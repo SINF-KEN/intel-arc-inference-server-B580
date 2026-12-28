@@ -38,6 +38,22 @@ inline uint64_t restore_grid_point(uint64_t end, uint32_t grid) {
   return end > kGridMargin ? (end - kGridMargin) / grid * grid : 0;
 }
 inline uint64_t prefill_grid_point(uint64_t end) { return restore_grid_point(end, kRestoreGrid); }
+// The end of a chat's system prompt and tools (`system` ids; 0: none) as a restore point: rounded down to the restore
+// grid, or to a block where the engine has none (Qwen3.8's l0-int8 pass, whose passes are cut on blocks only).
+inline uint32_t system_end_point(uint32_t system, uint32_t block, uint32_t grid)
+  pre(block != 0 && grid != 0) {
+  const uint32_t step = grid > 1 ? grid : block;
+  return system / step * step;
+}
+// The snapshot point a prompt pass from `restart` to `end` takes at `at` (system_end_point), 0: none. A new chat with
+// the same system prompt and tools then restores there (server::PrefixCache::used says whether it is worth taking:
+// an earlier chat had them). It costs this pass one more call and a snapshot, about 55 ms on Qwen4-35B-A3B, once, and
+// saves every later chat the ids up to it, about 0.1 ms each: it needs a quarter of a block (512 ids) of the system
+// prompt still to read, what one later chat pays back. Without a grid it also needs a block after it: a pass of 640
+// rows or fewer takes other arithmetic there (prefill/step.h dense_mlp_backend), and the cut must not leave one.
+inline uint32_t system_point(uint32_t at, uint32_t restart, uint64_t end, uint32_t block, uint32_t grid) {
+  return at >= uint64_t(restart) + block / 4 && end >= uint64_t(at) + (grid > 1 ? 1 : block) ? at : 0;
+}
 // Whether a hooked prefill's chunk that ends at `at`, inside a call that ends at `end`, ends at a snapshot point: a
 // block end or the call's grid point.
 inline constexpr uint32_t kSubBlockFromEnv = UINT32_MAX;
@@ -74,7 +90,7 @@ inline bool prefill_hook_point(uint64_t at, uint64_t end, uint32_t block, bool g
 // The hook's stride for a prefill unit of `rows` (one chunk, or a TP pair of two): the block - the rule of every
 // engine - unless `wide_stride`: then `rows` rounded up to whole blocks when it is wider than one. Only Qwen3.8's
 // prefills (Engine::prefill and tp_prefill_chunks) pass it: a 4096-row unit over 2048-position blocks hooks every 4096, the blocks between stored as KV by the hook's store
-// call without a state snapshot of their own; up to 2048 rows the stride is the block, exactly the old rule. The other
+// call without a state snapshot of their own; up to 2048 rows the stride is the block. The other
 // engines (Kolibri, Flash-Next) and their mocks, whose chunks may span several small blocks, keep a hook at every
 // block end.
 inline uint32_t prefill_hook_stride(uint32_t rows, const uint32_t block, bool wide_stride)
@@ -91,7 +107,9 @@ inline uint32_t prefill_hook_stride(uint32_t rows, const uint32_t block, bool wi
 // `tail`: under a wide stride, the positions from (end - tail) rounded down to a block go back to the
 // block stride - the hook then fires at every block end there, so a follow-up turn that leaves the prompt within its
 // last `tail` positions restarts at most a block back (30,720 after a 32k turn, not 28,672); that point itself is a
-// snapshot point. `end` must be the prompt's end: a call that holds one unit of a longer prompt passes tail 0.
+// snapshot point. `end` must be the prompt's end: a call that holds one unit of a longer prompt passes tail 0. A tail of
+// up to a block has one point, the last block end below the prompt's end: a turn that leaves the prompt between it and
+// the grid point restarts there.
 // The point is past `pos` unless `pos` is at the end already, and never past the end.
 inline uint64_t prefill_snapshot_point(const uint32_t pos, const uint64_t end, uint32_t stride, uint32_t block,
                                        uint32_t tail, bool grid = true, bool sub_blocks = false,
@@ -146,9 +164,9 @@ inline uint32_t prefill_chunk_rows(uint32_t pos, const size_t remaining, const u
 // template's "<think>\n" becomes "<think>\n\n</think>"); 6144 also keeps a near restart when a client rewrites up
 // to ~6k ids at the end (the last tool result or user message). Qwen3.8 runs its wide chunks to the
 // prompt's end (tail 0) on both prompt passes, so on one card a follow-up turn restarts at most one chunk back (4095
-// rows at 4096-row chunks, 16383 at 16384; TP's tp_prefill_chunks passes tail 1, a point at the last block start):
-// at 2048 rows a 4k prompt pays the bf16 pass's per-chunk costs and the int8 pass's requant twice - Qwen3.8 one card, int8 4k:
-// 1,408 ms of kernels with the requant 272 at 2048 rows, 1,279 / 139 at 4096.
+// rows at 4096-row chunks, 16383 at 16384; TP's tp_prefill_chunks passes tail 1, a point at the
+// last block end below the prompt's end):
+// at 2048 rows a 4k prompt pays the bf16 pass's per-chunk costs and the int8 pass's requant twice.
 inline constexpr uint32_t kPrefillTail = 6144;
 
 }  // namespace runtime

@@ -25,6 +25,12 @@ Models whose server render is of KEY-SORTED messages and tools (b70-serve holds 
 nlohmann::json, whose objects are sorted) render from key-sorted objects, so the server's
 render of the same request is these ids.
 
+Muse Glimmer 1.5 (--from): its template writes the day's date into the system turn, so pass
+`--kwargs '{"current_date": "YYYY-MM-DD"}'` - the set then holds the same ids on any day and the
+server renders the same prompt from the recorded kwargs. The template has no thinking switch:
+every prompt ends in "<|start|>assistant" and the model names its recipient; `reasoning_effort`
+(low | medium | high | xhigh) in the kwargs sets how much it reasons first.
+
 --lang de (Kolibri-1's German A4-style set): the same six templates over the same
 six files with the system prompt and the user turns in German (the DE table below); the tool
 results stay what the tools print. Kolibri-1 (model_type kolibri1) renders from KEY-SORTED
@@ -44,7 +50,7 @@ WORK = "/work"
 MIN_IDS, MAX_IDS = 800, 3000
 # --from re-renders the SAME conversations: another tokenizer may need more or fewer ids for them; the conversations
 # are unchanged.
-MAX_IDS_FROM: dict = {"inkling2_loop": 3200}   # Inkling 2 Mini's tokenizer needs a few more ids (3036 for rename-step)
+MAX_IDS_FROM: dict = {"inkling2_loop": 3200, "muse_glimmer": 4096}   # Inkling 2 Mini and Muse Glimmer 1.5 templates add a few more ids
 MIN_IDS_FROM: dict = {}
 
 FILES = [

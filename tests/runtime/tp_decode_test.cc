@@ -1,4 +1,4 @@
-// review, Tasks 2-4: decode with tensor parallelism over two B70s.
+// Decode with tensor parallelism over two B70s.
 //
 //   reference  one card (runtime::Engine on card 0, the whole model): the prose prompt ingested, then 64 greedy ids -
 //              each step's logits row (the row that decided the id), and at the end the per-layer residual taps, the
@@ -105,6 +105,7 @@ runtime::TpEngine make_tp(l0::Context& d0, l0::Context& d1, const std::string& c
                           runtime::KvCache kv, bool taps, uint32_t max_len = kMaxLen) {
   runtime::TpOptions opt;
   opt.debug_resid = taps;
+  opt.deterministic = c == model::TpCrossing::Folded;   // one form at every row count is built for the folded crossing
   return runtime::TpEngine(d0, d1,
                            {loader::load_tp(d0, ckpt, {0, c}, max_len, kHead),
                             loader::load_tp(d1, ckpt, {1, c}, max_len, kHead)},

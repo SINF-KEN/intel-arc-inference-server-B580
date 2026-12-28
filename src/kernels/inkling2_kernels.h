@@ -24,7 +24,7 @@ inline constexpr unsigned wfmt(common::ExpertFpFormat format) { return format ==
 inline constexpr unsigned kPartitions = 32;
 // tp's verify rows' attention: a (kv head, block)'s rows over this many work-groups (kol_attn.cl
 // ATTN_RSPLIT, the `_RS2` builds at 2..8 rows; grid z), so its half heads keep one card's work-group count. One card
-// splits from 4 rows (the attention at 4k: 4 / 8 rows 1.598 / 2.688 -> 1.478 / 2.566 ms; 2 rows 1.024 -> 1.108, kept).
+// splits from 4 rows (2 rows are faster whole).
 inline constexpr unsigned kTpAttnRowSplit = 2, kOneCardAttnRowSplitFrom = 4;
 inline constexpr unsigned kWindowRing = 4096, kDraftRing = 2048;
 inline constexpr std::array<std::pair<unsigned, unsigned>, 6> kInt8Linears{{
@@ -78,8 +78,9 @@ inline std::string moe(unsigned m, common::ExpertFpFormat format) { return name(
 inline std::string prefill_expert(common::ExpertFpFormat format, bool gate_up) {
   return prefill_name("prefill_expert", {wfmt(format), gate_up});
 }
-// Two cards' int8 prompt pass: the NVFP4 gate||up on the s4 g64 copy (pf_moe_w4a8.cl INK_S4, n its columns: `pp`'s
-// 2,304, `tp`'s 1,152), with that binary's int8 row quantiser and gather; the copy from ink_int8_K2304's ink_s4_weight.
+// Two cards' int8 prompt pass: the NVFP4 gate||up on the s4 g64 copy (pf_moe_w4a8.cl INK_S4, n its columns: a whole
+// expert's 2,304, `tp`'s 1,152), with that binary's int8 row quantiser and gather; the copy from ink_int8_K2304's
+// ink_s4_weight.
 inline std::string prefill_expert_s4(unsigned n) { return prefill_name("prefill_expert_s4", {n}); }
 inline constexpr unsigned kPrefillExpertS4WgN = 64;    // its columns a work-group (NB 2 x 16 x WGN 2)
 inline constexpr unsigned kPrefillExpertS4Step = 256;  // the s4 copy's k a step (its S4_GK)
@@ -116,6 +117,17 @@ inline constexpr std::string_view kGlue = variant(kVariants, "glue");
 inline constexpr std::string_view kControllerGlue = variant(kVariants, "controller_glue");
 // Decode's mixes and norms, a row over 8 work-groups of one sub-group (ink_glue.cl INK_GLUE_SPLIT, bitwise).
 inline constexpr std::string_view kSplitGlue = variant(kVariants, "split_glue");
+// A controller's four launches (the mix and its A row, the down and the up projection, the blend and its norm) as one,
+// entry ink_controller on the fused chains' work-group and grid: the file of an m-row list's controllers of `streams`
+// streams (3: q, k and v; 1: the experts'). The engine binds it where the build holds it; the same bits.
+inline std::string controller_one(unsigned m, unsigned streams) {
+  return std::string(kSplitGlue) + "_ONE_M" + std::to_string(m) + "_S" + std::to_string(streams);
+}
+// Its work-group a (row, stream) fills an Xe-core, so the launch is for a card with a core a work-group: on fewer
+// cores some of them wait for a second turn and the four launches are the faster ones.
+inline constexpr bool controller_one_fits(unsigned m, unsigned streams, unsigned xe_cores) {
+  return m * streams <= xe_cores;
+}
 inline constexpr std::string_view kPrep = variant(kVariants, "prep");
 inline constexpr std::string_view kDraftRecurrent = variant(kVariants, "draft_recurrent");
 // ink_draft_argmax1's grid: a work-group a 1024 live ids (ink_draft.cl ARGMAX_CHUNK).
@@ -143,6 +155,10 @@ inline constexpr std::string_view kTpGlue = variant(kVariants, "tp_glue");
 // The tp prompt pass's: the glue (with the all-reduce's ink_tp_sum), prep and flash, the experts at 576 columns.
 inline constexpr std::string_view kTpPrefillGlue = variant(kPrefillVariants, "tp_prefill_glue");
 inline constexpr std::string_view kTpPrefillPrep = variant(kPrefillVariants, "tp_prefill_prep");
+// The prompt pass's partial sums as int8 rows (pf_tp_i8.cl: pf_tp_pack_i8 of fp32 rows, pf_tp_sum_i8 to fp32), in
+// work-groups of kTpSumsI8Group lanes, kPfTpI8Rows (prefill/pf_kernels.h) rows each.
+inline constexpr std::string_view kTpPrefillSumsI8 = variant(kPrefillVariants, "tp_prefill_sums_i8");
+inline constexpr uint32_t kTpSumsI8Group = 64, kTpSumsI8Rows = 4;
 // The flash's stem: only its forms are built (the engine binds `+ "_PAIR"`).
 inline std::string tp_prefill_attn(bool local) {
   return std::string("kol_pf_flash_attn_Q12KV4_REL16_SINK_GATE_") + (local ? "W1024_R4096" : "F");

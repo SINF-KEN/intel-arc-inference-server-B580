@@ -41,6 +41,7 @@ class Tokenizer {
   std::optional<uint32_t> token_to_id(std::string_view token) const;
   // Every encode on one thread from here on: the reference a long text's encode in pieces is tested against.
   void serial();
+  bool byte_level() const;   // b70_tok_byte_level
 
  private:
   b70_tok* h_ = nullptr;

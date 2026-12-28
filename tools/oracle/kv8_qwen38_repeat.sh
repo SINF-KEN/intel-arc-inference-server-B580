@@ -1,8 +1,8 @@
 #!/bin/bash
-# The int8-KV probe (kv_int8_probe.py) repeated on Qwen3.8 itself, on the Mac CPU, overnight.
+# The int8-KV probe (kv_int8_probe.py) repeated on Qwen3.8 itself, on the CPU of a Docker host.
 # The bf16 base checkpoint (Qwen/Qwen3.8-27B) in a Linux container capped at 28 GB, the model
 # layer-streamed (tools/oracle/stream.py), the five int8 KV schemes carried in the batch
-# (tools/oracle/kv_int8_probe.py). Run from the repo (or worktree) root on the Mac:
+# (tools/oracle/kv_int8_probe.py). Run from the repo (or worktree) root:
 #
 #   tools/oracle/kv8_qwen38_repeat.sh            # everything, in order of value (~5-7 h)
 #   STEPS="golden a4" tools/oracle/kv8_qwen38_repeat.sh   # a subset: check golden a4 long replay
@@ -12,12 +12,12 @@
 #
 # Steps (each skipped when its output exists, so a re-run resumes):
 #   check   the probe's unit test (seconds, no weights) and the tokenizer round trip
-#   golden  prose / code / cjk + their 32 golden greedy ids teacher-forced (the 2026-08-24
-#           oracle's continuations, tools/oracle/README.md), all six variants: the decision-row
+#   golden  prose / code / cjk + their 32 golden greedy ids teacher-forced
+#           (written below), all six variants: the decision-row
 #           table - the stop rule against l0-int8's 0.999931742 and the Q2 golden tolerance
 #   a4      the two A4 tool-call prompts (tests/golden/toolcall/t1_define-linear_l0,
 #           t2_explain-box), six variants - the f32attn envelope
-#   long    long32k.ids[:LONG_N] (4096; 8192 if the night allows), five variants, with the
+#   long    long32k.ids[:LONG_N] (4096), five variants, with the
 #           q / K / V capture - the 512-2047 / 2048-4095 buckets and the last row (Q3's 32k bar)
 #   replay  the fp64 attention replay of that capture at 1k / 2k / 4k real, 8k / 16k / 32k
 #           tiled - K's outlier channels and V's per-token term, flat with depth or not
@@ -53,8 +53,8 @@ print(f"checkpoint complete: {len(shards)} shards, {len(idx['weight_map'])} tens
 EOF
 SNAP="/hf/hub/models--${REPO_ID//\//--}/snapshots/$(basename "$SNAP_HOST")"
 
-# The container: the repo at /ws, the HF cache read-only at /hf, 28 GB (tools/oracle/README.md,
-# "The Mac path": uncapped, the VM's page cache over the checkpoint swaps macOS to a crawl).
+# The container: the repo at /ws, the HF cache read-only at /hf, 28 GB (uncapped, a Docker Desktop VM's page cache over
+# the checkpoint pushes macOS into swap).
 if [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" != "true" ]; then
   docker rm -f "$NAME" >/dev/null 2>&1
   docker run -d --name "$NAME" --memory 28g --memory-swap 28g -v "$HF":/hf:ro -v "$PWD":/ws -v "$B70_DATA/oracle-out:$B70_DATA/oracle-out" \
@@ -75,9 +75,8 @@ if has check; then
 fi
 
 if has golden; then
-  # The 32 greedy ids of the 2026-08-24 oracle run (Qwen3.8 W4A16, bf16 head; tools/oracle/
-  # README.md "Sanity checks"), teacher-forced: the decision rows are the prompt's last row and
-  # these 32. They are Qwen3.8's own greedy continuations, so the rows are the gate's rows.
+  # Qwen3.8 W4A16's own 32 greedy ids (bf16 head), teacher-forced: the decision rows are the prompt's last row and
+  # these 32, the gate's rows.
   echo "3113 7810 279 1118 479 654 8980 1000 381 1142 440 279 1834 725 2213 13 3113 11292 279 4220 6092 1000 381 6992 11 321 539 5600 279 72103 1000 381" > "$OUT/prose.cont32.ids"
   echo "271 727 40523 17 19490 11 750 11 15131 1590 198 262 460 498 1030 8474 3620 11 750 681 15131 8 364 343 303 2663 60 271 727 40523 18 19490" > "$OUT/code.cont32.ids"
   echo "29545 271 95815 108553 97663 108447 96494 3709 98844 95895 97771 95726 114183 101650 100700 1710 271 550 220 99737 96863 271 99737 96863 95761 105064 97463 95793 100830 98252 96019 115534" > "$OUT/cjk.cont32.ids"

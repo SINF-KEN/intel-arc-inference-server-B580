@@ -20,14 +20,13 @@
 set -euo pipefail
 [ $# -eq 4 ] || { echo "usage: $0 <snapshot> <set dir> <out dir> <backend>" >&2; exit 2; }
 SNAP="$1" SET="$2" OUT="$3" BACKEND="$4"
-# b70-decode runs the int8 lm_head (the zero-config cleanup removed --lm-head): the outputs carry
-# -i8head, as the int8 runs always did.
+# b70-decode runs the int8 lm_head: the outputs carry -i8head.
 TAG="$BACKEND-i8head"
 DECODE="${B70_DECODE:-build/src/cli/b70-decode}"
 PY="${PYTHON:-python3}"
 [ -x "$DECODE" ] || { echo "no b70-decode at $DECODE" >&2; exit 2; }
 [ -f "$SNAP/tokenizer.json" ] || { echo "$SNAP has no tokenizer.json" >&2; exit 2; }
-N_DEFAULT=384   # 2026-11-10: 192 cut the three t3_rename scenarios off before their call (the reference too)
+N_DEFAULT=384   # 192 cuts the three t3_rename scenarios off before their call
 mkdir -p "$OUT"
 OUT_ABS=$(cd "$OUT" && pwd)
 TOK_JSON=$(readlink -f "$SNAP/tokenizer.json")

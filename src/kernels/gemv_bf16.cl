@@ -5,13 +5,13 @@
 // per 8 k streams 256 contiguous bytes per subgroup.
 //
 // Two compile-time knobs shape the grid, and both exist for ONE shape - `a‖b`,
-// which at the default tiling is **8 subgroups for the whole launch** and takes
-// 48.8 µs to read 1.31 MB (26.9 GB/s, 4.6% of the device; docs/12 `gemv_bf16`).
+// which at the default tiling is **8 subgroups for the whole launch**, too few hardware threads to read its
+// 1.31 MB at the device's bandwidth.
 //
 // **COLS_PER_WG** - output columns per work-group, i.e. the work-group size. A
 // subgroup owns one 16-column tile; COLS_PER_WG / 16 tiles share a work-group,
 // so the grid is N / COLS_PER_WG work-groups. 64 is the default and what
-// lm_head uses (3880 work-groups, 98.5% of measured bandwidth in situ).
+// lm_head uses (3880 work-groups).
 //
 // **KSPLIT** - how many subgroups split one tile's K. Each takes a contiguous
 // K/KSPLIT slice into its own fp32 accumulator and the work-group merges them
@@ -20,41 +20,20 @@
 // this kernel cannot do - `a‖b`'s output is read directly by `gdn_step`, and a
 // separate merge would be a 49th launch per layer.
 //
-// **KSPLIT is the knob that worked, and it worked because it is the only one
-// that changes the number of hardware threads.** Measured in situ at `a‖b`
-// (docs/12 `gemv_bf16`), KSPLIT 1 / 4 / 16 at COLS_PER_WG 16 - 8 / 32 / 128 subgroups -
-// read **48.774 / 13.115 / 5.340 µs** per launch, i.e. 26.9 / 99.9 / 245 GB/s
-// and 3.36 / 3.12 / 1.92 GB/s **per subgroup**. A subgroup pulls what it pulls;
-// the launch was slow because it only ever had eight of them. The shipped
-// tiling is `{16, 16}`, which stops 2.4x above this shape's 2.22 µs traffic
-// floor - there is at most 0.15 ms/token left in the whole kernel.
+// A subgroup reads at a bounded rate, so a launch's speed at this shape is its number of hardware threads, and
+// KSPLIT is the knob that sets it: `a‖b` runs at `{16, 16}`, 128 subgroups.
 //
 // **The merge order is fixed and is part of the kernel's contract.** Subgroup
 // `q` of a tile holds k in [q·K/KSPLIT, (q+1)·K/KSPLIT), writes it to SLM, and
 // a fixed pairwise tree collapses the slices: for stride = KSPLIT/2, …, 1,
 // slice `q < stride` does `red[q] += red[q + stride]` with a barrier after each
 // step - prep.cl's tree, the project's one reduction idiom. At KSPLIT = 4 the
-// sum would be **(p0 + p2) + (p1 + p3)**; at the shipped KSPLIT = 16 it is that
+// sum would be **(p0 + p2) + (p1 + p3)**; at KSPLIT = 16 it is that
 // tree four levels deep, strides 8, 4, 2, 1. Either way it is NOT the unsplit
-// build's single ascending chain: KSPLIT > 1 changes the summation order and
-// the golden gate is what arbitrates it (it did: 96/96).
-// There is no atomic and no data-dependent branch, so a replayed list still
+// build's single ascending chain: KSPLIT > 1 changes the summation order, so another
+// split needs the golden check (docs/14-golden-gate.md).
+// There is no atomic and no data-dependent branch, so a replayed list
 // gives the same bits every time.
-//
-// **What was measured and rejected, in situ, 2026-08-25** (docs/15, "The three changes of 2026-08-25") - both
-// were bit-identical and both were worth nothing, which is why this file does
-// not carry them:
-//
-//   - COLS_PER_WG 64 -> 16 (2 work-groups -> 8): 48.774 -> 49.127 µs/launch.
-//     It re-spreads the same 8 subgroups over 8 work-groups; the launch is not
-//     short of work-groups.
-//   - a `KU` knob issuing 4 block reads into registers before adding any of
-//     them (deeper memory-level parallelism per subgroup): 49.052 µs/launch,
-//     and it cost lm_head +1.3% by perturbing its codegen.
-//
-// Neither changes the number of hardware threads doing the work, and that - 8
-// of them - turned out to be the whole of it. Do not re-derive either idea from
-// first principles: they were tried, in situ, and they are worth nothing here.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #ifndef M
@@ -84,7 +63,7 @@
 // both off by default (probe_gemv --tiles' cells). GEMV_KMAJOR 1: the 256 B steps ordered [k8][n_tile]
 // instead of [n_tile][k8] (common::tiles_k_major at load), so at each step the launch's sub-groups read
 // neighbouring bytes rather than each walking its own slab. GEMV_AHEAD A: A steps' block reads issued before the
-// first is used - the KU idea rejected above in the slab order, re-asked in the k-major one. Neither changes the
+// first is used. Neither changes the
 // arithmetic or its order: bitwise the default build.
 #ifndef GEMV_KMAJOR
 #define GEMV_KMAJOR 0
@@ -108,9 +87,8 @@
 // BF16_XREG (the scalar chain, on by default where a sub-group's K slice is 128 words - K 2048 at the {16, 16} tiling -
 // and M <= 8): the rows' K slices read once into registers (8 words a lane) and broadcast a step instead of 8 x M vector
 // loads a step, the rows' chains stepped side by side element by element - every row's sum the same terms in the same
-// order, bitwise (qwen4exp_kernels_test --bench-bf16-xreg, q4m: a||b 8 rows 5.17 -> 3.78 us, the router 6.77 -> 4.97;
-// 1 row 2.03 -> 1.84 / 3.47 -> 3.34). Flash-Next's K 2560 slice (10 words a lane) lost: a||b 8 rows 6.74 -> 7.56 us,
-// the router 9.23 -> 10.22. BF16_XREG 0 is the step loop below it (the bench's _X0 twin).
+// order, bitwise. Flash-Next's K 2560 slice (10 words a lane) is faster on the step loop below it (BF16_XREG 0, the
+// bench's _X0 twin).
 #ifndef BF16_XREG
 #if KSPLIT > 1 && !BF16_DPAS && !GEMV_KMAJOR && GEMV_AHEAD == 1 && K8_PER_SG * 8 == 128 && M <= 8
 #define BF16_XREG 1

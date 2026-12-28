@@ -60,11 +60,12 @@ class KvPool {
   // the sequence's written bound (its positions [0, written) may hold KV). Returns, for each page that returns to the
   // free list with rows below the bound, those rows: whole pages below it, the bound's page up to written % kKvPage,
   // none above. A bound past the sequence's pages is the caller's error (a contract violation).
-  std::vector<Zero> release(uint32_t seq, uint32_t written)
+  // `keep`: only the pages behind the first so many; those stay, and the table with them.
+  std::vector<Zero> release(uint32_t seq, uint32_t written, uint32_t keep = 0)
     pre(uint64_t(written) <= uint64_t(pages_of(seq).size()) * kKvPage) {
     std::vector<uint32_t>& t = tables_.at(seq);
     std::vector<Zero> zero;
-    for (size_t i = t.size(); i-- > 0;) {
+    for (size_t i = t.size(); i-- > keep;) {
       if (--refs_[t[i]] != 0) continue;
       push_free(t[i]);
       const uint64_t first = uint64_t(i) * kKvPage;
@@ -74,7 +75,7 @@ class KvPool {
         zero.push_back({t[i], static_cast<uint32_t>(std::min<uint64_t>(written - first, kKvPage))});
       whole_[t[i]] = false;
     }
-    t.clear();
+    if (keep < t.size()) t.resize(keep);
     std::reverse(zero.begin(), zero.end());   // in table order
     return zero;
   }

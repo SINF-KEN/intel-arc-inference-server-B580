@@ -1,7 +1,6 @@
 // common::parallel_for (src/common/parallel_for.h). Host only (glibc: the test stands in for pthread_create).
 //   1. every index once, and the first exception rethrown after every thread has stopped;
-//   2. a thread the system cannot start: the call goes on with the threads it has (it called std::terminate when the
-//      std::thread it was starting threw);
+//   2. a thread the system cannot start: the call goes on with the threads it has;
 //   3. a ThreadBudget of 3 helpers shared by four calls at once: never more than 3 helpers and the 4 callers working.
 #include <dlfcn.h>
 #include <pthread.h>

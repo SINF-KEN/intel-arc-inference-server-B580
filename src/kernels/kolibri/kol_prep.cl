@@ -33,6 +33,10 @@
 // same one-sub-group-a-head form at head_dim 96 - q||k||v alone (no gate columns, no gate output), the per-head norm's
 // Σ² over 96 dims, and RoPE over the whole head as torch computes it on bf16 tensors, three roundings:
 // rne(rne(q·cos) + rne(rot(q)·sin)), rot pairing dim d with d + 48, from a table [max_len][2][48] of bf16 values.
+//
+// SEGS (with LFM3, not LFM2; undefined on every other command line): a pass holds several sequences one after another
+// and `seg` (the last argument, u32 [rows][4]) names each row's: seg[4 r] is the first row of row r's sequence, and
+// RoPE is read at r - seg[4 r] - every sequence starts at position 0, as in its own pass. The cache rows stay r.
 #ifdef LFM3
 #pragma OPENCL FP_CONTRACT OFF
 #endif
@@ -165,6 +169,9 @@ __kernel void kol_post_add(__global const float* restrict sumsq_a, __global cons
 #error "kol_attn_prep LFM3: head_dim 128, at most 16 gates (one a lane)"
 #endif
 #endif
+#if defined(SEGS) && defined(LFM2)
+#error "kol_attn_prep SEGS: LFM3's text form"
+#endif
 // LFM3's form: one sub-group a head (sub-groups 0..Q-1 the q heads, then the k heads, then the v heads), grid (1, M),
 // one row a work-group; lane l holds dims l + 16 j in its j-th value. The 128-lane tree's pairs are kept: d + 64,
 // d + 32, d + 16 in the lane's registers, then d + 8 .. d + 1 across the lanes (xor shuffles: the two lanes of a pair
@@ -212,12 +219,21 @@ inline float gate_in(__global const float* restrict p, size_t at) { return rf(p[
 #else
 #define GATE_ARG , __global float* restrict gate_out
 #endif
+#ifdef SEGS
+#define ROPE_ROW (row - seg[4u * row])   /* the row's position in its sequence */
+#else
+#define ROPE_ROW row
+#endif
 __attribute__((reqd_work_group_size(16 * (Q_HEADS + 2 * KV_HEADS), 1, 1)))
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void kol_attn_prep(__global const uint* restrict ctrl, __global const PART_T* restrict partials,
                             __global const float* restrict qkn, __global const float* restrict rope,
                             __global ushort* restrict attn_q, __global ushort* restrict kv_k,
+#ifdef SEGS
+                            __global ushort* restrict kv_v GATE_ARG, __global const uint* restrict seg) {
+#else
                             __global ushort* restrict kv_v GATE_ARG) {
+#endif
   const uint sg = get_sub_group_id(), l = get_sub_group_local_id();
   const uint pos = ctrl[CTRL_POS];
   uint n_act = ctrl[CTRL_NACT];
@@ -271,7 +287,7 @@ __kernel void kol_attn_prep(__global const uint* restrict ctrl, __global const P
 #pragma unroll
   for (uint j = 0; j < HJ; ++j) y[j] = bf16f(kol_norm_elem(xb[j], rstd, w[j]));
   // RoPE from the layer kind's table [max_len][2][HALF]: dim l + 16 j's cos / sin at l + 16 (j % (HJ / 2))
-  const __global float* restrict cs = rope + row * 2 * HALF;
+  const __global float* restrict cs = rope + ROPE_ROW * 2 * HALF;
   float c[HJ / 2], sn[HJ / 2];
 #ifdef LFM2
 #pragma unroll

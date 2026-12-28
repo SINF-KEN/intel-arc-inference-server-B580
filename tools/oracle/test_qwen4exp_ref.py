@@ -583,6 +583,52 @@ def test_int4_experts():
               f"dequantised twin, bitwise")
 
 
+def test_int8_linears():
+    """The W8A16 export's form (every quantised linear int8 g64: qweight [K/4][N] four codes a word in k order, the
+    code q + 128 stored, qzeros 0x7F7F7F7F, bits 8 in quantization_config): _dequant and LazyExperts read it as
+    (q - 128) x scale. The int4 tiny's codes rewritten at 8 bits carry the same weights, so the dense linears and the
+    routed experts equal the int4 checkpoint's and the port's forward on the two is bitwise."""
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    d0 = os.path.join(TMP, "i4-ours")
+    if not os.path.exists(d0):
+        mk.make(d0, hidden=128, layer_types="lllq", experts=8, topk=2, form="ours", group=64)
+    d = os.path.join(TMP, "i8-ours")
+    if os.path.exists(d):
+        shutil.rmtree(d)
+    shutil.copytree(d0, d)
+    with open(os.path.join(d, "config.json")) as f:
+        cfg = json.load(f)
+    cfg["quantization_config"]["bits"] = 8
+    with open(os.path.join(d, "config.json"), "w") as f:
+        json.dump(cfg, f, indent=1)
+    path = os.path.join(d, "model.safetensors")
+    with safe_open(path, framework="pt", device="cpu") as h:
+        tensors = {k: h.get_tensor(k) for k in h.keys()}
+    n = 0
+    for k in [k for k in tensors if k.endswith(".qweight")]:
+        b, qw = k[: -len(".qweight")], tensors[k]
+        N = qw.shape[1]
+        q = ((qw.unsqueeze(1).to(torch.int64) >> (4 * torch.arange(8).view(1, 8, 1))) & 15).reshape(-1, N)
+        w = ((q - 8 + 128).reshape(-1, 4, N) << (8 * torch.arange(4).view(1, 4, 1))).sum(1)
+        tensors[k] = torch.where(w >= 2 ** 31, w - 2 ** 32, w).to(torch.int32)
+        tensors[b + ".qzeros"] = torch.full((q.shape[0] // 64, N // 4), 0x7F7F7F7F, dtype=torch.int32)
+        n += 1
+    save_file(tensors, path)
+    ck4, ck8 = ref.Ckpt(d0), ref.Ckpt(d)
+    tc = ref.text_config(d)
+    dense = next(k[: -len(".qweight")] for k in tensors if k.endswith(".qweight") and ".experts." not in k)
+    assert torch.equal(ref._dequant(ck8, dense, set(), torch.float32), ref._dequant(ck4, dense, set(), torch.float32)), \
+        f"{dense}: int8 dequant"
+    pre = "model.language_model.layers."
+    gu4, dn4 = ref.LazyExperts(ck4, tc, pre, qc=ref.read_config(d0).get("quantization_config")).expert(2, 5)
+    gu8, dn8 = ref.LazyExperts(ck8, tc, pre, qc=cfg["quantization_config"]).expert(2, 5)
+    assert torch.equal(gu8, gu4) and torch.equal(dn8, dn4), "routed expert: int8 dequant"
+    compare_runs(port_model(BF, snap=d0)[0], port_model(BF, snap=d), rand_ids(40, seed=8), 3, what="int8")
+    print(f"  int8 g64: {n} linears rewritten at 8 bits; dequant = (q - 128) x scale, equal to the int4 codes'; "
+          f"forward bitwise the int4 checkpoint's")
+
+
 def test_int3_experts():
     """A 3-bit routed-expert export (qweight [K*3/32][N] GPTQ bit stream, qzeros the zero-4-stored-as-3 words,
     extra_config bits 3, expert_rotation hadamard-128 input orthonormal): LazyExperts unpacks at 3 bits (bitwise the
@@ -1165,7 +1211,7 @@ TESTS = [test_fp32_dequant, test_fp32_state_dump, test_run_resumes_from_checkpoi
          test_streamed_equals_hf_bf16, test_streamed_equals_hf_fp32, test_chunked_prefill_equals_hf,
          test_indexer_cache_bitwise, test_indexer_gaps_small_budget, test_layers_truncation, test_route_ties, test_int4_experts, test_fused_experts,
          test_ple_int8, test_trace_equals_run, test_cli_run_and_hfcheck, test_cli_kv8, test_families_streamed_equal_hf,
-         test_image_prompt_equals_hf_bf16, test_image_prompt_equals_hf_fp32, test_cli_image, test_int3_experts]
+         test_image_prompt_equals_hf_bf16, test_image_prompt_equals_hf_fp32, test_cli_image, test_int3_experts, test_int8_linears]
 
 
 def main() -> None:

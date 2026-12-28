@@ -7,8 +7,7 @@
 //
 // moe.cl carried to Kolibri's semantics (tools/oracle/kolibri_ref.py)
 // - the layout-1 GEMV inner loop
-// (tile_dot) and the fixed-order, atomic-free reductions are theirs; what differs is why this is a new
-// source and moe.cl is untouched:
+// (tile_dot) and the fixed-order, atomic-free reductions are the same; what differs:
 //
 //   * the router: logits fp32 (the bf16 GEMV's fp32 output, NEVER rounded to bf16 - GateLinear's
 //       out_dtype fp32); sel = logit + bias (fp32, the bias widened) selects the top 6, ties to the

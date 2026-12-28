@@ -10,9 +10,8 @@ tokenizer_config.json special tokens (the same call apply_chat_template makes; i
 needs no tokenizer files) - into tests/tokenizer/<prefix>_template_<name>.txt.
 tests/tokenizer/template_test.cc compares the engine's renderer against them.
 The defaults (prefix `agnes`, agnes_template_cases.json) render the fixtures
-tests/tokenizer/agnes_template_*.txt: written for Agnes 3.0 Flash (dropped
-2026-11-07), whose template is byte-identical to Qwen3.8's - Qwen3.8-Flash-Next's
-tests read them, so the script and the fixture names stay.
+tests/tokenizer/agnes_template_*.txt: that template is byte-identical to Qwen3.8's,
+and Qwen3.8-Flash-Next's tests read them.
 """
 import hashlib
 import json

@@ -1,0 +1,11 @@
+# muse_ref.py and test_muse_ref.py, on torch 2.16 (CPU wheel from PyTorch's index, installed first).
+# transformers 5.27.1: the first release line with models/muse_glimmer (the hf recipe's parity class).
+transformers==5.27.1
+tokenizers==0.23.3
+huggingface_hub==2.8.0
+safetensors==0.8.0
+numpy==2.5.5
+pytest==9.2.0
+# ExecuTorch's torchao_8da4w_reference.py imports torchao (the qat recipe's parity; MUSE_ET names the checkout of
+# pytorch/executorch examples/models/muse-glimmer, read at 3c0b0e2a0cee5d5915c3f3c3ab3261b74d01d574)
+torchao==0.18.0

@@ -22,12 +22,19 @@
 // tabs of indent), numbers to 20 integer and 20 fraction digits: a model cannot loop inside the JSON on whitespace or
 // digits.
 //
-// The output grammar: the reasoning (free, up to the model's close of it), then the answer. With a response_format the
+// The output grammar: the reasoning (free, up to the model's close of it; where the answer is JSON or holds a required
+// call the EOS cannot end it), then the answer. With a response_format the
 // answer is the JSON value and then the EOS; where the request may call tools the answer may instead be calls, each
 // followed by another call or the EOS. A call is left alone (free up to its close) unless its tool is strict: then its
 // function name is one of the tools' and its arguments follow the tool's parameter schema, in the format's call syntax
 // (Qwen XML parameters, a string-typed one as raw text up to "\n</parameter>"; hermes JSON). Without a response_format
 // the answer is free text and calls.
+//
+// Two formats write a reply as a list of messages, each opened by its own markers: Muse Glimmer 1.5
+// (" to=RECIPIENT<|message|>BODY<|eom|><|start|>assistant ...", server/toolcall_muse.h) and Inkling 2 Mini
+// ("<|message_model|><|content_text|>TEXT<|end_message|> ...", server/toolcall_inkling2.h). There the reasoning is any
+// number of messages of its own; with a response_format the one message to the user is the JSON value and ends the reply,
+// or calls stand in its place, and no other content is written beside it.
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -70,15 +77,21 @@ void check_schema(const nlohmann::ordered_json& schema, bool strict, const std::
 struct OutputMarkers {
   std::optional<uint32_t> think_open, think_close, call_open, call_close;
   std::vector<uint32_t> eos;
+  // a reply of messages: what opens one, what ends one that is not the reply's last, and, Muse, the end of its header;
+  // Inkling, the kinds of block
+  std::optional<uint32_t> start = std::nullopt, end = std::nullopt, message = std::nullopt, thinking = std::nullopt,
+                          text = std::nullopt, invoke = std::nullopt;
 };
-enum class CallSyntax { None, QwenXml, HermesJson };
+enum class CallSyntax { None, QwenXml, HermesJson, MuseMessages, InklingBlocks };
 struct OutputSpec {
   StructuredOutput out;
   nlohmann::ordered_json tools;   // the request's (OpenAI form)
   CallSyntax calls = CallSyntax::None;
   bool calls_allowed = false;   // tools given and tool_choice not none
+  bool call_required = false;   // tool_choice required or a named tool: the server writes the call after the reasoning
   bool starts_thinking = false; // the prompt ended in the reasoning's open
   bool opens_thinking = false;  // the model may open its own reasoning first (Kolibri-1)
+  bool in_answer = false;       // a reply of messages: the prompt ended inside the message to the user
   OutputMarkers markers;
 };
 // The grammar of one request's output (OutputSpec's). Throws SchemaError where OutputSpec's schema does.

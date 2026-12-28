@@ -73,6 +73,14 @@ int main() {
     built(kd::linear_variant(2, kd::kSeqsRowsWide, K, N));
   CHECK(kd::linear_variant(2, kd::kSeqsRowsWide, 2048, 12288) == "gemm_sm_wide_M64_K2048_N12288_S1_L1_wg_mg_rc32_pf1_g256");
   built(kernels::gemm_sm_variant(kd::kSeqsRowsWide - 1, *kernels::small_m_tuning(2048, 248320, 1, 3)));
+  // and those 64 rows over sixteen blocks (kSeqsMost): nine to sixteen requests in one pass, the prep and the reduce the
+  // eight blocks' binaries
+  for (const std::string& x : kd::seqs_variants(kd::kSeqsRowsWide, false, kd::kQwen4Moe, kd::kSeqsMost)) built(x);
+  CHECK(kd::seqs_variants(kd::kSeqsRowsWide, false, kd::kQwen4Moe, kd::kSeqsMost) ==
+        std::vector<std::string>({"df_prep_M64_H2048_I6144_Q16KV2_D128_G16T2_R2048_V248320_SEQS",
+                                  "df_attn_M64_Q16KV2_D128_R2048_W2048_P64_dpas_SEQS16",
+                                  "df_attn_M64_Q16KV2_D128_R2048_W2048_P64_H1_B4_C_SEQS",
+                                  "df_select_M64_K16_Q16_RK256_V248320_SEQS16"}));
   for (const auto& [K, N] : {std::pair<unsigned, unsigned>{2048, 2560}, {2048, 2048}, {2048, 12288}, {6144, 2048},
                              {2048, 256}, {2048, 512}})
     built(kd::linear_variant(2, kd::kSeqsRows, K, N));

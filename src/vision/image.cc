@@ -14,6 +14,7 @@
 #include "common/bf16.h"
 #include "common/json.h"
 #include "common/parallel_for.h"
+#include "server/export_digest.h"
 #include "server/sha256.h"
 
 // Only the formats decode_image accepts, and no file or float-image code.
@@ -33,6 +34,17 @@ namespace vision {
 namespace {
 
 [[noreturn]] void refuse(const std::string& what) { throw std::invalid_argument(what); }
+
+void identity_u32(std::string& out, uint32_t v) {
+  for (int i = 0; i < 4; ++i) out.push_back(char((v >> (8 * i)) & 0xff));
+}
+
+void identity_float(std::string& out, float v) {
+  static_assert(sizeof(float) == sizeof(uint32_t));
+  uint32_t bits;
+  std::memcpy(&bits, &v, sizeof bits);
+  identity_u32(out, bits);
+}
 
 // ---------------------------------------------------------------- libwebp, opened at run time
 
@@ -497,6 +509,31 @@ ProcessorConfig processor_config(const std::string& snapshot_dir) {
   for (float s : cfg.std)
     if (s == 0) throw std::runtime_error(path + ": field \"image_std\" has a zero");
   return cfg;
+}
+
+std::string snapshot_identity(const std::string& snapshot_dir) {
+  return server::snapshot_export_digest(snapshot_dir);
+}
+
+std::string processor_identity(const ProcessorConfig& c) {
+  std::string bytes = "qwen2vl-processor-v1";
+  identity_u32(bytes, c.min_pixels);
+  identity_u32(bytes, c.max_pixels);
+  identity_u32(bytes, c.patch);
+  identity_u32(bytes, c.temporal_patch);
+  identity_u32(bytes, c.merge);
+  for (float v : c.mean) identity_float(bytes, v);
+  for (float v : c.std) identity_float(bytes, v);
+  return server::sha256_hex(bytes.data(), bytes.size());
+}
+
+void check_tower_processor_compatibility(uint32_t tower_patch, uint32_t tower_temporal, uint32_t tower_merge,
+                                         const ProcessorConfig& c) {
+  if (tower_patch == c.patch && tower_temporal == c.temporal_patch && tower_merge == c.merge) return;
+  throw std::invalid_argument("vision tower and image processor disagree on patch/temporal patch/merge: tower " +
+                              std::to_string(tower_patch) + "/" + std::to_string(tower_temporal) + "/" +
+                              std::to_string(tower_merge) + ", processor " + std::to_string(c.patch) + "/" +
+                              std::to_string(c.temporal_patch) + "/" + std::to_string(c.merge));
 }
 
 std::vector<uint8_t> decode_data_url(std::string_view url) {

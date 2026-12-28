@@ -11,6 +11,9 @@
 // - log10 (in double, rounded to fp32), clamped at -12, (x + 4) / 4 in fp32, then one bf16 rounding (the encoder's
 //   input cast).
 //
+// The frames are independent and run over half the hardware threads (common::parallel_for), as the resampler's output
+// samples do.
+//
 // torch's fp32 STFT sums in its own order, so a feature here can differ from the reference by one bf16 ulp where its
 // exact value sits within torch's fp32 error of a rounding boundary: the front end is held by a count (at most 1 in
 // 1,000 features off, each by one ulp), the filters bitwise.

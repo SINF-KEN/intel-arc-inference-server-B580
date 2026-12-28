@@ -16,6 +16,9 @@
 //   y[t][c] = rne(c[t] · rne(acc))                     C * conv, bf16
 //
 // One pass is one sequence (rows 0 .. C - 1 from position 0): a row's window never reaches past row 0.
+// SEGS (LFM3's text model; undefined on every other command line): a pass holds several sequences one after another
+// and `seg` (the last argument, u32 [C][4]) names each row's: seg[4 t] is the first row of row t's sequence, and a tap
+// before it reads zero, as a tap before row 0 does - each sequence's rows are its own pass's.
 // TAPS is the kernel's length: 7 in LFM3's text model (the default), 3 in d1-Omni-2B's audio encoder (HIDDEN 768).
 //
 //   CONV_QUANT (W8A8, with PART_BF16):
@@ -59,13 +62,24 @@ inline float rf(float f) { return bf16f(rne_bf16(f)); }
 #ifndef CONV_QUANT
 __attribute__((reqd_work_group_size(WG_CONV, 1, 1)))
 __kernel void lfm3_short_conv(__global const PART_T* restrict partials, __global const float* restrict taps,
+#ifdef SEGS
+                              __global ushort* restrict y, uint C, __global const uint* restrict seg) {
+#else
                               __global ushort* restrict y, uint C) {
+#endif
   const uint c = get_group_id(0) * WG_CONV + get_local_id(0);
   const uint t = get_group_id(1);
   if (t >= C) return;
+#ifdef SEGS
+  const uint s0 = seg[4u * t];
+#endif
   float acc = 0.0f;
   for (uint k = 0; k < TAPS; ++k) {
+#ifdef SEGS
+    if (t + k < s0 + (TAPS - 1)) continue;   // position t + k - (TAPS - 1) before the sequence's first row
+#else
     if (t + k < TAPS - 1) continue;   // position t + k - (TAPS - 1) before row 0
+#endif
     const size_t row = (size_t)(t + k - (TAPS - 1)) * LD;
     const float bx = rf(PART(row + c) * PART(row + 2 * HIDDEN + c));
     const float p = bx * taps[(size_t)k * HIDDEN + c];
@@ -91,8 +105,15 @@ __attribute__((reqd_work_group_size(16 * NBLK * HAD_SG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void lfm3_short_conv_quant(__global const ushort* restrict partials, __global const float* restrict taps,
                                     __global const float* restrict sgn, __global char* restrict xq,
+#ifdef SEGS
+                                    __global float* restrict xs, __global const uint* restrict seg) {
+#else
                                     __global float* restrict xs) {
+#endif
   const uint t = get_group_id(1);
+#ifdef SEGS
+  const uint s0 = seg[4u * t];
+#endif
   const uint sgi = get_sub_group_id(), l = get_sub_group_local_id();
   const uint e0 = (sgi / HAD_SG) * 1024u + (sgi % HAD_SG) * CQ_J * 16u;   // the sub-group's first channel
   __local float red[NBLK * HAD_SG];
@@ -105,7 +126,11 @@ __kernel void lfm3_short_conv_quant(__global const ushort* restrict partials, __
     const uint c0 = e0 + r * 128u;   // lane l's channels c0 + 16 q + l
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (uint k = 0; k < TAPS; ++k) {
+#ifdef SEGS
+      if (t + k < s0 + (TAPS - 1)) continue;
+#else
       if (t + k < TAPS - 1) continue;
+#endif
       const size_t row = (size_t)(t + k - (TAPS - 1)) * LD;
       ushort b8[8], x8[8];
       float w8[8];

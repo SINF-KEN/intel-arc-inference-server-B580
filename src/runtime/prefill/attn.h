@@ -18,10 +18,8 @@ namespace runtime::prefill {
 //   O = P V     gemm_l0(L = 6, strideB = 0)
 //   out = O . sigmoid(gate)                       pf_attn_gate
 //
-// **Label, everywhere this is timed: "L1 functional, untuned."** The tuned version
-// and its 85-100 ms/chunk pre-registration are separate. What this file
-// does NOT do, deliberately: no head tiling beyond one kv group (`Lh` = 6,
-// recorded design fact), no depth-adaptive `Lh`, no fusion of the
+// This file has no head tiling beyond one kv group (`Lh` = 6),
+// no depth-adaptive `Lh`, no fusion of the
 // softmax's three passes, no reuse of `S` between the two GEMMs.
 //
 // **GQA is a kv-head loop with the six sharing q-heads folded into the batch**
@@ -52,7 +50,7 @@ inline uint32_t attn_rows(uint32_t C, PrefillBackend) { return pad256(C); }
 // Spec S3: each kv
 // group's QK^T is issued in row blocks of `kPfGemmTile`, so block b computes only the columns
 // causality can reach (`pad256(pos + r1)`) instead of the whole padded depth. P·V is NOT
-// blocked -- attn.cc records the occupancy measurement that rejected it.
+// blocked -- attn.cc says why.
 inline uint32_t attn_row_blocks(uint32_t C, PrefillBackend b) { return attn_rows(C, b) / kPfGemmTile; }
 
 // which prefill attention `attn_chunk` runs.
@@ -61,8 +59,7 @@ inline uint32_t attn_row_blocks(uint32_t C, PrefillBackend b) { return attn_rows
 //   Composed - the QK^T / softmax / PV path below, kept as the correctness
 //              reference the tests grade flash against (attn_chunk_test, flash_long_test,
 //              prefill_smoke_test, probe_flash_attn). `pf_s` / `pf_p` exist only once it has
-//              run (PrefillScratch::pf_s_buffer()). Since the zero-config cleanup (2026-11-06)
-//              nothing but set_attn_mode_for_test reaches it (B70_PREFILL_ATTN is gone).
+//              run (PrefillScratch::pf_s_buffer()). Only set_attn_mode_for_test reaches it.
 enum class AttnMode { Flash, Composed };
 // The process-wide mode: Flash, unless a test has set it.
 AttnMode attn_mode();
@@ -88,11 +85,9 @@ enum class FlashSplit { Auto, Off, On };
 FlashSplit flash_split_mode();
 void set_flash_split_for_test(FlashSplit m);
 // The one span of every span-fold launch of the engine, walks and splits alike: never a function of the chunk, so a
-// row folds the same spans in every chunk. Whole 64-key tiles. The fold walk against the plain one-pass walk
-// (probe_turn_chunks, card 0, a short turn's whole chunk): bf16 KV 16 rows at 8192 keys 83.1 -> 83.9 ms, at 32768
-// 128.3 -> 130.0, 128 rows at 32768 258.2 -> 263.2; int8 KV at 32768 16 rows 144.9 -> 148.0, 128 rows 206.7 -> 208.4.
+// row folds the same spans in every chunk. Whole 64-key tiles.
 inline constexpr uint32_t kFoldSpan = PrefillScratchDims::kFoldSpan;
-// The most rows a split chunk has; larger chunks walk (attn.cc has the rule's numbers).
+// The most rows a split chunk has; larger chunks walk (attn.cc has the rule).
 inline constexpr uint32_t kSplitMaxRows = PrefillScratchDims::kSplitMaxRows;
 static_assert(kFoldSpan > 0 && kFoldSpan % 64 == 0, "a fold span is whole 64-key tiles");
 // The span-fold flash forms exist at these heads (Qwen3.8 one card, a tp card): the split and its count apply here only.
@@ -189,39 +184,65 @@ void attn_gate_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32
 inline constexpr size_t kAttnPrepLaunches = 1;
 inline constexpr size_t kAttnGateLaunches = 1;
 
-// What `attn_chunk` appends to the L0 list (spec S3): per kv group one pf_gemm per
+// What `attn_chunk` appends to the L0 list: per kv group one pf_gemm per
 // QK^T row block, one softmax and one P·V -- so this, and only this, makes the chunk's
-// launch count a function of C. At C <= 256 there is one block and the count is what it was
-// before S3.
+// launch count a function of C. At C <= 256 there is one block.
 //
-// in Flash mode the whole thing is ONE `pf_flash_attn` launch and
-// the count stops depending on C. `attn_chunk_launches_composed` is the composed count
+// in Flash mode the whole thing is one `pf_flash_attn` launch for every
+// attn_launch_rows rows. `attn_chunk_launches_composed` is the composed count
 // whatever the mode, for the arithmetic that states the difference.
 inline size_t attn_chunk_launches_composed(const model::ModelDesc& d, uint32_t C,
                                            PrefillBackend b) {
   return size_t(d.fa_kv_heads) * (2 + size_t(attn_row_blocks(C, b)));
 }
-// a whole chunk's pair form runs as launches of at most this many rows (rows r.. as their own chunk at pos + r,
-// q and the outputs offset by r: every row's walk, value and order is the one launch's, bitwise). One 4096-row
-// launch keeps three times the work-groups of the card in flight that drift apart over the long causal walk;
-// tools/probe/probe_pf_attn_long --sub, card 0, ratio to the 8-row kernel, one 4096-row launch -> 2048-row launches:
-// Qwen3.8 at 64k keys 0.733 -> 0.668, 128k 0.706 -> 0.677. 1024-row launches
-// time as 2048 (Qwen3.8 C 2048 at 128k 0.616 vs 0.626 whole), 512 lose (0.804): too few work-groups.
-constexpr uint32_t kPairLaunchRows = 2048;
-// A split chunk (flash_split_span at `pos`) adds the merge. A whole chunk on Qwen3.8's heads (pair
-// form, paged or int8 cache alike) is ceil(C / kPairLaunchRows) launches, any other chunk one.
+// The rows of the next flash launch of a whole chunk: `left` of its rows are not launched yet and the first of them is
+// at position `pos`. A chunk runs as launches of its rows (rows r.. as their own chunk at pos + r, q and the outputs
+// offset by r: every row's walk, value and order is the one launch's, bitwise), so the size is speed alone. Fewer
+// launches keep the card full between them; over a long causal walk the many work-groups of a large launch drift
+// apart and share fewer of the cache's rows. Device time of a 4096-row chunk against 2048-row launches:
+//   one card's pairs   one launch 0.94-0.98 up to 32k; from 64k 1024-row launches 0.91-0.99 with bf16 scores. With
+//                      int8 scores (an 8192-row chunk against 2048-row launches) 4096 rows 0.98-0.99 at 41k-57k,
+//                      1024 rows 0.98 at 90k and 0.94 at 123k
+//   the 8-row walks    one launch: 0.92-0.98 over one card's paged cache, 0.86-0.93 on a tp card. Over one card's paged
+//                      int8 cache a 4096-row launch at 128k now and then takes two to three times as long, 2048-row
+//                      launches never: 2048 rows from kPagedInt8Pos
+//   int8-score pairs   2048 rows on a tp card and over one card's paged cache: one launch 1.1-1.2 from 32k. Over the
+//                      paged cache 1024 rows 0.96 at 29k, 0.95 at 61k, 0.91 at 127k (1.07 at 0)
+inline constexpr uint32_t kDeepLaunchPos = 36864, kPagedInt8Pos = 81920;
+inline constexpr uint32_t kDeepInt8Pos = 90112, kPagedPairPos = 24576;   // 1024 rows from here on, with int8 scores
+// Launches of one wave (kWaveRows: the work-groups the card holds at once, 40 a kv head) of the 8-row walk over one
+// card's paged cache, by the walk's second binary for the use "wave" (kernels::variant_for): the position they start at,
+// kWavePos, or kPagedInt8Pos for a chunk under 4096 rows, whose last wave is short; none (~0) where the build holds no
+// such binary.
+inline constexpr uint32_t kWaveRows = 320, kWavePos = 32768;
+inline uint32_t attn_wave_from(bool built, uint32_t C) { return !built ? ~0u : C < 4096 ? kPagedInt8Pos : kWavePos; }
+uint32_t attn_wave_from(const model::ModelDesc& d, KvCache kv, uint32_t C);
+inline uint32_t attn_launch_rows(const model::ModelDesc& d, uint32_t pos, uint32_t left, KvCache kv, bool int8_scores,
+                                 bool paged, uint32_t wave_from = ~0u) {
+  const bool one = d.fa_q_heads == 24 && d.fa_kv_heads == 4, tp = d.fa_q_heads == 12 && d.fa_kv_heads == 2;
+  uint32_t rows = left;   // a tp card's 8-row walks, any other model's one launch
+  if (one && int8_scores && paged && pos >= kPagedPairPos) rows = 1024;
+  else if ((one || tp) && int8_scores && (tp || paged)) rows = 2048;
+  else if (one && paged && pos >= wave_from) rows = kWaveRows;
+  else if (one && paged) rows = kv == KvCache::Int8 && pos >= kPagedInt8Pos ? 2048 : 4096;
+  else if (one) rows = pos < kDeepLaunchPos ? 8192 : int8_scores && pos < kDeepInt8Pos ? 4096 : 1024;
+  return rows < left ? rows : left;
+}
+// A split chunk (flash_split_span at `pos`) adds the merge; a whole chunk is attn_launch_rows' launches. `paged`: a
+// sequence slot's cache.
 inline size_t attn_chunk_launches(const model::ModelDesc& d, uint32_t C, PrefillBackend b,
-                                  AttnMode mode, uint32_t pos = 0, KvCache kv = KvCache::Bf16) {
+                                  AttnMode mode, uint32_t pos = 0, KvCache kv = KvCache::Bf16, bool paged = false) {
   if (mode != AttnMode::Flash) return attn_chunk_launches_composed(d, C, b);
   if (flash_split_span(d, pos, C)) return 2;
-  const bool rowed = (d.fa_q_heads == 24 && d.fa_kv_heads == 4) ||
-                     (d.fa_q_heads == 12 && d.fa_kv_heads == 2 && kv == KvCache::Int8 &&
-                      b == PrefillBackend::L0Int8);   // the int8-score pair on a tp card
-  return rowed ? (C + kPairLaunchRows - 1) / kPairLaunchRows : 1;
+  const bool int8_scores = kv == KvCache::Int8 && kv8_int8_scores(d, b, pos, C);
+  const uint32_t wave_from = paged && !int8_scores ? attn_wave_from(d, kv, C) : ~0u;
+  size_t n = 0;
+  for (uint32_t r = 0; r < C; r += attn_launch_rows(d, pos + r, C - r, kv, int8_scores, paged, wave_from)) ++n;
+  return n;
 }
 inline size_t attn_chunk_launches(const model::ModelDesc& d, uint32_t C, PrefillBackend b, uint32_t pos = 0,
-                                  KvCache kv = KvCache::Bf16) {
-  return attn_chunk_launches(d, C, b, attn_mode(), pos, kv);
+                                  KvCache kv = KvCache::Bf16, bool paged = false) {
+  return attn_chunk_launches(d, C, b, attn_mode(), pos, kv, paged);
 }
 
 }  // namespace runtime::prefill

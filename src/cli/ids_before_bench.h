@@ -2,7 +2,9 @@
 // b70-decode --ids <file> --n N --bench: the prompt's greedy ids first (on stdout, one per line, as --ids prints
 // them), then the engine back to the state the load left (POST /v1/control/reset's path: reset_to_load where the
 // engine has one, else reset) and the bench on the same load. A candidate's ids, timing and (B70_Q4_PROFILE) profile
-// then cost one load instead of two or three.
+// then cost one load instead of two or three. The prompt goes through the prompt pass when the run has one: --prefill,
+// or the bench's own --prefill-length (`bench_prefills`) - else ids equal between two builds would say nothing about
+// the pass the bench times.
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -12,7 +14,9 @@
 namespace cli {
 
 template <class E>
-void ids_before_bench(E& eng, const std::vector<uint32_t>& prompt, uint32_t n, bool prefill, uint32_t chunk) {
+void ids_before_bench(E& eng, const std::vector<uint32_t>& prompt, uint32_t n, bool prefill, bool bench_prefills,
+                      uint32_t chunk) {
+  prefill |= bench_prefills;
   const auto t0 = std::chrono::steady_clock::now();
   if (prefill)
     eng.prefill(prompt, chunk);
@@ -33,10 +37,8 @@ void ids_before_bench(E& eng, const std::vector<uint32_t>& prompt, uint32_t n, b
 }
 
 // b70-decode --bench --prefill-length: one untimed prompt pass of the first length and its n generated ids, then the
-// engine back to its loaded state, before the timed ones. Qwen4-35B-A3B one card, 4k default pass: timed first in a
-// fresh process 8,979 t/s, after an untimed 32k pass alone 9,308, after a 4k pass and its 64 ids 9,697 (after a 32k
-// pass and its ids 9,741). Inkling's engines have no plain generate: the pass alone (its 4k reads the same after a
-// separate warm-up load).
+// engine back to its loaded state, before the timed ones: the first pass of a fresh process is slower than every later
+// one. Inkling's engines have no plain generate: the pass alone.
 template <class E>
 void warm_prompt_pass(E& eng, const std::vector<uint32_t>& prompt, uint32_t chunk, uint32_t n) {
   eng.prefill(prompt, chunk);

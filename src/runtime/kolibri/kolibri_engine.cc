@@ -174,7 +174,7 @@ void KolibriEngine::read_logits_into(float* host) {
 uint32_t KolibriEngine::pending() const { return st_->ctl->cur_token[0]; }
 
 // --- prefix-cache snapshots ----------------------------------------------------------------
-// the buffer whose sizes member claims `t` (the `default:` branch that sent any other tensor to ring_v is gone).
+// the buffer whose sizes member claims `t`.
 l0::Mem& KolibriEngine::snap_mem(SnapTensor t) const {
   l0::Mem* m = gs::snapshot_buffer<l0::Mem, SnapTensor, PersistentSizes>(st_->buffers, t);
   contract_assert(m != nullptr);   // every tensor is claimed (snapshot_problem)

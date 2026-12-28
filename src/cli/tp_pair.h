@@ -49,12 +49,12 @@ struct TpServe {
   uint32_t prefix_cache_gb = 0;
   uint32_t trained = 0;
   std::vector<uint32_t> eos;
-  std::string auto_why;   // set when --parallel auto chose tp: the reason, printed
+  std::string auto_why;   // " (auto)" when --parallel auto chose the mode, printed
   cli::dflash::Args dflash;   // --spec dflash, the drafter split over both cards
   bool dflash_lookup = false;   // lookup inside DFlash (policy under TP)
   uint32_t max_num_seqs = 1;    // above 1: the requests on one KV page pool over both cards
   uint32_t pp_asked = 0;        // --prefill-chunk's rows, 0 for auto
-  bool deterministic = false;   // --deterministic (runtime::TpOptions::deterministic)
+  bool deterministic = runtime::TpOptions{}.deterministic;   // one kernel form at every row count (TpOptions)
 };
 
 struct TpPair {
@@ -64,8 +64,7 @@ struct TpPair {
   const model::ModelDesc* card = nullptr;
   std::unique_ptr<runtime::dflash::TpDFlashDrafter> drafter;   // outlives the engine
   std::unique_ptr<runtime::TpEngine> engine;
-  std::unique_ptr<cli::pp::PipelineEngineAdapterT<runtime::TpEngine>> adapter;
-  std::unique_ptr<cli::TpSlotsEngine> slots_engine;   // several requests; null with one
+  std::unique_ptr<cli::TpSlotsEngine> slots_engine;
 
   // `d0` and `d1`: the pair's cards (peer access both ways, checked here). `vocab_used`: the tokenizer's; `hooked`: the
   // prefix cache is on; `tag`: said before the pair's own lines ("" for the only pair).
@@ -150,15 +149,11 @@ struct TpPair {
     engine->set_prefill_resident_budget(planned.spare);
     engine->prepare_prefill();   // the two cards' prefill scratch, crossings and head rows at load, not in a request
     for (uint32_t r = 0; r < 2; ++r) std::print(stderr, "{}\n", engine->memory_line(r).c_str());
-    adapter = std::make_unique<cli::pp::PipelineEngineAdapterT<runtime::TpEngine>>(
-        *engine, vocab_used, model::Qwen35::kVocab, a.dflash.on ? a.dflash.max_k : a.mtp_k, false, a.dflash.on,
-        a.dflash_lookup);
-    // several slots - the scheduler over cli::TpSlotsEngine (a tp adapter per slot, the row lists for a step of
-    // several requests), as one card's slots.
-    if (engine->slots() > 1)
-      slots_engine = std::make_unique<cli::TpSlotsEngine>(*engine, vocab_used, a.dflash.on ? a.dflash.max_k : a.mtp_k,
-                                                          /*lookup=*/false, hooked, runtime::TpEngine::kMaxRows,
-                                                          a.dflash.on);
+    // DSpine's 15 drafts need its 16-row list, built beside one request: beside several, the 8-row lists' 7
+    const uint32_t k = a.dflash.on ? std::min(a.dflash.max_k, engine->max_draft()) : a.mtp_k;
+    // the scheduler's engine: a tp adapter per slot, the row lists for a step of several requests, as one card's slots
+    slots_engine = std::make_unique<cli::TpSlotsEngine>(*engine, vocab_used, k, a.dflash_lookup && engine->slots() == 1,
+                                                        hooked, runtime::TpEngine::kMaxRows, a.dflash.on);
   }
 };
 

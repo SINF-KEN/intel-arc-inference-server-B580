@@ -115,11 +115,13 @@ std::optional<uint32_t> Tokenizer::token_to_id(std::string_view t) const {
 
 void Tokenizer::serial() { b70_tok_serial(h_); }
 
+bool Tokenizer::byte_level() const { return b70_tok_byte_level(h_) != 0; }
+
 // The gate checkpoint's tokenizer, resolved the way the Hugging Face cache
 // itself resolves: $HF_HOME, else $HOME/.cache/huggingface. No home directory
 // is baked in, so the same binary works for any user on any machine. (The tests'
 // default; the servers read the model directory's own tokenizer.json, and a test
-// that needs another file takes its path as an argument - B70_TOKENIZER_JSON is gone.)
+// that needs another file takes its path as an argument.)
 std::string default_tokenizer_json() {
   std::string root;
   if (const char* hf = std::getenv("HF_HOME")) {

@@ -61,9 +61,8 @@ inline ushort f2bf(float f) {
 }
 inline float bf16f(ushort h) { return as_float(((uint)h) << 16); }
 
-// The softmax's exp - NOT the device's `exp`, which is not libm's (on the card it differed from the host's expf in
-// ~45 % of the softmax arguments by 1-2 fp32 ulps, and an output cancelling toward 0 turned that into up to 45 bf16
-// ulps against the twin). Cephes' expf from + - x, rint and an exponent-field scale: bitwise the twin's
+// The softmax's exp - NOT the device's `exp`, which is not libm's (it differs from the host's expf by 1-2 fp32 ulps on
+// many softmax arguments, and an output cancelling toward 0 turns that into tens of bf16 ulps against the twin). Cephes' expf from + - x, rint and an exponent-field scale: bitwise the twin's
 // dfref::attn_exp, within 2 fp32 ulps of exp. Domain x <= 0 (larger x handled to 88); below -86 it is 0, so the
 // result is always a normal float; NaN passes through.
 inline float df_exp(float x) {

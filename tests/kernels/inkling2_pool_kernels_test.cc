@@ -214,7 +214,7 @@ void test_prep(Gpu& g, const std::vector<Req>& reqs) {
       const uint32_t ring = window ? kRing : 0;
       const size_t row_bytes = kv8 ? KW : KW * 2;   // a cache row's bytes
       const size_t rows_of = window ? kRing : size_t(kCapPages) * kPage;   // a request's contiguous cache rows
-      // Each request alone, contiguous (today's build): its outputs and its cache.
+      // Each request alone, contiguous (the one-request build): its outputs and its cache.
       std::vector<std::vector<float>> want_q, want_r;
       std::vector<std::vector<uint8_t>> want_c[2], want_s[2];
       for (uint32_t i = 0; i < reqs.size(); ++i) {
@@ -557,7 +557,7 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
         const auto alone = step({i});
         CHECK(std::equal(alone.begin(), alone.end(), got.begin() + size_t(r0) * S::QN));
         // the one-request build's values: q and P rounded to bf16 for the DPAS, the key spans merged - within a few
-        // bf16 ulp of the larger magnitude, the outputs' cosine 1 to 1e-6 (2e-7 measured)
+        // bf16 ulp of the larger magnitude, the outputs' cosine 1 to 1e-6
         for (size_t e = 0; e < want[i].size(); ++e) {
           const float x = std::bit_cast<float>(uint32_t(got[size_t(r0) * S::QN + e]) << 16),
                       y = std::bit_cast<float>(uint32_t(want[i][e]) << 16);
@@ -882,8 +882,7 @@ void test_prompt(Gpu& g) {
     const auto want = pass(false, page_table(true));
     for (const bool identity : {true, false}) CHECK(pass(true, page_table(identity)) == want);
     std::printf("%s prompt prep%s and its flash forms: _PAGED bitwise the contiguous builds\n", card, kv.c_str());
-    // the deep verify (the split flash on Control), 5 rows at depth 6000 crossing page 2 -> 3 (one card's: tp's half
-    // heads stay on the decode attention)
+    // the deep verify (the split flash on Control), 5 rows at depth 6000 crossing page 2 -> 3 (one card's heads)
     if (!TP) {
       constexpr uint32_t vpos = 6142, m = 5;
       std::vector<uint8_t> vk(base.size());

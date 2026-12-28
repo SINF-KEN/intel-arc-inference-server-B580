@@ -1,6 +1,6 @@
 // q4_pf_moe.cl - Qwen3.8-Flash-Next's routed experts over a PREFILL chunk - everything of the MoE block
 // but the router GEMV (prefill/pf_gemv_bf16.cl at {2560, 528}), the route (q4_moe.cl q4_route, decode's binary
-// on grid (1, C)) and the grouped GEMMs (prefill/pf_moe_gemm.cl, unchanged, at this family's shapes). One
+// on grid (1, C)) and the grouped GEMMs (prefill/pf_moe_gemm.cl, at this family's shapes). One
 // binary (kernels::qwen4exp::pf_moe_variant), eight entry points:
 //
 //   q4_pf_sort(route, hdr, tiles, row_tok, pair_row, C, tmax)            grid (1), WG PF_WG (256)
@@ -10,8 +10,8 @@
 //   q4_pf_dequant_dn / _dn_shb(w_dn, w_sh, hdr, out, b0, b1)            grid (D / 16, I / 64, b1 - b0), WG 16
 //   q4_pf_moe_combine(route, hdr, pair_row, y, out, C)                  grid (D / 512, C), WG 64
 //
-// Kolibri's kol_pf_moe.cl is the design - the sorted layout, the header, the tmax bound, the determinism
-// argument, restated below - with this family's three differences:
+// The sorted layout, the header, the tmax bound and the determinism argument are kolibri/kol_pf_moe.cl's,
+// restated below, with this family's three differences:
 //
 //   * 512 experts, top 10. Ids up to 511 do not fit pf_moe_sort's uchar staging (prefill/pf_moe.cl:61, :117-124):
 //     they are staged as ushort and lane l of 256 owns experts l and l + 256 (PF_EPL 2; q4_route has the
@@ -19,7 +19,7 @@
 //     gate at R_SG: kernels::qwen4exp::route).
 //   * The shared expert is block 512 of every weight batch: int4 layout-1 blocks (q4_pf_dequant_gu / _dn, the routed
 //     experts' dequant). The _shb entries COPY bf16 gemv_bf16 tiles into row-major [K][N] (kol_pf_moe.cl's copy); no
-//     prefill binds them (the model's shared expert is int4), they stay so this binary's bytes stay as they are.
+//     prefill binds them (the model's shared expert is int4).
 //   * The combine is q4_moe_down epilogue - the 10 routed terms in the route row's RANK order (grouped_mm's
 //     topk slot order), each rne(rne(y_k) x w_k) then added (no fma: FP_CONTRACT OFF), r_b = rne(sum),
 //     + sh_b = rne(rne(y_shared) x sg), one rounding - into `out` (the block's y), NOT into H: the next

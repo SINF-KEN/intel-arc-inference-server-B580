@@ -1,15 +1,7 @@
-// P-B: slab-interleaved dequant + P-A's `pf_gemm_bf16_slab` on ONE Level Zero
+// Slab-interleaved dequant + `pf_gemm_bf16_slab` on ONE Level Zero
 // in-order immediate list, with ZERO host waits between the dequant and the
-// GEMM of each slab -- both are now raw L0 launches (A24's blocker, a
-// cross-runtime L0<->SYCL host wait, does not exist for this pair). Runs
-// only because P-A measured 156.53 TFLOP/s >= the brief's 128 bar.
-//
-// Pre-registration: docs/08-decode-vs-prefill.md ("How prefill got here")
-// (folded there), committed before this file was built or run. Baseline and battery
-// follow `probe_dequant_slab.cc`'s protocol and naming (C1/C2/C3/C4) with
-// ONE change: the GEMM everywhere is `pf_gemm_bf16`/`pf_gemm_bf16_slab`
-// (P-A's own kernel, raw L0), not sycl-tla's `gemm_bf16` -- the whole point
-// of P-A existing is that the GEMM no longer needs the SYCL queue at all.
+// GEMM of each slab. The protocol and the names (C1 / C2 / C3 / C4) are
+// `probe_dequant_slab.cc`'s; the GEMM is `pf_gemm_bf16` / `pf_gemm_bf16_slab` everywhere.
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -35,7 +27,7 @@ namespace {
 using runtime::prefill::arg_val;
 using runtime::prefill::PtrArg;
 
-// gate‖up -- the shape A24's Probe A used, and the one 2048 divides exactly.
+// gate‖up -- the shape 2048 divides exactly.
 constexpr uint32_t kK = 5120;
 constexpr uint32_t kN = 34816;
 constexpr uint32_t kM = 2048;  // PrefillScratch::kC
@@ -215,12 +207,11 @@ int main() {
   }
 
   // --- device-timestamp handoff verification: ONE representative pair -------
-  // A24's killer was a 22.35 us HOST wait between an L0 dequant and a SYCL
-  // GEMM. Both kernels here are L0 launches on the SAME in-order list; the
+  // Both kernels here are L0 launches on the SAME in-order list; the
   // timed region contains zero zeCommandListHostSynchronize/queue::wait calls
   // between them (by construction: no cx.wait() call appears between the two
-  // launch() calls below). The device-side gap between the two events proves
-  // it is not merely "no code calls wait", but that no execution gap opened.
+  // launch() calls below). The device-side gap between the two events shows
+  // that no execution gap opened either.
   {
     const l0::TimerCalib calib = l0::TimerCalib::query(ctx);
     const uint64_t mask = calib.mask();
@@ -238,7 +229,7 @@ int main() {
                 gap_us);
   }
 
-  // --- the per-Ns battery: C4, the lever, ZERO host waits within a pair ----
+  // --- the per-Ns battery: C4, ZERO host waits within a pair ----
   std::printf("\n## the lever (measured, iterate grade - RECORD if preflight was clean)\n");
   std::printf("| Ns | slabs | C4 zero-wait interleaved ms | saving vs C3 (this harness) ms | "
               "chunk-equiv (x C1 baseline) |\n");

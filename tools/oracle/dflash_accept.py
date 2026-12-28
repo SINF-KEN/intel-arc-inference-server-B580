@@ -61,7 +61,7 @@ on offline).
 dumps from `b70-decode --dump-taps`, each tap the mean of the four hyper-connection streams after layers 5 / 15 / 25 /
 35 / 45): vLLM's DFlash 2 form (the target's plain embedding, the softcap off, candidates over the 248,077 live rows)
 with Inkling's whole block an anchor and its arms; T 1.0 and GTAU over the drafts the verify list holds (one fewer than
---costs' rows: Flash-Next verifies 4 rows, so K 3), priced on the pp verify costs.
+--costs' rows: Flash-Next verifies 4 rows, so K 3), priced on FLASH_NEXT_COSTS.
 
 Resumable: OUT/accept.<arm>.json is rewritten after every source and a re-run skips the sources
 it already holds. --dry-run prints the planned anchors, the FLOP and a memory estimate.
@@ -84,7 +84,7 @@ INKLING_VOCAB_USED = 200058
 TAUS = (0.1, 0.25, 0.5)
 # T(1..8): one card's verify of 1..8 rows in plain steps at 4k (kOneCardCost, runtime/inkling2/inkling2_window.h)
 INKLING_COSTS = "1,1.182,1.380,1.534,1.731,1.870,2.008,2.218"
-# T(1..4): Qwen3.8-Flash-Next's verify of 1..4 rows under --parallel pp in plain steps (MtpCost::flash_next)
+# T(1..4): Qwen3.8-Flash-Next's verify of 1..4 rows in plain steps (MtpCost::flash_next)
 FLASH_NEXT_COSTS = "1,1.80,2.10,2.30"
 ASSUMED_GFLOPS = 300.0
 LINEAR_SUFFIXES = ("fc.weight", "q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight",

@@ -2,27 +2,35 @@
 #include <array>
 #include <utility>
 #include <cstddef>
+#include <exception>
 #include <functional>
 #include <map>
 #include <optional>
 #include <memory>
 #include <inplace_vector>
+#include <numeric>
 #include <span>
 #include <vector>
 
 #include "l0/cmdlist.h"
 #include "l0/event.h"
+#include "l0/fence.h"
 #include "l0/kernel.h"
 #include "l0/module.h"
 #include "l0/queue.h"
 #include "l0/sync_event.h"
 #include "runtime/control.h"
 #include "runtime/dflash/dflash_control.h"
+#include "runtime/dflash/pair_host.h"
+#include "runtime/held_draft.h"
 #include "runtime/inkling2/inkling2_buffers.h"
 #include "runtime/batch_rows.h"
 #include "runtime/inkling2/inkling2_prefill.h"
 #include "runtime/kv_pool.h"
+#include "runtime/prompt_call.h"
 #include "runtime/prompt_media.h"
+#include "runtime/prompt_walk.h"
+#include "runtime/request_sets.h"
 #include "runtime/top_logits.h"
 
 namespace runtime::inkling2 {
@@ -47,6 +55,7 @@ class Engine {
          uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false)
       pre(pool.seqs >= 2 && pool.seqs <= kMaxSeqs && prefill_rows <= kPrefillRowsMax)
       pre(!int8_pass || kv8);
+  ~Engine();
   uint32_t slots() const { return seqs_.empty() ? 1 : uint32_t(seqs_.size()); }
   void select(uint32_t slot) pre(slot < slots());
   uint32_t selected() const { return cur_; }
@@ -59,6 +68,9 @@ class Engine {
   // the free pages do not cover them.
   bool take_pages(uint32_t upto) pre(pool_.has_value()) { return take_pages(upto, committed_); }
   bool take_pages(uint32_t upto, uint32_t from) pre(pool_.has_value());
+  // The selected request's pages past those of positions [0, upto) go back to the pool, zeroed as reset() does; its rows
+  // below stay (a prompt that goes back to `upto`, its state loaded there).
+  void keep_pages(uint32_t upto);
   // `slot`'s next page becomes `from`'s page `index`, read-only while both hold it (KvPool::share): the caller vouches
   // for the same KV there. False - nothing changed - when the tables do not line up.
   bool share_page(uint32_t slot, uint32_t index, uint32_t from) pre(pool_.has_value());
@@ -86,10 +98,28 @@ class Engine {
   bool batched_draft() const {
     return pool_ && dflash() && buffers_.weights.draft && weights_.draft_format == loader::DraftFormat::Int4G64;
   }
+  // The most requests one pass of it drafts, 0 without it.
+  uint32_t one_pass_requests() const { return batched_draft() ? draft_pass_holds(draft_lists_) : 0; }
   void draft_rows(std::span<const DraftRun> runs);
+  // The passes a batched draft of `runs` takes (runtime/draft_pass.h over this engine's lists, a block of kRows rows a
+  // request), in the order they run: draft_rows_list takes the runs of one.
+  std::vector<std::vector<DraftRun>> draft_passes_of(std::span<const DraftRun> runs) const;
   // draft_rows' row table for `runs` written and its list returned (recorded on first use, closed by `close`) - tp
   // submits both cards' lists together (TpEngine::draft_rows).
   l0::CmdList& draft_rows_list(std::span<const DraftRun> runs, std::function_ref<void(l0::CmdList&)> close);
+  // The next round's draft behind the running row step (runtime/held_draft.h; batched_draft()): the drafter's context of
+  // the step's rows, then its passes. The convolution histories wait for the commit of the next call, so recommit keeps
+  // fewer rows of the selected request's run. set_anchor: the selected request's pending id, the draft's start.
+  bool draft_behind(const std::vector<TapDrafter::DraftRun>& runs);
+  bool draft_shut() const { return held_.at == HeldDraft::At::Shut; }
+  void draft_go() { release_draft(false); }
+  void draft_drop() {
+    release_draft(true);
+    draft_end();
+  }
+  void draft_end();
+  void recommit(uint32_t rows);
+  void set_anchor(uint32_t id) { anchors_.at(cur_) = id; }
   // The selected request's drafts of its last draft (propose or draft_rows).
   std::span<const uint32_t> draft_ids(uint32_t count) const { return {ctrl_->cur_token + 1, count}; }
   // The batched engine's calls (cli::SlotsEngineT): a request's rows (kMaxRows) and a step's (max_rows: a row step of
@@ -120,20 +150,31 @@ class Engine {
   uint32_t append(uint32_t token);
   // Appends the prompt at the current position and returns the first ID after
   // it. The caller passes live token IDs and an already planned chunk width.
-  uint32_t prefill(std::span<const uint32_t> ids, uint32_t chunk)
+  uint32_t prefill(std::span<const uint32_t> ids, uint32_t chunk) { return prefill(ids, chunk, true, 0); }
+  // One run of prefill_runs: without `head` the prompt goes on in the next call (no head, 0 returned); `reach` as
+  // PrefillRunIn's.
+  uint32_t prefill(std::span<const uint32_t> ids, uint32_t chunk, bool head, uint32_t reach)
       pre(pending_ == 0 && !ids.empty() && ids.size() <= max_len_ - committed_)
       pre(chunk > 0 && chunk <= prefill_rows_);
   // Several requests' prompt rows in ONE prompt pass (one card, the pool): a run is slot `slot`'s next `n` ids from
   // its position, one chunk (prefill_rows() at most together), `last` when they end its prompt. The glue, linears and
   // experts run once over every row; each request's attention, convolution histories, rings and drafter context on
   // its own rows. One run is prefill() of the same ids. A run that ends its prompt has its head run by prefill_head.
+  // `reach` (0: the run's end): where the request's state is read next, at or past the run's end - the caller has more of
+  // the prompt to read up to there, so the drafter's rings take the rows they hold at `reach`.
   struct PrefillRunIn {
     uint32_t slot = 0;
     const uint32_t* ids = nullptr;
     uint32_t n = 0;
     bool last = false;
+    uint32_t reach = 0;
+    const PromptWalk* walk = nullptr;   // TpEngine::prefill_runs' one run, read on over its snapshot points
   };
   void prefill_runs(std::span<const PrefillRunIn> runs);
+  // What a call takes, of an engine of `slots` requests with passes of `rows` rows (runtime/prompt_call.h).
+  static constexpr CallRules call_rules(uint32_t slots, uint32_t rows) {
+    return {.slots = slots, .runs = slots, .rows = rows, .lone_any = true};
+  }
   // The head of slot `slot`'s ending run of the last prefill_runs: its first id, its logits row for
   // read_prefill_logits (prefill()'s). Selects the slot.
   uint32_t prefill_head(uint32_t slot);
@@ -153,6 +194,12 @@ class Engine {
   static constexpr uint32_t kTopLogits = runtime::kTopLogits;
   uint32_t top_logits_width(uint32_t vocab_used) const;
   void read_top_logits(uint32_t row0, uint32_t rows, uint32_t* ids, float* logits);
+  // ... of the last row step's rows
+  void read_rows_top_logits(uint32_t row0, uint32_t rows, uint32_t* ids, float* logits);
+  // Whether the next verify_rows also reads its rows' candidates, in its own submission: read_rows_top_logits then
+  // finds them in host memory.
+  void rows_top(bool on) { rows_top_ = on; }
+  bool rows_top_read() const { return rows_top_read_; }   // whether the last verify_rows did
   // The drafter's tap slots (bf16 [rows][4][hidden], DSpark's taps) of rows [first, first + rows): the last verify's,
   // or with `prompt` the last prompt chunk's (b70-decode --dump-taps reads them from a block hook).
   void read_taps(bool prompt, uint32_t first, uint32_t rows, void* host)
@@ -164,6 +211,11 @@ class Engine {
   const dflash::DFlashDraftOut& draft_out() const pre(dflash()) {
     return *reinterpret_cast<const dflash::DFlashDraftOut*>(view_.dctl + sizeof(dflash::DFlashCtl));
   }
+  // What scores the last propose()'s candidates after any sender (dflash::pair_row). keep_draft_pairs(), called before the
+  // first draft, makes every draft bring the selector's projection to the host, which keeps its codebooks (206 MB of host
+  // memory).
+  void keep_draft_pairs() pre(dflash() && !draft_list_);
+  dflash::PairView draft_pairs() pre(pairs_.on());
   // The anchor and up to max_drafts drafts verified and their accepted prefix committed in one submission (a plain
   // step when no draft fits); appends the committed ids to output and returns the next anchor.
   uint32_t step_drafted(uint32_t anchor, uint32_t max_drafts, std::vector<uint32_t>& output);
@@ -181,18 +233,22 @@ class Engine {
   uint32_t position() const { return committed_; }
   // A verify of `rows` rows at `pos` takes the deep lists: its full visits' attention on the prompt
   // flash's split form over kVerifySpans key spans (DPAS, every span's work-group busy) in place of kol_attn's rows,
-  // whose cost grows with the rows (one fma chain a (head, row) pair). Measured, 4 full visits, int8 cache: the split
-  // form 0.95 / 5.4 / 20.5 ms at 16k / 128k / 512k keys for 2 to 8 rows; kol_attn 2 rows 0.76 / 4.5 / 18.2, 3 rows
-  // 0.98 / 5.9 / 24.0, 8 rows 2.3 / 15.1 / 61.1. Not bitwise the plain step's attention (q rounded to bf16 for the
+  // whose cost grows with the rows (one fma chain a (head, row) pair). Not bitwise the plain step's attention (q
+  // rounded to bf16 for the
   // DPAS, the spans merged): the f32 judge. `b70-serve --deterministic` turns them off (set_deep_lists): a request's
   // rows beside other requests take kol_attn's rows, so alone its verify keeps them too and holds the plain step's bits.
-  // On the page pool its full visits then take the row step's form (lone_rows): the same bits as the one-request
-  // build, at 8 rows, 4 full visits, int8 cache, 16k / 128k / 512k keys 1.43 / 9.16 / 36.0 ms against 2.47 / 16.4 /
-  // 65.1.
-  static constexpr uint32_t kVerifySpans = 32, kDeepVerify = 16384;
+  // On the page pool its full visits then take the row step's form (lone_rows): the same bits as the one-request build.
+  // The flash costs about the same at every row count, so the fewer the rows, the deeper it starts: kDeepFrom[rows - 3],
+  // the first position of a 3, 4, 5, .. 8-row verify on the deep lists where they are the faster ones, one card's and
+  // a tp card's (half the heads); fewer rows never take them.
+  static constexpr uint32_t kVerifySpans = 32, kNeverDeep = UINT32_MAX;
+  static constexpr std::array<uint32_t, 6> kDeepFrom{kNeverDeep, 32768, 16384, 16384, 16384, 16384},
+      kTpDeepFrom{81920, 40960, 40960, 16384, 16384, 16384};
   static void set_deep_lists(bool on) { deep_lists_ = on; }
   static inline bool deep_lists_ = true;
-  static bool deep_verify(uint32_t rows, uint32_t pos) { return deep_lists_ && rows >= 3 && pos >= kDeepVerify; }
+  bool deep_verify(uint32_t rows, uint32_t pos) const {
+    return deep_lists_ && deep_attn_ && rows >= 3 && pos >= (tp_.on() ? kTpDeepFrom : kDeepFrom)[rows - 3];
+  }
   uint32_t max_len() const { return max_len_; }
   bool drafter() const { return buffers_.weights.draft != nullptr; }
   // The drafter is the DFlash 2 one (loader::Inkling2Checkpoint's `dflash` folder), not the DSpark head.
@@ -229,6 +285,15 @@ class Engine {
   void save_state(void* host) pre(pending_ == 0);
   void load_state(const void* host, uint32_t pos) pre(pos <= max_len_);
   void save_kv(uint32_t begin, uint32_t end, void* host) pre(pending_ == 0 && begin <= end && end <= max_len_);
+  // Between snap_beside(true) and snap_beside(false) save_state and save_kv return with their device-to-host copies
+  // still running on the copy engine, beside whatever the engine is asked to run next; snap_beside_wait() waits for
+  // all of them, snap_beside_done() asks whether they ended. Until then the caller leaves the session they read (and the
+  // host memory) alone - but for its next prompt call or step, which rewrites the state and no saved K/V row: those wait
+  // for the state's copies alone (snap_state_wait).
+  void snap_beside(bool on) { snap_beside_ = on; }
+  void snap_beside_wait();
+  void snap_state_wait();
+  bool snap_beside_done();
   void load_kv(uint32_t begin, uint32_t end, const void* host) pre(pending_ == 0 && begin <= end && end <= max_len_);
 
  private:
@@ -273,18 +338,30 @@ class Engine {
     auto& event = profile_events_.emplace_back(*profile_pool_, uint32_t(profile_events_.size()));
     list.launch(k, gx, gy, gz, &event);
   }
-  using Modules = std::map<std::string, std::unique_ptr<l0::Module>>;
+  // A verify list of 2 rows and more and its commit (one card's and tp's, a row step's): a regular list whose
+  // independent launches run side by side (l0::CmdList::group), as the plain step's do. The one-row verify lists, the
+  // drafted rounds and the drafter's own lists stay in-order lists.
+  static l0::CmdList verify_list(l0::Context& ctx, uint32_t rows) {
+    return rows >= 2 ? l0::CmdList::regular_grouped(ctx) : l0::CmdList::regular(ctx);
+  }
+  using Modules = std::map<std::string, std::shared_ptr<l0::Module>>;
   Modules::iterator add_module(const std::string& name);
   // candidates: the greedy head (record_candidate_head) - the plain and drafted steps and a greedy verify; the full
   // head's logits are what read_logits returns.
   // deep: a verify for depth (deep_verify), its full visits' attention on the split prompt flash.
   void record_target(l0::CmdList& list, uint32_t rows, bool candidates = false, bool deep = false);
+  std::string deep_attn() const;   // a deep verify's full visits' attention kernel
   // `--parallel tp`: the all-reduce of `rows` fp32 hidden rows in one launch (tp.cl tp_mail) - this card's `part` into
   // the other card's landing, then both cards' parts summed in one order (card 0's first) into `sum`; bounded waits. A
   // 16-row step's crossings use their own landing and counters (TpBuffers' wide ones, laid out for 16 rows). The wire
   // is fp32 at every row count, so a row's sum is the one-row crossing's whatever the list; `bf16_wire` (the DSpark
   // drafter's crossings, which only propose) halves the bytes past one row.
   void record_all_reduce(l0::CmdList& list, uint32_t rows, const void* part, void* sum, bool bf16_wire = false);
+  // The all-reduce of a sublayer's rows, then ink_post_conv over the sums (a row step: each row over its request's rows
+  // and history) into `out`: the hidden row after the sublayer. One launch (tp_mail_conv, a work-group a strip of
+  // columns at every row) at the row counts that have that kernel, else the two; the same bits.
+  void record_all_reduce_conv(l0::CmdList& list, uint32_t rows, const void* part, void* sum, const void* history,
+                              const void* taps, const void* residual, void* out, void* draft_tap);
   void record_candidate_head(l0::CmdList& list, uint32_t rows);
   StepIo* step_io() const;
   void record_step_inputs(l0::CmdList& list);
@@ -298,12 +375,24 @@ class Engine {
   std::pair<void*, void*> head_half(const std::string& name) const;
   void record_draft_context(l0::CmdList& list, uint32_t rows, bool on_device = false);
   // A row step's lists (bound once to request 0's buffers, the requests' strides, the row table and the row step's
-  // Control): its target walk over `rows` rows (the full head and argmax), and the commit of every run's accepted rows.
+  // Control): its target walk over `rows` rows (the full head and argmax), and the commit of every run's accepted rows:
+  // the convolution histories, and the DFlash 2 drafter's context.
   // A step of more than kRows rows reads and writes its ids in Control::wide_cur / wide_out.
   void record_rows_target(l0::CmdList& list, uint32_t rows);
-  void record_rows_commit(l0::CmdList& list, uint32_t rows);
-  // The batched draft's pass over kDraftSeqsRows rows (record_dflash_draft's walk in the SEQS forms).
-  void record_dflash_draft_seqs(l0::CmdList& list);
+  void record_rows_commit(l0::CmdList& list);
+  void record_rows_context(l0::CmdList& list, uint32_t rows, std::span<const uint32_t> of);
+  // The batched draft's pass over kDraftSeqsRows rows (record_dflash_draft's walk in the SEQS forms) with table `g`:
+  // block z is request of[z] (at most kDraftSeqs).
+  void record_dflash_draft_seqs(l0::CmdList& list, uint32_t g, std::span<const uint32_t> of);
+  // The requests of draft_lists_'s list `g`, a fixed group of them (up to kMaxSeqs requests).
+  std::vector<uint32_t> group_of(uint32_t g) const {
+    std::vector<uint32_t> of(draft_lists_.lists.at(g).span);
+    std::iota(of.begin(), of.end(), draft_lists_.lists[g].first);
+    return of;
+  }
+  // Table `g`'s words: a batched draft's (`commit` false; g the round's pass) or a rows commit's (the g-th kDraftSeqs of
+  // its requests), at draft_table_ and in d.seqs
+  static size_t table_at(uint32_t g, bool commit) { return (commit * kDraftGroups + g) * kSeqsTableBytes; }
   // The 2-bit head's `scales` argument at `rows` rows of x: past 8 rows its rows' sums by the binary's gemm_sm_rowsum
   // into `table` ([hidden / 64][rows rounded up to 8] fp32, spent before the head's candidates write it), otherwise
   // `head` (layout 3 reads no scales).
@@ -311,6 +400,49 @@ class Engine {
                           const void* x, void* table);
   // The last row step's commit, every run's count set (or its request reset): before anything else reads or writes.
   void flush_rows();
+  // every run of the last row step committed or dropped (else it throws): whether accepted rows of one are not in the
+  // drafter's rings yet
+  bool context_left() const;
+  // ... its convolution part in two halves: its image from the step's and the runs' accepted rows, then submitted ahead
+  // of the next row step's list (submit_rows) or by flush_rows
+  void stage_commit();
+  // a row step's list, a staged commit ahead of it, `behind` (or null) after it
+  void submit_rows(l0::CmdList& list, l0::CmdList* behind, l0::Fence& fence);
+  // A list over some requests' rings: its table (the first of a context's), its blocks' requests - a context's block z is
+  // of table g + z / kDraftSeqs - and the list, empty until it is recorded.
+  struct RingsList {
+    uint32_t g = 0;
+    std::vector<uint32_t> of;
+    std::unique_ptr<l0::CmdList>* list = nullptr;
+  };
+  RingsList context_to();   // the last row step's context
+  RingsList set_list(uint32_t g, uint32_t kind, std::span<const uint32_t> slots, uint32_t size);   // one of sets_'s
+  // the drafter's context list of the last row step, and its tables' host image: the accepted rows of each committed run
+  // not yet stored, or `none`
+  l0::CmdList& context_list();
+  void context_table(bool none);
+  // The draft behind a row step, a card's part: its lists after the gate (a pass a group of `runs`; `close` ends one
+  // recorded now), the tables they copy in (`none`: no request in them), and after its wait the drafts from draft_ids_
+  // into the requests' Controls.
+  // draft_rows' parts: what takes pass `p`, the `i`-th of those whose tables are filled before the first runs, its
+  // table for `runs` (none of them: an empty one; `at`: each run's block in the pass), and its list
+  RingsList draft_to(const DraftPass& p, uint32_t i);
+  void draft_table(const RingsList& to, std::span<const DraftRun> runs, std::span<const DraftBlock> at);
+  // the batched draft's lists (runtime::inkling2::draft_table), and the passes of `runs` by them
+  DraftTable draft_lists_;
+  template <class Run>
+  std::vector<DraftPass> passes_of(std::span<const Run> runs) const {
+    std::vector<DraftAsk> asks;
+    for (const Run& r : runs) asks.push_back({r.slot, kRows});
+    return draft_passes(draft_lists_, asks);
+  }
+  l0::CmdList& draft_seqs_list(const RingsList& to, std::function_ref<void(l0::CmdList&)> close);
+  std::vector<ze_command_list_handle_t> behind_lists(const std::vector<TapDrafter::DraftRun>& runs,
+                                                     std::function_ref<void(l0::CmdList&)> close);
+  void behind_tables(const std::vector<TapDrafter::DraftRun>& runs, bool none);
+  void take_drafts(uint32_t slot);
+  void submit_behind();
+  void release_draft(bool empty);
   // Under `--deterministic` (no deep lists) on the page pool, a request's own verify of 2+ rows runs its full visits'
   // attention on the row step's form (attn_rows) over a one-run row table, which its list copies from rows_host_ -
   // lone_rows writes that table for the selected request's `m` rows from `pos`, after flush_rows, before the replay.
@@ -323,12 +455,22 @@ class Engine {
   // (drop_all_runs: after a failed tp crossing, nothing of the step is committed).
   void drop_row_run();
   void drop_all_runs();
+  // a row step that was recorded or prepared but never submitted: its requests stand where they stood before it
+  void undo_rows_step();
   // Every buffer zeroed and the page table emptied: the first reset, and tp's recovery once every request is reset.
   void zero_all();
   // The selected request's pages for positions [from, upto) before a step writes them (take_pages); throws with
   // nothing written when the pool cannot cover them.
   void need_pages(uint32_t upto, const char* what, uint32_t from);
   void need_pages(uint32_t upto, const char* what) { need_pages(upto, what, committed_); }
+  // a kept list while it is recorded: dropped when the recording throws, so the next call records it anew
+  struct Recording {
+    std::unique_ptr<l0::CmdList>& list;
+    const int thrown = std::uncaught_exceptions();
+    ~Recording() {
+      if (std::uncaught_exceptions() > thrown) list.reset();
+    }
+  };
   // restores the selected request when a call that selects others leaves (by a throw too)
   struct KeepSelected {
     Engine& e;
@@ -340,6 +482,7 @@ class Engine {
   // The selected request's buffers (view_), and swapping its host-side state in and out of seqs_.
   void bind(uint32_t slot);
   void zero_slot();
+  void give_back(uint32_t keep);   // its pages behind the first `keep`, the rows it wrote there zeroed
   // the DFlash 2 drafter (dflash()): the block of 8 rows at ctrl pos (the anchor, 7 mask rows) through its
   // five layers, the target's int8 head over rows 1..7, the top 16 raw logits and the selector's capped walk - the
   // drafts into ctrl cur_token[1..7], the readback after the draft control; and the context of `rows` committed rows
@@ -367,7 +510,8 @@ class Engine {
     const uint32_t* pages = nullptr;
   };
   // A prompt pass of several requests (prefill_runs): one request's rows [row0, row0 + rows) of the pass, at its
-  // positions, its buffers (`view`) and the prompt end its drafter's rings reach back from.
+  // positions, its buffers (`view`) and `end`, where its drafter goes on from next, which its rings reach back from: at
+  // the rows' end or past it (PrefillRunIn::reach), so the request's position is position + rows.
   struct PassRun {
     uint32_t row0 = 0, rows = 0, position = 0, end = 0;
     View view;
@@ -391,6 +535,9 @@ class Engine {
     size_t visit = 0;
     uint32_t phase = 0;   // the visit's next part: 0 its attention, 1 its experts, 2 the rest of the visit
     bool gathered = false;   // tp, a split chunk: the part's glue ran and its rows crossed (the part's linears next)
+    bool sent_first = false;   // tp, a split chunk: the other card's rows of the experts' sum are recorded
+    const l0::SyncEventPool* late_rows = nullptr;   // tp: the k and v linears' rows arrive with its event `late` (Crossing::late)
+    uint32_t late = 0, card = 0;
     void *current = nullptr, *next = nullptr, *midpoint = nullptr, *prev_midpoint = nullptr;
     uint32_t finished = 0;
     const void* quantized = nullptr;
@@ -411,7 +558,19 @@ class Engine {
     // route rows
     std::array<std::pair<const void*, size_t>, 10> gather{};
     uint32_t ranges = 0;
+    // The ranges from here on are read only by the k and v linears: they cross last and are waited for there.
+    uint32_t late = 0;
+    bool has_late() const { return late && late < ranges; }
+    // The all-reduce of the experts: `part` holds the rows the other card sums; recording the walk again adds the rest
+    // while they cross.
+    bool more = false;
   };
+  // The rows of a split chunk's all-reduce (first, count) that card `rank` sums: the ones its glue and commit read
+  // (`half`). The other card sends it those.
+  static std::array<std::pair<uint32_t, uint32_t>, 2> tp_sum_rows(uint32_t rows, uint32_t half, uint32_t rank) {
+    if (rank == 0) return {{{0, half}, {rows - 3, 3}}};
+    return {{{half - 3, rows - half + 3}, {0, 0}}};
+  }
   // tp: the first row of a prompt chunk's glue that card 1 runs (card 0 the rows before it), 0 when the chunk is
   // too short to split: whole 8-row groups (ink_prefill_controller's), at least 64 rows.
   static uint32_t tp_split_rows(uint32_t rows) { return rows >= 64 ? rows / 2 / 8 * 8 : 0; }
@@ -438,7 +597,13 @@ class Engine {
   void rotate_int8_linears();
   void make_s4_experts();
   void copy_logits(uint32_t row, std::span<float> out);
+  dflash::PairHost pairs_;   // keep_draft_pairs
+  size_t hid_bytes(uint32_t rows) const;   // the selector's projection of `rows` rows, its slices one after another
   std::unique_ptr<TopLogits> top_;   // read_top_logits' kernels (made and warmed at load)
+  StepTopLogits step_top_;           // rows_top's
+  bool rows_top_ = false;
+  // The candidates' list behind a row step of `rows` rows, null without rows_top.
+  l0::CmdList* rows_top_list(uint32_t rows);
   void report_profile(const std::string& what, double wall);
   void profile_list(const std::string& what, std::function_ref<void(l0::CmdList&)> record);
   void linear(l0::CmdList& list, const std::string& name, uint32_t rows, const void* input, void* output);
@@ -487,6 +652,7 @@ class Engine {
   std::array<std::array<std::unique_ptr<l0::CmdList>, kRows>, kRows> commits_;
   std::array<std::unique_ptr<l0::CmdList>, kRows - 1> rounds_, deep_rounds_;   // step_drafted's list a draft count
   std::unique_ptr<l0::CmdList> plain_;                            // append's
+  bool deep_attn_ = false;
   std::array<size_t, kRows> target_launches_{};
   std::array<std::array<size_t, kRows>, kRows> commit_launches_{};
   uint32_t committed_ = 0, pending_ = 0;
@@ -503,12 +669,21 @@ class Engine {
   // the next chunks (the positions they read are final) and are joined before prefill() returns.
   bool overlap_kv_ = false;
   std::unique_ptr<l0::CmdList> kv_store_;
+  // the snapshots' copies outside such a hook (the copy engine, lazy; tp: each card's); snap_beside_: snap_beside
+  // The K/V rows have a list of their own: no later call rewrites them, so a call waits for the state's alone.
+  std::unique_ptr<l0::CmdList> snap_end_, snap_rows_;
+  l0::CmdList& snap_end();
+  l0::CmdList& snap_rows();
+  bool snap_beside_ = false;
   // one card, inside a store-only mid-prompt hook: save_state reads the shadow image (record_state_shadow), which
   // shadowed_ signals written.
   bool store_only_hook_ = true, shadow_ = false;
   std::unique_ptr<l0::SyncEvent> shadowed_;
   bool prefill_logits_ = false;
   uint32_t prefill_end_ = 0;   // the prompt being recorded ends here (the DFlash 2 drafter's in-window rows)
+  // The selected request's drafter rings emptied where a prompt call from `base` leaves rows out of them, for a drafter
+  // that goes on at `to` (runtime/tap_staging.h).
+  void empty_rings(uint32_t base, uint32_t to);
   // prefill_runs' ending runs, for prefill_head: each slot's prompt end and its head row of the pass (row UINT32_MAX:
   // none; the single run's head ran in its walk, `first` its id).
   struct PassHead {
@@ -540,7 +715,6 @@ class Engine {
   // `--parallel tp`: the other card's landing (its TpBuffers::tp_landing, written by this card's tp_mail) and the
   // waits' bound in flag loads; TpEngine sets both before any list is recorded.
   void* peer_landing_ = nullptr, *peer_landing_wide_ = nullptr;
-  uint32_t spin_limit_ = 0;
   // Several requests: the pool, the host page table ([slot][cap_pages_]), each request's state (the selected one's in
   // the members above), the full visits' rows a visit (max_len_ with one request, the pool's positions with several).
   std::optional<KvPool> pool_;
@@ -550,12 +724,18 @@ class Engine {
   int32_t row_run_ = -1;   // the selected request's (Seq::row_run)
   View view_;
   size_t ring_stride_ = 0, conv_kv_stride_ = 0, conv_h_stride_ = 0, draft_ring_stride_ = 0;   // bytes a request
-  // The row step: its lists (rows_target_[m - 1]), its Control and StepIo (after the requests'), the row table's host
+  // The row step: its lists (rows_target_[m - 1], and rows_many_ for a step of more than kMaxSeqs requests, whose
+  // attention launches a run for each: what a step of fewer costs does not depend on slots()), its Control and StepIo (after the requests'), the row table's host
   // image, the 16-row step's ids (wide_cur's then wide_out's image), the last step's runs awaiting their commit
   // (slot, first row, rows, accepted - 0 until committed or reset).
-  std::array<std::unique_ptr<l0::CmdList>, kStepRows> rows_target_, rows_commit_;
-  std::unique_ptr<l0::CmdList> draft_seqs_;
-  uint32_t* draft_table_ = nullptr;   // the batched draft's row table's host image, then the rows commit's
+  std::array<std::unique_ptr<l0::CmdList>, kStepRows> rows_target_, rows_many_, rows_context_;
+  std::unique_ptr<l0::CmdList> rows_commit_;
+  std::array<std::unique_ptr<l0::CmdList>, kDraftGroups> draft_seqs_;   // up to kMaxSeqs requests: a group's batched draft
+  // past kMaxSeqs requests: the sets of requests the batched drafts and the rows commits' contexts are recorded over, a
+  // set's list at its entry (more are kept than two rounds run, so no list still running is recorded over)
+  std::optional<RequestSets> sets_;
+  std::vector<std::unique_ptr<l0::CmdList>> set_lists_;
+  uint32_t* draft_table_ = nullptr;   // the batched draft's row tables' host image, then the rows commit's (table_at)
   Control* rows_ctrl_ = nullptr;
   StepIo* rows_io_ = nullptr;
   BatchRow* rows_host_ = nullptr;
@@ -564,9 +744,26 @@ class Engine {
   struct PendingRun {
     uint32_t slot, first, rows, accepted;
     bool done;
+    bool stored = false;   // its accepted rows are in the drafter's rings (context_table)
   };
   std::vector<PendingRun> rows_runs_;
+  struct CommitImage {   // the committed step's count and row table, as rows_commit_ copies them in
+    StepIo io;
+    BatchRow rows[kStepRows];
+  };
+  std::unique_ptr<l0::Mem> commit_image_;
+  bool commit_staged_ = false;
+  // The Controls the batched draft writes its ids into, a request each, in host memory: the requests' own are shared
+  // memory, which a list waiting on the card must not name while the host writes it.
+  std::unique_ptr<l0::Mem> draft_ids_;
+  std::vector<uint32_t> anchors_ = {0};   // set_anchor, a request each
+  HeldDraft held_;
+  std::unique_ptr<l0::Gate> gate_;
+  l0::Gate* closed_ = nullptr;   // the gate a draft waits at on this card (tp: the pair's, on the lead card): copy_logits
+  std::optional<l0::Fence> rows_fence_, held_fence_;   // a row step's submission, the draft's behind it
+  bool rows_top_read_ = false;   // rows_top_read
   bool recording_rows_ = false;   // record_target is recording the row step's walk
+  uint32_t recording_runs_ = 0;   // ... for a step of up to this many requests
 };
 
 }  // namespace runtime::inkling2

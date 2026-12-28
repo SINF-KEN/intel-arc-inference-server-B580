@@ -1,12 +1,10 @@
-// pf_moe_w4a8 - Qwen4-35B-A3B's and Flash-Next's (Q4_EXPERT_TABLE) MoE prefill: l0-int8's routed + shared gate||up as W4A8 (
-// revised 2026-11-12); a null W_sh skips the shared block's items (l0-int8 runs the shared
+// pf_moe_w4a8 - Qwen4-35B-A3B's and Flash-Next's (Q4_EXPERT_TABLE) MoE prefill: l0-int8's routed + shared gate||up as
+// W4A8; a null W_sh skips the shared block's items (l0-int8 runs the shared
 // expert bf16). The chunk's normed rows are quantised to int8 per token AND 64-k group (one fp32
 // scale a row and group, no rotation: the int4 weights are not rotated), gathered into sorted order with their
 // scales, then multiplied by the int4 expert blocks as the native s4 DPAS operand (the nibble xor 8 is the whole
 // weight conversion: exact), accumulated in int32 per 64-k group and rescaled in fp32 per group by the block's f16
-// group scale x the row's group scale. Down stays bf16 (pf_moe_q4gemm.cl). Probe and numerics:
-// the MoE block 0.90 % relL2 from f32 against today's l0-int8's
-// 1.02 %; the gate is the f32 judge).
+// group scale x the row's group scale. Down stays bf16 (pf_moe_q4gemm.cl). Lossy: judged by the f32 judge.
 //
 //   pf_quant_g64(x, xq, xs, C)                     grid (C), WG 32 x 16      x bf16 [C][K] -> int8 [C][K], fp32 [C][K/64]
 //   pf_moe_gather_i8g(xq, xs, hdr, row_tok, xg, xsg) grid (rows), WG 64      the sorted rows + their K/64 scales
@@ -74,6 +72,7 @@
 #define XG (INK_S4 ? 1 : G)   // the rows' scales a row
 
 #include "bf16.h"
+#include "i8_i4.h"
 #if !INK_S4
 inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
 #endif
@@ -187,12 +186,12 @@ __kernel void pf_moe_w4a8(__global const uint* restrict items, __global const uc
 #if INK_S4
 #pragma unroll
     for (int b = 0; b < NB; ++b) {
-      const int4 b0 = as_int4(vload4(0, wq[b]) ^ (uint4)(0x88888888u));
-      const int4 b1 = as_int4(vload4(1, wq[b]) ^ (uint4)(0x88888888u));
+      const W4K32 b0 = w4k32(as_int4(vload4(0, wq[b]) ^ (uint4)(0x88888888u)));
+      const W4K32 b1 = w4k32(as_int4(vload4(1, wq[b]) ^ (uint4)(0x88888888u)));
 #pragma unroll
       for (int a = 0; a < NA; ++a) {
-        ti[a][b] = intel_sub_group_i8_i4_matrix_mad_k32(as_short8(vload8(0, afrag + (uint)(8 * a))), b0, ti[a][b]);
-        ti[a][b] = intel_sub_group_i8_i4_matrix_mad_k32(as_short8(vload8(0, afrag + (uint)(32 + 8 * a))), b1, ti[a][b]);
+        ti[a][b] = i8_i4_mad(as_short8(vload8(0, afrag + (uint)(8 * a))), b0, ti[a][b]);
+        ti[a][b] = i8_i4_mad(as_short8(vload8(0, afrag + (uint)(32 + 8 * a))), b1, ti[a][b]);
       }
     }
 #if S4_GK < K
@@ -214,12 +213,12 @@ __kernel void pf_moe_w4a8(__global const uint* restrict items, __global const uc
       for (int r = 0; r < 8; ++r) xg[a][r] = xsg[(size_t)(mb + 8u * (uint)a + (uint)r) * G + g];
 #pragma unroll
     for (int b = 0; b < NB; ++b) {
-      const int4 b0 = as_int4(vload4(0, wq[b]) ^ (uint4)(0x88888888u));
-      const int4 b1 = as_int4(vload4(1, wq[b]) ^ (uint4)(0x88888888u));
+      const W4K32 b0 = w4k32(as_int4(vload4(0, wq[b]) ^ (uint4)(0x88888888u)));
+      const W4K32 b1 = w4k32(as_int4(vload4(1, wq[b]) ^ (uint4)(0x88888888u)));
 #pragma unroll
       for (int a = 0; a < NA; ++a) {
-        int8 t = intel_sub_group_i8_i4_matrix_mad_k32(as_short8(vload8(0, afrag + (uint)(8 * a))), b0, (int8)(0));
-        t = intel_sub_group_i8_i4_matrix_mad_k32(as_short8(vload8(0, afrag + (uint)(32 + 8 * a))), b1, t);
+        int8 t = i8_i4_mad(as_short8(vload8(0, afrag + (uint)(8 * a))), b0, (int8)(0));
+        t = i8_i4_mad(as_short8(vload8(0, afrag + (uint)(32 + 8 * a))), b1, t);
         acc[a][b] = fma(convert_float8(t), (float8)(sc[b]) * xg[a], acc[a][b]);
       }
     }

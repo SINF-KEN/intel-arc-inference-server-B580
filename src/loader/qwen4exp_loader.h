@@ -122,7 +122,7 @@ model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo
 // count, max_len within the trained 262144, the quantisation invariants (assert_quant_invariants +
 // check_quant_scan; quantization_config.group_size 64, the experts' scales g64), the forms from
 // the names, every name accounted for both ways, the plan (runtime::qwen4exp::plan + require_fits at the
-// default 1 GB reserve - the full model is refused when it does not fit). `layers_limit` > 0 loads only layers
+// default reserve - the full model is refused when it does not fit). `layers_limit` > 0 loads only layers
 // [0, layers_limit) (development mode; the later layers' tensors consumed by design, one note line). `mtp`
 // loads the MTP head (its bf16 experts RTN-quantised to int4 g64). The PLE table: q4_ple_dir(snapshot).
 // After: zero unconsumed tensors and each part's bytes equal to q4_device_weight_bytes. One report line per
@@ -138,7 +138,7 @@ model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo
 // through tp_fill_tier, else every expert resident); the final mixer and lm_head's vocabulary half (rows [124160 r,
 // + 124160), quantised per row: one card's rows' bytes) on both cards, the embedding in host RAM, the
 // PLE table pinned once with a pointer table on each card. Each part's bytes are the card plan's (runtime::qwen4exp::
-// tp_plan). The MTP head under tp is not built yet (refused by name). `kv8` (`--kv-cache int8`): the
+// tp_plan). The MTP head under tp is whole on one card. `kv8` (`--kv-cache int8`): the
 // descriptor's KV form (Qwen4ExpDesc::kv8), which every KV byte of the plan counts. `ple_ssd` (`--n-gram-location ssd`): the
 // PLE table's scales pinned, its q rows left in the snapshot's int8 folder and read on demand (ple_reader, opened
 // and probed here; a rotational disk refused) - the host fit counts the scales and the reader's row cache. `pf_int8`

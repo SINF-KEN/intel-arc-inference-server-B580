@@ -2,15 +2,14 @@
 // (int8 cache) - its one-sub-group-a-(head, row) form (PREP_SG, every engine binary) - against its work-group form (the
 // same command line plus PREP_SG=0, the `_SG0` twin tests/CMakeLists.txt builds), every output word, and both against a
 // host reference of the chain (the linear's bf16, the norm's 256-lane tree, RoPE read from the table at pos + m, the
-// rotation and quantiser of src/common/kv8.h): attn_q (and its int8 scales), the K / V rows and their scales, the
-// split chunk's bf16 rows (`_own`), on random qkv partials at the heads given on the command line. The chunks start at
+// rotation and quantiser of src/common/kv8.h): attn_q (and its int8 scales), the K / V rows and their scales, on random qkv partials at the heads given on the command line. The chunks start at
 // 65,280 (straddling 65,536), 65,536, 70,000 and 131,000 (to 131,072), wide and narrow; rows outside [pos, pos + C) keep
 // their canary, and a paged build's untouched pages too (its logical pages mapped backwards into a small pool). An
 // M-RoPE build (_MR, kernels/mrope.h) takes the rows' (t, h, w) as its last argument: three different positions a
 // row, each frequency's cos / sin read from its axis' row in the reference.
 //
 // usage: pf_attn_prep_sg_test <q-heads> <kv-heads> <variant>...
-//   a variant's name says its form: pf_attn_prep_kv8* the int8 cache (_I8S int8 q, _own the bf16 rows), else
+//   a variant's name says its form: pf_attn_prep_kv8* the int8 cache (_I8S int8 q), else
 //   pf_attn_prep_q16* (bf16 q) or pf_attn_prep (fp32 q and gate); _KVO the kv heads alone; _PG<page> paged; _MR the
 //   M-RoPE rows.
 #include <algorithm>
@@ -50,12 +49,11 @@ uint16_t rne(float f) { return common::f32_to_bf16(f); }
 
 struct Form {
   std::string name;
-  bool int8 = false, i8s = false, own = false, kvo = false, paged = false, q_fp32 = false, mr = false;
+  bool int8 = false, i8s = false, kvo = false, paged = false, q_fp32 = false, mr = false;
   explicit Form(const std::string& v) : name(v) {
     const auto has = [&](const char* s) { return v.find(s) != std::string::npos; };
     int8 = has("pf_attn_prep_kv8");
     i8s = has("_I8S");
-    own = has("_own");
     kvo = has("_KVO");
     paged = has("_PG");
     q_fp32 = !int8 && !has("_q16");
@@ -121,17 +119,16 @@ Case make_case(uint32_t pos, uint32_t C, bool paged, const std::vector<float>& r
 
 // Every buffer a writer touches, read back as bytes.
 struct Out {
-  std::vector<uint8_t> q, qs, gate, k, v, ks, vs, kr, vr;
+  std::vector<uint8_t> q, qs, gate, k, v, ks, vs;
   bool operator==(const Out& o) const {
-    return q == o.q && qs == o.qs && gate == o.gate && k == o.k && v == o.v && ks == o.ks && vs == o.vs && kr == o.kr &&
-           vr == o.vr;
+    return q == o.q && qs == o.qs && gate == o.gate && k == o.k && v == o.v && ks == o.ks && vs == o.vs;
   }
 };
 
 std::vector<uint8_t> canary(size_t n) { return std::vector<uint8_t>(n, kCanary); }
 
 Out run(Dev& d, const Form& f, bool sg, const Case& c) {
-  const size_t kv_rows = size_t(c.cache_rows) * kKv, own_rows = size_t(c.pos + c.C) * kKv;
+  const size_t kv_rows = size_t(c.cache_rows) * kKv;
   const size_t elt = f.int8 ? 1 : 2;
   Out o;
   o.q = canary(size_t(c.C) * kQ * kHD * 4);
@@ -141,8 +138,6 @@ Out run(Dev& d, const Form& f, bool sg, const Case& c) {
   o.v = canary(kv_rows * kHD * elt);
   o.ks = canary(f.int8 ? kv_rows * 2 : 0);
   o.vs = canary(f.int8 ? kv_rows * 2 : 0);
-  o.kr = canary(f.own ? own_rows * kHD * 2 : 0);
-  o.vr = canary(f.own ? own_rows * kHD * 2 : 0);
 
   l0::Mem ctrl(d.ctx, l0::MemKind::Shared, kCtrlWords * sizeof(uint32_t));
   uint32_t* w = ctrl.as<uint32_t>();
@@ -164,8 +159,6 @@ Out run(Dev& d, const Form& f, bool sg, const Case& c) {
   const void* ksb = dev(o.ks);
   const void* vsb = dev(o.vs);
   const void* qsb = dev(o.qs);
-  const void* krb = dev(o.kr);
-  const void* vrb = dev(o.vr);
   std::unique_ptr<l0::Mem> pgb, rpb;
   if (f.paged) pgb = std::make_unique<l0::Mem>(upload(d.ctx, d.imm, c.pages));
   if (f.mr) rpb = std::make_unique<l0::Mem>(upload(d.ctx, d.imm, c.pos3));
@@ -181,17 +174,13 @@ Out run(Dev& d, const Form& f, bool sg, const Case& c) {
     k.arg_ptr(a++, ksb);
     k.arg_ptr(a++, vsb);
     if (f.i8s) k.arg_ptr(a++, qsb);
-    if (f.own) {
-      k.arg_ptr(a++, krb);
-      k.arg_ptr(a++, vrb);
-    }
   }
   if (f.paged) k.arg_ptr(a++, pgb->ptr());
   if (f.mr) k.arg_ptr(a++, rpb->ptr());
   d.run(k, f.kvo ? kKv : kQ + kKv, c.C);
 
   size_t i = 0;
-  for (std::vector<uint8_t>* v : {&o.q, &o.gate, &o.k, &o.v, &o.ks, &o.vs, &o.qs, &o.kr, &o.vr})
+  for (std::vector<uint8_t>* v : {&o.q, &o.gate, &o.k, &o.v, &o.ks, &o.vs, &o.qs})
     if (!v->empty()) download(d.imm, *v, bufs[i++]);
   return o;
 }
@@ -206,8 +195,6 @@ Out reference(const Form& f, const Case& c, const Out& shape) {
   o.v = canary(shape.v.size());
   o.ks = canary(shape.ks.size());
   o.vs = canary(shape.vs.size());
-  o.kr = canary(shape.kr.size());
-  o.vr = canary(shape.vr.size());
   const uint32_t K_OFF = 2 * kQ * kHD, V_OFF = K_OFF + kKv * kHD;
   float x[kHD], red[kHD], nrm[kHD], out[kHD], y[kHD];
   for (uint32_t m = 0; m < c.C; ++m) {
@@ -284,17 +271,6 @@ Out reference(const Form& f, const Case& c, const Out& shape) {
       const uint16_t vs = kv8::encode(vf, reinterpret_cast<int8_t*>(&o.v[r * kHD]));
       std::memcpy(&o.ks[r * 2], &ks, 2);
       std::memcpy(&o.vs[r * 2], &vs, 2);
-      if (f.own) {
-        const size_t own = (size_t(c.pos + m) * kKv + h) * kHD;
-        float yk[kHD], yv[kHD];
-        kv8::rotate(out, yk);
-        kv8::rotate(vf, yv);
-        for (uint32_t i = 0; i < kHD; ++i) {
-          const uint16_t kb = rne(yk[i]), vb = rne(yv[i]);
-          std::memcpy(&o.kr[(own + i) * 2], &kb, 2);
-          std::memcpy(&o.vr[(own + i) * 2], &vb, 2);
-        }
-      }
     }
   }
   return o;
@@ -302,9 +278,9 @@ Out reference(const Form& f, const Case& c, const Out& shape) {
 
 // The first differing byte of each buffer, for the failure line.
 std::string first_diff(const Out& a, const Out& b) {
-  const char* names[] = {"attn_q", "q_scale", "attn_gate", "kv_k", "kv_v", "k_scale", "v_scale", "own_k", "own_v"};
-  const std::vector<uint8_t>* x[] = {&a.q, &a.qs, &a.gate, &a.k, &a.v, &a.ks, &a.vs, &a.kr, &a.vr};
-  const std::vector<uint8_t>* y[] = {&b.q, &b.qs, &b.gate, &b.k, &b.v, &b.ks, &b.vs, &b.kr, &b.vr};
+  const char* names[] = {"attn_q", "q_scale", "attn_gate", "kv_k", "kv_v", "k_scale", "v_scale"};
+  const std::vector<uint8_t>* x[] = {&a.q, &a.qs, &a.gate, &a.k, &a.v, &a.ks, &a.vs};
+  const std::vector<uint8_t>* y[] = {&b.q, &b.qs, &b.gate, &b.k, &b.v, &b.ks, &b.vs};
   std::string s;
   for (int i = 0; i < 9; ++i) {
     size_t n = 0, at = 0;

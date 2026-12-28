@@ -74,7 +74,7 @@ void linear_l0(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::De
     // B = the slab [K][1024] (ldb 1024); C = partials from column n0 (ldc N). gemm_l0 pads M.
     const GemmBatch b{M, sh.K, kNs, 1, sh.K, kNs, sh.N, 0, 0, 0};
     gemm_l0(cx, kc, b, x, slab, at_col(n0), /*transB=*/false, wide, bf16_out);
-    profile_wait(cx, Phase::kSlabGemm);      // splits the old `linear_l0` row in two
+    profile_wait(cx, Phase::kSlabGemm);      // the GEMM's own row, beside the dequant's
   }
 }
 

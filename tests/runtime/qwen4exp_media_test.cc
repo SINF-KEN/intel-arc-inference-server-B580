@@ -31,7 +31,7 @@
 //      the image run's row bit for bit (one call each; the distances printed)
 //   5. a request after set_media(null) and reset() gives step 1's text row bit for bit (nothing is held over)
 // Across modes the one-card image run's row is the bar for tp: kTol, or kNoise x the two modes' text runs apart.
-// kTol: the image cuts measured 0.0018 to 0.0033 on Qwen4-35B-A3B's 40 layers (bf16, one card and tp).
+// kTol: the image cuts are 0.0018 to 0.0033 apart on Qwen4-35B-A3B's 40 layers (bf16, one card and tp).
 #include <algorithm>
 #include <array>
 #include <cmath>

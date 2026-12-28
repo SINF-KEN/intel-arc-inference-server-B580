@@ -9,11 +9,11 @@
 // with no overlap on `buf`. Either failure gives a different number: a frozen
 // argument gives `N * step_0 = 0`, and an out-of-order or concurrent pair loses
 // or duplicates an increment. That is the empirical proof behind
-// `ZE_COMMAND_QUEUE_FLAG_IN_ORDER` in src/sycl/context.cc, and the property
+// `ZE_COMMAND_QUEUE_FLAG_IN_ORDER`, and the property
 // `gdn_chunk`'s ten launches rest on.
 //
 // `n` is a runtime bound, in keeping with the prefill family's rule that the
-// row count is never a `-D` (interfaces.md, "Layout conventions").
+// row count is never a `-D`.
 
 #define WG_CHAIN 256
 

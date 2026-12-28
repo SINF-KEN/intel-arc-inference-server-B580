@@ -6,11 +6,11 @@
 // including every bf16 rounding and every reduction tree, so the device can be
 // held to a few ulp rather than to a hand-waved tolerance. Every block below
 // has a twin in gdn_step.cl and the two must be edited together. The maths
-// itself is docs/03-models.md, "Layer math, verified against the modeling file"
+// itself is docs/03-models.md, "Layer math"
 // (the GDN block), which wins over any other text.
 //
 // ---------------------------------------------------------------------------
-// The tile mapping (stated identically in gdn_step.cl and docs/12-kernels.md)
+// The tile mapping (stated identically in gdn_step.cl)
 // ---------------------------------------------------------------------------
 // The kernel's grid is (48 heads, 4 chunks); work-group `(h, c)` owns state
 // columns `[32c, 32c+32)` of head `h` and is 256 work-items = **16 subgroups of
@@ -61,7 +61,7 @@
 //
 // `1.0f / sqrt(x)` rather than `rsqrt(x)`, and explicit `fma`, are the same two
 // spellings prep_ref.h pins, for the same reason (docs/12-kernels.md,
-// "Rounding discipline"). Every kernel is now built with
+// "Rounding discipline"). Every kernel is built with
 // `-cl-fp32-correctly-rounded-divide-sqrt` (cmake/ocloc.cmake), so `/` and
 // `sqrt` agree with the host bit for bit; `exp` and `log1p` do not - OpenCL
 // allows 3 and 2 ulp - and that slack is the whole reason this comparison has a

@@ -64,13 +64,12 @@ std::vector<uint32_t> question_spans(const Sequence& s) {
   return span;
 }
 
-void check_media(const Sequence& s, uint32_t audio_id, uint32_t hidden) {
+void check_media(const Sequence& s, uint32_t audio_id) {
   const size_t C = s.ids.size();
   size_t end = 0, rows = 0;
-  for (const runtime::PromptMedia::Rows& r : s.media) {
-    const size_t n = r.bf16.size() / hidden;
-    if (n == 0 || r.bf16.size() % hidden != 0)
-      throw std::invalid_argument("d1 pass: a media run's rows are not whole " + std::to_string(hidden) + "-wide rows");
+  for (const MediaRows& r : s.media) {
+    const size_t n = r.n;
+    if (n == 0) throw std::invalid_argument("d1 pass: a media run of no rows");
     if (r.at < end) throw std::invalid_argument("d1 pass: media runs overlap or are out of order");
     if (r.at + n > C) throw std::invalid_argument("d1 pass: a media run past the sequence");
     for (size_t i = r.at; i < r.at + n; ++i)
@@ -231,8 +230,7 @@ void Pass::linear(const Lin& w, const l0::Mem* x, uint32_t C, l0::Mem& out, bool
                {PtrArg(x->ptr()), PtrArg(signs(Kq).ptr()), PtrArg(xq_->ptr()), PtrArg(xs_->ptr()), arg_val(w.K)});
   const std::string gv = b16 ? "pf_gemm_i8_B16" : kernels::pf_gemm_i8_variant(silu);
   // in_proj, q||k||v||gate and gate||up (more than 8 column blocks): 128-row work-groups in groups of 8 row blocks,
-  // so a wave reads a weight column block once for 8 row blocks (probe_i8_tile, card 1, 4096 rows: gate||up 1.059 ->
-  // 0.998 ms, in_proj 0.476 -> 0.429); out / o_proj and w2 (8) by the table
+  // so a wave reads a weight column block once for 8 row blocks; out / o_proj and w2 (8) by the table
   const bool wide = N / kernels::kPfGemmI8WgN > 8;
   const uint32_t wgm = wide ? 128 : kernels::pf_gemm_i8_wg_m(Kq, N, Mp);
   l0::Kernel& gemm = kc_(wide         ? kernels::pf_gemm_i8_m128_rg8_variant(gv)
@@ -240,7 +238,7 @@ void Pass::linear(const Lin& w, const l0::Mem* x, uint32_t C, l0::Mem& out, bool
                                       : gv,
                          "pf_gemm_i8");
   // w2 at 256 rows (K 8192, 16 work-groups on 32 cores): K split over the cores in int32 slices, their sum scaled by
-  // pf_gemm_i8_skred - the same bytes (probe_i8_tile, card 1: 0.092 -> 0.060 ms)
+  // pf_gemm_i8_skred - the same bytes, faster
   const uint32_t wgs = Mp / wgm * (N / kernels::kPfGemmI8WgN);
   if (wgm == 128 && Kq >= 8192 && wgs < kernels::kBuiltXeCores) {
     const uint32_t splits = kernels::kBuiltXeCores / wgs;
@@ -267,7 +265,7 @@ size_t Pass::scratch_bytes(const model::Lfm3Desc& d, uint32_t rows, uint32_t hea
   const size_t R = pad256(rows), H = d.hidden, hr = head_rows == 0 ? 0 : pad256(head_rows);
   const size_t q8 = w8a8 ? R * 8192 + R * 4 + kSplitKBytes : 0;
   return R * 4 + R * H * 2 * 3 /* resid, x, y */ + R * 3 * H * 4 + R * d.inter * 2 + R * d.q_n() * 2 +
-         R * d.kv_n() * 2 * 2 + R * d.q_heads * 4 + R * 8 + size_t(kl::kG) * kMaxRows * 4 +
+         R * d.kv_n() * 2 * 2 + R * d.q_heads * 4 + R * 8 + R * 16 /* seg */ + size_t(kl::kG) * kMaxRows * 4 +
          hr * H * 2 + hr * d.vocab * 4 + q8 +
          (hr == 0 ? 0 : size_t(d.vocab) * (H * 2 + 4));   // the asked ids and their embedding rows: at most the vocabulary
 }
@@ -319,46 +317,84 @@ void Pass::reserve(uint32_t rows) {
 }
 
 Answer Pass::run(const Sequence& s) {
-  const uint32_t C = uint32_t(s.ids.size()), H = d_.hidden, M = kMaxRows, G = kl::kG;
-  if (C == 0 || C > kMaxRows) throw std::invalid_argument("d1 pass: 1 to 65536 tokens a sequence");
-  for (uint32_t r : s.slot_rows)
-    if (r >= C) throw std::invalid_argument("d1 pass: a slot row past the sequence");
-  for (uint32_t r : s.head_rows)
-    if (r >= C) throw std::invalid_argument("d1 pass: a head row past the sequence");
-  const bool asked = !s.head_ids.empty();
-  if (asked && s.head_ids.size() != s.head_rows.size())
-    throw std::invalid_argument("d1 pass: head_ids needs one list a head row");
-  // the head's columns: the asked ids, each once, or the whole vocabulary
-  std::vector<uint32_t> cols;
-  for (const auto& ids : s.head_ids)
-    for (uint32_t id : ids) {
-      if (id >= d_.vocab) throw std::invalid_argument("d1 pass: an asked id past the vocabulary");
-      cols.push_back(id);
+  const Sequence* one = &s;
+  return std::move(run(std::span<const Sequence* const>(&one, 1)).front());
+}
+
+std::vector<Answer> Pass::run(std::span<const Sequence* const> seqs) {
+  const uint32_t H = d_.hidden, M = kMaxRows, G = kl::kG, n = uint32_t(seqs.size());
+  if (n == 0) throw std::invalid_argument("d1 pass: no sequence");
+  // several sequences one after another in the rows: the kernels that read across rows take their SEGS builds and
+  // stop at each row's sequence (seg [C][4]: its first row, its end, the end of its state, spare), so each sequence's
+  // rows are its own pass's bytes (lfm3_pass_packed_test); one sequence keeps the plain builds
+  const bool segs = n > 1;
+  std::vector<uint32_t> row0(n + 1, 0);   // sequence i's rows [row0[i], row0[i + 1])
+  for (uint32_t i = 0; i < n; ++i) {
+    const Sequence& s = *seqs[i];
+    const uint32_t C = uint32_t(s.ids.size());
+    if (C == 0 || C > kMaxRows) throw std::invalid_argument("d1 pass: 1 to 65536 tokens a sequence");
+    for (uint32_t r : s.slot_rows)
+      if (r >= C) throw std::invalid_argument("d1 pass: a slot row past the sequence");
+    for (uint32_t r : s.head_rows)
+      if (r >= C) throw std::invalid_argument("d1 pass: a head row past the sequence");
+    if (!s.head_ids.empty() && s.head_ids.size() != s.head_rows.size())
+      throw std::invalid_argument("d1 pass: head_ids needs one list a head row");
+    if (s.state_rows > C) throw std::invalid_argument("d1 pass: state rows past the sequence");
+    for (uint32_t id : s.ids)
+      if (id >= d_.vocab) throw std::invalid_argument("d1 pass: a token id past the vocabulary");
+    for (const auto& ids : s.head_ids)
+      for (uint32_t id : ids)
+        if (id >= d_.vocab) throw std::invalid_argument("d1 pass: an asked id past the vocabulary");
+    if (!s.media.empty()) {
+      if (audio_id_ == 0) throw std::invalid_argument("d1 pass: media rows, and " + d_.name + " has no audio encoder");
+      check_media(s, audio_id_);
     }
+    row0[i + 1] = row0[i] + C;
+  }
+  const uint32_t C = row0[n];
+  if (C > kMaxRows) throw std::invalid_argument("d1 pass: the sequences together past 65536 tokens");
+  // the rows: ids, question spans (absolute), the row table, the head rows
+  std::vector<uint32_t> ids, span, seg, head_rows;
+  ids.reserve(C);
+  span.reserve(size_t(C) * 2);
+  if (segs) seg.reserve(size_t(C) * 4);
+  for (uint32_t i = 0; i < n; ++i) {
+    const Sequence& s = *seqs[i];
+    const uint32_t g0 = row0[i];
+    ids.insert(ids.end(), s.ids.begin(), s.ids.end());
+    for (uint32_t v : question_spans(s)) span.push_back(v + g0);
+    for (uint32_t r = 0; segs && r < s.ids.size(); ++r) seg.insert(seg.end(), {g0, row0[i + 1], g0 + s.state_len, 0u});
+    for (uint32_t r : s.head_rows) head_rows.push_back(r + g0);
+  }
+  // the head's columns: every head row's asked ids, each once, when every sequence with head rows asks; else the
+  // whole vocabulary, an asked id read from its column (each logit the whole head's: its column's sums in the same
+  // order)
+  bool asked = false, whole = false;
+  for (const Sequence* q : seqs)
+    if (!q->head_rows.empty()) (q->head_ids.empty() ? whole : asked) = true;
+  asked = asked && !whole;
+  std::vector<uint32_t> cols;
+  for (const Sequence* q : seqs)
+    for (const auto& a : q->head_ids) cols.insert(cols.end(), a.begin(), a.end());
   std::sort(cols.begin(), cols.end());
   cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
-  if (s.state_rows > C) throw std::invalid_argument("d1 pass: state rows past the sequence");
-  for (uint32_t id : s.ids)
-    if (id >= d_.vocab) throw std::invalid_argument("d1 pass: a token id past the vocabulary");
-  const std::vector<uint32_t> span = question_spans(s);
-  if (!s.media.empty()) {
-    if (audio_id_ == 0) throw std::invalid_argument("d1 pass: media rows, and " + d_.name + " has no audio encoder");
-    check_media(s, audio_id_, H);
-  }
   reserve(C);
+  if (segs && (!seg_ || seg_->size() < seg.size() * 4))
+    seg_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device, size_t(pad256(C)) * 16);
   l0::CmdList imm = l0::CmdList::immediate(ctx_);
-  imm.copy(ids_->ptr(), s.ids.data(), size_t(C) * 4);
+  imm.copy(ids_->ptr(), ids.data(), size_t(C) * 4);
   imm.copy(span_->ptr(), span.data(), span.size() * 4);
+  if (segs) imm.copy(seg_->ptr(), seg.data(), seg.size() * 4);
   // the head: x [pad256(nh)][H] against the tied embedding's N rows (the vocabulary, or the asked ids'), ldc a row
-  const uint32_t nh = uint32_t(s.head_rows.size()), N = asked ? uint32_t(cols.size()) : d_.vocab,
+  const uint32_t nh = uint32_t(head_rows.size()), N = asked ? uint32_t(cols.size()) : d_.vocab,
                  ldc = asked ? pad256(N) : d_.vocab;
   const bool head = nh != 0 && N != 0;
   auto grow = [&](std::unique_ptr<l0::Mem>& m, size_t bytes) {
     if (!m || m->size() < bytes) m = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device, bytes);
   };
   if (head) {   // head_idx_: the head rows, then the asked ids
-    std::vector<uint32_t> idx = s.head_rows;
-    idx.insert(idx.end(), cols.begin(), cols.end());
+    std::vector<uint32_t> idx = head_rows;
+    if (asked) idx.insert(idx.end(), cols.begin(), cols.end());
     grow(head_idx_, idx.size() * 4);
     grow(head_x_, size_t(pad256(nh)) * H * 2);
     grow(logits_, size_t(pad256(nh)) * ldc * 4);
@@ -376,12 +412,18 @@ Answer Pass::run(const Sequence& s) {
   const auto t0 = std::chrono::steady_clock::now();
   auto go = [&](const std::string& v, const char* e, uint32_t gx, uint32_t gy, uint32_t gz,
                 std::initializer_list<prefill::KernelArg> args) { cx_.launch(kc_(v, e), gx, gy, gz, args); };
+  // a SEGS build's launch: `args`, then the row table
+  auto go_seg = [&](const std::string& v, const char* e, uint32_t gx, uint32_t gy, uint32_t gz,
+                    std::initializer_list<prefill::KernelArg> args) {
+    std::vector<prefill::KernelArg> a(args);
+    if (segs) a.push_back(PtrArg(seg_->ptr()));
+    cx_.launch(kc_(v, e), gx, gy, gz, std::span<const prefill::KernelArg>(a));
+  };
   auto norm = [&](const l0::Mem& w) {
     go(kl::norm_variant(), "kol_norm_finish", kl::kNormW, C, 1,
        {PtrArg(sumsq_r_->ptr()), PtrArg(resid_->ptr()), PtrArg(w.ptr()), PtrArg(x_->ptr())});
   };
-  // the fused norms below 1024 rows with 4 sub-groups a 1024-block (more lanes a row: the 47 W8A8 sandwiches at 200
-  // rows 1.08 -> 0.41 ms, card 1), from 1024 rows 1 (4096: 8.37 against 8.28 ms, 16384: 29.3 against 30.4)
+  // the fused norms below 1024 rows with 4 sub-groups a 1024-block (more lanes a row), from 1024 rows 1
   const unsigned hsg = C < 1024 ? 4 : 1;
   // W8A8: in_proj, q||k||v||gate, out / o_proj and w2 stored as bf16 for the conv, the attention prep and the sandwich
   // (half the bytes written and read; the same words those readers made of the fp32 sums)
@@ -402,8 +444,9 @@ Answer Pass::run(const Sequence& s) {
   stage("embed");
   go(kl::embed_variant(), "pf_embed_gather", 1, C, 1,
      {PtrArg(ids_->ptr()), PtrArg(embed_->ptr()), PtrArg(resid_->ptr()), arg_val(C)});
-  for (const runtime::PromptMedia::Rows& r : s.media)   // the audio rows over their runs' embedding
-    cx_.copy(resid_->as<uint16_t>() + size_t(r.at) * H, r.bf16.data(), r.bf16.size_bytes());
+  for (uint32_t i = 0; i < n; ++i)
+    for (const MediaRows& r : seqs[i]->media)   // the audio rows over their runs' embedding
+      cx_.copy(resid_->as<uint16_t>() + (size_t(row0[i]) + r.at) * H, r.bf16.get(), size_t(r.n) * H * 2);
   stage("norm");
   if (w8a8_) {
     go(kl::norm_quant_variant(false, hsg), "pf_res_norm_quant", 1, C, 1,
@@ -420,40 +463,37 @@ Answer Pass::run(const Sequence& s) {
       stage("conv_in");
       linear(L.mix_in, xin, C, *part_, false, b16);
       stage("conv");
-      // W8A8: out_proj's operand rotated and quantised by the conv itself (lfm3_kernels_test --bench-quant-fold, card
-      // 1, conv + pf_quant_had -> fused: 200 rows 14.5 -> 9.3 us at 4, 1k 55.7 -> 34.5 at 1, 4k 299.3 -> 167.5, 16k
-      // 1270.2 -> 659.4), 4 sub-groups a block below 8k rows (the taps tap-major and the hardware bf16 convert, 1 / 4:
-      // 1k 26.7 / 27.0, 4k 147.1 / 135.5, 16k 523.9 / 536.9)
+      // W8A8: out_proj's operand rotated and quantised by the conv itself, 4 sub-groups a block below 8k rows (the taps
+      // tap-major and the hardware bf16 convert)
       if (w8a8_)
-        go(kl::conv_quant_variant(C < 8192 ? 4 : 1), "lfm3_short_conv_quant", 1, C, 1,
+        go_seg(kl::conv_quant_variant(C < 8192 ? 4 : 1, segs), "lfm3_short_conv_quant", 1, C, 1,
            {PtrArg(part_->ptr()), PtrArg(L.conv_taps->ptr()), PtrArg(signs(H).ptr()), PtrArg(xq_->ptr()),
             PtrArg(xs_->ptr())});
       else
-        go(kl::conv_variant(b16), "lfm3_short_conv", H / kl::kConvWg, C, 1,
+        go_seg(kl::conv_variant(b16, segs), "lfm3_short_conv", H / kl::kConvWg, C, 1,
            {PtrArg(part_->ptr()), PtrArg(L.conv_taps->ptr()), PtrArg(y_->ptr()), arg_val(C)});
     } else {
       const bool sliding = L.kind == model::Lfm3Layer::Sliding;
       stage("qkvg");
       linear(L.mix_in, xin, C, *part_, false, b16);
       stage("attn_prep");
-      // one sub-group a head, q out as bf16 (lfm3_kernels_test --bench-prep, card 1: 4k rows 102.8 us, 85 % of its
-      // bytes at 600 GB/s; one work-group a head and fp32 q: 327 us)
-      go(kl::attn_prep_variant(b16), "kol_attn_prep", 1, C, 1,
+      // one sub-group a head, q out as bf16
+      go_seg(kl::attn_prep_variant(b16, segs), "kol_attn_prep", 1, C, 1,
          {PtrArg(ctrl_->ptr()), PtrArg(part_->ptr()), PtrArg(L.qk_norm->ptr()),
           PtrArg((sliding ? rope_sliding_ : rope_full_)->ptr()), PtrArg(aq_->ptr()), PtrArg(k_->ptr()),
           PtrArg(v_->ptr()), PtrArg(gate_->ptr())});
       stage(sliding ? "flash_sliding" : "flash_full");
-      // the query in the lane, 16 rows a sub-group (lfm3_kernels_test --bench-flash, card 1, the window against the
-      // 8-row form: 1k rows 103.8 -> 69.1 us, 4k 436.2 -> 309.5, 16k 1831.8 -> 1129.2); bf16's window keeps the 8-row
-      // form: its sum order there leaves the 60 golden requests 3 decisions off fp32 (5 on the query-in-the-lane walk),
-      // W8A8 6 -> 5 on it
+      // the query in the lane, 16 rows a sub-group, faster than the 8-row form; bf16's window keeps the 8-row
+      // form, whose sum order is closer to fp32 there
       const bool qlane = !sliding || w8a8_;
       const uint32_t rpw = qlane ? kl::kSetRpw : kl::kRpw;
-      go(!sliding ? kl::flash_set_variant(false) : w8a8_ ? kl::flash_window_variant() : kl::flash_variant(true),
-         "kol_pf_flash_attn", (C + rpw - 1) / rpw,
+      go_seg(!sliding ? kl::flash_set_variant(false, segs)
+             : w8a8_  ? kl::flash_window_variant(segs)
+                      : kl::flash_variant(true, segs),
+             "kol_pf_flash_attn", (C + rpw - 1) / rpw,
          d_.kv_heads, d_.q_heads / d_.kv_heads / kl::kHpw,
          {PtrArg(aq_->ptr()), PtrArg(k_->ptr()), PtrArg(v_->ptr()), PtrArg(y_->ptr()), arg_val(0u), arg_val(C),
-          arg_val(s.state_len), PtrArg(span_->ptr()), PtrArg(gate_->ptr())});
+          arg_val(segs ? 0u : seqs[0]->state_len), PtrArg(span_->ptr()), PtrArg(gate_->ptr())});
     }
     stage(L.kind == model::Lfm3Layer::Conv ? "conv_out" : "o_proj");
     linear(L.mix_out, w8a8_ && L.kind == model::Lfm3Layer::Conv ? nullptr : y_.get(), C, *part_, false, b16);
@@ -484,33 +524,45 @@ Answer Pass::run(const Sequence& s) {
                      logits_->as<float>(), true);
   }
   cx_.wait();
-  Answer out;
-  out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  std::map<std::pair<std::string, std::string>, std::pair<size_t, double>> profile;
   const auto metrics = cx_.take_launch_metrics();
   for (size_t i = 0, st = 0; i < metrics.each.size(); ++i) {
     while (st + 1 < stages.size() && stages[st + 1].first <= i) ++st;
-    auto& e = out.profile[{stages[st].second, metrics.each[i].first}];
+    auto& e = profile[{stages[st].second, metrics.each[i].first}];
     ++e.first;
     e.second += metrics.each[i].second;
   }
-  out.slot_hidden.resize(s.slot_rows.size() * H);
-  for (size_t j = 0; j < s.slot_rows.size(); ++j)
-    imm.copy(out.slot_hidden.data() + j * H, x_->as<uint16_t>() + size_t(s.slot_rows[j]) * H, size_t(H) * 2);
-  out.state_hidden.resize(size_t(s.state_rows) * H);
-  if (s.state_rows != 0) imm.copy(out.state_hidden.data(), x_->ptr(), out.state_hidden.size() * 2);
+  std::vector<float> lg;
   if (head) {
-    std::vector<float> lg(size_t(nh) * ldc);
+    lg.resize(size_t(nh) * ldc);
     imm.copy(lg.data(), logits_->ptr(), lg.size() * 4);
-    if (!asked) {
-      out.logits.resize(lg.size());
-      for (size_t i = 0; i < lg.size(); ++i) out.logits[i] = common::f32_to_bf16(lg[i]);
+  }
+  std::vector<Answer> outs(n);
+  for (uint32_t i = 0, j0 = 0; i < n; j0 += uint32_t(seqs[i]->head_rows.size()), ++i) {
+    const Sequence& s = *seqs[i];
+    const size_t g0 = row0[i];
+    Answer& out = outs[i];
+    out.ms = ms;   // the whole pass's
+    out.profile = profile;
+    out.slot_hidden.resize(s.slot_rows.size() * H);
+    for (size_t j = 0; j < s.slot_rows.size(); ++j)
+      imm.copy(out.slot_hidden.data() + j * H, x_->as<uint16_t>() + (g0 + s.slot_rows[j]) * H, size_t(H) * 2);
+    out.state_hidden.resize(size_t(s.state_rows) * H);
+    if (s.state_rows != 0) imm.copy(out.state_hidden.data(), x_->as<uint16_t>() + g0 * H, out.state_hidden.size() * 2);
+    if (!head) continue;
+    const uint32_t nj = uint32_t(s.head_rows.size());
+    if (s.head_ids.empty()) {
+      out.logits.resize(size_t(nj) * ldc);
+      for (size_t k = 0; k < out.logits.size(); ++k) out.logits[k] = common::f32_to_bf16(lg[size_t(j0) * ldc + k]);
     }
-    for (uint32_t j = 0; asked && j < nh; ++j)
+    for (uint32_t j = 0; !s.head_ids.empty() && j < nj; ++j)
       for (uint32_t id : s.head_ids[j])
         out.logits.push_back(common::f32_to_bf16(
-            lg[size_t(j) * ldc + size_t(std::lower_bound(cols.begin(), cols.end(), id) - cols.begin())]));
+            lg[size_t(j0 + j) * ldc +
+               (asked ? size_t(std::lower_bound(cols.begin(), cols.end(), id) - cols.begin()) : size_t(id))]));
   }
-  return out;
+  return outs;
 }
 
 }  // namespace runtime::lfm3

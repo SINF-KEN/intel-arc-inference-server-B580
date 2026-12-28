@@ -158,7 +158,7 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
   auto deq = [&](uint32_t n0) {
     cx.launch(dq, kNs / 16, K / 64, 1, {PtrArg(dw.ptr()), PtrArg(scales), PtrArg(slab.ptr()), arg_val(n0)});
   };
-  // pf_gemm itself (gemm_l0 now hands M <= kPfSmallMaxRows to pf_gemm_small): gemm_l0's launch
+  // pf_gemm itself (gemm_l0 hands M <= kPfSmallMaxRows to pf_gemm_small): gemm_l0's launch
   l0::Kernel& big = kc(sh.silu ? kernels::pf_gemm_silu_variant() : kernels::pf_gemm_variant(false), "pf_gemm");
   auto g256 = [&](uint32_t M, uint32_t n0, l0::Mem& o) {
     const uint32_t Mp = pad256(M), lda = K, ldb = kNs;
@@ -208,7 +208,7 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
   for (uint32_t M : rows) {
     arms.push_back({"l0", M, [&, M] { for (uint32_t n0 = 0; n0 < N; n0 += kNs) { deq(n0); g256(M, n0, out_a); } }});
     arms.push_back({"dq", M, [&] { for (uint32_t n0 = 0; n0 < N; n0 += kNs) deq(n0); }});
-    // the production walk as it is now: gemm_l0 picks the tile (pf_small_tile)
+    // the production walk: gemm_l0 picks the tile (pf_small_tile)
     arms.push_back({"l0_now", M, [&, M] { for (uint32_t n0 = 0; n0 < N; n0 += kNs) { deq(n0); gnow(M, n0, out_b); } }});
     arms.push_back({"g256", M, [&, M] { for (uint32_t n0 = 0; n0 < N; n0 += kNs) g256(M, n0, out_a); }});
     for (const Small& v : smalls)

@@ -1,4 +1,4 @@
-// review: a tensor-parallel card's descriptor, plan and kernel names - host only.
+// A tensor-parallel card's descriptor, plan and kernel names - host only.
 //
 //   desc    model::tp_card_desc(qwen38, crossing) against the per-card table: heads, widths, every
 //           linear's K / N / S / layout (the row-parallel S halved under slices, kept under folded), a||b's padding,
@@ -22,6 +22,7 @@
 #include "runtime/buffer_sizes.h"
 #include "runtime/control.h"
 #include "runtime/memory_plan.h"
+#include "runtime/prefill_chunks.h"
 #include "runtime/tp_plan.h"
 #include "runtime/tp_protocol.h"
 
@@ -96,7 +97,7 @@ void check_prefill() {
   CHECK(runtime::tp_prefill_chunks(4096, 1904, 2048, 2048, 6144, true) == (C{{4096, 960}, {5056, 896}, {5952, 48}}));
   CHECK(runtime::tp_prefill_chunks(0, 6000, 2048, 2048, 0, true) ==
         (C{{0, 2048}, {2048, 2048}, {4096, 960}, {5056, 896}, {5952, 48}}));
-  CHECK(runtime::tp_prefill_chunks(0, 7000, 2048, 2048, 1, true) ==   // TpEngine's
+  CHECK(runtime::tp_prefill_chunks(0, 7000, 2048, 2048, 1, true) ==   // TpEngine's: the last block end, then the grid point
         (C{{0, 2048}, {2048, 2048}, {4096, 1024}, {5120, 1024}, {6144, 448}, {6592, 384}, {6976, 24}}));
   CHECK(dies([] { runtime::tp_prefill_chunks(0, 10, 1000); }));   // a chunk off the 64-grid
   // The prefill plan: the one-card scratch term at the card's shapes plus the TP buffers (one 2048-row residual,
@@ -180,7 +181,8 @@ int main() {
       dr.window = 4096;
       const runtime::MemoryPlan mp = runtime::tp_card_plan(d, c, 16384, size_t(11e9), runtime::KvCache::Bf16,
                                                            runtime::PrefillPath{}, false, dr);
-      CHECK_EQ(mp.drafter_taps, runtime::TapVerifyDims::prefill_taps_bytes(d, 5, 4096) + size_t(255) * 5 * d.hidden * 2);
+      CHECK_EQ(mp.drafter_taps, runtime::TapVerifyDims::prefill_taps_bytes(d, 5, 4096) +
+                                     size_t(runtime::kRestoreGrid + runtime::kGridMargin + 255) * 5 * d.hidden * 2);
     }
     const runtime::tp::Layout L = runtime::tp::layout(d, c);
     CHECK_EQ(L.s_msg, c == model::TpCrossing::Slices ? 2u : 1u);

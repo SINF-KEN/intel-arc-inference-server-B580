@@ -31,7 +31,7 @@ it was accepted; censored anchors are skipped - with how many samples each cell 
   ids as written for Qwen4-35B-A3B: the same vocabulary and chat turns, the thinking-off prompt ending in
   Qwen4's bare <think></think> where Qwen3.8's template puts blank lines inside and after) ->
   src/server/qwen38_dflash2_calib_seed.h, built as qwen4's (every position measured, sparse cells pooled).
-Re-run on the box: the committed header is byte for byte what this writes.
+The committed header is byte for byte what this writes.
 """
 import os
 import sys

@@ -49,7 +49,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 GOLDEN = ("prose", "code", "cjk")
 TOOLCALL = ("t1_define-box", "t3_rename-loader", "t5_test-step", "t2_explain-openai", "t6_usage-rotation")
 SEED = 4242
-PREFIX_LINE = re.compile(r"^prefix: slot \d+ kind (\w+) restart (\d+) of (\d+)")
+PREFIX_LINE = re.compile(r"^prefix: (?:slot \d+ )?kind (\w+) restart (\d+) of (\d+)")
 
 
 def prompts():

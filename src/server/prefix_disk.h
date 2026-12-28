@@ -54,6 +54,7 @@ struct DiskMeta {
   uint64_t kv_bytes = 0;         // its KV region
   bool head = false;             // the state region ends with a head image
   bool anywhere = false;         // a restore point off the grid (PrefixCache::reserve's `anywhere`)
+  uint32_t ring_from = 0;        // PrefixCache::reserve's `ring_from`
   std::vector<uint32_t> ids;     // ids [begin, end), exact (full u32: an image position's key may be >= 2^31)
 };
 
@@ -77,6 +78,11 @@ uint64_t disk_build_hash(const std::string& kernel_dir);
 // `snapshot` (config.json, the safetensors index, the weights; the hub's links followed). A local directory's path
 // stays the same when weights are exported into it again; these do not.
 uint64_t disk_snapshot_hash(const std::string& snapshot);
+// The serve flags' part of it, those that change the numbers an entry holds: `prefill_backend` and `layers` as given
+// ("" when not), and --deterministic, under which an engine computes other blocks (an int8 prompt pass at every
+// width, the one-pass attention) and the store keeps no block decode wrote. Each is named only when set, so a server
+// without them keeps the namespace it has.
+std::string disk_flags_identity(const std::string& prefill_backend, const std::string& layers, bool deterministic);
 // Free bytes on the filesystem holding `dir`, and the bytes `dir` already holds (every namespace).
 uint64_t disk_free_bytes(const std::string& dir);
 uint64_t disk_held_bytes(const std::string& dir);
@@ -93,7 +99,7 @@ class PrefixDisk {
   // what to do when it cannot.
   PrefixDisk(const DiskConfig& cfg, const DiskIdentity& id);
   // Writes what is queued, then stops the threads: at most what the RAM tier holds, every queued entry being one of
-  // its entries (the queue's limits bound the stores' steady flow; a prefill's held-back entries pass them, write()).
+  // its entries (the queue's limits bound the stores' steady flow; a prompt's entries pass them, write()).
   ~PrefixDisk();
   PrefixDisk(const PrefixDisk&) = delete;
   PrefixDisk& operator=(const PrefixDisk&) = delete;
@@ -108,8 +114,8 @@ class PrefixDisk {
 
   // Queues `state` (meta.state_bytes) and `kv` (meta.kv_bytes) to be written as `name`; both stay valid and
   // unchanged until reap() returns `token`. False when it was skipped: the queue is full or the entry is larger
-  // than the cap (said once). `past_queue`: queued whatever the queue holds and not counted in it - the entries a
-  // prefill held back until its copies had landed (PrefixCache::hold_writes) arrive all at once at its end (a
+  // than the cap (said once). `past_queue`: queued whatever the queue holds and not counted in it - a prompt's
+  // entries come as fast as its calls (a
   // 70,925-id prompt's are 2.8 GB), while the queue's limits are there for a disk slower than a steady flow of stores;
   // the RAM tier already bounds them (and so what a shutdown may have to write out besides the queue).
   bool write(const std::string& name, const DiskMeta& meta, const void* state, const void* kv, void* token,

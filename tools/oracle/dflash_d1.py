@@ -15,20 +15,15 @@ The reference gate's bars, per draft row:
   sets    the engine's 16 candidates equal the reference's, tie-aware and noise-aware: an id only one side has must
           sit within max(1e-3, 1e-4 x |v|, d_row) of the reference's 16th logit, where d_row is that row's own
           engine-vs-reference logit difference (the largest |engine unary - reference unary| over the row's common
-          candidates). The noise term is a decision (2026-10-27, the spirit of the MoE gates' f32-judge
-          near-tie): measured on the card every set miss was a swap at the 16th place, the swapped id a
-          median 0.012 (max 0.09) logits from the reference's 16th logit, while the engine's logits (bf16 GEMV inputs)
-          differ from the fp32 reference's by a median 0.078 a row - against a fixed window of ~1.4e-3.
+          candidates). The noise term: a set miss is a swap at the 16th place, and the engine's logits (bf16 GEMV
+          inputs) differ from the fp32 reference's by a median 0.078 a row.
           The ties used are printed: all of them, and those only the row's difference excused.
   scores  per draft the realized scores' cosine (aligned by candidate id) >= 0.9999 (bf16 drafter) / 0.999 (int8)
   walk    the K draft ids equal (T = 0); a split whose selector-score margin is within max(the row's own
           engine-vs-reference score noise, 1 bf16 ulp of the top score) is a near-tie, the cosine then over the
-          rows before the split only (the 6 splits measured were 0.005-0.09 at noise
-          0.03-0.12, scores 12-36). WALK_TIE_NOISE_X scales the row's noise in that window: 1 (as ruled 2026-10-29)
-          until the measurement of the 2026-11-07 decision confirms the 2x widening (the constant's comment)
+          rows before the split only. WALK_TIE_NOISE_X (2) scales the row's noise in that window
 A draft passes on walk and scores; a top-16 set miss beyond the tie window is reported but passes when the walk
-is equal and the scores' cosine meets its bar (the misses measured were 16th-place swaps
-0.007-0.01 logits past d_row, cosine 0.999996). Exit 0 when every draft passes. Prints a table (and writes it to --md).
+is equal and the scores' cosine meets its bar. Exit 0 when every draft passes. Prints a table (and writes it to --md).
 """
 from __future__ import annotations
 
@@ -64,12 +59,8 @@ def cosine(a, b) -> float:
 
 
 # The walk near-tie's noise factor: a split is a near-tie when its margin is within max(WALK_TIE_NOISE_X x the row's
-# own engine-vs-reference score noise, 1 bf16 ulp of the top score).
-# Measured 2026-11-07 (r54.d1_ref: one int8 draft, a4/t2_explain-step p 1042, splits at a 0.004 dead heat after
-# GEMM change, cosine 0.9999979): measure that draft first, then widen the window to twice the row's noise if the measurement confirms it is a rounding split.
-# ENABLED 2026-11-08 on the measurement (test-machine CPU, both int8 arms): the split at row 4 has the reference's margin
-# 0.33336 against a row noise of 0.18675 (1.8 x the noise; 1 bf16 ulp 0.1250) while the engine's own margin is 0.00430 -
-# both picks sit inside each other's rounding, as expected. 1.0 was the 2026-10-29 rule.
+# own engine-vs-reference score noise, 1 bf16 ulp of the top score). 2: a split whose reference margin is 1.8 x the
+# row's noise can be a dead heat (0.004) in the engine's own scores - both picks sit inside each other's rounding.
 WALK_TIE_NOISE_X = 2.0
 
 

@@ -66,12 +66,11 @@ inline std::optional<double> slowest_card_link_gts(const std::filesystem::path& 
   return lowest;
 }
 
-// The refusal text of --parallel tp with four cards: the plain one, or on PCIe 3.0 (8 GT/s) the owner's longer one.
+// The refusal text of --parallel tp with four cards: on PCIe 3.0 (8 GT/s) with the link named.
 inline std::string tp_four_cards_message(std::optional<double> link_gts) {
   if (link_gts && *link_gts > 7.5 && *link_gts < 8.5)
-    return "dude, you really don't want tp across four cards on PCIe 3.0 - every layer would trade a lot of data over "
-           "the slow bus and your experience would be terrible; use --parallel replica-tp instead (and we "
-           "don't support tp on four cards anyway)";
+    return "tp across four cards is not supported (every layer would exchange its results over PCIe 3.0); use --parallel "
+           "replica-tp";
   return "tp across four cards is not supported; use --parallel replica-tp";
 }
 

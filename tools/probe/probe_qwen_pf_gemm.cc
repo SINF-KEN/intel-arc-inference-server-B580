@@ -10,8 +10,7 @@
 //   bs_dq      pf_dequant_slab BLOCK_STORE=1 alone (2D block stores, the same values)
 //   r1_gemm    pf_gemm RASTER=1 alone (the work-group order N-fastest, the same tiles)
 //   new        bs_dq + r1_gemm as a walk
-// --gemm picks the GEMM arms by tag (qpg_gemm_T0[_SILU]_<TAG> binaries; this build has r1 - round 2's
-// p1 / p3 / p4 / nb arms were removed after the record); --no-dq drops bs_dq / new / ctl_dq.
+// --gemm picks the GEMM arms by tag (qpg_gemm_T0[_SILU]_<TAG> binaries: r1); --no-dq drops bs_dq / new / ctl_dq.
 // Checks before any timing, layer 0 at every row count: every slab of bs_dq equals ctl_dq's byte for
 // byte, and the new walk's output (and every GEMM arm's, after the control's dequant) equals the
 // control walk's byte for byte.

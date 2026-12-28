@@ -5,7 +5,7 @@
 #include "head_gate.h"   /* GATE 2: the main head's candidates at verify, greedy steps only */
 #define WG 256
 #ifndef SG
-#define SG 32   /* 8 sub-groups a work-group: twice the work-groups resident on a core than at 16 (select1 31 rows 122 -> 86 us) */
+#define SG 32   /* 8 sub-groups a work-group: twice the work-groups resident on a core than at 16 */
 #endif
 #ifndef C
 #define C 64   /* the candidates a row (80 for the 2-bit head) */
@@ -295,7 +295,7 @@ inline uint lane_best_kth(uint mk, __local uint* best, __local uint* sgq, __loca
 // C keys are >= T (those lanes' best), so the chunk's C best all are: the keys >= T (~C x 1.2 of 4096 on iid
 // logits) are gathered into SLM in the lanes' order, each ranked against the others by `better`, and the ones ranked
 // under C written in that order - radix_select's places. More than WG of them (or fewer than C live lanes) take
-// the radix select. Bench (7 x 248320 logits, a list of 40 launches): 106 -> 28 us a launch.
+// the radix select.
 #define SCAP WG
 __attribute__((intel_reqd_sub_group_size(SG)))
 __attribute__((reqd_work_group_size(WG, 1, 1)))

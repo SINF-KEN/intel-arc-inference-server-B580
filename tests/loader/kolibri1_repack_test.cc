@@ -179,7 +179,7 @@ void check_blocks(const Tensors& ts, const std::string& ep, const uint32_t* blk,
     for (uint32_t r = 0; r < I / 8; ++r) CHECK(l1_word(dblk, I, r, c) == dq[size_t(r) * H + c]);
     for (uint32_t g = 0; g < I / 64; ++g) CHECK(l1_scale(dblk, I, g, c) == ds[size_t(g) * H + c]);
   }
-  // the dequantised value of one element, (q - 8) x scale, for the record
+  // the dequantised value of one element, (q - 8) x scale, printed
   const uint32_t q = (gq[0] & 0xFu);
   const float w = float(int(q) - 8) * common::f16_to_f32(gs[0]);
   const float got = float(int(l1_word(blk, H, 0, 0) & 0xFu) - 8) * common::f16_to_f32(l1_scale(blk, H, 0, 0));

@@ -73,8 +73,7 @@ inline constexpr unsigned kHcWg = 256, kUpMixWg = 64, kPrepWg = 128, kPleWg = 16
 // the low rank's k-groups (up_mix_ksl: 5 of Flash-Next's 10), at the verify rows kUpMixWg (src/kernels/CMakeLists.txt);
 // the bf16 _B comparison form kUpMixWg
 inline constexpr unsigned kAttnWg = 256, kPleCheckWg = 64;
-// q4_moe K splits, Flash-Next's. --bench-moe flash-next: UP_KS / DN_KS 1 / 1 79.3 -> 67.0 us a one-row block; not taken
-// alone: the CPU expert route (src/cpu/expert_q4.cc) sums in this order, bitwise.
+// q4_moe K splits, Flash-Next's; the CPU expert route (src/cpu/expert_q4.cc) sums in this order, bitwise.
 inline constexpr unsigned kUpKs = 4, kDnKs = 2;
 inline constexpr unsigned kArgmaxChunk = 1024, kArgmaxWg = 256, kEmbedWg = 256;
 inline constexpr unsigned kSlots = kTopK + 1;     // 10 routed + the shared expert (slot 10)
@@ -85,7 +84,7 @@ inline constexpr unsigned kPleConsts = 3 + 2 * kPleHeads;   // u64: multipliers 
 // A shape set is the values the q4_ binaries bake (src/kernels/qwen4exp/*.cl's #ifndef defaults are Flash-Next's) and
 // src/kernels/CMakeLists.txt's add_q4_shape_set builds at; a descriptor runs on the set its config.json's widths are
 // (shapes_of). A set's binary names carry the shapes that differ from Flash-Next's, per source (qsa_tag: q4_qsa's
-// _H<heads>), so every Flash-Next name is the string it was.
+// _H<heads>); Flash-Next's own names carry none.
 struct Q4Shapes {
   const char* name;
   unsigned hidden, hc, hc_low, q_heads, kv_heads, head_dim, gdn_k_heads, gdn_v_heads, idx_heads, idx_dim;
@@ -95,10 +94,8 @@ struct Q4Shapes {
   // q4_moe's / q4_moe_union's in-work-group K splits (UP_KS / DN_KS: src/kernels/CMakeLists.txt's add_q4_shape_set)
   unsigned moe_up_ks = kUpKs, moe_dn_ks = kDnKs;
   // The wide lists' row count whose MoE finish (tp: and tp_sum) runs the next normed combine in its own launch
-  // (HC_TAIL, qwen4exp/q4_hc_tail.h, the same bits); 0: never. Kernels test, a block: q4m 16 rows 5.62 -> 4.57 us one
-  // card, 35.03 -> 34.30 tp; slower at 5-8 rows on both models (q4m 3.83 -> 4.51 one card, 19.63 -> 20.01 tp) and on
-  // Flash-Next at 16 (4.76 -> 5.56 one card, 41.99 -> 43.31 tp), and on q4m's 32-row list, so no 32-row tail is built
-  // (the rows form's finish + combine 4.09 -> 4.67 one card, the mailbox + combine 62.15 -> 63.67 tp).
+  // (HC_TAIL, qwen4exp/q4_hc_tail.h, the same bits); 0: never. It is faster at q4m's 16 rows only: slower at 5-8 rows
+  // on both models, on Flash-Next at 16, and on q4m's 32-row list, so no other tail is built.
   unsigned hc_tail_rows = 0;
   // the target's attention and indexer preps take three rotary positions a token (M-RoPE: mrope.h, a request's images):
   // they bind the _MR twins (mr_tag). Only a set's kMropeSets form, what shapes_of gives a descriptor with a vision
@@ -116,16 +113,14 @@ struct Q4Shapes {
 };
 inline constexpr Q4Shapes kFlashNext{"qwen3.8-flash-next", kHidden, kHc, kHcLow, kQHeads, kKvHeads, kHd, 16, kGdnHeads,
                                      kIdxHeads, kIdxDim, kExperts, kTopK, kInter, kPleHeads, kPleDim, kVocab};
-// q4d: the dense Qwen4 (model_type qwen4; the widths a guess at Qwen4-27B - Qwen3.8-27B's hidden 5120, attention
-// 24 / 4, GDN 16 / 48, intermediate 17408 - with the class's 16 x 256 indexer), no PLE, the silu output gate
-// (tools/quantize/qwen4exp/shapes/q4d.config.json). Its 4 / 640 hyper-connections are Qwen4-27B's own: an Intel
-// OpenVINO change tested with Qwen4-27B int4 gives hidden 5120, 4 streams (20480) and low rank 640.
+// q4d: the dense Qwen4 (model_type qwen4) at Qwen3.8-27B's hidden 5120, attention 24 / 4, GDN 16 / 48, intermediate
+// 17408, with the class's 16 x 256 indexer and 4 / 640 hyper-connections, no PLE, the silu output gate
+// (tools/testdata/q4d.config.json).
 inline constexpr Q4Shapes kQwen4Dense{"q4d", 5120, 4, 640, 24, 4, 256, 16, 48, 16, 256, 0, 0, 0, 0, 0, kVocab, 17408, true};
-// q4m: Qwen4-MoE at the leaked Qwen4-35B-A3B config's widths - hidden 2048, attention 16 / 2, GDN 16 / 32, 256 experts
+// q4m: Qwen4-MoE at Qwen4-35B-A3B's widths - hidden 2048, attention 16 / 2, GDN 16 / 32, 256 experts
 // top 8 x 512, hyper-connections 4 / 256, PLE 16 x 128, Flash-Next's 4 x 128 indexer, the sigmoid gate
-// (tools/quantize/qwen4exp/shapes/q4m.config.json).
-// Its MoE K splits 2 / 1 (kernels test --bench-moe, 40 one-row blocks over distinct experts: gate||up 30.0 -> 21.6 us,
-// down 16.3 -> 12.2, bitwise q4ref at each split).
+// (tools/testdata/q4m.config.json).
+// Its MoE K splits 2 / 1 (bitwise q4ref at each split).
 inline constexpr Q4Shapes kQwen4Moe{"q4m", 2048, 4, 256, 16, 2, 256, 16, 32, 4, 128, 256, 8, 512, 16, 128, kVocab, 0, false, 2, 1, 16};
 inline constexpr const Q4Shapes* kShapeSets[] = {&kFlashNext, &kQwen4Dense, &kQwen4Moe};
 // The sets whose checkpoints ship a vision tower (Flash-Next, q4m) with their M-RoPE twins bound: kShapeSets' order,
@@ -145,15 +140,13 @@ inline constexpr unsigned hc_down_rows(const Q4Shapes& s) { return (s.hc_low + s
 inline constexpr unsigned up_mix_ksl(const Q4Shapes& s) { return s.hc_low / 32 % 5 == 0 ? 5 : 4; }
 // up_mix_kr: the verify rows a work-group of the up-mix at M (_KR<kr>_A: every k-group its own sub-groups, the rows'
 // chains side by side, the activations q4_hc_down_i8 _A wrote; grid (hidden / 16, M / kr)), 0: one work-group of
-// kUpMixWg a row. qwen4exp_kernels_test --bench-hc-rows, card 0, the pair down + up-mix against the forms it replaced,
-// bitwise: q4m 8 rows down||inject 24.3 -> 21.0 us, final mixer 20.5 -> 17.1; 16 rows 42.8 -> 35.8, 36.2 -> 30.9;
-// 5..7 rows 1.14-1.20x; Flash-Next 8 rows 34.4 -> 30.4, 34.4 -> 29.5, 6 rows 1.01-1.02x. Four rows a work-group
-// lost (0.90-0.97x at 4 rows), so the 2..4-row lists keep a work-group a row
-// At 16 rows sixteen a work-group (grid (hidden / 16, 1)) with the down's eight (hc_down_i8_mr), bitwise: the pair
-// against _KR8_A with the down's two, q4m 28.9 -> 20.6 us (down||inject), 25.6 -> 19.6 (final mixer); Flash-Next 45.9 -> 31.5, 44.9 -> 30.8.
-// At 32 rows (a tp card's list over eight requests) the 16-row form twice (grid (hidden / 16, 2)): each row bitwise its
-// 16-row list's.
-inline constexpr unsigned up_mix_kr(unsigned M) { return M >= 5 && M <= 8 ? 8 : M == 16 || M == 32 ? 16 : 0; }
+// kUpMixWg a row. Bitwise at every split. The 2..4-row lists take a work-group a row; at 16 rows sixteen a
+// work-group (grid (hidden / 16, 1)) with the down's eight (hc_down_i8_mr).
+// At 32 and 64 rows (a tp card's list over eight and sixteen requests) the 16-row form two and four times (grid
+// (hidden / 16, M / 16)): each row bitwise its 16-row list's.
+inline constexpr unsigned up_mix_kr(unsigned M) {
+  return M >= 5 && M <= 8 ? 8 : M == 16 || M == 32 || M == 64 ? 16 : 0;
+}
 // The _KR forms' sub-groups over the low rank's 32-k groups: one a group up to 16 groups (a work-group of 1024, the
 // card's largest), else one every two groups - q4d's 20 groups in 10 sub-groups (a work-group of 640; 20 would be
 // 1280). Each row's chain is summed in group order whatever the split, so the bits are the one-row form's.
@@ -286,33 +279,25 @@ inline std::string hc_up_mix_variant(unsigned M, bool inject, bool hc8 = true, c
          (hc8 && up_mix_kr(M) ? "_KR" + std::to_string(up_mix_kr(M)) + "_A" : hc8 && act1 ? "_A" : "") + hc_tag(sh);
 }
 // Whether the lists' down writes the up-mix's activations (_A) at M: at up_mix_kr's rows, and at one row on Flash-Next's
-// gated residuals (qwen4exp_kernels_test --bench-hc8, card 1, the pair down||inject + up-mix bitwise the raw-sum pair:
-// 17.43 -> 17.35 us; the down alone 8.78 -> 9.28, the up-mix's 320 SiLUs gone from its 160 work-groups). The other
-// shape sets and the final mixer keep the raw sums at one row (unmeasured; one launch a token for the final mixer).
+// gated residuals (bitwise the raw-sum pair; it takes the up-mix's 320 SiLUs out of its 160 work-groups). The other
+// shape sets and the final mixer keep the raw sums at one row.
 inline bool up_mix_act(unsigned M, bool inject, const Q4Shapes& sh) {
   return up_mix_kr(M) || (M == 1 && inject && hc_tag(sh).empty());
 }
 // the int8 down||inject GEMV in gemv_bf16's place (its arguments, grid N / 16): "q4_hc_down_i8_M1_N336_KS32".
-// KS: the sub-groups splitting a tile's K (DN_KS; 32, was 16 - another slice and merge order,
+// KS: the sub-groups splitting a tile's K (DN_KS; its slice and merge order is
 // judged). `act` (_A; the lists' at up_mix_kr's rows): it writes the up-mix's activations (the 320 SiLUs and
 // the 4 inject values) in place of the raw sums, sub-group m row m's. The kernel bakes K = 4 x hidden: a shape set's
 // carries its _D<hidden>.
 inline constexpr unsigned kHcDownI8Ks = 32;
 inline constexpr unsigned hc_down_i8_wg() { return 16 * kHcDownI8Ks; }
 // `mr` (_R<mr>, 0: none): a work-group mr of the M rows, grid (N / 16, M / mr) - bitwise the one-group build.
-// hc_down_i8_mr: the lists' split at M (qwen4exp_kernels_test --bench-hc-rows): the one-group build is N / 16 = 16..21
-// work-groups each looping over every row. Two rows a work-group at 4 and 16 rows: the down||inject at 16 rows q4m
-// 31.3 -> 20.7 us, Flash-Next 41.4 -> 26.7, q4d 79.5 -> 48.9 (4 and 8 rows a work-group within 2 % of it on q4m's down,
-// 10-15 % slower on the other two); at 4 rows 8.3 -> 7.8, 10.7 -> 10.4, 18.9 -> 17.6. One row a work-group lost at 4
-// rows (0.8x). The 8-row lists (card 0, bitwise): at 8 rows four rows a work-group, q4m down||inject 17.9 -> 11.9 us,
-// its final down 17.8 -> 7.9, Flash-Next 22.4 -> 14.3 (two rows 12.6 / 7.4 / 18.1); at 6 rows two, 10.6 -> 8.2,
-// 10.1 -> 7.3, 14.0 -> 10.9. One row a work-group lost at 5 rows (0.84-0.92x) and at 7 (0.83-1.02x): 5 and 7 rows and
-// the other M keep the one-group build.
-// At 16 rows eight a work-group since the down sums on the DPAS (q4m down||inject 14.5 -> 8.0 us; the two-row split
-// was measured on the scalar chain).
-// At 32 rows the same eight a work-group (four of them).
+// hc_down_i8_mr: the lists' split at M. The one-group build is N / 16 = 16..21 work-groups each looping over every
+// row. Two rows a work-group at 4 and 6 rows, four at 8, eight at 16 (the down sums on the DPAS); 5 and 7 rows and
+// the other M take the one-group build, faster there.
+// At 32 and 64 rows the same eight a work-group (four and eight of them).
 inline constexpr unsigned hc_down_i8_mr(unsigned M) {
-  return M == 4 || M == 6 ? 2 : M == 8 ? 4 : M == 16 || M == 32 ? 8 : 0;
+  return M == 4 || M == 6 ? 2 : M == 8 ? 4 : M == 16 || M == 32 || M == 64 ? 8 : 0;
 }
 // Every build with at most 8 rows a work-group sums on the bf16 DPAS (q4_hc.cl DN_DPAS), at every row count, so a
 // row's bits do not depend on the list. `sc`: the scalar chain's _SC build (qwen4exp_kernels_test --bench-hc-dpas).
@@ -353,7 +338,7 @@ inline std::string qsa_variant(unsigned M, bool bf16 = false, const Q4Shapes& s 
 // The deep select (q4_qsa.cl's q4_qsa_cand + q4_qsa_select_cand, decode and verify rows, and prompt-pass chunks of at
 // most kPfSelDeepRows rows): SEL_G slices a row, each slice's top kTopBlocks + 1 kept; a row's candidates kSelCandRow
 // u32 words (keys, then blocks) after the score rows; rows that see fewer than kSelDeep blocks keep the plain select.
-// A 16-row chunk's score + select a layer 832 -> 193 us at 512k positions, a 256-row one 691 -> 878 us at 128k.
+// Past kPfSelDeepRows rows the plain select is faster.
 inline constexpr unsigned kSelG = 16, kSelCandRow = 2 * kSelG * (kTopBlocks + 1), kSelDeep = 2 * kSelG * (kTopBlocks + 1);
 inline constexpr unsigned kPfSelDeepRows = 64;
 // "q4_qsa_attn_M1_T32" (q4_qsa_attn + q4_qsa_reduce).
@@ -401,7 +386,7 @@ inline std::string gated_head_q4_variant(unsigned M, const Q4Shapes& sh = kFlash
 // tensor-parallel block, add_q4_shape_set_tp for a shape set): the MoE at the half width (320 at Flash-Next's) with the
 // card's fp32 partial (MOE_TP_PART, DN_KS 1), the GDN at half the heads (Qwen3.8's card 8 / 24), QSA at half the q / kv
 // heads (12 / 1), tp_sum at the hidden width (FOLD_G hidden / 128; S the local slices) after the send-folded out_proj /
-// o_proj gemv. `sh` is the model's set; every Flash-Next name is the string it was.
+// o_proj gemv. `sh` is the model's set.
 inline constexpr unsigned tp_inter(const Q4Shapes& sh = kFlashNext) { return sh.inter / 2; }
 inline constexpr unsigned kTpInter = tp_inter();
 // The decode and verify lists' MoE on a card (M 1..4): q4_moe_down keeps each slot's partial on the card (MOE_TP_LOCAL,
@@ -414,6 +399,20 @@ inline std::string tp_moe_mail_variant(bool table, unsigned M = 1, bool union_re
   return "q4_moe_M" + std::to_string(M) + "_E" + std::to_string(sh.experts) + "_T" + std::to_string(sh.top_k) + "_D" +
          std::to_string(sh.hidden) + "_I" + std::to_string(tp_inter(sh)) + "_SH4" + (table ? "_TBL" : "") + "_TP_L" +
          (union_read ? "_U" : "") + (cpu ? "_CPU" : "") + (x3 ? "_X3" : "");
+}
+// The W8A16 export's binary of an int4 name: every expert binary (q4_moe.cl / q4_moe_union.cl, pf_moe_q4gemm.cl,
+// pf_moe_i8.cl) built with EXP_BITS 8 is the name + "_X8"; the dense linears' names carry their layout (4) already.
+// Applied where an int8 model's lists are made and its kernels bound (desc.forms.int8()); a name that has it keeps it
+// (the tp lists' names come _X8 already, and the capture's check passes them through again with the ones it adds).
+inline std::string x8_variant(const std::string& n) {
+  const bool expert = n.starts_with("q4_moe_M") || n.starts_with("pf_moe_q4gemm_") || n.starts_with("pf_moe_i8gu_") ||
+                      n.starts_with("pf_moe_i8dn_");
+  return expert && !n.ends_with("_X8") ? n + "_X8" : n;
+}
+inline std::vector<std::string> x8_variants(std::vector<std::string> v, bool int8) {
+  if (int8)
+    for (std::string& n : v) n = x8_variant(n);
+  return v;
 }
 // The int3 routed experts' input rotations (q4_exp_rot.cl): x before gate||up ("q4_rot_x_D2560", any rows), the SwiGLU
 // rows before the down in place - one card's ("q4_rot_h_M1_I640") or a tp card's half with its block across the cut
@@ -477,8 +476,8 @@ inline std::string tp_out_gemv_variant(unsigned M, unsigned K, const Q4Shapes& s
 // (kSmWide16, the in-work-group split-K: one slice) with the send as its tail (gemm_sm.cl GEMV_TP_SEND, TP_MROWS 16: a
 // 16-row landing), gemm_sm(w, scales, x, out, peer_land, send_ctr); a chunk is a work-group's 32 columns,
 // kTpWideOutChunks a row; tp_wide_sum_variant sums the one slice of each card.
-inline std::string tp_wide_out_variant(unsigned K, unsigned M = 16, const Q4Shapes& sh = kFlashNext) {
-  return kernels::gemm_sm_variant(M, *kernels::small_m_tuning(K, sh.hidden, kTpOutS, 0)) + "_tp";
+inline std::string tp_wide_out_variant(unsigned K, unsigned M = 16, const Q4Shapes& sh = kFlashNext, unsigned layout = 0) {
+  return kernels::gemm_sm_variant(M, *kernels::small_m_tuning(K, sh.hidden, kTpOutS, layout)) + "_tp";
 }
 inline constexpr unsigned kTpWideOutChunks = kHidden / 32;   // 80
 inline std::string tp_wide_sum_variant(unsigned rank, unsigned M = 16, const Q4Shapes& sh = kFlashNext) {
@@ -572,8 +571,9 @@ inline std::string list_kv8_variant(const std::string& v) { return kv8_variant(v
 // attn_prep_kv8, q4_qsa's and q4_qsa_attn's RUNS: the segment table, each run's Control and page table), at the list's
 // rows; bound in its paged form (kernels::kv_paged). q4_qsa's is its 4-row decode form at the list's rows
 // (qsa_variant(M)): runs of at most 4 rows. `runs`: the list's requests - up to 4 the 4-run build (_RUNS4), up to 8
-// the 8-run one (_RUNS8: a tp card's 32-row list, src/kernels/runs_table.h).
-inline constexpr unsigned runs_build(unsigned runs) { return runs > 4 ? 8 : 4; }
+// the 8-run one (_RUNS8: a tp card's 32-row list, src/kernels/runs_table.h), up to 16 the 16-run one (_RUNS16: its
+// 64-row list).
+inline constexpr unsigned runs_build(unsigned runs) { return runs > 8 ? 16 : runs > 4 ? 8 : 4; }
 inline std::string runs_variant(const std::string& v, unsigned runs = 4) {
   return v + "_RUNS" + std::to_string(runs_build(runs));
 }
@@ -682,8 +682,8 @@ inline std::vector<std::string> decode_variants(const model::Qwen4ExpDesc& d, bo
 //   q4_pf_moe.cl    q4_pf_sort, q4_pf_gather[_routed], q4_pf_dequant_{gu,dn}, q4_pf_moe_combine
 //   q4_pf_attn.cl   q4_pf_sparse_attn (DPAS over a gathered list)                               card only
 //   q4_pf_ple.cl    q4_pf_ple_gate, q4_pf_ple_conv, q4_pf_ple_ring                               plain OpenCL C
-// and three existing sources gain a define each, every existing binary's preprocessed source token for token as it
-// was (commit 6499948's rule): prefill/pf_gated_head.cl GDN_GATE_SIGMOID (`pf_gated_head_SIG`), q4_qsa.cl QSA_PF
+// and three existing sources take a define each: prefill/pf_gated_head.cl GDN_GATE_SIGMOID (`pf_gated_head_SIG`),
+// q4_qsa.cl QSA_PF
 // (the M = kPfC prep without the in-launch ring write + q4_qsa_ring; `_PF`), q4_ple.cl PLE_PF (the gather's tokens
 // from the chunk's id buffer, no ring write; `_PF`).
 // the binaries that bake the chunk's rows (M = C: the HC, the indexer, the PLE gather and block, the head pass,
@@ -743,21 +743,17 @@ inline std::string pf_hc_slab_variant(const Q4Shapes& sh = kFlashNext) {
 // The prompt pass's down||inject GEMM over the down columns alone with the inject columns as the tail atom
 // (kernels::pf_gemm_tail_variant) in place of the 512-column slab's pf_gemm_T0_R: where the down columns fill whole
 // 256-column tiles and the inject columns one atom past them (Qwen4-35B-A3B's 256 + 4). The same sums, bitwise;
-// qwen4exp_pf_kernels_test --bench-hc, card 0, 4096 rows: 244 -> 192 us. Bound past kPfSmallMaxRows rows only: at 1024
-// (tp's 2048-row chunk split by rows) the slab's pf_gemm_small takes 68 us against 155. Flash-Next's 320 + 4 keep the
-// slab (its 128-row tiles over the slab: 298 -> 320 us at 4096 rows); below 4096 rows (kernels::pf_gemm_tail_m) its
-// 256-row slab GEMM leaves cores idle and the slab takes 64-row work-groups (kernels::pf_gemm_m64_variant): 2048 rows,
-// card 0, 301 -> 173 us.
+// bound past kPfSmallMaxRows rows only (the slab's pf_gemm_small is faster at 1024). Flash-Next's 320 + 4 keep the
+// slab; below 4096 rows (kernels::pf_gemm_tail_m) its
+// 256-row slab GEMM leaves cores idle and the slab takes 64-row work-groups (kernels::pf_gemm_m64_variant).
 inline constexpr bool pf_hc_down_tail(const Q4Shapes& sh) {
   return sh.hc_low % 256 == 0 && hc_down_rows(sh) <= sh.hc_low + 16;
 }
 static_assert(pf_hc_down_tail(kQwen4Moe) && !pf_hc_down_tail(kFlashNext));
 // The hyper-connection's grouped norm folded into the loads of its two GEMMs where the down takes the tail form: the
 // combine writes each row's four rstd (q4_hc_combine_norm _RS) in place of xn, and the down GEMM and the up-mix's fin
-// normalise H as they read it (prefill/pf_gemm.cl NORM_A) - the same words, bitwise. qwen4exp_pf_kernels_test
-// --bench-hc, card 0, 4096 rows, combine + down + up GEMM with the fin: after a MoE block 1312 -> 1257 us, after a
-// mixer 1061 -> 1033 (the combine 672 -> 522 and 423 -> 290; the down 185 -> 284, the fin 419 -> 449). Flash-Next keeps
-// xn: its 512-column down over H loses (281 -> 481 us) as much as its combine gains (1866 -> 1848 and 1475 -> 1488).
+// normalise H as they read it (prefill/pf_gemm.cl NORM_A) - the same words, bitwise. Flash-Next keeps
+// xn: its 512-column down over H costs as much as its combine saves.
 inline constexpr bool pf_hc_norm_load(const Q4Shapes& sh) { return pf_hc_down_tail(sh); }
 // "pf_gemm_T0_R_M128_T2_NA2048" (the down) | "pf_gemm_T0_HCFIN_R_NA2048" (the up-mix with its fin): NORM_A = hidden
 inline std::string pf_hc_na_variant(bool fin, const Q4Shapes& sh) {
@@ -777,9 +773,9 @@ inline void push_hc_norm_load(std::vector<std::string>& v, std::initializer_list
 inline bool pf_int4_slab_tail(unsigned N) { return N % kPfSlab != 0; }
 // a chunk wider than kPfC rows (`wide`) dequantises the whole slabs with the block-store form (_BS) and runs
 // pf_gemm_T0_R (the N-fastest order) - Qwen3.8's wide-chunk pair, both bit-identical to the plain pair.
-inline std::string pf_int4_slab_variant(unsigned K, unsigned N, bool wide = false) {
-  return pf_int4_slab_tail(N) ? "pf_int4_slab_K" + std::to_string(K) + "_N" + std::to_string(N)
-                              : pf_dequant_slab_variant(K, N, 0, wide);
+inline std::string pf_int4_slab_variant(unsigned K, unsigned N, bool wide = false, unsigned layout = 0) {
+  return pf_int4_slab_tail(N) ? "pf_int4_slab_K" + std::to_string(K) + "_N" + std::to_string(N) + (layout ? "_L4" : "")
+                              : pf_dequant_slab_variant(K, N, layout, wide);
 }
 // sources at M = kPfC; the up-mix in the _R form (kPfHcUpRows rows of kPfHcUpCols columns a work-group,
 // grid (2560 / kPfHcUpCols, C / kPfHcUpRows)) - each row bitwise the one-row form's.
@@ -807,8 +803,7 @@ inline std::string pf_hcfin_i8_variant(unsigned hidden) {
 }
 
 // "q4_qsa_M2048_T512_W256_PF_I4H" (bf16: the reference form without the suffix). The prompt pass selects with 256
-// lanes a row (decode's one row keeps kSelectWg): the same lists, 0.31-0.40x the time at an 8192-row chunk 8-32k
-// deep, 0.72x at 128k (probe_qsa_select).
+// lanes a row (decode's one row keeps kSelectWg): the same lists, faster at a prompt chunk's rows.
 inline constexpr unsigned kPfSelectWg = 256;
 // `head`: the MTP head's prompt pass (index positions: no _MR twin).
 inline std::string pf_qsa_variant(unsigned C = kPfC, bool bf16 = false, const Q4Shapes& s = kFlashNext, bool head = false) {
@@ -817,6 +812,12 @@ inline std::string pf_qsa_variant(unsigned C = kPfC, bool bf16 = false, const Q4
 }
 // Its q4_qsa_score: SCORE_R rows a work-group (src/kernels/CMakeLists.txt), grid (ceil(n / kScoreWg), pf_score_groups).
 inline constexpr unsigned kPfScoreRows = 4;
+// The first count of q4_qsa_score over rows that end at position `end` at most (one past the last row's): the last row
+// has end / kBlock complete blocks, kScoreWg a work-group.
+inline unsigned score_groups(unsigned end) {
+  const unsigned n = (end / kBlock + kScoreWg - 1) / kScoreWg;
+  return n ? n : 1;
+}
 inline unsigned pf_score_groups(unsigned C) { return (C + kPfScoreRows - 1) / kPfScoreRows; }
 inline std::string pf_ple_gather_variant(bool bf16_scale, unsigned C = kPfC, bool staged = false,
                                          const Q4Shapes& sh = kFlashNext) {
@@ -913,6 +914,9 @@ inline std::vector<std::string> prefill_variants(bool ple_bf16_scale = true, uns
       // pf_small_tile: up to 896 rows, then up to 1024)
       pf_gemm_small_variant(2, 2, 4, false),
       pf_gemm_small_variant(4, 2, 4, false),
+      // a chunk of at most 384 rows: the int4 dense linears read directly (runtime/prefill/gemm_l0.cc pf_q4_tile)
+      pf_gemm_q4_variant(4, 1, 1, 0, false),
+      pf_gemm_q4_variant(8, 1, 2, 0, false),
   };
   if (sh.experts)
     for (const std::string& n : {
@@ -968,9 +972,8 @@ inline std::vector<std::string> prefill_variants(const model::Qwen4ExpDesc& d, b
 }
 
 // The int8 pass's experts on the int8 DPAS (pf_moe_i8.cl, src/kernels/CMakeLists.txt): built at Qwen4-35B-A3B's and
-// Flash-Next's widths, one card's and a tp card's half (`card` model::q4_tp_card's). Against the bf16 expert GEMMs
-// (qwen4exp_pf_glue_test --moe-i8, card 0, gate||up + down at 4096 rows): Qwen4-35B-A3B one card 2964 -> 2549 us, a tp
-// card 1755 -> 1564; Flash-Next one card 7837 -> 5870, a tp card 4231 -> 3477; every chunk from 512 to 8192 rows wins.
+// Flash-Next's widths, one card's and a tp card's half (`card` model::q4_tp_card's). Faster than the bf16 expert GEMMs
+// at every chunk from 512 to 8192 rows.
 inline bool pf_moe_i8_built(const model::Qwen4ExpDesc& card) {
   return (card.experts == 256 && card.hidden == 2048 && (card.moe_inter == 512 || card.moe_inter == 256)) ||
          (card.experts == 512 && card.hidden == 2560 && (card.moe_inter == 640 || card.moe_inter == 320));
@@ -1002,7 +1005,7 @@ inline std::string pf_moe_i8_gu_variant(const model::Qwen4ExpDesc& card, bool ta
 }
 inline unsigned pf_moe_i8_gu_cols(unsigned experts, unsigned ng) {
   if (experts == 512) return ng % 256 == 0 ? 256 : 128;   // Flash-Next (src/kernels/CMakeLists.txt)
-  return ng == 1024 ? 32 * 16 : ng;   // N 1024: half the columns, 0.97x
+  return ng == 1024 ? 32 * 16 : ng;   // N 1024: half the columns
 }
 // "pf_moe_i8dn_K512_N2048[_TBL]": pf_moe_i8_dn
 inline std::string pf_moe_i8_dn_variant(const model::Qwen4ExpDesc& card, bool table, bool x3 = false) {
@@ -1032,7 +1035,7 @@ inline std::vector<std::string> pf_int8_variants(const model::Qwen4ExpDesc& card
   for (model::Q4LinearId id : {model::Q4LinearId::GdnQkvz, model::Q4LinearId::GdnOut, model::Q4LinearId::QsaQkvg,
                                model::Q4LinearId::QsaO}) {
     const unsigned K = card.linear(id).shape.K;
-    for (const std::string& b : {pf_quant_had_variant(K), pf_requant_rot_variant(0, K % 1024 != 0)})
+    for (const std::string& b : {pf_quant_had_variant(K), pf_requant_rot_variant(card.linear(id).shape.layout, K % 1024 != 0)})
       if (std::find(v.begin(), v.end(), b) == v.end()) v.push_back(b);
   }
   if (!card.dense()) {
@@ -1069,7 +1072,7 @@ inline std::vector<std::string> pf_int8_variants(const model::Qwen4ExpDesc& card
     v.push_back("pf_attn_prep_kv8_" + tag + mr_tag(sh) + "_I8S");
     v.push_back("q4_pf_sparse_attn_" + tag + "_KV8_I8S");
   }
-  return v;
+  return x8_variants(std::move(v), card.forms.int8());
 }
 
 // a tensor-parallel card's prefill binaries (src/kernels/CMakeLists.txt's tensor-parallel prefill block, a shape set's
@@ -1108,10 +1111,7 @@ inline std::string tp_pf_combine_variant(const Q4Shapes& sh = kFlashNext) {   //
 // The card's down over the routed rows only, then the shared expert's down with q4_pf_moe_combine_tp as its epilogue
 // (pf_moe_q4gemm COMBINE_TP: the shared rows never written nor read back; the same sums, bitwise) in place of the
 // down over every row + q4_pf_moe_combine_tp - at q4m's widths ("pf_moe_q4gemm_K256_N2048_CMB") past 1024 rows.
-// qwen4exp_pf_glue_test --tp-combine, card 0, the pair: Qwen4-35B-A3B 2048 rows 659.5 -> 646.4 us, 4096 1141.7 ->
-// 1101.9, 8192 2125.5 -> 2016.5; level at 1024 (423.6 -> 422.7), lost below (512 324.6 -> 332.6, 124 288.9 -> 307.9,
-// 8 38.1 -> 53.7: a grid of C / 64 items). Flash-Next's lost at every width (2048 1324.3 -> 1361.9, 4096 1988.6 ->
-// 2002.6, 8192 3486.6 -> 3503.4: ten slots a row, 10 x 32 work-groups at 2048 rows)
+// Slower below 1024 rows (a grid of C / 64 items) and at Flash-Next's widths (ten slots a row).
 inline bool tp_pf_moe_cmb(const Q4Shapes& sh, uint32_t C) { return tp_pf_moe_gu_aix(sh) && C > 1024; }
 inline std::string tp_pf_moe_cmb_variant(const Q4Shapes& sh) { return tp_pf_moe_dn_variant(false, sh) + "_CMB"; }
 // the fold of the two cards' partials: the mixers' fp32 (_S2) or the MoE's bf16 (_B2, `halves`)
@@ -1156,13 +1156,17 @@ inline std::vector<std::string> tp_prefill_variants(const model::Qwen4ExpDesc& o
       pf_gated_head_variant(gk, gv) + (one.gate_silu ? "_OB" : "_SIG_OB"),
       pf_bf16_slab_variant(sh.hidden, sh.idx_n()), tp_pf_attn_prep_variant(sh), pf_qsa_variant(C, false, sh),
       tp_pf_flash_variant(sh), tp_pf_sparse_attn_variant(sh), tp_pf_gate_variant(sh),
-      pf_gemm_small_variant(2, 2, 4, false), pf_gemm_small_variant(4, 2, 4, false)};   // chunks of <= 1024 rows
+      pf_gemm_small_variant(2, 2, 4, false), pf_gemm_small_variant(4, 2, 4, false),   // chunks of <= 1024 rows
+      pf_gemm_q4_variant(4, 1, 1, 0, false), pf_gemm_q4_variant(8, 1, 2, 0, false)};   // <= 384 rows: int4 read directly
   if (sh.experts)
     for (const std::string& n :
          {tp_pf_fold_variant(true, C, true, sh), tp_pf_fold_variant(false, C, true, sh), pf_router_slab_variant(sh),
           pf_route_gemm_variant(sh), pf_moe_variant(sh), pf_moe_sort_mw_variant(sh.experts, sh.top_k),
           tp_pf_moe_gu_variant(false, sh), tp_pf_moe_dn_variant(false, sh), tp_pf_moe_gu_variant(true, sh),
-          tp_pf_moe_dn_variant(true, sh), tp_pf_combine_variant(sh)})
+          tp_pf_moe_dn_variant(true, sh), tp_pf_combine_variant(sh),
+          // the partial sums crossing as int8 rows (runtime/prefill/tp_i8_sums.h): the two halves added, their fold
+          kernels::pf_tp_i8_variant(sh.hidden), pf_hc_combine_norm_variant(HcSrc::Y, true, C, sh),
+          pf_hc_combine_norm_variant(HcSrc::Y, false, C, sh), hc_combine_norm_variant(1, HcSrc::Y, 0, true, sh)})
       v.push_back(n);
   if (sh.experts && one.forms.any_int3()) {   // an int3 layer's GEMMs and rotations
     for (bool table : {false, true}) {
@@ -1184,6 +1188,7 @@ inline std::vector<std::string> tp_prefill_variants(const model::Qwen4ExpDesc& o
                      pf_hc_combine_norm_variant(HcSrc::None, true, C, sh), tp_pf_fold_variant(true, C, false, sh),
                      tp_pf_fold_variant(true, C, true, sh)},
                     sh);
+  if (sh.experts && pf_hc_norm_load(sh)) v.push_back(pf_hc_combine_norm_variant(HcSrc::Y, true, C, sh) + "_RS");
   if (sh.ple_heads)
     for (const std::string& n : {pf_ple_gather_variant(ple_bf16_scale, C, false, sh),
                                  pf_bf16_slab_variant(sh.ple_e(), sh.ple_kv_n()), pf_ple_variant(C, sh)})
@@ -1191,11 +1196,11 @@ inline std::vector<std::string> tp_prefill_variants(const model::Qwen4ExpDesc& o
   for (const model::Q4LinearId id :
        {model::Q4LinearId::GdnQkvz, model::Q4LinearId::QsaQkvg, model::Q4LinearId::GdnOut}) {
     const model::Q4Linear l = c.linear(id);
-    v.push_back(pf_int4_slab_variant(l.shape.K, l.shape.N, wide));
+    v.push_back(pf_int4_slab_variant(l.shape.K, l.shape.N, wide, l.shape.layout));
   }
   if (one.dense())   // the card's gate||up half; down is out_proj's half, its crossing the mixer's
     for (const std::string& n : pf_dense_variants(c, C, false, sh)) v.push_back(n);
-  return v;
+  return x8_variants(std::move(v), one.forms.int8());
 }
 
 // =================================================================================================================
@@ -1245,18 +1250,17 @@ inline std::string tp_gdn_defer_runs_variant(unsigned M, unsigned runs, const Q4
 static_assert(gdn_pend_layer_bytes(16, kGdnHeads) == 1073152, "src/kernels/CMakeLists.txt's PEND_PAR (_G1)");
 inline std::string pf_ple_verify_variant(const Q4Shapes& sh = kFlashNext) { return pf_ple_variant(kMtpVerifyRows, sh); }   // q4_pf_ple_C4
 // The 16-row lists (kWideRows) bind their bf16 GEMVs as ROWG groups on gemv_bf16.cl's scalar chain (every row bitwise
-// the 16-row build's), G rows a group so a launch holds about 64 work-groups. gemv_bf16_test, card 0, the 16-row build
-// against its groups (us a launch): Qwen4-35B-A3B a||b 12.36 -> 3.90 (2 rows a group), the router 12.35 -> 5.40 (4),
-// the indexer 13.99 -> 8.98 (8), q||k||v 2048 x 9216 155.45 -> 109.25 (8); Flash-Next a||b 14.91 -> 4.48 (2), the router
-// 16.36 -> 10.60 (8), the indexer 16.89 -> 10.88 (8). src/kernels/CMakeLists.txt's add_gemv_bf16_rowg holds the rule too.
+// the 16-row build's), G rows a group so a launch holds about 64 work-groups: Qwen4-35B-A3B a||b 2 rows a group, the
+// router 4, the indexer and q||k||v 8; Flash-Next a||b 2, the router and the indexer 8. src/kernels/CMakeLists.txt's
+// add_gemv_bf16_rowg holds the rule too.
 // `_RGS`: ROWG on the scalar chain (kernels::gemv_bf16_variant's `_RG` builds are Qwen3.8's, on the DPAS).
 inline constexpr unsigned bf16_rowg_rows(unsigned N) {
   const unsigned wgs = N / gemv_bf16_tiling(N).cols;
   return wgs <= 8 ? 2 : wgs <= 20 ? 4 : 8;
 }
-// A tp card's 32-row list runs the same groups (grid (32 / G, N / cols)).
+// A tp card's 32- and 64-row lists run the same groups (grid (M / G, N / cols)).
 inline std::string bf16_m_variant(unsigned M, unsigned K, unsigned N) {
-  return M == 16 || M == 32 ? gemv_bf16_variant(bf16_rowg_rows(N), K, N, gemv_bf16_tiling(N)) + "_RGS"
+  return M == 16 || M == 32 || M == 64 ? gemv_bf16_variant(bf16_rowg_rows(N), K, N, gemv_bf16_tiling(N)) + "_RGS"
                  : gemv_bf16_variant(M, K, N, gemv_bf16_tiling(N));
 }
 // a||b at M rows: one card's even lists from 4 rows run it as the 16-row lists' row groups (the _RGS build at
@@ -1361,8 +1365,12 @@ inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, un
 inline constexpr unsigned kWideRows = 16;
 inline constexpr unsigned kDfRows = 8;
 // A tp card's list over five to eight requests beside the drafter (q4m): every request its kMtpVerifyRows rows at
-// slot x 4, one list a card whichever of them step (runtime::qwen4exp::kTpRows).
+// slot x 4, one list a card whichever of them step (runtime::qwen4exp::kTpRows); over nine to sixteen requests the
+// same list at 64 rows (kTpRows64).
 inline constexpr unsigned kTpRows = 32;
+inline constexpr unsigned kTpRows64 = 64;
+// whether M is one of those lists' rows
+inline constexpr bool tp_deep_rows(unsigned M) { return M == kTpRows || M == kTpRows64; }
 // q4_qsa_M16_T512_W1024_PF_I4H_LD640 (decode's select width; the GEMV's pitch: the set's idx_n)
 inline std::string wide_qsa_variant(unsigned M = kWideRows, const Q4Shapes& sh = kFlashNext) {
   return qsa_variant(M, true, sh) + mr_tag(sh) + "_PF_I4H_LD" + std::to_string(sh.idx_n());
@@ -1393,8 +1401,9 @@ inline std::string wide_moe_tail_variant(unsigned M, const Q4Shapes& sh = kFlash
 }
 inline constexpr unsigned kWideMoeFinishWg = 256;
 // q4_moe_plan's work-group: a routed pair a work-item (q4_moe_union.cl WG_PLAN), so 512 past 255 pairs (a 32-row list)
+// and 1024 past 511 (a 64-row list)
 inline constexpr unsigned wide_moe_plan_wg(unsigned M = kWideRows, unsigned top_k = kTopK) {
-  return M * top_k < 256 ? 256 : 512;
+  return M * top_k < 256 ? 256 : M * top_k < 512 ? 512 : 1024;
 }
 inline constexpr unsigned wide_moe_plan_words(unsigned M = kWideRows, unsigned top_k = kTopK) {
   return 1 + 4 * (M * top_k + 1) + M * (top_k + 1) + M;
@@ -1490,15 +1499,17 @@ inline std::string tp_head_variant(unsigned M, unsigned hidden, unsigned vocab) 
 // At kTpRows (q4m's and Flash-Next's list over five to eight requests) the shared rows' binaries: gemm_sm_wide's row chunk (out_proj /
 // o_proj with the send to the 32-row landing), the crossing's sum, the GDN step over up to 8 runs (_RUNS8), the rows
 // form's MoE (tp_rows_moe_variant), no HC tails (Q4Shapes::hc_tail_rows is 16); tp_rows_variants the replicated ones.
+// At kTpRows64 (nine to sixteen requests) the same at 64 rows over up to 16 runs (_RUNS16).
 inline std::vector<std::string> tp_wide_variants(const model::Qwen4ExpDesc& card, unsigned rank, bool table,
                                                  unsigned M = kWideRows, const Q4Shapes& sh = kFlashNext) {
-  if (M == kTpRows) {
+  const unsigned L = card.linear(model::Q4LinearId::GdnQkvz).shape.layout;   // 4 on the W8A16 export
+  if (tp_deep_rows(M)) {
     std::vector<std::string> v = {
-        kernels::gemm_sm_variant(M, *kernels::small_m_tuning(sh.hidden, card.qkvz_n(), 1, 0)),
-        kernels::gemm_sm_variant(M, *kernels::small_m_tuning(sh.hidden, card.qkvg_n(), 2, 0)),
-        tp_wide_out_variant(card.q_n(), M, sh),
+        kernels::gemm_sm_variant(M, *kernels::small_m_tuning(sh.hidden, card.qkvz_n(), 1, L)),
+        kernels::gemm_sm_variant(M, *kernels::small_m_tuning(sh.hidden, card.qkvg_n(), 2, L)),
+        tp_wide_out_variant(card.q_n(), M, sh, L),
         tp_wide_sum_variant(rank, M, sh),
-        tp_gdn_defer_runs_variant(kMtpVerifyRows, 8, sh),
+        tp_gdn_defer_runs_variant(kMtpVerifyRows, M / kMtpVerifyRows, sh),
         tp_gated_head_q4_variant(M, card.gate_silu, sh),
         tp_attn_prep_variant(M, sh),
         tp_qsa_attn_variant(M, sh),
@@ -1507,16 +1518,16 @@ inline std::vector<std::string> tp_wide_variants(const model::Qwen4ExpDesc& card
         kernels::tp_argmax_variant(M, card.vocab, card.vocab_used, rank * card.vocab),
         kernels::tp_argmax_variant(kDfRows, card.vocab, card.vocab_used, rank * card.vocab),   // each run's stage 2
     };
-    if (card.gdn_z_n() != card.q_n()) v.push_back(tp_wide_out_variant(card.gdn_z_n(), M, sh));
+    if (card.gdn_z_n() != card.q_n()) v.push_back(tp_wide_out_variant(card.gdn_z_n(), M, sh, L));
     if (card.forms.any_int3())
       for (const std::string& n : {tp_rows_moe_variant(M, table, sh) + "_X3", rot_x_variant(sh), rot_h_variant(M, true, sh)})
         v.push_back(n);
-    return v;
+    return x8_variants(std::move(v), card.forms.int8());
   }
   std::vector<std::string> v = {
-      kernels::gemm_sm_variant(M, *kernels::small_m_tuning(sh.hidden, card.qkvz_n(), 1, 0)),
-      kernels::gemm_sm_variant(M, *kernels::small_m_tuning(sh.hidden, card.qkvg_n(), 2, 0)),
-      tp_wide_out_variant(card.q_n(), M, sh),
+      kernels::gemm_sm_variant(M, *kernels::small_m_tuning(sh.hidden, card.qkvz_n(), 1, L)),
+      kernels::gemm_sm_variant(M, *kernels::small_m_tuning(sh.hidden, card.qkvg_n(), 2, L)),
+      tp_wide_out_variant(card.q_n(), M, sh, L),
       tp_wide_sum_variant(rank, M, sh),
       tp_gdn_defer_variant(M, sh),
       tp_gated_head_q4_variant(M, card.gate_silu, sh),
@@ -1529,16 +1540,16 @@ inline std::vector<std::string> tp_wide_variants(const model::Qwen4ExpDesc& card
       tp_head_variant(M, sh.hidden, card.vocab),
       kernels::tp_argmax_variant(M, card.vocab, card.vocab_used, rank * card.vocab),
   };
-  if (card.gdn_z_n() != card.q_n()) v.push_back(tp_wide_out_variant(card.gdn_z_n(), M, sh));   // out_proj's K
+  if (card.gdn_z_n() != card.q_n()) v.push_back(tp_wide_out_variant(card.gdn_z_n(), M, sh, L));   // out_proj's K
   if (card.forms.any_int3())
     for (const std::string& n : {tp_wide_moe_variant(M, table, false, sh) + "_X3", rot_x_variant(sh), rot_h_variant(M, true, sh)})
       v.push_back(n);
-  return v;
+  return x8_variants(std::move(v), card.forms.int8());
 }
-// The replicated rows' one-card binaries a tp card's kTpRows list binds: the embedding from Control::deep_cur, the
-// combines and norms, the HC down / up-mix pairs, the route (its bf16 GEMVs are the 16-row list's row groups).
-inline std::vector<std::string> tp_rows_variants(const Q4Shapes& sh) {
-  const unsigned M = kTpRows;
+// The replicated rows' one-card binaries a tp card's kTpRows (or kTpRows64) list binds: the embedding from
+// Control::deep_cur, the combines and norms, the HC down / up-mix pairs, the route (its bf16 GEMVs are the 16-row
+// list's row groups).
+inline std::vector<std::string> tp_rows_variants(const Q4Shapes& sh, unsigned M = kTpRows) {
   std::vector<std::string> v = {embed_variant(M, sh), route_variant(M, sh)};
   for (HcSrc src : {HcSrc::Embed, HcSrc::Slices, HcSrc::Y}) v.push_back(hc_combine_norm_variant(M, src, 1, true, sh));
   for (bool inject : {true, false}) {
@@ -1561,15 +1572,16 @@ inline std::vector<std::string> tp_decode_variants(const model::Qwen4ExpDesc& on
                                                    bool verify, bool per_row = false) {
   const Q4Shapes& sh = shapes(one);
   const model::Qwen4ExpDesc c = model::q4_tp_card(one, rank);
+  const unsigned L = c.linear(model::Q4LinearId::GdnQkvz).shape.layout;   // 4 on the W8A16 export
   std::vector<std::string> v = {
       embed_variant(M, sh), verify ? tp_gdn_defer_variant(M, sh) : tp_gdn_variant(sh),
       tp_gated_head_q4_variant(M, one.gate_silu, sh), tp_attn_prep_variant(M, sh), tp_qsa_attn_variant(M, sh),
       tp_wide_sum_variant(rank, M, sh), hc_combine_norm_variant(M, HcSrc::Slices, 1, true, sh),
-      qsa_variant(M, false, sh), kernels::gemm_sm_variant(M, *kernels::small_m_tuning(one.hidden, c.qkvz_n(), 1, 0)),
-      kernels::gemm_sm_variant(M, *kernels::small_m_tuning(one.hidden, c.qkvg_n(), 2, 0)),
-      tp_wide_out_variant(c.q_n(), M, sh), tp_head_variant(M, one.hidden, c.vocab),
+      qsa_variant(M, false, sh), kernels::gemm_sm_variant(M, *kernels::small_m_tuning(one.hidden, c.qkvz_n(), 1, L)),
+      kernels::gemm_sm_variant(M, *kernels::small_m_tuning(one.hidden, c.qkvg_n(), 2, L)),
+      tp_wide_out_variant(c.q_n(), M, sh, L), tp_head_variant(M, one.hidden, c.vocab),
       kernels::tp_argmax_variant(M, c.vocab, c.vocab_used, rank * c.vocab)};
-  if (c.gdn_z_n() != c.q_n()) v.push_back(tp_wide_out_variant(c.gdn_z_n(), M, sh));   // out_proj's K beside o_proj's
+  if (c.gdn_z_n() != c.q_n()) v.push_back(tp_wide_out_variant(c.gdn_z_n(), M, sh, L));   // out_proj's K beside o_proj's
   if (verify && M > 1 && sh.ple_heads) v.push_back(pf_ple_verify_variant(sh));
   if (one.dense()) {   // the card's gate||up half and its SiLU, the PLE prologue's fold of tp_sum's row
     const model::GemvShape gu = c.linear(model::Q4LinearId::MlpGateUp).shape;
@@ -1587,7 +1599,7 @@ inline std::vector<std::string> tp_decode_variants(const model::Qwen4ExpDesc& on
       v.push_back(rot_h_variant(M, true, sh));
     }
   }
-  return v;
+  return x8_variants(std::move(v), one.forms.int8());
 }
 
 // Every binary a draft step binds (the last device, M = 1): the head's layer is bf16 dense and bf16 shared
@@ -1652,7 +1664,7 @@ inline std::vector<std::string> mtp_prefill_variants(unsigned C = kPfC, const Q4
           hc_combine_norm_variant(1, HcSrc::None, 0, true, sh)};   // prefill_head's final mixer over R (H materialised)
 }
 
-// The KV page pool (`--max-num-seqs` 2..4, runtime::qwen4exp's pool form): every binary a pool-form list binds that
+// The KV page pool (`--max-num-seqs`, runtime::qwen4exp's pool form): every binary a pool-form list binds that
 // reads or writes the QSA layers' K / V, their int8 scales or the indexer's compressed keys (the MTP head's too) is the
 // paged twin of the contiguous one, kernels::kv_paged's `_PG<page>` - src/kernels/CMakeLists.txt's pool block builds
 // each at its command line plus -DKV_PAGED, the request's page table a last argument. Flash-Next's set: the decode /
@@ -1706,13 +1718,37 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
     }
     if (!tp) add(runs_variant(qsa_variant(kTpRows, false, sh), 8));   // the indexer's: the tp card's name, below
   }
-  if (tp && mtp && m8 && (is_set(sh, kQwen4Moe) || is_set(sh, kFlashNext))) {   // the tp card's kTpRows list over
-                                                                                 // five to eight requests (8 runs)
-    for (const std::string& n : {tp_attn_prep_variant(kTpRows, sh), tp_qsa_attn_variant(kTpRows, sh)}) {
-      add(runs_variant(n, 8));
-      if (kv8) add(runs_variant(list_kv8_variant(n), 8));
+  // the tp card's kTpRows list over five to eight requests (8 runs) and its kTpRows64 one over nine to sixteen (16)
+  if (tp && mtp && m8 && (is_set(sh, kQwen4Moe) || is_set(sh, kFlashNext)))
+    for (const unsigned R : {kTpRows, kTpRows64}) {
+      for (const std::string& n : {tp_attn_prep_variant(R, sh), tp_qsa_attn_variant(R, sh)}) {
+        add(runs_variant(n, R / kMtpVerifyRows));
+        if (kv8) add(runs_variant(list_kv8_variant(n), R / kMtpVerifyRows));
+      }
+      add(runs_variant(qsa_variant(R, false, sh), R / kMtpVerifyRows));
     }
-    add(runs_variant(qsa_variant(kTpRows, false, sh), 8));
+  // the narrow lists beside those (every request at 1 or 2 rows): one card's 8 and 16 rows over up to 8 runs
+  // (Qwen4-35B-A3B), the tp card's 8 and 16 over up to 8, 16 and 32 over up to 16; the indexer's one name for both
+  if (mtp && m8 && (is_set(sh, kQwen4Moe) || is_set(sh, kFlashNext))) {
+    std::vector<std::pair<unsigned, unsigned>> qsa;   // (rows, runs)
+    if (is_set(sh, kQwen4Moe))
+      for (const unsigned M : {8u, kWideRows}) {
+        for (const std::string& n : {attn_prep_q4_variant(M, 2, sh), qsa_attn_variant(M, sh)}) {
+          add(runs_variant(n, 8));
+          if (kv8) add(runs_variant(list_kv8_variant(n), 8));
+        }
+        qsa.emplace_back(M, 8u);
+      }
+    if (tp)
+      for (const auto& [M, R] : std::array<std::pair<unsigned, unsigned>, 4>{{{8, 8}, {kWideRows, 8}, {kWideRows, 16},
+                                                                               {kTpRows, 16}}}) {
+        for (const std::string& n : {tp_attn_prep_variant(M, sh), tp_qsa_attn_variant(M, sh)}) {
+          add(runs_variant(n, R));
+          if (kv8) add(runs_variant(list_kv8_variant(n), R));
+        }
+        if (std::ranges::find(qsa, std::pair{M, R}) == qsa.end()) qsa.emplace_back(M, R);
+      }
+    for (const auto& [M, R] : qsa) add(runs_variant(qsa_variant(M, false, sh), R));
   }
   for (const unsigned C : {kPfC, kPfCWide, 8192u, kPfCMax}) {   // a set's walks: 2048 to 16384 rows
     add(pf_qsa_variant(C, false, sh));

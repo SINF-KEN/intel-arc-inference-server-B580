@@ -32,13 +32,15 @@
 //                          and replica: a step of several requests one batched draft of their blocks and one verify
 //                          over their rows: two requests K <= 7 each, more K <= 3)
 //   --kv-cache int8        the QSA layers' KV (and the head's) rotated int8 with fp16 scales
-//   --max-num-seqs 2..8    several requests on --parallel 1 (up to 4) or tp (auto picks tp then): their KV on one page pool a
+//   --max-num-seqs N       several requests on --parallel 1 (up to 8) or tp (up to 16; auto picks tp then): their KV on
+//   one page pool a
 //                          card (Qwen4ExpDesc::seqs, planned: every request's pages at the cap), each request its own
 //                          state, lists and MTP or drafter session; its calls on its own thread (Qwen4ExpEngine / Qwen4ExpTpEngine::bind)
 //                          behind cli::ReplicaEngine and server::Scheduler - the requests take turns a step at a time;
 //                          a prefill holds the other requests' steps back a chunk (one card) or a group (tp);
 //                          --parallel replica: the model on each card,
-//                          its own engine with half the requests on its own pool, up to 16 (check_seqs)
+//                          its own engine with half the requests on its own pool, up to 16; replica-tp up to 32
+//                          (check_seqs)
 //   the prefix cache       the existing flags (--prefix-cache-gb, --prefix-split-last): kv_form 0 (bf16) / 1 (int8); the
 //                          snapshots are runtime/qwen4exp/qwen4exp_sizes.h's (GDN, PLE and indexer state; KV and
 //                          compressed-key blocks; with the head its tail, R, KV and keys)
@@ -62,9 +64,7 @@
 namespace cli::qwen4exp {
 
 // The DFlash 2 drafter `--spec dflash` takes from the HF cache when --draft-model is not given: Qwen3.8-Flash-Next's -
-// our packed int4 export, else the release it was made from (int8 at load); Qwen4-35B-A3B's the same (its int4 export
-// 0.40 GB against the release's 0.52 GB at int8; 1.33 / 1.50 drafts a round at K 3 / 7 on the 4k prompt against 1.31 / 1.47
-// on one card, 1.35 / 1.95 on tp).
+// our packed int4 export, else the release it was made from (int8 at load); Qwen4-35B-A3B's the same.
 inline constexpr const char* kPackedDrafter = "urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound";
 inline constexpr const char* kBf16Drafter = "incoai/Qwen3.8-Flash-Next-DFlash2";
 inline constexpr const char* kQwen4MoePackedDrafter = "urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound";
@@ -92,22 +92,19 @@ inline std::string cached_drafter(const std::string& model) {
   return "";
 }
 
-// --spec dflash's requests a card: Qwen4-35B-A3B's one-card engine (one card, and each card of replica, which only
-// balances requests over one-card engines) drafts up to kMaxSeqsCard (two groups of drafter sessions beside its
-// 32-row verify list); tp, replica-tp's pairs and the other models up to `slots` (cli/dflash_args.h kDflashSlots).
-inline uint32_t dflash_slots(const std::string& model, Parallel mode, uint32_t slots) {
-  return model == "Qwen4-35B-A3B" && (mode == Parallel::One || mode == Parallel::Replica)
-             ? runtime::qwen4exp::kMaxSeqsCard
-             : slots;
+// --spec dflash's requests a card: Qwen4-35B-A3B's and Qwen3.8-Flash-Next's engines draft up to kMaxSeqsCard (one
+// card beside its 32-row verify list, and each card of replica, which only balances requests over one-card engines;
+// two cards' 16 under tp and each replica-tp pair beside the 64-row list); the other models up to `slots`
+// (cli/dflash_args.h kDflashSlots).
+inline uint32_t dflash_slots(const std::string& model, Parallel, uint32_t slots) {
+  return model == "Qwen4-35B-A3B" || model == "Qwen3.8-Flash-Next" ? runtime::qwen4exp::kMaxSeqsCard : slots;
 }
 
 // b70-serve's --spec auto: the DFlash 2 drafter (`drafter`, what cached_drafter(model) found; empty: none) where it
 // serves faster than the head - Qwen3.8-Flash-Next's on --parallel tp (with --max-num-seqs a drafter session a
-// request, up to 8 requests their steps one batched draft and one verify); Qwen4-35B-A3B's with one request a card on one card, tp and
-// replica (served against MTP, same text - one card: golden code x1.54, tool calls x1.05, prose x0.98; tp: code x1.98, tool calls x1.16, prose x0.97; replica: code x1.71, tool calls x1.02,
-// prose x1.03), and with several requests in every mode (up to 16 on two cards), their steps one batched draft and one
-// verify (one card, 4 requests: code x1.36, prose x1.11, tool calls x1.03; 2: code x1.85, prose x1.17, tool calls
-// x0.99; tp, 4 requests: tool calls x1.46, code x1.91; 2: tool calls x1.09, code x1.67). `mode` the parallel mode the
+// request, up to 16 requests their steps one batched draft a group and one verify); Qwen4-35B-A3B's with one request a card on one card, tp and
+// replica, and with several requests in every mode (up to 16 on two cards), their steps one batched draft and one
+// verify. `mode` the parallel mode the
 // server runs (--parallel auto resolved), `per_card` the requests a card serves at once (tp: half the requests, the
 // two groups of drafter sessions), `slots` what a card serves with the drafter (dflash_slots): more keep
 // the head, which serves them, where --spec dflash would refuse to start. "" when auto takes the drafter, else why it

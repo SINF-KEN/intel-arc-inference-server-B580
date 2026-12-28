@@ -1,7 +1,7 @@
 # ==== Qwen3.8-Flash-Next descriptor and loader (label qwen4exp) ==== (begin) ====
-# One delimited block for every descriptor and loader registration. Host tests first (they run on the Mac:
+# One delimited block for every descriptor and loader registration. Host tests first (they need no card:
 # the host checks), then the card's (GPU only): the loads SKIP (77)
-# until the synthetic checkpoints (tools/quantize/qwen4exp/make_synth.py + ple_int8.py, r31.synth) or
+# until the synthetic checkpoints (the quantizer repo's tools/quantize/qwen4exp/make_synth.py + ple_int8.py) or
 # our export and its PLE file are on the GPU machine.
 # the model table (the configs are built in code: the original's config.json is not vendored).
 add_executable(qwen4exp_test model/qwen4exp_test.cc)
@@ -28,22 +28,32 @@ target_include_directories(qwen4exp_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${
 target_link_libraries(qwen4exp_plan_test PRIVATE b70_qwen4exp_plan b70_vision_tower b70_qwen4exp_runtime
                       b70_third_party_json)   # cli/qwen4exp_serve.h: this family's request limits
 add_test(NAME qwen4exp_plan_test COMMAND qwen4exp_plan_test)
+# every model's staging for the rows its drafter reads of a prompt (runtime/tap_staging.h) against the calls its prompt
+# pass makes: one request and several, one card and two, up to the largest context. Host only.
+b70_unit_test(tap_staging_test runtime/tap_staging_test.cc b70_qwen4exp_plan b70_plan b70_inkling2_plan b70_muse_model b70_dflash_model)
 set_tests_properties(qwen4exp_plan_test PROPERTIES LABELS qwen4exp)
-# the loader on the card - the synthetic checkpoint (with the MTP head) and our export at 18 layers
-# (development mode); each with its PLE int8 file beside it (<snapshot>-ple-int8/). SKIP 77 without the data.
+# the loader on the card - the synthetic checkpoint (with the MTP head) and its PLE int8 file beside it
+# (<ckpt>-ple-int8/); our int3-experts export's tests are its tp ones below. SKIP 77 without the data.
 set(B70_Q4EXP_SYNTH_DIR "${B70_ORACLE}/flash-next/synth" CACHE PATH
   "The synthetic checkpoint: <dir>/ours/ckpt and ckpt-ple-int8 (validation: r31.synth)")
-set(B70_Q4EXP_SNAPSHOT "urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ" CACHE STRING
-  "Our Qwen3.8-Flash-Next W4A16 g64 AutoRound export (its PLE file beside it: <snapshot>-ple-int8/)")
+set(B70_FLASH_NEXT_SNAPSHOT "urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ" CACHE STRING
+  "Our Qwen3.8-Flash-Next int3-experts export, the one the engine runs (its PLE file in <snapshot>/ple-int8/); it loads under tp only")
 # the PLE table read from the drive on demand (--n-gram-location ssd): rows byte-equal to the file, synthetic and real.
 add_executable(qwen4exp_ple_reader_test loader/qwen4exp_ple_reader_test.cc)
 target_include_directories(qwen4exp_ple_reader_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
   ${CMAKE_SOURCE_DIR}/tests/loader)
 target_link_libraries(qwen4exp_ple_reader_test PRIVATE b70_qwen4exp_loader)
-add_test(NAME qwen4exp_ple_reader_test COMMAND qwen4exp_ple_reader_test ${B70_Q4EXP_SNAPSHOT})
+add_test(NAME qwen4exp_ple_reader_test COMMAND qwen4exp_ple_reader_test ${B70_FLASH_NEXT_SNAPSHOT})
 set_tests_properties(qwen4exp_ple_reader_test PROPERTIES LABELS qwen4exp TIMEOUT 600)
+# a verify step's rows in the staging: the step does not wait for a read before its lists are submitted. Host only.
+add_executable(qwen4exp_ple_stage_test runtime/qwen4exp_ple_stage_test.cc)
+target_include_directories(qwen4exp_ple_stage_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+  ${CMAKE_SOURCE_DIR}/tests/loader)
+target_link_libraries(qwen4exp_ple_stage_test PRIVATE b70_qwen4exp_runtime)
+add_test(NAME qwen4exp_ple_stage_test COMMAND qwen4exp_ple_stage_test)
+set_tests_properties(qwen4exp_ple_stage_test PROPERTIES LABELS qwen4exp)
 # The host half over the synthetic files themselves (make_synth.py's writer against the C++ reader; no device,
-# minutes: the MTP head's RTN dominates) - label checkpoint, so the host checks leave it to the validation stage r31.load.
+# minutes: the MTP head's RTN dominates) - label checkpoint, so the host checks leave it out.
 add_executable(qwen4exp_synth_host_test loader/qwen4exp_synth_host_test.cc)
 target_include_directories(qwen4exp_synth_host_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(qwen4exp_synth_host_test PRIVATE b70_qwen4exp_loader)
@@ -58,7 +68,7 @@ set_tests_properties(qwen4exp_load_synth_ours_test
 # ==== Qwen3.8-Flash-Next descriptor and loader ==== (end) ====
 
 # ==== Qwen3.8-Flash-Next decode (label qwen4exp) ==== (begin) ====
-# One delimited block for every decode registration, after the descriptor and loader block's. Written blind on the Mac: host
+# One delimited block for every decode registration, after the descriptor and loader block's. Host
 # tests first (the host checks run them), then the card's (GPU only); the checkpoint ones SKIP (77) until the
 # synthetic golden sets (tools/oracle/qwen4exp_ref.py synth) exist.
 # the kernels' host twin (tests/kernels/qwen4exp_ref.h) against qwen4exp_ref.py's restated ops and
@@ -186,6 +196,10 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
   endif()
   add_dependencies(qwen4exp_kernels_test kernel_q4_moe_M1_E512_T10_D2560_I640_SH4_X3 kernel_q4_rot_x_D2560
                    kernel_q4_rot_h_M1_I640)
+  if(B70_TP AND B70_MTP AND "q4m" IN_LIST B70_Q4_SHAPES)   # the W8A16 forms (int8_tests, --shapes q4m)
+    add_dependencies(qwen4exp_kernels_test kernel_q4_moe_M1_E256_T8_D2048_I512_SHB_X8 kernel_gemv_M1_K2048_N6144_S1_L4
+                     kernel_gemv_M4_K2048_N6144_S1_L4)
+  endif()
   add_dependencies(qwen4exp_kernels_test ${B70_Q4EXP_DECODE_KERNELS} kernel_q4_hc_up_mix_M1_I_Q8_B
     kernel_q4_hc_down_i8_M1_N336_KS32 kernel_q4_ple_gather_M4_BF16 kernel_q4_ple_gather_M4_BF16_ST kernel_attn_v2_M1_T${ATTN_V2_TGT}_Q24KV2
     kernel_q4_moe_M1_E512_T10_D2560_I640_SHB kernel_q4_hc_combine_norm_M1_S1   # the MTP head's bf16 shared expert, S 1
@@ -250,9 +264,10 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
   if(_hc_t0)
     add_dependencies(qwen4exp_kernels_test ${_hc_t0})
   endif()
-  # the runtime on the card - F4 on decode (plan == allocation, two runs bitwise, the injected capture fed
+  # the runtime on the card - decode (plan == allocation, two runs bitwise, the injected capture fed
   # the free run's lists = the free run) on the synthetic checkpoint past the selection's first cut (2200 ids of
-  # q4exp_4k); F3 (tokens tie-aware, routing, gate S, PLE ids; free, int8 head, eager, injected) on the synthetic
+  # q4exp_4k); the golden comparison (tokens tie-aware, routing, gate S, PLE ids; free, int8 head, eager, injected) on
+  # the synthetic
   # golden set (qwen4exp_oracle.sh synth); the development mode on our export at --layers 18 against its full and
   # truncated golden sets (qwen4exp_oracle.sh ours / layers 18). SKIP 77 without the data.
   set(B70_Q4EXP_ORACLE_DIR "${B70_ORACLE}/flash-next/golden-ours"
@@ -282,9 +297,7 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
     list(APPEND _q4tests qwen4exp_decode_synth_${f}_test qwen4exp_golden_synth_${f}_test qwen4exp_golden_synth_${f}_i8head_test
       qwen4exp_golden_synth_${f}_inject_test)
   endforeach()
-  add_test(NAME qwen4exp_partial_test COMMAND qwen4exp_partial_test ${B70_Q4EXP_SNAPSHOT} ${B70_Q4EXP_ORACLE_DIR}
-    ${B70_ORACLE}/flash-next/golden-ours-L18 18 int8)
-  set_tests_properties(${_q4tests} qwen4exp_partial_test
+  set_tests_properties(${_q4tests}
     PROPERTIES LABELS "checkpoint;golden;qwen4exp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
   # tp against the engine's two-device layer split (the reference rows) at --layers 18 on our export, every expert
   # resident.
@@ -301,23 +314,12 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
       kernel_q4_moe_M1_E512_T10_D2560_I320_SH4_TBL_TP_L
       kernel_tp_cross_M1_K2560_G20_S1_X_R0_sum_W32 kernel_tp_cross_M1_K2560_G20_S1_X_R1_sum_W32
       kernel_tp_argmax_M1_N124160_U124160_B0 kernel_tp_argmax_M1_N124160_U123917_B124160)
-    foreach(mode one tp)   # one card writes the reference rows tp reads (a fixture: ctest -R qwen4exp_tp_tp runs one first)
-      add_test(NAME qwen4exp_tp_${mode}_test COMMAND qwen4exp_tp_test ${B70_Q4EXP_SNAPSHOT}
-        ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} ${CMAKE_BINARY_DIR}/qwen4exp_tp_rows.f32)
-      set_tests_properties(qwen4exp_tp_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;tp" SKIP_RETURN_CODE 77
-        TIMEOUT 3600)
-    endforeach()
-    set_tests_properties(qwen4exp_tp_one_test PROPERTIES FIXTURES_SETUP qwen4exp_tp_rows)
-    set_tests_properties(qwen4exp_tp_tp_test PROPERTIES FIXTURES_REQUIRED qwen4exp_tp_rows)
     add_executable(qwen4exp_shared_host_test runtime/qwen4exp_shared_host_test.cc)
     target_include_directories(qwen4exp_shared_host_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
       ${CMAKE_SOURCE_DIR}/tests/runtime)
     target_link_libraries(qwen4exp_shared_host_test PRIVATE b70_qwen4exp_prefill b70_l0)
     add_dependencies(qwen4exp_shared_host_test qwen4exp_tp_test)
-    add_test(NAME qwen4exp_shared_host_test COMMAND qwen4exp_shared_host_test ${B70_Q4EXP_SNAPSHOT}
-      ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids)
-    set_tests_properties(qwen4exp_shared_host_test PROPERTIES LABELS "checkpoint;qwen4exp;tp" SKIP_RETURN_CODE 77
-      TIMEOUT 3600)
+    # (no test on Flash-Next: its int3 experts have no CPU route, and the host share is the CPU experts' pool)
   endif()
 endif()
 # b70-decode's model_type dispatch and this family's refusals, before the device: tests/model/qwen4exp/ holds only a
@@ -329,8 +331,7 @@ b70_cli_reject(cli_reject_qwen4exp_mtp ${_q4_cfg} --ids ${B70_OK_IDS} --n 4 --sp
 b70_cli_reject(cli_reject_flash_next_one ${_q4_cfg} --ids ${B70_OK_IDS} --n 4 --parallel 1
   EXPECT "--parallel 1 puts the model on one card - Qwen3.8-Flash-Next runs on two cards: use --parallel tp")
 b70_cli_reject(cli_reject_flash_next_dump_taps ${_q4_cfg} --ids ${B70_OK_IDS} --n 4 --dump-taps out.taps.safetensors
-  EXPECT "--dump-taps runs on one card - Qwen3.8-Flash-Next runs on two cards")
+  EXPECT "--dump-taps needs a model on one card - Qwen3.8-Flash-Next runs on two cards")
 b70_cli_reject(cli_reject_flash_next_layers_auto ${_q4_cfg} --ids ${B70_OK_IDS} --n 4 --layers auto
   EXPECT "--layers auto plans one card - Qwen3.8-Flash-Next runs on two cards: use --parallel tp --layers N")
-# (cli_reject_qwen4exp_serve was removed: b70-serve serves this family now - its refusals are block's)
 # ==== Qwen3.8-Flash-Next decode ==== (end) ====

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The edit / copy prompt set for prompt lookup inside DFlash.
 
-    edit_copy_set.py <snapshot> <out dir>            (tokenizer: transformers; on the Mac
+    edit_copy_set.py <snapshot> <out dir>            (tokenizer: transformers; for example
         uv run --no-project --with transformers==4.57.1 --with jinja2 \\
             python -I tools/spec/edit_copy_set.py <Qwen3.8 snapshot> tests/golden/edit-copy)
     edit_copy_set.py --check <set dir>               (the committed set: sha256, depths, distances; no tokenizer)

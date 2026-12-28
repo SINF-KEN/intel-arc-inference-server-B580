@@ -1,10 +1,7 @@
 // The W4A8 probe.
 //
 // ONE shape: gate||up, K = 5120, N = 34816, M = 2048 -- 730.1 GFLOP,
-// against the two-pass bf16 control already measured at 5.341 ms / 136.72
-// TFLOP/s. Break-even 5.341 ms; the
-// probe is worth a study at <= 3.5 ms (>= 1.53x) and the instruction's nominal
-// promise is 2.67 ms (2.00x). Below 1.53x the probe is REJECTED and recorded.
+// against the two-pass bf16 control.
 //
 // TWO MODES, because the probe requires real weights and real activations and
 // the model is 19 GB:
@@ -25,9 +22,9 @@
 //       them), the W4A8 GEMM, and the activation quantiser alone. Then the
 //       error characterisation against the control's own fp32 output.
 //
-// PROBE-ONLY: no production file is edited. The control runs the production
-// binaries themselves; the two new kernels live in tools/probe/probe_w4a8.cl
-// and nothing in the runtime names them.
+// PROBE-ONLY: the control runs the production
+// binaries themselves; the two kernels of tools/probe/probe_w4a8.cl
+// are bound by nothing in the runtime.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

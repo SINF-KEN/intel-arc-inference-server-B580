@@ -15,6 +15,9 @@ class Module {
   ze_module_handle_t handle() const { return m_; }
 
  private:
+  friend class Context;   // reserve_scratch's own module, the one that does not call it
+  Module() = default;
+  void load(Context& ctx, const std::string& bin_path);
   ze_module_handle_t m_ = nullptr;
 };
 }  // namespace l0

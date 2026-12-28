@@ -29,6 +29,7 @@
 #include "check.h"
 #include "server/anthropic.h"
 #include "server/chat_qwen4.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
 #include "server/thinking_sign.h"
@@ -173,7 +174,14 @@ void case_golden(Golden& g) {
       if (!d.reasoning_ids.empty()) reasoning_ids = d.reasoning_ids;
     const std::string signature =
         parsed.reasoning.empty() ? std::string() : signer.sign(fingerprint, reasoning_ids, parsed.reasoning);
-    const std::string body = server::message_body("msg_golden", r.model, parsed, signature, r.thinking_omitted, stop, usage);
+    // the reply's blocks, as the server keeps them: a run of deltas of one kind is one block
+    std::vector<server::ReplyBlock> blocks;
+    for (const server::Delta& d : deltas) {
+      if (d.kind == server::Delta::Call || blocks.empty() || blocks.back().kind != d.kind)
+        blocks.push_back({d.kind, "", d.kind == server::Delta::Reasoning ? signature : std::string(), d.call});
+      if (d.kind != server::Delta::Call) blocks.back().text += d.text;
+    }
+    const std::string body = server::message_body("msg_golden", r.model, blocks, r.thinking_omitted, stop, usage);
     g.check(name + ".reply.json", ojson::parse(body).dump(2) + "\n");
 
     server::MessagesStream stream("msg_golden", r.model, r.thinking_omitted,
@@ -337,7 +345,7 @@ struct ReasoningTemplate : MockTemplate {
 };
 
 struct Fixture {
-  explicit Fixture(const std::string& thinking_dir = "") : options(make_options(thinking_dir)), server({tok, tmpl, engine}, options) {
+  explicit Fixture(const std::string& thinking_dir = "") : options(make_options(thinking_dir)), server({tok, tmpl, engine}, options, &slots) {
     CHECK(server.start());
   }
   ~Fixture() { server.stop(); }
@@ -354,6 +362,7 @@ struct Fixture {
   MockTok tok;
   ReasoningTemplate tmpl;
   MockEngine engine;
+  EngineSlots slots{engine};
   server::Options options;
   server::Server server;
   std::vector<uint32_t> tool_script;
@@ -586,6 +595,61 @@ void case_stream_tool_call() {
   CHECK_EQ(no_tools.at("content").at(1).at("text"), json(call_text));
 }
 
+// The model ends inside its thinking on a complete call: the thinking block is closed and signed over the ids before the
+// call - the signature of the same thinking closed by the model -, then the tool_use, stop_reason tool_use; streamed and
+// not.
+void case_open_thinking_call() {
+  const std::string dir = temp_dir();
+  Fixture f(dir);
+  f.tmpl.think_tag = true;
+  auto client = f.client();
+  const std::vector<uint32_t> thinking = f.tok.raw("plan it\n\n", 1),
+                              call = f.tok.raw("<tool_call>\n<function=read>\n<parameter=filePath>\n/w/x.cc\n</parameter>\n"
+                                               "</function>\n</tool_call>", 3);
+  const auto run = [&](bool close, bool stream) {
+    f.engine.script = thinking;
+    if (close) f.engine.script.push_back(f.tok.id_of("</think>"));
+    f.engine.script.insert(f.engine.script.end(), call.begin(), call.end());
+    f.engine.script.push_back(248046);
+    f.engine.reset();
+    const json body = {{"stream", stream}, {"max_tokens", 256}, {"messages", kQuestion}, {"tools", json::array({kReadTool})}};
+    if (stream) return post_stream(client, "/v1/messages", body);
+    const auto response = client.Post("/v1/messages", body.dump(), "application/json");
+    CHECK(response);
+    CHECK_EQ(response->status, 200);
+    return response->body;
+  };
+  const json closed = json::parse(run(true, false)), open = json::parse(run(false, false));
+  for (const json& reply : {closed, open}) {
+    CHECK_EQ(reply.at("stop_reason"), json("tool_use"));
+    CHECK_EQ(reply.at("content").size(), 2u);
+    CHECK_EQ(reply.at("content").at(0).at("type"), json("thinking"));
+    CHECK_EQ(reply.at("content").at(0).at("thinking"), json("plan it"));
+    CHECK_EQ(reply.at("content").at(1).at("type"), json("tool_use"));
+    CHECK_EQ(reply.at("content").at(1).at("input"), (json{{"filePath", "/w/x.cc"}}));
+  }
+  const json signature = open.at("content").at(0).at("signature");
+  CHECK_EQ(signature, closed.at("content").at(0).at("signature"));
+
+  std::vector<std::string> kinds;
+  std::string text, partial;
+  json signed_stream;
+  const auto ev = events(run(false, true));
+  for (const Event& e : ev) {
+    if (e.type == "content_block_start") kinds.push_back(e.data.at("content_block").at("type").get<std::string>());
+    if (e.type != "content_block_delta") continue;
+    const json& d = e.data.at("delta");
+    if (d.at("type") == json("thinking_delta")) text += d.at("thinking").get<std::string>();
+    if (d.at("type") == json("signature_delta")) signed_stream = d.at("signature");
+    if (d.at("type") == json("input_json_delta")) partial += d.at("partial_json").get<std::string>();
+  }
+  CHECK(kinds == (std::vector<std::string>{"thinking", "tool_use"}));
+  CHECK_EQ(text, std::string("plan it"));
+  CHECK_EQ(signed_stream, signature);
+  CHECK_EQ(json::parse(partial), (json{{"filePath", "/w/x.cc"}}));
+  CHECK_EQ(ev[ev.size() - 2].data.at("delta").at("stop_reason"), json("tool_use"));
+}
+
 // The turn after a reply, as a client sends it back: the reply's blocks as the assistant turn, the tool's result.
 json next_turn(const json& reply_content) {
   std::string call_id;
@@ -693,6 +757,7 @@ int main(int argc, char** argv) {
   case_plain_and_count();
   case_stop_and_length();
   case_stream_tool_call();
+  case_open_thinking_call();
   case_thinking_round_trip();
   std::printf("anthropic_test: ok (%d expected files %s)\n", g.write ? 9 : g.compared, g.write ? "written" : "compared");
   return 0;

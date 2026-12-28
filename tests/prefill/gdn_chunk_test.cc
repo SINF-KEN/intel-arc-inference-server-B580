@@ -1,16 +1,12 @@
 // `runtime::prefill::gdn_chunk` - the WY-representation chunked gated delta
 // rule, end to end. One synthetic GDN layer, no checkpoint.
 //
-// **This is the correctness problem L1 exists to put on the table**: 48 layers
-// of a differently-rounded recurrence. rule is that TOKENS gate and
+// 48 layers of a recurrence rounded differently from decode's: TOKENS gate and
 // TENSORS diagnose, so cases 1-3 below RECORD a band and fail only on a
-// non-finite value or a max relative difference above 1e-2 - a loose tripwire
+// non-finite value or a max relative difference above 2.5e-1 - a loose tripwire
 // whose job is to catch a transcription error, not to grade rounding. Cases 4-6
 // are hard, bit-exact structural bars.
 //
-// The band was PRE-REGISTERED, with its mechanism and its arithmetic, in
-// `docs/prefill-l1-preregistration-2026-09-05.md` - committed before this
-// file existed. The fixture below is the one that document names.
 //
 //   1. 4096 positions vs the CPU fp32 RECURRENT reference (`gdn_ref::step`
 //      4096 times): `gdn_state`, `gdn_o` and `y` max/mean relative difference.
@@ -27,7 +23,7 @@
 //   6. determinism: the same call twice from a zeroed state - `gdn_state`,
 //      `conv_ring`, `gdn_o` and `y` all bit-identical. No fp atomic exists in
 //      any of the ten kernels; this is the standing proof.
-//   7. the packed-A2 walk against the earlier A2 / scan pair, BIT-IDENTICAL.
+//   7. the packed-A2 walk against the fp32-A2 / staged-scan pair, BIT-IDENTICAL.
 //   8. the walk on the qkv||z partials as bf16 words (the _PB front and head, a chunk past
 //      kPfSmallMaxRows rows) against the walk on fp32 - BIT-IDENTICAL.
 //      After every `gdn_chunk` call of several walks (2 x 2048, one call of 100,
@@ -93,8 +89,7 @@ constexpr size_t kSmallFloats = loader::kQwen38Small.gdn_block_bytes / 4;       
 
 // RMS-floored relative difference: `|got - ref| / max(|ref|, rms)`. The floor is
 // what makes "max relative difference" meaningful on a 786,432-element state
-// whose smallest entries are ~0; it is the device attn_test.cc uses, and it is
-// the metric docs/prefill-l1-preregistration-2026-09-05.md fixed.
+// whose smallest entries are ~0; it is the device attn_test.cc uses.
 struct Band {
   double max_rel = 0.0, mean_rel = 0.0, rms = 0.0;
   double worst_ref = 0.0, worst_got = 0.0;
@@ -154,15 +149,9 @@ void report(const char* what, const Band& b) {
               "got %.6e, |ref|/rms %.3f; %zu of %zu over 1e-2)\n",
               what, b.max_rel, b.mean_rel, b.rms, b.worst, b.worst_ref, b.worst_got,
               b.rms > 0 ? std::fabs(b.worst_ref) / b.rms : 0.0, b.over_1e2, b.n);
-  // **The tripwire, and what it is for.** tokens gate, tensors
-  // diagnose. This fires only on a transcription error, never as a grade. Plan
-  // The first version set it at 1e-2, which the measured band exceeds (see the commit body and
-  // docs/prefill-l1-preregistration-2026-09-05.md - a pre-registration MISS
-  // on the max, recorded rather than absorbed). 2.5e-1 is chosen from two
-  // MEASUREMENTS, not from the band: with the (I + A) sign of the triangular
-  // solve wrong, case 1's state read **7.953e+02** and its mean **1.372e+00**;
-  // with it right the worst of the nine figures is 9.567e-02. The tripwire sits
-  // 2.6x above the correct code and 3200x below a known transcription error.
+  // The tripwire: it fires on a transcription error, never as a grade. The worst of the nine figures is 9.567e-02;
+  // with the (I + A) sign of the triangular solve wrong, case 1's state reads 7.953e+02 and its mean 1.372e+00. The
+  // bar sits 2.6x above the first and 3200x below the second.
   CHECK(b.max_rel < 2.5e-1);
 }
 
@@ -178,8 +167,7 @@ struct Fixture {
   std::vector<uint16_t> gated_w;
 };
 
-// The fixture pre-registered in docs/prefill-l1-preregistration-2026-09-05.md
-// a gate in the LONG-MEMORY regime the real checkpoint is in
+// A gate in the LONG-MEMORY regime the real checkpoint is in
 // (negA in [-4,-1], dt_bias = -4 => decay ~ 0.92..0.99), not a degenerate one
 // where the state resets every position and every path agrees trivially.
 Fixture make_fixture() {
@@ -347,7 +335,7 @@ void check_selected_dispatch(Dev& d, runtime::PrefillScratch& s, l0::Mem& d_qkvz
                              const char* opposite) {
   // A nonzero state makes S's low chain live.  The normal fixture makes D's
   // residual live; a hard-wired vector dispatch cannot match the split entry.
-  // (Since the packed-A2 change `s.gdn_A2` holds the packed hi / lo words, which the
+  // (`s.gdn_A2` holds the packed hi / lo words, which the
   // vector entry reads as fp32 tiles: it differs all the more.)
   constexpr uint32_t C = 64;
   std::vector<float> initial(kStateElems, 1.0f + 0x1p-8f);
@@ -419,9 +407,8 @@ void check_solve_dispatch(Dev& d, runtime::PrefillScratch& s, l0::Mem& d_qkvz,
               walk_launches(s, false));
 }
 
-// `--slices`: the walk as the prompt pass binds it - one card (bf16 qkv||z words past kPfSmallMaxRows rows, a||b at
-// the dense GEMM's pitch, pf_gdn_intra) and a tensor-parallel card (8 / 24 heads, fp32 partials, pf_ab_proj's pitch,
-// the four intra-chunk launches) - over C rows in one call against the same rows in calls of `width` (the qkv||z,
+// `--slices`: the walk as the prompt pass binds it (bf16 qkv||z words past kPfSmallMaxRows rows, a||b at the dense
+// GEMM's pitch, pf_gdn_intra) - one card at 16 / 48 heads and a tensor-parallel card at 8 / 24 - over C rows in one call against the same rows in calls of `width` (the qkv||z,
 // a||b and y rows and the position offset a call, the scratch reused): each sliced walk's state and y BITWISE the one
 // call's, then the time of each as interleaved pairs after a warm-up, the median of 15.
 bool slices(Dev& dv) {
@@ -539,7 +526,7 @@ int main(int argc, char** argv) {
   l0::Mem d_ring(d.ctx, l0::MemKind::Device, size_t(kRingElems) * 2);
   l0::Mem d_y(d.ctx, l0::MemKind::Device, size_t(kC) * kMixerN * 2);
 
-  // The walk's entries (the selectors that could move them went in the zero-config cleanup):
+  // The walk's entries:
   // the split scan, and the vector solve.
   if (argc == 2 && std::string(argv[1]) == "--dispatch-split") {
     check_selected_dispatch(d, s, d_qkvz, d_ab, d_small, d_state, d_ring, d_y,
@@ -557,8 +544,7 @@ int main(int argc, char** argv) {
   const Walk got = run_chunked(d, s, d_qkvz, d_ab, d_small, d_state, d_ring, d_y,
                                kPositions, kC);
   // The band below is graded against a selector-dependent kernel, so the run
-  // says which one it launched. The dispatch rows
-  // prove the mapping; this proves which mapping THIS band was measured under.
+  // says which one it launched.
   CHECK(runtime::prefill::gdn_scan_launched_entry() != nullptr);
   std::printf("scan entry: LAUNCHED %s\n", runtime::prefill::gdn_scan_launched_entry());
   // 2 x 2048 at the default cap, ONE call at cap 4096.

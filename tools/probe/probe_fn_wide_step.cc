@@ -1,5 +1,5 @@
-// shared with the cost of a wide step on Qwen3.8-Flash-Next
-// measured without a wide list - prefill chunks of C rows with context already in place, beside the plain step and the
+// probe_fn_wide_step - the cost of a wide step on Qwen3.8-Flash-Next
+// without a wide list: prefill chunks of C rows with context already in place, beside the plain step and the
 // 4-row verify list of the same build and text (and the 2-row one). The whole model planned
 // and loaded as b70-serve does (cli::qwen4exp::settle with the prefill scratch and the MTP head, the int8 head,
 // --max-len auto).

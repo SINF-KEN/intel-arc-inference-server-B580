@@ -266,7 +266,7 @@ DnFn dn_fn(Isa isa, uint32_t M) {
   return (isa == Isa::Avx512 ? a5 : a2)[M - 1];
 }
 
-// The columns go out in chunks from a shared counter, not one static range a thread: the box's cores are shared, and a
+// The columns go out in chunks from a shared counter, not one static range a thread: the cores may be shared, and a
 // spinning barrier waits for the slowest thread.
 struct Job {
   const ExpertInt4* e;

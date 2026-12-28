@@ -5,10 +5,14 @@
 // of the row's ~1 MB, for the host's acceptance on the candidates (server::TopRows, server::filter_top). The kernels
 // run on the engine's immediate list after the verify's fence; their scratch is decode scratch the next list rewrites
 // before it reads (the attention partials).
+#include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "kernels/dflash_kernels.h"
@@ -16,6 +20,7 @@
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/kernel.h"
+#include "l0/memory.h"
 #include "l0/module.h"
 
 namespace runtime {
@@ -72,6 +77,12 @@ class TopLogits {
   // read() in two halves, for an asynchronous immediate list: start appends the kernels and the copy back, finish
   // waits for them and writes the ids and values - two cards' reads run side by side between the two calls.
   void start(l0::CmdList& list, const void* logits, uint32_t rows, void* scratch) {
+    rows_ = rows;
+    host_.resize(size_t(rows) * c_ * 2);
+    record(list, logits, rows, scratch, host_.data());
+  }
+  // start()'s commands on any list, the rows' ids [rows][C], then their values, copied to `host`
+  void record(l0::CmdList& list, const void* logits, uint32_t rows, void* scratch, void* host) {
     uint8_t* part = static_cast<uint8_t*>(scratch);
     uint8_t* out = part + scratch_bytes(n_, rows, c_) - size_t(rows) * c_ * 8;   // ids [rows][C], then values
     stage1_.arg_ptr(0, logits);
@@ -81,19 +92,24 @@ class TopLogits {
     values_.arg_ptr(1, out);
     values_.arg_ptr(2, out + size_t(rows) * c_ * 4);
     list.launch(values_, rows);
-    rows_ = rows;
-    host_.resize(size_t(rows) * c_ * 2);
-    list.copy(host_.data(), out, host_.size() * 4);
+    list.copy(host, out, size_t(rows) * c_ * 8);
   }
   void finish(l0::CmdList& list, uint32_t id_base, uint32_t* ids, float* vals, uint32_t stride) {
     list.host_synchronize();
-    for (uint32_t r = 0; r < rows_; ++r)
+    take(host_.data(), rows_, 0, rows_, id_base, ids, vals, stride);
+  }
+  // rows [r0, r0 + rows) of the `all` rows record() copied to `host`, as read() writes them
+  void take(const uint32_t* host, uint32_t all, uint32_t r0, uint32_t rows, uint32_t id_base, uint32_t* ids, float* vals,
+            uint32_t stride) const {
+    for (uint32_t r = 0; r < rows; ++r)
       for (uint32_t c = 0; c < c_; ++c) {
-        const uint32_t id = host_[r * c_ + c];
+        const uint32_t id = host[size_t(r0 + r) * c_ + c];
         ids[size_t(r) * stride + c] = id == kNoId ? id : id + id_base;
-        std::memcpy(&vals[size_t(r) * stride + c], &host_[(size_t(rows_) + r) * c_ + c], 4);
+        std::memcpy(&vals[size_t(r) * stride + c], &host[(size_t(all) + r0 + r) * c_ + c], 4);
       }
   }
+  uint32_t n() const { return n_; }
+  uint32_t c() const { return c_; }
 
  private:
   static constexpr uint32_t kChunk = 4096, kNoId = 0x7FFFFFFFu;   // df_candidate.cl's CH and NO_IDX
@@ -102,6 +118,41 @@ class TopLogits {
   uint32_t n_, c_;
   uint32_t rows_ = 0;   // the rows start() appended
   std::vector<uint32_t> host_;
+};
+
+// A row step's candidate rows read in the step's own submission: the kernels and the copy to host memory as a list
+// behind the step's, so the rows are there with the step's fence and the card waits for no second submission.
+class StepTopLogits {
+ public:
+  // The list over rows [0, at least `rows`) of `logits` (`logits_size` bytes, device), recorded at a row count's first
+  // use, or null where they or their scratch do not fit. The next submission carries it, and has() then answers.
+  l0::CmdList* list(l0::Context& ctx, TopLogits& top, const void* logits, size_t logits_size, uint32_t rows,
+                    void* scratch, size_t scratch_size) {
+    rows_ = 0;
+    const uint32_t most = uint32_t(logits_size / (size_t(top.n()) * 4)), R = std::min(std::bit_ceil(rows), most);
+    if (rows == 0 || rows > most || TopLogits::scratch_bytes(top.n(), R, top.c()) > scratch_size) return nullptr;
+    auto it = lists_.find(R);
+    if (it == lists_.end()) {
+      l0::Mem host(ctx, l0::MemKind::Host, size_t(R) * top.c() * 8);
+      auto l = l0::CmdList::regular(ctx);
+      top.record(l, logits, R, scratch, host.ptr());
+      l.close();
+      it = lists_.emplace(R, std::pair(std::move(host), std::move(l))).first;
+    }
+    rows_ = R;
+    return &it->second.second;
+  }
+  void drop() { rows_ = 0; }   // the next submission carries none
+  bool has(uint32_t rows) const { return rows != 0 && rows <= rows_; }
+  // rows [r0, r0 + rows) of the last submission's, as TopLogits::read writes them
+  void take(const TopLogits& top, uint32_t r0, uint32_t rows, uint32_t id_base, uint32_t* ids, float* vals,
+            uint32_t stride) const {
+    top.take(lists_.at(rows_).first.as<uint32_t>(), rows_, r0, rows, id_base, ids, vals, stride);
+  }
+
+ private:
+  std::map<uint32_t, std::pair<l0::Mem, l0::CmdList>> lists_;
+  uint32_t rows_ = 0;   // the last submission's
 };
 
 }  // namespace runtime

@@ -1,5 +1,5 @@
-// host only: the server over a scripted speculative
-// engine. Every request is served at --mtp 0 (step() only, today's server), at a fixed
+// Host only: the server over a scripted speculative
+// engine. Every request is served at --mtp 0 (step() only), at a fixed
 // K = 3 and with --mtp auto, in bursts of 1..K+1 ids from step_many(); the
 // responses must be the same bytes (modulo the `created` clock), with the engine left at
 // the same position.
@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/normalise.h"
 #include "server/server.h"
@@ -21,7 +22,8 @@ namespace {
 using json = nlohmann::json;
 
 struct Fixture {
-  explicit Fixture(bool mtp_auto = false) : server({tok, tmpl, engine}, options(mtp_auto)) {
+  explicit Fixture(uint32_t mtp = 0, bool mtp_auto = false)
+      : server({tok, tmpl, engine.with_mtp(mtp)}, options(mtp_auto), &slots) {
     CHECK(server.start());
   }
   ~Fixture() { server.stop(); }
@@ -37,6 +39,7 @@ struct Fixture {
   MockTok tok;
   MockTemplate tmpl;
   MockEngine engine;
+  EngineSlots slots{engine};
   server::Server server;
 };
 
@@ -54,10 +57,9 @@ struct Run {
 template <class Script>
 Run serve(uint32_t mtp, std::vector<uint32_t> bursts, const std::string& path, const json& body,
           Script script, bool think_tag = false, bool mtp_auto = false) {
-  Fixture f(mtp_auto);
+  Fixture f(mtp, mtp_auto);
   f.tmpl.think_tag = think_tag;
   f.engine.script = script(f.tok);
-  f.engine.mtp = mtp;
   f.engine.bursts = std::move(bursts);
   httplib::Client client("127.0.0.1", f.server.bound_port());
   std::string raw;
@@ -109,7 +111,8 @@ void same_as_plain(const char* what, const std::string& path, const json& body, 
       CHECK(spec.burst_calls > 0);
       CHECK_EQ(spec.pos, plain.pos);
       if (!mtp_auto) {
-        for (uint32_t k : spec.ks) CHECK_EQ(k, 3U);
+        for (size_t i = 0; i < spec.ks.size(); ++i)   // the last call may only consume an id already sent: no drafts
+          CHECK(spec.ks[i] == 3 || (spec.ks[i] == 0 && i + 1 == spec.ks.size()));
       }
     }
   }
@@ -183,19 +186,25 @@ int main() {
     same_as_plain("stop string inside a burst, streamed", "/v1/completions",
                   completion(50, true, {"STOP"}), script, prompt + 3);
   }
-  // max_tokens reached mid-burst (5 = 4 + 1 of the second burst).
+  // max_tokens reached mid-burst (6 = 4 + 2 of the second burst; at 5 the id after the burst, already sent, is the last
+  // one and a call without drafts consumes it).
   {
     const auto script = [](MockTok& t) { return words(t, "p0 p1 p2 p3 p4 p5 p6 p7 p8"); };
-    const Run spec = serve(3, {4}, "/v1/completions", completion(5, false), script);
-    CHECK_EQ(spec.pos, prompt + 5);
+    const Run five = serve(3, {4}, "/v1/completions", completion(5, false), script);
+    CHECK_EQ(five.pos, prompt + 5);
+    CHECK(five.truncations.empty());
+    const Run spec = serve(3, {4}, "/v1/completions", completion(6, false), script);
+    CHECK_EQ(spec.pos, prompt + 6);
     CHECK_EQ(spec.truncations.size(), 1U);
-    CHECK_EQ(spec.truncations[0], prompt + 5);
+    CHECK_EQ(spec.truncations[0], prompt + 6);
     const json body = json::parse(spec.body);
-    CHECK_EQ(body.at("usage").at("completion_tokens"), 5);
+    CHECK_EQ(body.at("usage").at("completion_tokens"), 6);
     CHECK_EQ(body.at("choices").at(0).at("finish_reason"), std::string("length"));
-    same_as_plain("max_tokens mid-burst", "/v1/completions", completion(5, false), script,
-                  prompt + 5);
-    same_as_plain("max_tokens mid-burst, streamed", "/v1/completions", completion(5, true), script,
+    same_as_plain("max_tokens mid-burst", "/v1/completions", completion(6, false), script,
+                  prompt + 6);
+    same_as_plain("max_tokens mid-burst, streamed", "/v1/completions", completion(6, true), script,
+                  prompt + 6);
+    same_as_plain("max_tokens on the id after a burst", "/v1/completions", completion(5, true), script,
                   prompt + 5);
     // A burst that ends exactly at max_tokens: no truncation.
     const Run exact = serve(3, {4}, "/v1/completions", completion(8, false), script);

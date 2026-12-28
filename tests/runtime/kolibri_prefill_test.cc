@@ -19,7 +19,7 @@
 //        the ring slots), the route rows of the positions both last chunks hold bitwise;
 //     4. prefill against decode's M = 1 fill (ingest, one id per replay) of the same
 //        prompt: per layer, per position the ring / cache still holds, K and V cosine - gated on each layer's
-//        MEDIAN (round 2: the per-layer median, not one worst row; 2026-11-03: the
+//        MEDIAN (the per-layer median, not one worst row; the
 //        real checkpoint's shallow layers only, kShallowLayers / kShallowMedian below); layer 0's worst row, the
 //        all-rows median and the 1st percentile printed (bitwise is not expected: the GEMMs' sum orders and the
 //        bf16 dequant differ from the int4 GEMVs');
@@ -29,11 +29,9 @@
 //     6. tokens: prefill + 32 greedy against ingest + 32 greedy, rule - every row whose
 //        decode-side top-2 gap is at least one bf16 ulp of the top logit agrees; teacher-forced on decode's -
 //        PRINTED, not gated.
-//     5 and 6 compare two bf16 paths, each as far from f32 as the bf16 golden (the decision of 2026-10-28):
+//     5 and 6 compare two bf16 paths, each as far from f32 as the bf16 golden:
 //     the prefill's routes and tokens are judged against the f32 reference by kolibri_golden_test's prefill
-//     mode (round 2) - on the synthetic checkpoints' chaotic 5 random layers the two
-//     paths' last-chunk sets part at 12 - 14 % of the rows beyond a near-tie (2026-10-31), the bf16 golden's and
-//     f32's at 28 - 51 %.
+//     mode.
 //   mode `split` (prefill_split_kolibri_test): the kN ids in ONE prefill call against TWO
 //     calls split at 64, 1000, 2048, 4097 - KV, rings, the last logits and the first token. Gated: the
 //     multiples of 64 bitwise (bar; the flash tiles and the 8-row groups line up), the others
@@ -55,28 +53,26 @@
 #include "kolibri_rig.h"
 #include "runtime/control.h"
 #include "runtime/kolibri/kolibri_sizes.h"
+#include "runtime/memory_plan.h"
 
 namespace {
 
 namespace rk = runtime::kolibri;
 using Ids = std::vector<uint32_t>;
 constexpr uint32_t kMaxLen = 8192, kN = 4500, kGen = 32;
-constexpr float kTieTol = 2e-2f;          // PROPOSED: decode's selection margin below this: a near-tie
-constexpr float kWeightAbs = 1.0f / 32;   // PROPOSED: |w_prefill - w_decode| on matched experts
-// Section 4's bar on each layer's median K / V cosine (round 2). The synthetic
-// checkpoints measured 0.99975 - 0.999995 (layer 4, eager, the worst; 2026-10-31), a quarter of this bar's distance;
-// a continuation fault (a wrong ring slot or offset, a lost row) moves every row after it and the median with them.
+constexpr float kTieTol = 2e-2f;          // decode's selection margin below this: a near-tie
+constexpr float kWeightAbs = 1.0f / 32;   // |w_prefill - w_decode| on matched experts
+// Section 4's bar on each layer's median K / V cosine: a continuation fault (a wrong ring slot or offset, a lost row)
+// moves every row after it and the median with them.
 constexpr double kLayerMedian = 0.999;
 // The real checkpoint (more than kShallowLayers layers): layers [0, kShallowLayers) gated
-// at median >= kShallowMedian, the deeper layers PRINTED with their numbers, not gated. Why (2026-11-01/02 on the
-// cards): a structural fault (a wrong ring slot, offset or lost row) shows from the first layer it touches, and layers
-// 0-5 - four sliding, the first full (NoPE) layer 4, the sliding layer after it - measured medians 0.999983 -
-// 0.999995 (a sixth of this bar's distance); past them two correct bf16 paths drift apart on Kolibri-1's tie-heavy
-// router (~15 % of the expert sets differ beyond a near-tie between any two of them): layer 29's median fell to
-// 0.985 here, decode against the bf16 golden itself measured 0.992 - 0.999 at layer 29 on the golden prompts, and
-// decode with prefill's bf16 weight rounding left the deep layers unchanged. The judge for the deep layers is
+// at median >= kShallowMedian, the deeper layers PRINTED with their numbers, not gated: a structural fault (a wrong
+// ring slot, offset or lost row) shows from the first layer it touches, and layers
+// 0-5 are four sliding, the first full (NoPE) layer 4 and the sliding layer after it; past them two correct bf16
+// paths drift apart on Kolibri-1's tie-heavy
+// router (~15 % of the expert sets differ beyond a near-tie between any two of them). The judge for the deep layers is
 // kolibri_golden_prefill_test (no further from f32 than the bf16 golden). A checkpoint of at most kShallowLayers
-// layers (the 5-layer synthetic ones, random weights: 0.99975 measured) keeps kLayerMedian on every layer.
+// layers (the 5-layer synthetic ones, random weights) keeps kLayerMedian on every layer.
 constexpr uint32_t kShallowLayers = 6;
 constexpr double kShallowMedian = 0.9999;
 
@@ -354,7 +350,7 @@ int main(int argc, char** argv) {
     }
   }
   const model::Kolibri1Desc pre = loader::kolibri1_checkpoint_desc(snapdir);
-  if (!rk::fits_one_card(pre, o.int8_head, size_t(32530000000ull), size_t(1.5e9), true)) {
+  if (!rk::fits_one_card(pre, o.int8_head, size_t(32530000000ull), size_t(runtime::kDefaultReserveGb * 1e9), true)) {
     std::printf("SKIP: %s (%u layers) does not fit one card with the prefill scratch\n", snapdir.c_str(), pre.layers);
     return 77;
   }

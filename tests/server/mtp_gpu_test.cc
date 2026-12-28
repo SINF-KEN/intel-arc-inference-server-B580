@@ -1,22 +1,22 @@
-// on the card, and the bench: the
+// MTP on the card, and the bench: the
 // real engine through EngineAdapter - exactly what b70-serve's loop calls - with no HTTP.
 //
 // Gate mode:   mtp_gpu_test <snapshot> <backend>            (cwd = the source tree)
 //   M3  greedy, 256 ids, K = 1, 2, 3 against the plain step() loop of the same engine,
-//       on the three golden prompts and the 36 A4 tool-call prompts: the verify rows run gemm_sm and are no longer
+//       on the three golden prompts and the 36 A4 tool-call prompts: the verify rows run gemm_sm and are not
 //       bitwise M = 1, so a run passes when it is identical, or - from its first divergence -
 //       the f32 judge rejects no more of its ids than of the plain run's
 //       (tests/server/spec_judge.h; the contexts are dumped under B70_DUMP_FORCED and judged
 //       under B70_FORCED_JUDGE, forced_judge.h). Without a judge for a context the golden tie
 //       rule decides (tests/server/greedy_tie.h). The tie census and each divergence's rank
-//       and gap stay printed (before gemm_sm the rows were bitwise and the bar was identity).
+//       and gap stay printed.
 //   RF1 on the card: a run truncated inside an accepted burst (truncate_to) and then
 //       continued equals the plain run.
 //   M5  the same greedy K = 3 run twice: ids and the final logits row bitwise.
 //   M4  a seeded sampled K = 3 run twice, from fresh adapters: ids bitwise.
 //
 // Bench mode:  mtp_gpu_test <snapshot> <backend> --bench K [--sampled] [--depth D]
-//   One arm of the bench: K = 0 loads NO head (today's server), K > 0 loads it. Prints one
+//   One arm of the bench: K = 0 loads NO head, K > 0 loads it. Prints one
 //   line per prompt: generated ids, generation ms (prefill excluded), tokens/s, acceptance.
 //   Golden prompts are placed at depth D (default 4096) behind a prefix of long32k.ids;
 //   the four P0 tool-call scenarios run at their own depth. A driver interleaves arms.
@@ -63,7 +63,7 @@ using golden::read_ids;
 constexpr uint32_t kDefaultMaxLen = 16384;
 uint32_t kMaxLen = kDefaultMaxLen;   // --max-len
 // --vattn v2|dpas|rule (test-only): the verify lists' attention forced (Engine::recapture_verify) or the
-// capture's measured rule (the default).
+// capture's rule (the default).
 runtime::VerifyAttnForce kVattn = runtime::VerifyAttnForce::Auto;
 constexpr uint32_t kGen = 256;
 
@@ -324,7 +324,7 @@ int a3(const std::string& snap, runtime::PrefillBackend backend, loader::LmHeadF
   };
   line("A3 k3 ids:", gs.ids);
   line("A3 plain ids:", gp.ids);
-  size_t d = SIZE_MAX;   // the first position the two streams differ (first_diff is gone)
+  size_t d = SIZE_MAX;   // the first position the two streams differ
   for (size_t i = 0; i < std::min(gp.ids.size(), gs.ids.size()) && d == SIZE_MAX; ++i)
     if (gp.ids[i] != gs.ids[i]) d = i;
   if (d == SIZE_MAX) {

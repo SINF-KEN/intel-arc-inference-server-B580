@@ -228,7 +228,7 @@ def test_qwen4exp_tiny_one_scenario():
 
 
 def test_args_qwen():
-    """2026-11-07: --model qwen (Qwen3.8, a4_ref.sh's qwen mode) names the dense path's model_type."""
+    """--model qwen (Qwen3.8, a4_ref.sh's qwen mode) names the dense path's model_type."""
     import oracle_generate as og
     a = parse_args(["--model", "qwen", "/snap", "set", "out", "--batch", "auto", "--resident", "auto"])
     assert a["model"] == "qwen" and a["keep"] == "auto"

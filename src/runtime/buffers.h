@@ -23,16 +23,12 @@ namespace runtime {
 //   DecodeScratch     - decode's per-step scratch, sized by kM = 8.
 //   PrefillScratch    - the prefill path's per-chunk scratch, sized by its chunk cap.
 //
-// `DecodeBuffers` survives as a **view** over the first two, with every public
-// field name it ever had, so `capture.cc`'s 129 `res_norm` sites and its 17
-// buffer bindings are untouched and the 774/19 launch/module invariants hold
-// byte for byte. Its `(ctx, max_len)` constructor still OWNS both groups, so
-// every existing construction site compiles and behaves exactly as before.
+// `DecodeBuffers` is a **view** over the first two: `capture.cc`'s 129 `res_norm`
+// sites and its 17 buffer bindings read its public fields. Its `(ctx, max_len)`
+// constructor OWNS both groups.
 //
 // **`PrefillScratch` is allocated lazily**, on the first
-// `Engine::prefill()`. A decode-only Engine therefore has byte-identical device
-// residency to today's, which is what makes ("decode is untouched")
-// checkable rather than argued.
+// `Engine::prefill()`: a decode-only Engine holds none of it.
 //
 // **The sizes come from runtime/buffer_sizes.h** (max_len auto): each
 // struct inherits its constants and a static `sizes(max_len, desc)` from a `*Dims`
@@ -45,7 +41,7 @@ struct PersistentBuffers : PersistentDims {
   // per-layer state is sized from the model descriptor (gdn_layers,
   // fa_layers); there is no default - a caller has to say which model.
   // `kv` is the KV cache's form (`--kv-cache`); kv_k / kv_v are laid out by
-  // `kv_lay` (runtime/buffer_sizes.h KvLayout) - at bf16 exactly today's allocation.
+  // `kv_lay` (runtime/buffer_sizes.h KvLayout).
   // `control_kind`: the Control's memory (shared; tensor parallel: device memory with a host copy, TpEngine::Card)
   PersistentBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc,
                     KvCache kv = default_kv_cache(), l0::MemKind control_kind = l0::MemKind::Shared);
@@ -106,32 +102,11 @@ struct DecodeScratch : DecodeScratchDims {
 //
 // **the chunk cap (`kC` below, `chunk_cap()`) is a session value, 2048 or 4096**
 // (PrefillScratchDims::kCDefault / kCMax), chosen by the memory planner
-// (runtime::prefill_chunk_cap_that_fits, context first). The paragraph below
-// stands for the 2048 default. The int8 path at 4096 rows (2026-11-01 / 11-06):
-// the linears alone gain nothing (h8 -1.1 %), the whole prefill +4.2 % at
-// pp4096, +5.3 % at 32k, +1.5 % at 128k (the other per-chunk fixed costs halve) - below the
-// plan's +5 % bar at pp4096, so 2048 stays the engine's default; the CLIs take 4096 when the plan has room
-// (cli/max_len.h settle_chunk_cap; Qwen3.8).
+// (runtime::prefill_chunk_cap_that_fits, context first). 2048 is the engine's default; the CLIs take 4096 when the
+// plan has room (cli/max_len.h settle_chunk_cap; Qwen3.8).
 //
-// **kC = 2048, not 4096 - and every byte was recomputed
-// rather than halved.** Basis (progress ledger): four of P2's six
-// production shapes reach their best rate at M = 2048 and every shape but
-// out/o_proj is slower at 4096; the counterweight (the dequant scratch is
-// written once per chunk, so its share doubles) was weighed and the two nearly
-// cancel over a 4096-token prefill, leaving 2048 ahead on time and **halving
-// the activation scratch** on a part already resident at ~17-19 GB.
-//
-// **The `M = 64` attention route is NOT here - it was retired.** The earlier
-// `attn_q` / `attn_gate` / `attn_part` (408,944,640 B, of which
-// `attn_part` alone was 405,798,912) existed only to feed decode's
-// `attn_decode`/`attn_reduce` recompiled at M = 64, and the composed path
-// (QKᵀ GEMM + our causal softmax + PV GEMM) deletes both kernels from prefill.
-// In their place are six fields - `pf_q`, `pf_attn`,
-// `pf_s`, `pf_p`, `pf_o`, `pf_rowsum` - sized here **now**, at that plan's own
-// figures, so L3 lands without resizing this struct. `pf_kt` is deliberately
-// absent: the batched-GEMM probe
-// measured `transB` native and bitwise identical to a packed operand, so the
-// transpose fallback is not built.
+// The composed attention path (QKᵀ GEMM + causal softmax + PV GEMM) has six fields: `pf_q`, `pf_attn`,
+// `pf_s`, `pf_p`, `pf_o`, `pf_rowsum`.
 struct PrefillScratch : PrefillScratchDims {
   // kCDefault = 2048, kCMax = 4096, kGdnChunk = 64 and kNormGroups:
   // PrefillScratchDims. `kC` in the comments below is this scratch's chunk_cap().
@@ -299,8 +274,7 @@ struct MtpBuffers : MtpDims {
 //   pages     device: the KV page table, `kv_pages` u32 - the engine writes it; zero() keeps it
 struct SlotBuffers : SlotDims {
   SlotBuffers(l0::Context& ctx, const model::ModelDesc& desc, uint32_t seqs, bool mtp, uint32_t kv_pages);
-  std::unique_ptr<l0::Mem> states;
-  l0::Mem rings;
+  std::unique_ptr<l0::Mem> states, rings;   // null: none
   l0::Mem controls;
   l0::Mem pages;
   uint32_t seqs;
@@ -340,9 +314,9 @@ static_assert(gs::buffers_problem<l0::Mem, PrefillScratch, PrefillLazySizes, Pre
 static_assert(gs::buffers_problem<l0::Mem, EnginePrefillBuffers, EnginePrefillSizes>().empty(),
               gs::buffers_problem<l0::Mem, EnginePrefillBuffers, EnginePrefillSizes>());
 
-// The VIEW. Every public name capture.cc uses, with the same types as before
-// except that the l0::Mem members are references into the two groups. The
-// (ctx, max_len) constructor still OWNS both groups.
+// The VIEW. Every public name capture.cc uses;
+// the l0::Mem members are references into the two groups. The
+// (ctx, max_len) constructor OWNS both groups.
 struct DecodeBuffers {
  private:
   // Declared first: the reference members below bind to these.

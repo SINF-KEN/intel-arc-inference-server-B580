@@ -1,10 +1,10 @@
-// on the card (DFlash's deferred minor 8): the DFlash drafter's ring across a
-// prefix-cache restore, through the request path b70-serve runs - server::PrefixSession over EngineAdapter
-// (--spec dflash, the int8 drafter beside the gate checkpoint's int8 head, bf16 KV), the server's greedy loop at a
-// fixed K = 7 (step_many, the last burst truncated). Turns: A = long32k[0:3000], B = the golden code prompt
+// on the card : the DFlash drafter's ring across a
+// prefix-cache restore, through the request path b70-serve runs - server::Scheduler over PrefixSlots over EngineAdapter
+// (--spec dflash, the int8 drafter beside the gate checkpoint's int8 head, bf16 KV), greedy at a
+// fixed K = 7. Turns: A = long32k[0:3000], B = the golden code prompt
 // repeated, a side request between turns that overwrites the engine's state and ring.
 //
-//   K    the drafter names the store: d.key() != 0 and the session's chain root is server::store_root(the KV form, d.key());
+//   K    the drafter names the store: d.key() != 0 and the prefix cache's chain root is server::store_root(the KV form, d.key());
 //        the snapshot is the plain engine's state plus the ring (state_bytes, 41,943,040 B more).
 //   R1   restore-and-continue: turn 1 = A (96 ids), the side request, turn 2 = A + turn 1's ids + B[0:700] - restored
 //        from turn 1's request-end snapshot (pos 3096) - against the uninterrupted session (turn 1 then turn 2 by
@@ -15,8 +15,8 @@
 //   R2   a restore at a block end followed by a tail at least the window long: turn 1 = long32k[0:5000] (block-end
 //        snapshots at 2048 and 4096), the side request, turn 2 = long32k[0:4096] + B[0:2500] restored at 4096 -
 //        its ring BITWISE a cold run's of the same prompt (the same chunks from 4096 on; the tail's window covers
-//        every slot), the next 64 ids and acceptances identical. The mid-call caveat, recorded: with a 300-id tail
-//        instead, the count of window rows that differ from a cold run's (positions turn 1's call never projected).
+//        every slot), the next 64 ids and acceptances identical; with a 300-id tail the count of window rows that
+//        differ from a cold run's is printed, the ids identical.
 //
 // usage: dflash_prefix_gpu_test <target snapshot> <drafter>   (cwd = the source tree). SKIP 77 without either.
 #include <algorithm>
@@ -29,6 +29,7 @@
 
 #include "check.h"
 #include "cli/serve_adapters.h"
+#include "engine_slots.h"
 #include "golden_common.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -36,6 +37,7 @@
 #include "loader/loader.h"
 #include "loader/snapshot.h"
 #include "model/qwen35.h"
+#include "request_path.h"
 #include "runtime/dflash/dflash_drafter.h"
 #include "runtime/engine.h"
 #include "server/prefix_cache.h"
@@ -66,34 +68,16 @@ struct ColdRingAdapter : EngineAdapter {
   }
 };
 
-struct Gen {
-  Ids ids;
-  std::vector<uint32_t> accepted;   // per iteration
-  server::PrefixSession::Report rep;
-};
+using Gen = RequestPath::Turn;   // `kept`: each iteration's accepted drafts
 
-// One request: begin, then the server's speculative loop at K = 7 for `n` ids (fed, the last burst truncated), end.
-// `after_begin` runs between the prefill and the first decode step (the ring is read there).
-Gen turn(server::PrefixSession& s, EngineAdapter& ad, const Ids& prompt, uint32_t n,
-         const std::function<void()>& after_begin = {}) {
-  Gen g;
-  g.rep = s.begin(prompt);
+// One request of `n` ids; `after_prompt` runs between the prefill and the first decode step (the ring is read there).
+Gen turn(RequestPath& s, const Ids& prompt, uint32_t n, const std::function<void()>& after_prompt = {}) {
+  const Gen g = s.turn(prompt, n, [&](size_t i) {
+    if (i == 0 && after_prompt) after_prompt();
+  });
   std::printf("    turn of %zu ids: %s at %u, restore %.1f ms, prefill %.1f ms, store %.1f ms\n", prompt.size(),
-              server::plan_kind_name(g.rep.kind), g.rep.restart, g.rep.restore_ms, g.rep.prefill_ms,
-              g.rep.store_ms);
-  if (after_begin) after_begin();
-  server::Sampling greedy;
-  while (g.ids.size() < n) {
-    const Ids burst = ad.step_many(greedy, kK);
-    g.accepted.push_back(uint32_t(burst.size() - 1));
-    const size_t keep = std::min<size_t>(burst.size(), n - g.ids.size());
-    for (size_t i = 0; i < keep; ++i) {
-      g.ids.push_back(burst[i]);
-      s.fed(burst[i]);
-    }
-    if (keep < burst.size()) ad.truncate_to(ad.pos() - uint32_t(burst.size() - keep));
-  }
-  s.end();
+              server::plan_kind_name(g.report.kind), g.report.restart, g.report.restore_ms, g.report.prefill_ms,
+              g.report.store_ms);
   return g;
 }
 
@@ -123,8 +107,8 @@ uint32_t rows_differ(const runtime::dflash::DFlashDrafter& d, const std::vector<
 
 double acceptance(const Gen& g) {
   uint64_t a = 0;
-  for (uint32_t x : g.accepted) a += x;
-  return g.accepted.empty() ? 0.0 : double(a) / double(g.accepted.size() * kK);
+  for (uint32_t x : g.kept) a += x;
+  return g.kept.empty() ? 0.0 : double(a) / double(g.kept.size() * kK);
 }
 
 }  // namespace
@@ -151,6 +135,7 @@ int main(int argc, char** argv) {
   e.prepare_prefill();
   EngineAdapter ad(e, model::Qwen35::kVocabUsed, kK, /*lookup=*/false, /*dflash=*/true);
   ColdRingAdapter cold_ad(e, model::Qwen35::kVocabUsed, kK, false, true);
+  EngineSlots slots(ad), cold_slots(cold_ad);
   PinnedAlloc alloc(ctx, size_t(6) << 30);
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   bool ok = true;
@@ -159,8 +144,8 @@ int main(int argc, char** argv) {
   {
     const size_t gdn = e.buffers().gdn_state.size(), conv = e.buffers().conv_ring.size();
     bool k_ok = d.key() != 0 && d.ring_bytes() == 41943040 && e.state_bytes() == gdn + conv + d.ring_bytes();
-    server::PrefixSession s(ad, alloc.size(), &alloc);
-    k_ok &= s.cache()->kv_form() == server::store_root(ad.kv_form(), d.key()) && s.cache()->kv_form() != 0;
+    RequestPath s(slots, alloc.size(), &alloc, kK);
+    k_ok &= s.cache().cache().kv_form() == server::store_root(ad.kv_form(), d.key()) && s.cache().cache().kv_form() != 0;
     std::printf("K: drafter key %016llx, state %zu B (+ the ring %zu B), the store's root = store_root(the KV form, key): "
                 "%s\n",
                 (unsigned long long)d.key(), e.state_bytes(), d.ring_bytes(), k_ok ? "ok" : "WRONG");
@@ -174,28 +159,28 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> ring_ref, ring_got;
     std::printf("R1 uninterrupted:\n");
     {
-      server::PrefixSession s(ad, alloc.size(), &alloc);
-      ref1 = turn(s, ad, A, 96);
-      ref2 = turn(s, ad, cat(cat(A, ref1.ids), B), 128, [&] { ring_ref = ring(imm, d); });
-      ok &= ref2.rep.kind == server::PrefixCache::Plan::Continue;
+      RequestPath s(slots, alloc.size(), &alloc, kK);
+      ref1 = turn(s, A, 96);
+      ref2 = turn(s, cat(cat(A, ref1.ids), B), 128, [&] { ring_ref = ring(imm, d); });
+      ok &= ref2.report.kind == server::PrefixCache::Plan::Continue;
     }
     std::printf("R1 restored:\n");
     {
-      server::PrefixSession s(ad, alloc.size(), &alloc);
-      got1 = turn(s, ad, A, 96);
-      (void)turn(s, ad, side, 16);
-      got2 = turn(s, ad, cat(cat(A, got1.ids), B), 128, [&] { ring_got = ring(imm, d); });
-      ok &= got2.rep.kind == server::PrefixCache::Plan::Restore && got2.rep.restart == 3096;
+      RequestPath s(slots, alloc.size(), &alloc, kK);
+      got1 = turn(s, A, 96);
+      (void)turn(s, side, 16);
+      got2 = turn(s, cat(cat(A, got1.ids), B), 128, [&] { ring_got = ring(imm, d); });
+      ok &= got2.report.kind == server::PrefixCache::Plan::Restore && got2.report.restart == 3096;
     }
-    std::printf("R1 cold ring (19c's restore):\n");
+    std::printf("R1 cold ring:\n");
     {
-      server::PrefixSession s(cold_ad, alloc.size(), &alloc);
-      (void)turn(s, cold_ad, A, 96);
-      (void)turn(s, cold_ad, side, 16);
-      cold2 = turn(s, cold_ad, cat(cat(A, got1.ids), B), 128);
+      RequestPath s(cold_slots, alloc.size(), &alloc, kK);
+      (void)turn(s, A, 96);
+      (void)turn(s, side, 16);
+      cold2 = turn(s, cat(cat(A, got1.ids), B), 128);
     }
     const bool same1 = got1.ids == ref1.ids, ring_same = ring_got == ring_ref;
-    const bool ids_same = got2.ids == ref2.ids, acc_same = got2.accepted == ref2.accepted;
+    const bool ids_same = got2.ids == ref2.ids, acc_same = got2.kept == ref2.kept;
     std::printf("R1: turn 1 identical %s; the ring after the restored tail %s the uninterrupted one's (%u window rows "
                 "differ); 128 ids %s, per-iteration acceptance %s (%.3f vs %.3f); the cold-ring control: ids %s, "
                 "acceptance %.3f\n",
@@ -212,32 +197,32 @@ int main(int argc, char** argv) {
     const auto arm = [&](uint32_t tail, std::vector<uint8_t>* cold_ring, std::vector<uint8_t>* got_ring, Gen* cold,
                          Gen* got) {
       const Ids t2 = cat(slice(L, 0, 4096), slice(C, 0, tail));
-      {   // the cold run of the same prompt (its own store: Cold, reset, the hooked chunks from 0)
-        server::PrefixSession s(ad, alloc.size(), &alloc);
-        *cold = turn(s, ad, t2, 64, [&] { *cold_ring = ring(imm, d); });
-        ok &= cold->rep.kind == server::PrefixCache::Plan::Cold;
+      {   // the cold run of the same prompt (its own store: Cold, reset, the chunks from 0)
+        RequestPath s(slots, alloc.size(), &alloc, kK);
+        *cold = turn(s, t2, 64, [&] { *cold_ring = ring(imm, d); });
+        ok &= cold->report.kind == server::PrefixCache::Plan::Cold;
       }
-      server::PrefixSession s(ad, alloc.size(), &alloc);
-      (void)turn(s, ad, slice(L, 0, 5000), 8);
-      (void)turn(s, ad, side, 8);
-      *got = turn(s, ad, t2, 64, [&] { *got_ring = ring(imm, d); });
-      ok &= got->rep.kind == server::PrefixCache::Plan::Restore && got->rep.restart == 4096;
+      RequestPath s(slots, alloc.size(), &alloc, kK);
+      (void)turn(s, slice(L, 0, 5000), 8);
+      (void)turn(s, side, 8);
+      *got = turn(s, t2, 64, [&] { *got_ring = ring(imm, d); });
+      ok &= got->report.kind == server::PrefixCache::Plan::Restore && got->report.restart == 4096;
       return uint32_t(t2.size());
     };
     std::vector<uint8_t> cr, gr;
     Gen cg, gg;
     std::printf("R2 (tail 2500):\n");
     const uint32_t end = arm(2500, &cr, &gr, &cg, &gg);
-    const bool r2 = cr == gr && cg.ids == gg.ids && cg.accepted == gg.accepted;
+    const bool r2 = cr == gr && cg.ids == gg.ids && cg.kept == gg.kept;
     std::printf("R2: restored at 4096 + a 2500-id tail: the ring %s a cold run's (%u window rows differ); 64 ids and "
                 "acceptance %s\n",
                 cr == gr ? "equals (bitwise)" : "DIFFERS from", rows_differ(d, gr, cr, end),
-                cg.ids == gg.ids && cg.accepted == gg.accepted ? "identical" : "DIFFER");
+                cg.ids == gg.ids && cg.kept == gg.kept ? "identical" : "DIFFER");
     ok &= r2;
     std::printf("R2 caveat (tail 300):\n");
     const uint32_t end2 = arm(300, &cr, &gr, &cg, &gg);
-    std::printf("R2 caveat: restored at 4096 + a 300-id tail: %u of %u window rows differ from a cold run's (positions "
-                "turn 1's call did not project; not gated); ids %s, acceptance %.3f vs the cold run's %.3f\n",
+    std::printf("R2 caveat: restored at 4096 + a 300-id tail: %u of %u window rows differ from a cold run's (not "
+                "gated); ids %s, acceptance %.3f vs the cold run's %.3f\n",
                 rows_differ(d, gr, cr, end2), d.window(), cg.ids == gg.ids ? "identical" : "DIFFER", acceptance(gg),
                 acceptance(cg));
     ok &= cg.ids == gg.ids;

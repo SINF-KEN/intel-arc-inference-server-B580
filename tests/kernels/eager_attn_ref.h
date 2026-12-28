@@ -27,7 +27,7 @@ using moe_ref::rf;
 //         one reciprocal), then .to(bf16)
 //   o_d = Σ_p p_p·v_pd                           the bf16 GEMM: fp32 sum, rounded once
 //
-// What is bitwise against torch, and why (measured against a torch dump of the eager path):
+// What is bitwise against torch, and why (checked against a torch dump of the eager path):
 //   * the softmax: exact. exp_torch() is Sleef's expf u10 step for step (fma as the AVX2 build
 //     has it), the sum is reduce_all's order (8 lane accumulators, then the permute tree), the
 //     reciprocal and the multiply are torch's. Probed on 22,760 probabilities: 0 fp32

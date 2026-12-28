@@ -12,8 +12,8 @@
 //   --spec-max K           the deepest block, 1..15 up to the drafter's block less one (default: that - 7 for DFlash
 //                          2's block of 8, 15 for DSpine's 16)
 // The drafter's linears are int4 g64 for an AutoRound int4 export, the default (its own packed linears,
-// resolve_format), else int8 (per-row RTN at load; --draft-format went in the zero-config cleanup -
-// Args::format stays the tests' seam). Its AdaptiveK cost table is MtpCost::dflash's (--spec-cost went with it).
+// resolve_format), else int8 (per-row RTN at load; Args::format is the tests' seam).
+// Its AdaptiveK cost table is MtpCost::dflash's.
 //
 // What is refused by the loader / the capture (with the reason): a target the drafter is not trained for
 // (model::check_dflash_target), an int4 lm_head (the draft head reads int8 or bf16 rows).
@@ -47,8 +47,7 @@ inline constexpr const char* kPackedDrafter = "urakozz/Qwen3.8-27B-DFlash2-W4A16
 // in the HF cache.
 inline constexpr const char* kBf16Drafter = "z-lab/Qwen3.8-27B-DFlash2";
 // the requests at once a card serves with --spec dflash (its sequence slots, one batched draft for the
-// active ones). BENCHMARKS "Slots": the served record gives four requests 0.97 of MTP's throughput
-// (the rule: 4 at >= 0.92 of MTP, else 2).
+// active ones).
 inline constexpr uint32_t kDflashSlots = 4;
 
 struct Args {
@@ -61,7 +60,7 @@ struct Args {
   bool dspine = false;     // the drafter's block of 16 (resolve_format)
 };
 
-// The per-round stop (server::dflash_stop) calibrates DFlash 2's 7 positions from its measured seed; a block of 16 is
+// The per-round stop (server::dflash_stop) calibrates DFlash 2's 7 positions from its seed; a block of 16 is
 // cut by the AdaptiveK policy alone.
 inline bool draft_stop(const Args& a) {
   return a.on && !a.dspine;

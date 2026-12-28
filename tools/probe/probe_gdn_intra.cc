@@ -1,14 +1,14 @@
-// probe_gdn_intra - the
-// GDN intra-chunk stages on REAL inputs, today's four kernels (control: pf_gdn_A, pf_gdn_solve,
+// probe_gdn_intra - the GDN intra-chunk stages on REAL inputs, the four production kernels (control: pf_gdn_A,
+// pf_gdn_solve,
 // pf_gdn_wu, pf_gdn_A2_hilo) against the one-launch DPAS arm D-a (pf_gdn_intra.cl).
 //
 // Inputs: a B70_PF_GDN_DUMP directory (runtime/prefill/gdn.cc: gdn<call>_{xb,g,beta}.bin + .txt, the
 // l2normed xb, g_cum and beta of one GDN layer's chunk). Per dump and arm:
 //   * error against an fp64 host walk of the same inputs (exact algebra, no bf16 roundings): A, T,
 //     w, u, A2 (hi + lo) as rel L2 = |x - ref| / |ref| and max = max |x - ref| / max |ref|;
-//   * today's scan (`pf_gdn_scan_dpas_split`) run on the arm's w / u / A2 from a zero state: o and the
+//   * the production scan (`pf_gdn_scan_dpas_split`) run on the arm's w / u / A2 from a zero state: o and the
 //     final state against the fp64 scan, as rel L2 and cosine distance 1 - cos.
-//   The gate (pre-registered in the record): every D-a metric <= 2x the control's.
+//   The gate: every D-a metric <= 2x the control's.
 // Then time: the control's four launches against D-a's one, interleaved pairs after a warm-up, median of
 // `--rounds`, at C = the dump's rows and at 2C (the dump tiled twice). Global timestamps around the launches.
 //

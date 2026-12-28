@@ -38,11 +38,11 @@ struct DFlashWeights {
   DraftFormat format = DraftFormat::Int8;
   bool packed = false;                               // the checkpoint's own packed int4 linears (DFlashCheckpoint)
   uint32_t target_hidden = 0;
-  // C3: optional int4 copy; exact int8 head stays in target. Shared: the target's greedy verify lists read
+  // optional int4 copy; the exact int8 head stays in target. Shared: the target's greedy verify lists read
   // the 2-bit copy too - runtime::TapDrafter::candidate_head2, or loader::LoadedModel::cand_head when the target has one.
   std::shared_ptr<const DeviceWeight> candidate_head;
   // the 2-bit head with 80 candidates by default; 4 (layout 1) / 64
-  // the earlier form, for A/B.
+  // is the int4 form.
   unsigned candidate_bits = 2;                       // 4 (layout 1) or 2 (gemm_sm's layout 3)
   unsigned candidates = 80;                          // re-ranked exactly a row: 64 or 80
   std::unique_ptr<DeviceWeight> fc;                  // taps x target hidden -> hidden

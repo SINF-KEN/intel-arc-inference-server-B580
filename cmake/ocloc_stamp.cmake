@@ -1,8 +1,7 @@
 # cmake -P ocloc_stamp.cmake <stamp file> <ocloc> <device>: writes the device compiler's identity (ocloc --version and the
 # libigc / libigdfcl ldconfig resolves first, by real path) to the stamp - only when it changed, so its mtime moves
 # only then. Every kernel depends on the stamp (ocloc.cmake): a driver / IGC upgrade recompiles them all, which their
-# sources' timestamps alone never would (2026-11-04: compute-runtime 26.40 + IGC 2.42.6 landed beside the old
-# 2.41.15 in another directory, and `make` kept every binary the old compiler had built).
+# sources' timestamps alone never would.
 set(stamp "${CMAKE_ARGV3}")
 execute_process(COMMAND "${CMAKE_ARGV4}" --version OUTPUT_VARIABLE ver ERROR_VARIABLE ver)
 set(id "ocloc: ${ver}")

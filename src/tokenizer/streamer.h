@@ -21,6 +21,7 @@ class Streamer {
   const Tokenizer& tokenizer_;
   std::vector<uint32_t> pending_;
   size_t printed_ = 0;
+  bool byte_level_;
 };
 
 }  // namespace tok

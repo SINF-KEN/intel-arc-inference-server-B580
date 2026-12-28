@@ -36,11 +36,27 @@ const PfSmallTile* pf_small_tile(uint32_t M, uint32_t max_rows = kPfSmallMaxRows
 // runs as - pf_gemm_small reading the int4 words and converting them in registers, one launch over
 // the weight's whole N, no bf16 slab - or null: the slab walk (pf_dequant_slab, then gemm_l0, per
 // 1024 columns). `silu`: gate||up's fused epilogue (paired atoms, NB even, or paired NB1
-// sub-groups exchanging gate bf16 through SLM at 193-320 rows). The slab's dequant is ~110 ms
-// a Qwen3.8 chunk whatever the rows; the fused kernel converts each weight once per row tile,
+// sub-groups exchanging gate bf16 through SLM at 193-320 rows). The slab's dequant costs the same
+// whatever the rows; the fused kernel converts each weight once per row tile,
 // so it wins for few rows only. Bit-identical to the slab walk (the same conversion, the same
 // DPAS chain per accumulator), so the choice is speed only - tools/probe/probe_fused_small.cc.
-const PfSmallTile* pf_q4_tile(uint32_t M, bool silu);
+inline const PfSmallTile* pf_q4_tile(uint32_t M, bool silu) {
+  // The plain linears take A4_B1_S1 to 32 rows and A8_B1_S2 to 384 (a 64-row
+  // tile a sub-group: the conversion repeats once per 64 rows),
+  // gate||up's SiLU form A1_B2_S4 to 8 rows and A4_B2_S1 to 192.
+  static constexpr PfSmallTile kPlainTo32{4, 1, 1}, kPlain{8, 1, 2}, kSiluTo8{1, 2, 4}, kSilu{4, 2, 1};
+  // 193-320 rows: paired A8_B1_S4 sub-groups exchange gate bf16 in
+  // SLM, then up folds SiLU into the output, all in one launch, bitwise.
+  static constexpr PfSmallTile kSiluSlm{8, 1, 4};
+  if (M == 0) return nullptr;
+  if (silu) {
+    if (M > kPfQ4SiluMaxRows) return nullptr;
+    if (M > 192) return &kSiluSlm;
+    return M <= 8 ? &kSiluTo8 : &kSilu;
+  }
+  if (M > kPfQ4MaxRows) return nullptr;
+  return M <= 32 ? &kPlainTo32 : &kPlain;
+}
 
 // One int4 linear through pf_gemm_q4 at tile `t`: C [pad(M, 8 NA)][N] (fp32 at pitch ldc, or
 // with `silu` bf16 x [..][N / 2] at pitch ldc = ldx) = A [M][K] (pitch lda) x the weight
@@ -89,7 +105,7 @@ void gemm_l0(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A
   pre(b.lda >= b.K)
   pre((b.lda * 2) % 16 == 0 && (b.ldb * 2) % 16 == 0 && (b.ldc * (bf16_c ? 2 : 4)) % 16 == 0);   // 16-byte pitches
 
-// Parity program S2(a): the same GEMM with `pf_silu_mul`'s chain fused into the
+// The same GEMM with `pf_silu_mul`'s chain fused into the
 // epilogue. `b` describes ONE 1024-column slab of gate||up (L = 1, B is [K][N]),
 // `X` is the x row base for that slab -- x + n0/2, since a 32-column gate||up
 // block becomes 16 x columns -- and `ldx` is the whole x row pitch (17408), NOT

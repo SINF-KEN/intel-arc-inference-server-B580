@@ -25,7 +25,7 @@ namespace kv8 = common::kv8;
 
 namespace {
 
-// What the probe printed for its signs (1 = -1), 2026-10-05, torch 2.14.1+cpu:
+// kv_int8_probe.py's signs (1 = -1):
 //   g = torch.Generator().manual_seed(0); torch.randint(0, 2, (256,), generator=g) * 2 - 1
 const char* kProbeSigns =
     "1001000000011011111010011000010101001001101000001010000101100101"

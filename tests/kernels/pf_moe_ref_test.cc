@@ -1,6 +1,6 @@
 // the prefill MoE host reference (tests/kernels/pf_moe_ref.h) on the host - the
 // reference tests/kernels/pf_moe_test.cc holds the kernels to must itself route, sort,
-// combine and multiply as the design says. Host only, no device.
+// combine and multiply correctly. Host only, no device.
 //
 //   1. the tile bound: tmax(C) covers every count distribution - the adversarial ones
 //      (one row for as many experts as the pairs allow, one expert holding every token,
@@ -423,10 +423,9 @@ void test_chunk_vs_decode() {
   }
   std::printf("  whole chunk vs decode's chain: %zu / %zu residual values exact, worst %.2f bf16 "
               "ulps of the largest term\n", exact, total, worst);
-  // Measured 2026-10-05: 5745 / 8960 exact, worst 14.0 ulps of the largest term - the
-  // bf16 dequantisation of the weights (2^-9 relative each) carried through gate||up, the
-  // SiLU and down. A routing or indexing error (a wrong expert, slot, token or shared row)
-  // is of the order of the term itself, ~256 ulps of it; the bar sits between the two.
+  // The bar: the bf16 dequantisation of the weights (2^-9 relative each) carried through gate||up, the
+  // SiLU and down is worth up to ~14 ulps of the largest term; a routing or indexing error (a wrong expert, slot,
+  // token or shared row) is of the order of the term itself, ~256 ulps of it. The bar sits between the two.
   CHECK(worst <= 32.0);
   CHECK(exact * 10 >= total * 6);
   // 6: the same tokens as two chunks (37 + 33): every token's result bitwise the same.

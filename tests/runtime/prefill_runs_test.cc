@@ -19,6 +19,9 @@
 //       bitwise its alone prefill at the same cuts.
 //   B5  a run ending at a block end (2,048) beside a run of 1,536: its slot's snapshot (state and KV) restored into
 //       another slot continues (a 500-id run and its head) bitwise as the alone prefill of the same cuts.
+//   B8  a snapshot point inside a run (PrefillRunIn::snap), of a lone run of 1,500 ids and of two runs in one pass: the
+//       state save_state gives there is bitwise that of a prefill that ends at the point; restored into another slot, the
+//       ids behind it give the record of the prefill cut there, and the run's own first id.
 // One engine of 4 sequences built with the vision tower (LoadedModel::mrope), 2,048-row chunks:
 //   B6  a call whose second run ends inside an image's last 4-token group is refused before any run takes pages: the
 //       pool's free pages and slot 0's position are what they were.
@@ -55,6 +58,7 @@
 #include "runtime/engine.h"
 #include "runtime/prompt_media.h"
 #include "runtime/prefill/step.h"
+#include "runtime/prefill_chunks.h"
 #include "spec_judge.h"
 
 namespace {
@@ -196,7 +200,7 @@ std::vector<Rig::Record> pass(Rig& r, const std::vector<std::pair<uint32_t, cons
   r.e->prefill_runs(in);
   if (!r.e->mtp() && !r.d) {   // the pass's launches, and the ending runs' head norms (2 each)
     const size_t want = runtime::prefill::step_pass_launches(*r.e->model().desc, r.e->prefill_backend(), shape,
-                                                              r.e->kv_cache()) + 2 * ending;
+                                                              r.e->kv_cache(), true) + 2 * ending;
     if (r.e->prefill_launches() - before != want) {
       std::printf("    the pass appended %zu launches, step_pass_launches + the head norms say %zu - FAIL\n",
                   r.e->prefill_launches() - before, want);
@@ -380,6 +384,57 @@ bool b5(Rig& r, const std::vector<std::vector<uint32_t>>& prompts) {
   return same;
 }
 
+bool b8(Rig& r, const std::vector<std::vector<uint32_t>>& prompts, const std::vector<uint32_t>& rows) {
+  Engine& e = *r.e;
+  const uint32_t S = uint32_t(rows.size());
+  std::vector<std::vector<uint32_t>> p(S), upto(S), rest(S);
+  std::vector<uint32_t> at(S);
+  std::vector<std::vector<uint8_t>> want(S, std::vector<uint8_t>(e.state_bytes()));
+  std::vector<Rig::Record> cuts(S);
+  for (uint32_t q = 0; q < S; ++q) {
+    p[q] = cut(prompts[q], 0, rows[q]);
+    at[q] = uint32_t(runtime::prefill_grid_point(rows[q]));
+    upto[q] = cut(p[q], 0, at[q]);
+    rest[q] = cut(p[q], at[q], rows[q] - at[q]);
+    r.alone(3, {upto[q]});
+    e.save_state(want[q].data());
+    cuts[q] = r.alone(3, {upto[q], rest[q]});
+  }
+  std::vector<Engine::PrefillRunIn> in;
+  for (uint32_t q = 0; q < S; ++q) {
+    e.select(q);
+    e.reset();
+    in.push_back({.slot = q, .ids = p[q].data(), .n = rows[q], .last = true, .snap = at[q]});
+  }
+  e.prefill_runs(in);
+  bool ok = true;
+  for (uint32_t q = 0; q < S; ++q) {
+    e.prefill_head(q);
+    const uint32_t id = r.record(q).id;
+    std::vector<uint8_t> state(e.state_bytes()), kv(e.kv_bytes(at[q]));
+    e.snap_view(true);
+    e.save_state(state.data());
+    e.snap_view(false);
+    e.save_kv(0, at[q], kv.data());
+    e.select(3);
+    e.reset();
+    e.load_state(state.data(), at[q]);
+    e.load_kv(0, at[q], kv.data());
+    e.prefill(rest[q]);
+    const Rig::Record got = r.record(3);
+    const bool same = state == want[q], on = got == cuts[q], first = id == cuts[q].id;
+    std::printf("B8 %u runs, the point %u of %u ids: its state %s, restored and read on %s, the run's first id %s\n", S, at[q],
+                rows[q], same ? "bitwise (PASS)" : "DIFFERS - FAIL", on ? "bitwise (PASS)" : "DIFFERS - FAIL",
+                first ? "the same (PASS)" : "ANOTHER - FAIL");
+    if (!on) {
+      print("cut there", cuts[q]);
+      print("restored", got);
+    }
+    ok &= same && on && first;
+  }
+  return ok;
+}
+
 bool b6(Rig& r, const std::vector<std::vector<uint32_t>>& prompts) {
   Engine& e = *r.e;
   for (uint32_t q = 0; q < 2; ++q) {
@@ -543,6 +598,8 @@ int main(int argc, char** argv) {
     ok &= b2(r, prompts, 2, 1536);
     ok &= b2(r, prompts, 3, 1280);
     ok &= b5(r, prompts);
+    ok &= b8(r, prompts, {1500});
+    ok &= b8(r, prompts, {1500, 1700});
   }
   {
     Rig r(ctx, o, 2048, /*tower=*/true);

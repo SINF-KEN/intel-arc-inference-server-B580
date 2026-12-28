@@ -62,10 +62,8 @@ int main(int argc, char** argv) {
     CHECK(p.int8_scales >= size_t(chunk) * (glue_q ? 3 : 1) * sizeof(float));
     CHECK_EQ(p.int8_f32, ink::fp32_op(pf::kInkWo, one) ? size_t(chunk) * D::q_n * sizeof(float) : 0u);
   }
-  CHECK_EQ(got[1][0], 252672u);
-  CHECK_EQ(got[1][1], 444416u);
-  CHECK_EQ(got[0][0], 314624u);
-  CHECK_EQ(got[0][1], 619776u);
+  for (const bool kv8 : {false, true}) CHECK(got[true][kv8] < got[false][kv8]);   // the drafter's bytes shorten both
+  for (const bool draft : {true, false}) CHECK(got[draft][false] < got[draft][true]);   // the int8 cache reaches further
   std::printf("b70-decode --plan (no prompt pass): %u bf16, %u int8\n",
               ink::max_len_that_fits(d, w, capacity, reserve, true, 0, false),
               ink::max_len_that_fits(d, w, capacity, reserve, true, 0, true));

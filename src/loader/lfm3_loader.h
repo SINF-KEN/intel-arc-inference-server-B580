@@ -35,7 +35,7 @@ class Lfm3Checkpoint {
 };
 
 // Our W8A8 export of a d1 model and the bf16 checkpoint it is quantised from (the export header's `model.repo` and
-// `model.revision`, tools/quantize/d1/d1_w8a8.py), one a model.
+// `model.revision`, the quantizer repo's tools/quantize/d1/d1_w8a8.py), one a model.
 struct Lfm3W8a8Source {
   const char* model;         // model::Lfm3Desc::name
   const char* export_repo;   // the Hugging Face repo holding d1-w8a8.safetensors

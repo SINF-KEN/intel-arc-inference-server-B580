@@ -25,16 +25,20 @@ inline std::string embed_variant() { return name("embed"); }
 inline std::string fold_variant(bool zero) { return name("fold", {zero}); }
 inline std::string norm_variant() { return name("norm"); }
 inline std::string post_add_variant() { return name("post_add"); }
-// b16: over the W8A8 GEMM's bf16 store of the linear before (PART_BF16), else its fp32 sums
-inline std::string attn_prep_variant(bool b16) { return name("attn_prep", {b16}); }
-inline std::string flash_variant(bool sliding) { return name("flash", {sliding}); }
+// b16: over the W8A8 GEMM's bf16 store of the linear before (PART_BF16), else its fp32 sums. `segs` (here and below):
+// the SEGS build of a pass that holds several sequences, each kernel stopping at a row's sequence (its last argument,
+// the row table u32 [rows][4]: first row, end, end of the state rows, spare)
+inline std::string attn_prep_variant(bool b16, bool segs = false) { return name("attn_prep", {b16, segs}); }
+inline std::string flash_variant(bool sliding, bool segs = false) { return name("flash", {sliding, segs}); }
 // the full layers' `set` mask with the query in the lane (kol_pf_attn.cl QLANE): P hi + lo, or one bf16 (pv_one)
-inline std::string flash_set_variant(bool pv_one) { return name("flash_set", {pv_one}); }
+inline std::string flash_set_variant(bool pv_one, bool segs = false) { return name("flash_set", {pv_one, segs}); }
 // the sliding layers' window on the query-in-the-lane walk (QLANE, P hi + lo)
-inline std::string flash_window_variant() { return name("flash_window"); }
-inline std::string conv_variant(bool b16) { return name("conv", {b16}); }
+inline std::string flash_window_variant(bool segs = false) { return name("flash_window", {segs}); }
+inline std::string conv_variant(bool b16, bool segs = false) { return name("conv", {b16, segs}); }
 // W8A8: the convolution ending in out_proj's rotation and quantisation, at had_sg sub-groups a 1024-block
-inline std::string conv_quant_variant(unsigned had_sg) { return name("conv_quant", {had_sg}); }
+inline std::string conv_quant_variant(unsigned had_sg, bool segs = false) {
+  return name("conv_quant", {had_sg, segs});
+}
 inline std::string quant_variant(unsigned K) { return name("quant", {K}); }
 // the fused norms (pf_norm_fused.cl) at had_sg (1 or 4) sub-groups a 1024-block
 inline std::string norm_quant_variant(bool sandwich, unsigned had_sg) { return name("norm_quant", {sandwich, had_sg}); }

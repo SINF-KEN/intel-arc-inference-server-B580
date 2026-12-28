@@ -38,14 +38,14 @@ tap_from = max(0, n_prompt - keep_ctx): the drafter's sliding window (2048) neve
 older context position from an anchor at or after the first generated token. greedy[t] is the
 target's next id AFTER position tap_from + t.
 
-`--fp32-matmul` (default on, as the int8 KV repeat on this Mac): every bf16 nn.Linear as fp32 sgemm
+`--fp32-matmul` (default on): every bf16 nn.Linear as fp32 sgemm
 with one bf16 rounding of the output (kv_int8_probe.fp32_linear) - the engine's fp32
 accumulation, and not slower than bf16 GEMM on AVX2.
 
 A re-run skips every source whose output exists (resumable). `--dry-run` prints the batches,
-the token counts, a time estimate (this Mac: ~6.5 min of weight streaming per forward, measured
-by the int8 KV repeat; compute at an assumed 300 GFLOP/s) and a peak-memory estimate, and loads
-nothing. Run in the oracle container (tools/oracle/README.md, "The DFlash P0").
+the token counts, a time estimate (STREAM_S_PER_FORWARD of weight streaming per forward, compute at an assumed
+300 GFLOP/s) and a peak-memory estimate, and loads
+nothing. Run in the oracle container (tools/oracle/README.md, "Drafters").
 """
 import os
 import sys
@@ -60,7 +60,7 @@ import time  # noqa: E402
 
 DEFAULT_LAYERS = "5,19,33,47,61"     # z-lab/Qwen3.8-27B-DFlash2 dflash_config.target_layer_ids
 VOCAB_USED = 248077                  # Qwen35::kVocabUsed (src/model/qwen35.h), tokenizer.json's ids
-STREAM_S_PER_FORWARD = 390.0         # int8 KV repeat on this Mac: ~6 s per streamed layer x 64 (measured)
+STREAM_S_PER_FORWARD = 390.0         # ~6 s per streamed layer x 64
 ASSUMED_GFLOPS = 300.0               # fp32 sgemm, 16 threads, i9-9980HK (assumed, for --dry-run)
 
 

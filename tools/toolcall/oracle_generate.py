@@ -27,9 +27,9 @@ The model follows config.json's model_type:
                     layers kept once read, K from the memory plan under the container's cap -
                     --resident none keeps none; the rest re-read every forward), its bf16 GEMMs
                     as fp32 GEMMs of the bf16 values rounded once to bf16 (tools/oracle/cpu_bf16.py,
-                    the 2026-11-03 decision for new references: the test machine's CPU has no bf16
+                    the test machine's CPU has no bf16
                     units), HF generate, one scenario at a time (--batch is ignored). NOT bitwise
-                    the pre-2026-11 torch-bf16 references (summation order); writes no .gap;
+                    torch's own bf16 GEMM (summation order); writes no .gap;
   kolibri1          Kolibri-1 (`--model kolibri` says so and checks it):
                     tools/oracle/kolibri_ref.py's KolibriRef, layer at a time, mode bf16, on the
                     checkpoint given - the 156 GB bf16 source (the KL4 reference, wherever the int4
@@ -49,7 +49,7 @@ or --new-tokens ids (default 192), and
 also write <out>/<name>.bf16.gap: each greedy step's top-1 minus top-2 logit (compare_ref.py).
 
 The MoE paths' batched mode (--batch N, or auto from the memory plan; default 1 = one scenario
-at a time, the code path as before): up to N scenarios in flight, LAYER-MAJOR - every sequence
+at a time): up to N scenarios in flight, LAYER-MAJOR - every sequence
 through layer 0, then layer 1, ... so each layer's weights are dequantised once per pass for all
 of them - while each sequence runs alone on its own [1, T] tensors and cache (no op sees two
 sequences: no padding, no batch-shaped GEMM), so its ids and logits are bitwise the sequential

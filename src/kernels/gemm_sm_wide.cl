@@ -4,7 +4,7 @@
 // gemm_sm (gemm_sm.cl) holds every row's activations of a group beside two accumulator sets in one sub-group, which
 // spills past 16 rows. The wide form keeps gemm_sm's arguments in gemm_sm's order (w, scales, x, out), its output layout
 // out[(s M + m) N + n] (one slice under SPLITK 1) and its grid, so a capture site swaps the variant name, the entry
-// point and the work-group size only. Two thread shapes (measured; kernels::SmallMTuning names
+// point and the work-group size only. Two thread shapes (kernels::SmallMTuning names
 // which a shape binds at which M):
 //   RC (row chunk)  the work-group gains a row-chunk dimension: sub-group (column c, K-slice ks, chunk rc) runs rows
 //                   RC rc .. RC rc + RC - 1 against the same 16 weight columns as its siblings (each chunk is
@@ -17,8 +17,10 @@
 //
 // Compile-time knobs (src/kernels/CMakeLists.txt, from kernels::small_m_tuning):
 //   M, K, N, S   rows (a multiple of 8, 17..64), the weight shape, the output's split-K slices (S | K/64)
-//   LAYOUT       0: GPTQ qweight [K/8][N] u32 + f16 scales [K/64][N]; 1: 544-byte tiles (common/repack.h)
-//   SPLITK, DEQ, BLK2D   gemm_sm's (the row's knobs, unchanged)
+//   LAYOUT       0: GPTQ qweight [K/8][N] u32 + f16 scales [K/64][N]; 1: 544-byte tiles (common/repack.h); 4: the
+//                W8A16 export's int8 GPTQ qweight [K/4][N] u32 (code + 128 in byte k % 4 of word k / 4) + layout 0's
+//                scales, the B pairs the codes - 128 (gemm_sm.cl's LAYOUT 4)
+//   SPLITK, DEQ, BLK2D   gemm_sm's
 //   RC           the row-chunk shape's rows a sub-group (8 | RC, RC | M); SWAP 1: the swap shape (RC = M)
 //   PF_G         0 or a weight prefetch distance in this sub-group's own 64-k groups (chunk 0 issues it)
 //   UNR          the K walk's unroll hint (2: the next group's reads issue beside this group's work)
@@ -107,8 +109,16 @@
 #if SPLITK && S != 1
 #error "gemm_sm_wide: the in-work-group split-K writes one slice (S 1)"
 #endif
-#if LAYOUT > 1
-#error "gemm_sm_wide: int4 layouts 0 and 1"
+#if LAYOUT > 1 && LAYOUT != 4
+#error "gemm_sm_wide: int4 layouts 0 and 1, int8 layout 4"
+#endif
+#if LAYOUT == 4 && (DEQ || SCB)
+#error "gemm_sm_wide LAYOUT 4: the plain decode and scale read"
+#endif
+#if LAYOUT == 4
+#define WPG 16   /* a k-group's words of a column */
+#else
+#define WPG 8
 #endif
 #if BLK2D && LAYOUT != 0
 #error "gemm_sm_wide: BLK2D is layout 0 only"
@@ -162,11 +172,31 @@ inline uint nib_hi(uint word, uint i) { return as_uint(nib_f(word, i)) & 0xFFFF0
 inline int pair_bf16(uint word, uint p) {
   return (int)(nib_hi(word, 2u * p + 1u) | nib_lo(word, 2u * p));
 }
+#if LAYOUT == 4
+// int8 codes 2p (low k) and 2p + 1 of a word as one bf16 pair of q - 128 (exact in bf16).
+inline int pair_i8(uint word, uint p) {
+  const uint u = word ^ 0x80808080u;
+  const int lo = ((int)(u << (24u - 16u * p))) >> 24, hi = ((int)(u << (16u - 16u * p))) >> 24;
+  return (int)((as_uint((float)hi) & 0xFFFF0000u) | (as_uint((float)lo) >> 16));
+}
+// k16 step d's B operand: words 4 d .. 4 d + 3, two pairs a word.
+inline int8 b_i8(__private const uint* wv, int d) {
+  int8 b;
+  b.s0 = pair_i8(wv[4 * d], 0); b.s1 = pair_i8(wv[4 * d], 1); b.s2 = pair_i8(wv[4 * d + 1], 0);
+  b.s3 = pair_i8(wv[4 * d + 1], 1); b.s4 = pair_i8(wv[4 * d + 2], 0); b.s5 = pair_i8(wv[4 * d + 2], 1);
+  b.s6 = pair_i8(wv[4 * d + 3], 0); b.s7 = pair_i8(wv[4 * d + 3], 1);
+  return b;
+}
+#endif
 
 // Prefetch of group gp's weights for this sub-group's 16 columns.
 inline void prefetch_group(__global const uint* w, uint n_tile, uint gp) {
   gp = min(gp, (uint)(G - 1));
-#if LAYOUT == 0
+#if LAYOUT == 4
+  for (uint r = 0; r < 16; r += 4)
+    intel_sub_group_2d_block_prefetch_32b_4r16x1c((__global void*)w, (int)(N * 4u), (int)(K / 4u),
+                                                  (int)(N * 4u), (int2)((int)(n_tile * SG), (int)(gp * 16u + r)));
+#elif LAYOUT == 0
   intel_sub_group_2d_block_prefetch_32b_4r16x1c((__global void*)w, (int)(N * 4u), (int)(K / 8u),
                                                 (int)(N * 4u), (int2)((int)(n_tile * SG), (int)(gp * 8u)));
   intel_sub_group_2d_block_prefetch_32b_4r16x1c((__global void*)w, (int)(N * 4u), (int)(K / 8u),
@@ -179,7 +209,10 @@ inline void prefetch_group(__global const uint* w, uint n_tile, uint gp) {
 // Group g's eight u32 rows of this lane's column (n) and its scale - gemm_sm's reads.
 inline void load_group(__global const uint* w, __global const half* scales, uint n_tile, uint n, uint g, __private uint* wv,
                        __private half* sc) {
-#if LAYOUT == 0
+#if LAYOUT == 4
+  for (int j = 0; j < 16; ++j) wv[j] = w[(size_t)(g * 16 + j) * N + n];
+  *sc = scales[(size_t)g * N + n];
+#elif LAYOUT == 0
 #if BLK2D
   intel_sub_group_2d_block_read_32b_8r16x1c((__global void*)w, (int)(N * 4u), (int)(K / 8u),
                                             (int)(N * 4u), (int2)((int)(n_tile * SG), (int)(g * 8u)), wv);
@@ -234,7 +267,7 @@ __kernel void gemm_sm_wide(__global const uint* restrict w,
     if (rc == 0) prefetch_group(w, n_tile, g + PF_G * KSL);
 #endif
     // ---- the group's eight u32 rows of this lane's column and its scale (gemm_sm's reads) ----------
-    uint wv[8];
+    uint wv[WPG];
     float scale;
     half sh;
     load_group(w, scales, n_tile, n, g, wv, &sh);
@@ -250,10 +283,14 @@ __kernel void gemm_sm_wide(__global const uint* restrict w,
                                                   (int2)((int)(g * GROUP + 32u * h), rb * 8), &xh[rb][0]);
       for (int e = 0; e < 2; ++e) {
         const int d = 2 * h + e;
+#if LAYOUT == 4
+        const int8 b = b_i8(wv, d);
+#else
         const uint w0 = wv[2 * d], w1 = wv[2 * d + 1];
         int8 b;
         b.s0 = pair_bf16(w0, 0); b.s1 = pair_bf16(w0, 1); b.s2 = pair_bf16(w0, 2); b.s3 = pair_bf16(w0, 3);
         b.s4 = pair_bf16(w1, 0); b.s5 = pair_bf16(w1, 1); b.s6 = pair_bf16(w1, 2); b.s7 = pair_bf16(w1, 3);
+#endif
         for (int rb = 0; rb < RBC; ++rb)
           gacc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(e, xh[rb])), b, gacc[rb]);
       }
@@ -272,10 +309,14 @@ __kernel void gemm_sm_wide(__global const uint* restrict w,
     float8 gacc[RBC];
     for (int rb = 0; rb < RBC; ++rb) gacc[rb] = (float8)0.0f;
     for (int d = 0; d < 4; ++d) {
+#if LAYOUT == 4
+      const int8 b = b_i8(wv, d);
+#else
       const uint w0 = wv[2 * d], w1 = wv[2 * d + 1];
       int8 b;
       b.s0 = pair_bf16(w0, 0); b.s1 = pair_bf16(w0, 1); b.s2 = pair_bf16(w0, 2); b.s3 = pair_bf16(w0, 3);
       b.s4 = pair_bf16(w1, 0); b.s5 = pair_bf16(w1, 1); b.s6 = pair_bf16(w1, 2); b.s7 = pair_bf16(w1, 3);
+#endif
       for (int rb = 0; rb < RBC; ++rb)
         gacc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(d, xa[rb])), b, gacc[rb]);
     }
@@ -283,9 +324,13 @@ __kernel void gemm_sm_wide(__global const uint* restrict w,
 #else
     int8 b[4];
     for (int d = 0; d < 4; ++d) {
+#if LAYOUT == 4
+      b[d] = b_i8(wv, d);
+#else
       const uint w0 = wv[2 * d], w1 = wv[2 * d + 1];
       b[d].s0 = pair_bf16(w0, 0); b[d].s1 = pair_bf16(w0, 1); b[d].s2 = pair_bf16(w0, 2); b[d].s3 = pair_bf16(w0, 3);
       b[d].s4 = pair_bf16(w1, 0); b[d].s5 = pair_bf16(w1, 1); b[d].s6 = pair_bf16(w1, 2); b[d].s7 = pair_bf16(w1, 3);
+#endif
     }
     for (int rb = 0; rb < RBC; ++rb) {
       // read - two DPAS - read - two DPAS (both reads first overflows 128 GRF); the DPAS read them in place

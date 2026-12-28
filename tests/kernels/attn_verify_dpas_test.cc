@@ -1,5 +1,5 @@
 // attn_verify_dpas_test - gates N1 / N2a / N2b on the card for the PRODUCTION binaries
-// attn_verify_dpas_M<M>_T32[_KV8] (src/kernels/attn_verify_dpas.cl at the CMake block's lever line) followed by
+// attn_verify_dpas_M<M>_T32[_KV8] (src/kernels/attn_verify_dpas.cl at the CMake block's option line) followed by
 // the attn_v2_M<M>_T32[_KV8] binary's reduce - exactly the pair the capture binds.
 //
 //   attn_verify_dpas_test [<dump dir>]
@@ -8,7 +8,7 @@
 // gate, at the positions attn_v2_test walks (depth 0 -> 1, tiny pos, the 64-block edges, the stride's first step
 // 2048 -> 2049 keys inside one launch, the end of the cache), M = 2..8 bf16 and int8:
 //   N1   every gated row against tests/kernels/attn_verify_ref.h (fp64): cosine >= kN1 = 0.999997 per (q head, row),
-//        finite (0.99999, tightened 2026-11-04: see kN1);
+//        finite;
 //        v2's own worst cosine on the same inputs printed beside it;
 //   N2b  every row against v2 M = 1 at pos + m (cosine >= kN1, max abs printed);
 //   rep  two runs bitwise;
@@ -52,16 +52,14 @@
 namespace {
 
 namespace avr = attn_verify_ref;
-// N1's bar. The design says 0.99999; the kernel with P in bf16 alone met it here (0.999991 - 0.999994 on random data,
-// 0.9999880 on the int8 dump's row at 4096, which was accepted on 2026-11-03) and still moved real
-// DFlash verify rows off the f32 top (docs/07-open-questions.md, "Recently answered"): random rows do not show the cancellation that
-// amplifies P's rounding on real heads. P as hi + lo (PSPLIT=1) measures 0.9999984 - 0.99999999 on both parts, so the
-// bar sits between the two kernels: a return to P in bf16 fails it. That also retires the int8 4096 exception.
+// N1's bar. Random rows do not show the cancellation that amplifies P's rounding on real heads: a kernel with P in
+// bf16 alone reaches 0.99999 on them and still moves real DFlash verify rows off the f32 top. P as hi + lo (PSPLIT=1)
+// gives 0.9999984 - 0.99999999, so the bar sits between the two: P in bf16 fails it.
 constexpr double kN1 = 0.999997;
 constexpr uint32_t kQH = 24, kKvH = 4, kHD = 256, kRow = kQH * kHD;
 constexpr uint32_t kTgt = runtime::DecodeScratch::kAttnV2Blocks, kPart = 258, kMaxM = 64;   // 64: part W
 
-// The production lever line's work-group (attn_verify_dpas.cl: 16 RB DS KS). The test reads the levers from the
+// The production option line's work-group (attn_verify_dpas.cl: 16 RB DS KS). The test reads the options from the
 // binary's own reqd_work_group_size through the kernel properties instead of repeating CMake's line.
 uint32_t wg_of(l0::Kernel& k) {
   ze_kernel_properties_t p{};

@@ -34,6 +34,16 @@ inline void check_tower_width(const std::string& flag, uint32_t tower_width, uin
                              "; give --vision the served model's own release, whose tower writes its width");
 }
 
+// Read the tower description and prove that its patch geometry is the processor's geometry before allocating tower
+// scratch or loading weights. In particular, a config.json and preprocessor_config.json from different exports must
+// not be paired silently.
+inline runtime::vision::VisionDesc tower_desc_for_processor(const std::string& snapshot,
+                                                            const vision::ProcessorConfig& cfg) {
+  const auto d = runtime::vision::vision_desc(snapshot);
+  vision::check_tower_processor_compatibility(d.patch, d.temporal, d.merge, cfg);
+  return d;
+}
+
 // WebP images decode through libwebp7, opened at run time (vision::webp_available): a server without it starts and
 // refuses WebP images alone, and says so once when its tower is loaded.
 inline void warn_without_webp() {
@@ -96,15 +106,15 @@ class VisionSide : public server::VisionIface {
   // (cli::qwen4exp::DecodeArgs::vision_bytes)
   // The scratch holds the largest image's patches, so min_pixels only has to be valid (config's refusals), not planned.
   static size_t planned_bytes(const std::string& snapshot, uint32_t max_pixels, uint32_t min_pixels = 0) {
-    const runtime::vision::VisionDesc d = runtime::vision::vision_desc(snapshot);
-    return runtime::vision::weight_bytes(d) +
-           runtime::vision::scratch_bytes(d, max_patches(config(snapshot, max_pixels, min_pixels)));
+    const auto cfg = config(snapshot, max_pixels, min_pixels);
+    const runtime::vision::VisionDesc d = tower_desc_for_processor(snapshot, cfg);
+    return runtime::vision::weight_bytes(d) + runtime::vision::scratch_bytes(d, max_patches(cfg));
   }
 
   VisionSide(l0::Context& ctx, const std::string& snapshot, uint32_t image_token_id, uint32_t max_pixels,
              uint32_t min_pixels = 0)
       : cfg_(config(snapshot, max_pixels, min_pixels)),
-        desc_(runtime::vision::vision_desc(snapshot)),
+        desc_(tower_desc_for_processor(snapshot, cfg_)),
         tower_(ctx, snapshot, desc_, max_patches(cfg_)),
         pad_(image_token_id) {}
 
@@ -128,9 +138,9 @@ class VisionSide : public server::VisionIface {
   }
   Decoded decode(const std::string& url) override {
     vision::Patches p = vision::preprocess(vision::decode_image(vision::decode_data_url(url)), cfg_);
-    return {{p.grid_t, p.grid_h, p.grid_w, p.digest, nullptr}, std::move(p.bf16)};
+    return {{p.grid_t, p.grid_h, p.grid_w, p.digest, nullptr}, std::move(p.bf16), {}};
   }
-  std::vector<uint16_t> run(const Decoded& d) override {
+  std::vector<uint16_t> run(Decoded& d) override {
     const Image& im = d.image;
     const uint32_t tokens = im.grid_t * im.grid_h * im.grid_w / (cfg_.merge * cfg_.merge);
     std::vector<uint16_t> features(size_t(tokens) * desc_.out_hidden);

@@ -10,6 +10,12 @@ add_dependencies(probe_bw kernel_bw_sum kernel_bw_sum_sweep kernel_bw_sum_lsc)
 add_executable(probe_copy_region probe_copy_region.cc)
 target_include_directories(probe_copy_region PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(probe_copy_region PRIVATE b70_l0)
+# one card's wait for the other: an event in host memory against a flag in its own
+add_executable(probe_hand_off probe_hand_off.cc)
+target_include_directories(probe_hand_off PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(probe_hand_off PRIVATE b70_l0)
+b70_target_kernel_dir(probe_hand_off)
+add_dependencies(probe_hand_off kernel_noop)
 add_executable(probe_replay probe_replay.cc)
 target_include_directories(probe_replay PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(probe_replay PRIVATE b70_l0)
@@ -23,7 +29,7 @@ b70_target_kernel_dir(probe_gemv)
 # depends on every gemv variant; the kernels target list is in src/kernels
 get_property(ALL_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels PROPERTY BUILDSYSTEM_TARGETS)
 add_dependencies(probe_gemv ${ALL_KERNELS})
-# `probe_gemv --tiles i8head` - every int8 output head's kernel at the M its model binds, in today's
+# `probe_gemv --tiles i8head` - every int8 output head's kernel at the M its model binds, in the
 # n-major tile order (_NM) and k-major (_KM), each order spelled out so the pair does not depend on the
 # production switch (loader::kInt8HeadKMajor). The rows are probe_gemv.cc's kI8HeadCells, in its order:
 # "kernel K N M [wg [g256]]" - gemv_i8w.cl or gemm_sm.cl's int8 form (the verify path, LAYOUT 2, S 1; g256: 256 GRF,
@@ -95,7 +101,7 @@ get_property(PF_DEQUANT_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels/prefil
              PROPERTY BUILDSYSTEM_TARGETS)
 add_dependencies(probe_dequant ${PF_DEQUANT_KERNELS})
 
-# The dequant-overlap lever: pf_dequant_tile on the L0
+# probe_dequant_overlap: pf_dequant_tile on the L0
 # immediate list. `runtime::prefill::Context` lives in b70_prefill_host.
 add_executable(probe_dequant_overlap probe_dequant_overlap.cc)
 target_include_directories(probe_dequant_overlap PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -103,10 +109,10 @@ target_link_libraries(probe_dequant_overlap PRIVATE b70_prefill_host b70_l0)
 b70_target_kernel_dir(probe_dequant_overlap)
 add_dependencies(probe_dequant_overlap kernel_pf_dequant_tile_K5120_N34816_L0_T0)
 
-# The L2-resident slab lever. Same shape as the overlap probe (gate‖up,
-# K=5120, N=34816, M=2048), so it links the same way.
+# probe_dequant_slab: the dequant into an L2-resident slab, at the overlap probe's shape (gate‖up,
+# K=5120, N=34816, M=2048), linked the same way.
 #
-# `pds_*` are PROBE kernels: `src/kernels/prefill/dequant.cl` is not touched,
+# `pds_*` are PROBE kernels:
 # no runtime path binds them, and at NS == N with n0 == 0 the source IS that
 # kernel's layout-0 / [K][N] path -- which is what makes the probe's C1'
 # equivalence cell a control rather than a paraphrase. The width list here and
@@ -127,12 +133,9 @@ b70_target_kernel_dir(probe_dequant_slab)
 add_dependencies(probe_dequant_slab kernel_pf_dequant_tile_K5120_N34816_L0_T0
                  ${PROBE_SLAB_TARGETS})
 
-# P-A (docs/08-decode-vs-prefill.md ("How prefill got here")):
-# our own OpenCL C bf16 DPAS GEMM on the Level Zero list -- the go/no-go
-# candidate for dropping sycl-tla from the prefill path. AOT at 256 GRF is
-# MANDATORY (§A4.8): P2 measured a 33x loss without it, and zero spill does
-# not mean good code. `pf_gemm_bf16.cl` is a probe-only kernel: no runtime
-# path binds it and no existing kernel is touched.
+# probe_pf_gemm: a bf16 DPAS GEMM on the Level Zero list. AOT at 256 GRF is
+# MANDATORY: 128 GRF is 33x slower even where nothing spills.
+# `pf_gemm_bf16.cl` is a probe-only kernel: no runtime path binds it.
 add_ocloc_kernel(pf_gemm_bf16 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gemm_bf16.cl
                  OPTIONS -cl-intel-256-GRF-per-thread)
 
@@ -142,11 +145,8 @@ target_link_libraries(probe_pf_gemm PRIVATE b70_prefill_host b70_l0)
 b70_target_kernel_dir(probe_pf_gemm)
 add_dependencies(probe_pf_gemm kernel_pf_gemm_bf16)
 
-# P-B (docs/08-decode-vs-prefill.md ("How prefill got here")): slab dequant +
-# P-A's GEMM on ONE in-order L0 list, zero host waits. Runs only because
-# P-A measured >= 128 (committed: 156.53 TFLOP/s). `pf_gemm_bf16_slab` is a
-# second entry point in the SAME pf_gemm_bf16.cl / kernel_pf_gemm_bf16
-# binary as P-A's already-gated kernel -- pf_gemm_bf16 itself is untouched.
+# probe_pf_gemm_slab: slab dequant + GEMM on ONE in-order L0 list, zero host waits. `pf_gemm_bf16_slab` is a
+# second entry point in the same pf_gemm_bf16.cl / kernel_pf_gemm_bf16 binary.
 add_executable(probe_pf_gemm_slab probe_pf_gemm_slab.cc)
 target_include_directories(probe_pf_gemm_slab PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(probe_pf_gemm_slab PRIVATE b70_prefill_host b70_l0)
@@ -154,7 +154,7 @@ b70_target_kernel_dir(probe_pf_gemm_slab)
 add_dependencies(probe_pf_gemm_slab kernel_pf_dequant_tile_K5120_N34816_L0_T0
                  kernel_pf_gemm_bf16 ${PROBE_SLAB_TARGETS})
 
-# T6's M=2048 small-kernel check. These are probe-only ocloc binaries: no
+# The M=2048 small-kernel check. These are probe-only ocloc binaries: no
 # runtime variant helper names them, so the decode and future prefill bindings
 # cannot select them by accident.
 set(PREFILL_SMALL_PROBE_CL ${CMAKE_SOURCE_DIR}/src/kernels/prep.cl)
@@ -183,16 +183,15 @@ add_dependencies(probe_prefill_small ${PREFILL_SMALL_PROBE_TARGETS}
   kernel_pf_embed_gather)
 
 # probe_attn - `attn_decode` with one term removed at a
-# time, so what the 224 us/launch buys is a subtraction between measurements
-# rather than a fifth cost model (four have died on that kernel already).
+# time, so what a launch spends is a subtraction between measurements.
 #
 # One tag = one binary = one row of the probe's table. The tags below and the
 # `kVariants` table in probe_attn.cc are two lists nothing checks against each
 # other; a tag with a missing binary throws by name at `l0::Module`, which is
 # the guard ATTN_BLOCK uses across its own three homes (src/kernels).
 #
-# These are PROBE kernels. They compute wrong answers on purpose, no runtime
-# path binds them, and `src/kernels/attn.cl` is not touched by any of them.
+# These are PROBE kernels: they compute wrong answers by design and no runtime
+# path binds them.
 set(PROBE_ATTN_CL ${CMAKE_CURRENT_SOURCE_DIR}/probe_attn.cl)
 function(add_probe_attn TAG)
   add_ocloc_kernel(probe_attn_${TAG} SOURCE ${PROBE_ATTN_CL} DEFINES ${ARGN})
@@ -208,7 +207,7 @@ add_probe_attn(noloads     PB_NO_K=1 PB_NO_V=1)          # - both
 add_probe_attn(hotk        PB_HOT_K=1)                   # same K messages, all L1-resident
 add_probe_attn(hotv        PB_HOT_V=1)
 add_probe_attn(hotkv       PB_HOT_K=1 PB_HOT_V=1)
-# The LICM control (review issue I2). `hotk`/`hotv`/`hotkv` hold the address
+# The LICM control. `hotk`/`hotv`/`hotkv` hold the address
 # constant across the wave loop, which IGC may legally hoist; these three keep
 # the 8 KB L1-resident footprint but make the row a function of `w`, so the
 # message COUNT is provably the base kernel's. hotkv2 == hotkv means no
@@ -306,11 +305,8 @@ foreach(row IN LISTS PGL_SHAPES)
   add_probe_gemv_loads(pf4     ${K} ${N} ${SP} 1 PGL_PREFETCH=4)
   add_probe_gemv_loads(pfbuf   ${K} ${N} ${SP} 1 PGL_PFBUF=1)
   add_probe_gemv_loads(ballast ${K} ${N} ${SP} 1 PGL_BALLAST=1)   # pfbuf's register control
-  # No PGL_CACHECTL variants are built. The knob still exists and is documented
-  # in probe_gemv_loads.cl, but it was MEASURED BROKEN 2026-08-26 -- the builtin
-  # compiles and does not reproduce block_read8's data mapping under the
-  # signature we declared, so its GB/s is meaningless. Dead binaries would only
-  # invite someone to read them.
+  # No PGL_CACHECTL variants are built: the builtin does not reproduce block_read8's data mapping under the
+  # signature declared in probe_gemv_loads.cl, so its GB/s means nothing.
   # layout 0 - where a 2D block read has messages to remove, at both S values
   add_probe_gemv_loads(l0base  ${K} ${N} ${SP} 0)
   add_probe_gemv_loads(l0b2d   ${K} ${N} ${SP} 0 PGL_BLK2D=8)
@@ -322,7 +318,7 @@ foreach(row IN LISTS PGL_SHAPES)
   if(NOT S0 EQUAL SP)
     add_probe_gemv_loads(l0base ${K} ${N} ${S0} 0)
     add_probe_gemv_loads(l0b2d  ${K} ${N} ${S0} 0 PGL_BLK2D=8)
-    # The composed cell (fix round I1): the retuned layout+S AND the dequant
+    # The composed cell: the retuned layout+S AND the dequant
     # change together, because `deq`'s gain shrinks as a shape approaches the
     # wall and the retuned cells sit at 94-97% of it. Composing them by
     # multiplication would over-count.
@@ -463,9 +459,9 @@ foreach(row IN ITEMS "8 2048 2048" "8 3072 2560")
 endforeach()
 add_dependencies(probe_gemv ${PSM_TARGETS})
 
-# --- probe_dpas_rate: the per-type DPAS issue rate (2026-09-22) -------------
+# --- probe_dpas_rate: the per-type DPAS issue rate --------------------------
 # `probe_dpas_rate.cl` is a PROBE
-# kernel -- no runtime path binds `dpas_rate`, no production file is touched,
+# kernel -- no runtime path binds `dpas_rate`,
 # and it computes a deliberately meaningless dot product. One binary per data
 # type; `kVariants` in probe_dpas_rate.cc and the tag list below are two lists
 # nothing checks against each other, so a tag whose binary is missing is named
@@ -475,8 +471,7 @@ add_dependencies(probe_gemv ${PSM_TARGETS})
 # float8/int8 accumulators plus eight operand registers is ~112 GRF, which
 # spills at the 128-GRF default and would measure the spill, not the pipe.
 #
-# THE TYPES THAT ARE NOT HERE ARE NOT AN OVERSIGHT. On bmg-g31 with ocloc
-# 26.35.39758.10 the backend REFUSES them, and the record quotes the output:
+# The types that are not here have no binary: on bmg-g31 ocloc's backend refuses them:
 #   * every FP4 form (`e2m1_e2m1_matrix_mad_k64`, scaled or not) --
 #     "error: FP4 Dpas instruction is not supported on this device!";
 #   * every `*_scaled_matrix_mad_*` form (bf16, f16, hf8, bf8, e2m1) --
@@ -485,7 +480,7 @@ add_dependencies(probe_gemv ${PSM_TARGETS})
 #   * `intel_sub_group_e4m3_e4m3_matrix_mad_k32` and every other unscaled FP8
 #     spelling -- undeclared identifier; the family exists in libigc's strings
 #     but this compiler declares no OpenCL C entry point for it.
-# Adding any of them back turns the whole build red, which is the point.
+# Adding one of them fails the build.
 set(PROBE_DPAS_CL ${CMAKE_CURRENT_SOURCE_DIR}/probe_dpas_rate.cl)
 set(PROBE_DPAS_TARGETS "")
 foreach(row IN ITEMS "bf16 1" "f16 2" "i8 3" "i4i8 4" "i4 5" "i2 6" "i8i4 11" "u4 12")
@@ -503,11 +498,10 @@ target_link_libraries(probe_dpas_rate PRIVATE b70_l0)
 b70_target_kernel_dir(probe_dpas_rate)
 add_dependencies(probe_dpas_rate ${PROBE_DPAS_TARGETS})
 
-# --- probe_w4a8: W4A8 on the mixed 4-bit x 8-bit k32 DPAS (2026-09-23) -------
+# --- probe_w4a8: W4A8 on the mixed 4-bit x 8-bit k32 DPAS --------------------
 #
 # `probe_w4a8.cl` is a PROBE kernel file with two entry points -- `pw4a8_gemm`
-# and `pw4a8_quant`. No runtime path binds either, and no production file is
-# touched: the probe's CONTROL runs the production `pf_dequant_slab` and
+# and `pw4a8_quant`. No runtime path binds either: the probe's CONTROL runs the production `pf_dequant_slab` and
 # `pf_gemm_T0` binaries themselves, and its inputs are the real gate||up
 # weights and the real activations one prefill chunk fed them (the --capture
 # mode reaches those through `loader::load` and `runtime::Engine::prefill`).
@@ -535,9 +529,9 @@ get_property(W4A8_PF_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels/prefill
              PROPERTY BUILDSYSTEM_TARGETS)
 add_dependencies(probe_w4a8 kernel_pw4a8 ${W4A8_KERNELS} ${W4A8_PF_KERNELS})
 
-# --- probe_w8a8: i8 x i8 k32 DPAS, per-channel int8 weights (2026-09-23) -----
+# --- probe_w8a8: i8 x i8 k32 DPAS, per-channel int8 weights ------------------
 #
-# The one W4A8-family path the CPU accuracy study left standing: int4 g64
+# int4 g64
 # weights requantised per 1024-column slab to per-channel int8 (`pw8_requant`),
 # the i8 x i8 GEMM with the scales only in its epilogue (`pw8_gemm`), and the
 # per-token activation quantiser with and without a 1024-block Hadamard
@@ -560,7 +554,7 @@ get_property(W8A8_PF_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels/prefill
              PROPERTY BUILDSYSTEM_TARGETS)
 add_dependencies(probe_w8a8 kernel_pw8a8 kernel_pw8a8_g128 ${W8A8_KERNELS} ${W8A8_PF_KERNELS})
 
-# --- probe_flash_attn: the flash-attention tile probe (2026-09-25) ---
+# --- probe_flash_attn: the flash-attention tile probe ---
 #
 # The control is the production composed path (`runtime::prefill::attn_chunk`, L0
 # backend) on the same inputs; every arm is checked against an fp64 CPU reference
@@ -594,7 +588,7 @@ get_property(PFA_PF_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels/prefill
              PROPERTY BUILDSYSTEM_TARGETS)
 add_dependencies(probe_flash_attn ${PFA_TARGETS} ${PFA_KERNELS} ${PFA_PF_KERNELS})
 
-# --- (2026-09-27): pinned host copies and the tail-prefill floor ---
+# --- probe_host_copy, probe_tail: pinned host copies and the tail-prefill floor ---
 add_executable(probe_host_copy probe_host_copy.cc)
 target_include_directories(probe_host_copy PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(probe_host_copy PRIVATE b70_l0)
@@ -611,15 +605,6 @@ target_include_directories(probe_writethrough PRIVATE ${CMAKE_SOURCE_DIR}/src ${
 target_link_libraries(probe_writethrough PRIVATE b70_prefill_host b70_runtime b70_loader b70_model b70_l0 pthread)
 b70_target_kernel_dir(probe_writethrough)
 add_dependencies(probe_writethrough ${PT_KERNELS} ${PT_PF_KERNELS})
-# --- time to first token at 60k through PrefixSession ---
-if(TARGET b70_tokenizer)
-  add_executable(probe_prefix_s12 probe_prefix_s12.cc)
-  target_include_directories(probe_prefix_s12 PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
-  target_link_libraries(probe_prefix_s12 PRIVATE b70_server b70_tokenizer b70_prefill_host b70_runtime
-    b70_loader b70_model b70_l0 pthread)
-  b70_target_kernel_dir(probe_prefix_s12)
-  add_dependencies(probe_prefix_s12 ${PT_KERNELS} ${PT_PF_KERNELS})
-endif()
 # the tie-aware rule at a replay divergence (tools/prefix/replay_ab.sh)
 add_executable(probe_tie_judge probe_tie_judge.cc)
 target_include_directories(probe_tie_judge PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
@@ -638,7 +623,7 @@ target_include_directories(probe_kv_state PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAK
 target_link_libraries(probe_kv_state PRIVATE b70_prefill_host b70_runtime b70_loader b70_model b70_l0 pthread)
 b70_target_kernel_dir(probe_kv_state)
 add_dependencies(probe_kv_state ${PT_KERNELS} ${PT_PF_KERNELS})
-# --- probe_verify_m: the MTP verify step at M = 1..4 (2026-09-27) ---
+# --- probe_verify_m: the MTP verify step at M = 1..4 ---
 # Needs B70_MTP (the default: the M = 2..4
 # decode-list variants and the head's bf16 GEMV shapes, src/kernels/CMakeLists.txt).
 if(B70_MTP)
@@ -668,7 +653,7 @@ if(B70_MTP)
   target_link_libraries(probe_wide_repeat PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
   add_dependencies(probe_wide_repeat ${MS_KERNELS} ${MS_PF_KERNELS})
   add_dependencies(probe_longctx_decode ${MS_KERNELS} ${MS_PF_KERNELS})
-  # A short turn's whole-chunk wall time deep in a session, the split-K attention against today's.
+  # A short turn's whole-chunk wall time deep in a session, the split-K attention against the one-pass launch.
   add_executable(probe_turn_chunks probe_turn_chunks.cc)
   target_include_directories(probe_turn_chunks PRIVATE ${CMAKE_SOURCE_DIR}/src)
   target_link_libraries(probe_turn_chunks PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
@@ -767,7 +752,7 @@ if(B70_VERIFY_M8 AND B70_MTP)
   add_dependencies(probe_draft_cost ${DC_KERNELS})
 endif()
 
-# --- probe_decode_attn: decode attention at depth (2026-09-28) ---
+# --- probe_decode_attn: decode attention at depth ---
 # Arm 0 (`pda_v1_M<M>`) is
 # src/kernels/attn.cl ITSELF at max_len 131072 and the probe's M (no production build
 # compiles M = 4 at 131072); every other arm is probe_decode_attn.cl at one tag
@@ -834,7 +819,7 @@ b70_target_kernel_dir(probe_lm_head_l1)
 get_property(LH_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels PROPERTY BUILDSYSTEM_TARGETS)
 add_dependencies(probe_lm_head_l1 ${LH_KERNELS})
 
-# --- (2026-10-10): the expert-offload probe ---
+# --- probe_offload: the expert-offload probe ---
 # probe_offload: copy-engine rates, zero-copy expert reads from pinned host USM mixed with VRAM,
 # replayed visibility, host RAM under load, pinned capacity, the alias check. Its expert kernels are q4_moe.cl
 # token for token with the two address macros as a pointer-table read (probe_offload_moe.cl, generated by
@@ -876,11 +861,11 @@ endif()
 
 # --- probe_small_m: small-M DPAS stand-ins against gemv ---------
 # `probe_small_m.cl` is a PROBE kernel: no runtime path
-# binds `psm` / `psm_quant`, no production file is touched. One binary per knob set, named
+# binds `psm` / `psm_quant`. One binary per knob set, named
 #   psm_<t><o>[_wg<NSGN>x<KSL>][_mg][_pf<G>][_g256]_M<M>_K<K>_N<N>_S<S>_L<L>
 # t = b (bf16 DPAS) | i (int DPAS on int8 rows), o = B (weights on B) | A (weights on A);
 # the kVariants logic in probe_small_m.cc builds the same names (a missing one is reported
-# by name at l0::Module). The M = 16 controls are today's gemv / gemv_i8w / gemv_bf16
+# by name at l0::Module). The M = 16 controls are the production gemv / gemv_i8w / gemv_bf16
 # sources at M = 16 with the production cells' defines (probe-only names, psm_ctl_*).
 set(PSM_CL ${CMAKE_CURRENT_SOURCE_DIR}/probe_small_m.cl)
 set(PSM_TARGETS "")
@@ -934,7 +919,7 @@ foreach(row IN LISTS PSM_SHAPES)
     foreach(M 3 5 6 7)
       psm_variant(b ${O} ${M} ${K} ${N} ${SP} ${L} ${B2D})
     endforeach()
-    # the oneDNN levers at M = 8, bf16, one at a time
+    # the oneDNN-style alternates at M = 8, bf16, one at a time
     psm_variant(b ${O} 8 ${K} ${N} 1 ${L} 0 TAG _wg2x8 DEFS SPLITK=1 NSGN=2 KSL=8)
     psm_variant(b ${O} 8 ${K} ${N} 1 ${L} 0 TAG _wg8x4 DEFS SPLITK=1 NSGN=8 KSL=4)
     psm_variant(b ${O} 8 ${K} ${N} ${SP} ${L} ${B2D} TAG _mg DEFS DEQ=1)
@@ -955,7 +940,7 @@ foreach(row IN LISTS PSM_SHAPES)
     endif()
   endforeach()
 endforeach()
-# The M = 16 controls: today's kernels, probe-only builds (gemv.cl / gemv_i8w.cl / gemv_bf16.cl
+# The M = 16 controls: the production kernels, probe-only builds (gemv.cl / gemv_i8w.cl / gemv_bf16.cl
 # are generic in M; production stops at 8). Defines copied from src/kernels' production cells.
 set(PSM_GEMV_CL ${CMAKE_SOURCE_DIR}/src/kernels/gemv.cl)
 add_ocloc_kernel(psm_ctl_gemv_M16_K5120_N16384_S1_L1 SOURCE ${PSM_GEMV_CL}
@@ -977,7 +962,7 @@ list(APPEND PSM_TARGETS kernel_psm_ctl_gemv_M16_K5120_N16384_S1_L1 kernel_psm_ct
      kernel_psm_ctl_gemv_M16_K5120_N14336_S2_L0 kernel_psm_ctl_gemv_M16_K5120_N34816_S8_L0
      kernel_psm_ctl_gemv_M16_K17408_N5120_S4_L0 kernel_psm_ctl_gemv_i8w_M16_K5120_N248320
      kernel_psm_ctl_gemv_bf16_M16_K5120_N128_C16_S16)
-# the lever alternates of the production gemm_sm rows (tests/kernels/gemm_sm_levers.h, the
+# the alternate builds of the production gemm_sm rows (tests/kernels/gemm_sm_levers.h, the
 # same order) at M = 2..8 and 16, from src/kernels/gemm_sm.cl (add_gemm_sm_variant / gemm_sm_rows, src/kernels/
 # CMakeLists.txt) - probe_small_m prod times them against the production rows, gemm_sm_test --levers holds them to
 # N2 / N3. Probe-only names: nothing binds one unless kernels::kSmallMTuning adopts it (src/kernels builds it then).
@@ -1165,9 +1150,9 @@ get_property(PSM_PF_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels/prefill PR
 add_dependencies(probe_small_m psm_kernels ${PSM_SRC_KERNELS} ${PSM_PF_KERNELS})
 
 # --- probe_verify_attn: the verify attention - v2 against attn_verify_dpas ---------
-# `pvd_<tag>_M<M>[_KV8]` is src/kernels/attn_verify_dpas.cl itself at one lever tag
+# `pvd_<tag>_M<M>[_KV8]` is src/kernels/attn_verify_dpas.cl itself at one tag of settings
 # K<KT>_P<g|h>_S<KS>_D<DSPLIT>_Q<QSPLIT>_G<128|256>[_P<PSPLIT>] (G: the ocloc 256-GRF option or not; PSPLIT 0 when the
-# suffix is absent - the sweep's kernel, P in bf16), M = 2..8 and 16, both KV
+# suffix is absent: P in bf16), M = 2..8 and 16, both KV
 # forms; a (tag, M) whose work-group exceeds the GRF mode's lanes (512 at 256 GRF, 1024 at 128) or whose SLM exceeds
 # 128 KB is not built (the kernel's own #error for the latter). `pvd_v2kv8_M<M>` (M = 5..8) is the int8 v2 control
 # where production stops at M = 4: kv8.cl's KV8_DEC under BATCH_ROWS (row build, one slot = the plain
@@ -1175,13 +1160,13 @@ add_dependencies(probe_small_m psm_kernels ${PSM_SRC_KERNELS} ${PSM_PF_KERNELS})
 # missing binary is named and skipped. No production binary binds any of these.
 set(PVD_CL ${CMAKE_SOURCE_DIR}/src/kernels/attn_verify_dpas.cl)
 set(PVD_TAGS
-    K32_Pg_S4_D256_Q1_G256                                               # the provisional setting
+    K32_Pg_S4_D256_Q1_G256                                               # P in bf16
     K64_Pg_S4_D256_Q1_G256 K32_Ph_S4_D256_Q1_G256                        # KT, PACK
     K32_Pg_S1_D256_Q1_G256 K32_Pg_S2_D256_Q1_G256 K32_Pg_S8_D256_Q1_G128 # KS
     K32_Pg_S2_D128_Q1_G256 K32_Pg_S4_D128_Q1_G128                        # DSPLIT
     K32_Pg_S4_D256_Q0_G256                                               # QSPLIT
     K32_Pg_S4_D256_Q1_G128                                               # GRF
-    K32_Pg_S4_D256_Q1_G256_P1                                            # the production line since 2026-11-04
+    K32_Pg_S4_D256_Q1_G256_P1                                            # the production line
     K32_Pg_S1_D256_Q1_G256_P1 K32_Pg_S1_D128_Q1_G256_P1)                 # what builds at M = 16 with P1
 set(PVD_TARGETS)
 foreach(tag IN LISTS PVD_TAGS)
@@ -1336,11 +1321,11 @@ get_property(PVD_SRC_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels PROPERTY 
 get_property(PVD_PF_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels/prefill PROPERTY BUILDSYSTEM_TARGETS)
 add_dependencies(probe_verify_attn pvd_kernels ${PVD_SRC_KERNELS} ${PVD_PF_KERNELS})
 
-# --- probe_vattn_ab: open error (docs/07-open-questions.md, "Recently answered"), attn_verify_dpas against v2 on a real
+# --- probe_vattn_ab: attn_verify_dpas against v2 on a real
 # DFlash run - every verify twice (DPAS, then v2), the flagged iterations replayed layer by layer on v2's inputs
-# (CaptureOptions::attn_dump) against fp64. `pvab_<arm>` are attn_verify_dpas.cl at the production bf16 lever line, M = 8,
+# (CaptureOptions::attn_dump) against fp64. `pvab_<arm>` are attn_verify_dpas.cl at the production bf16 settings, M = 8,
 # built differently for the compiler / precision A/B (build-time only; no production binary binds them):
-#   P0_G256  P in bf16 alone (PSPLIT=0, the kernel before 2026-11-04), the production command line
+#   P0_G256  P in bf16 alone (PSPLIT=0), the production command line
 #   P0_G128  the same without -cl-intel-256-GRF-per-thread (no spill)
 #   P0_O0    the same with -cl-opt-disable
 #   P0_EAGER the scalar walk (EAGER=1: same blocks, tiles, masks, P rounding and merge order, no DPAS / sub-groups)
@@ -1373,7 +1358,7 @@ endif()
 
 # --- probe_chunk_rows: the prefill linears at a 4096-row chunk ------------------
 # Production kernels only (pf_int8 / pf_dequant_slab /
-# pf_gemm), M = 4096 against 2 x 2048; no production file is touched.
+# pf_gemm), M = 4096 against 2 x 2048.
 add_executable(probe_chunk_rows probe_chunk_rows.cc)
 target_include_directories(probe_chunk_rows PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(probe_chunk_rows PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
@@ -1406,6 +1391,16 @@ add_dependencies(probe_int8_kl ${PT_KERNELS} ${PT_PF_KERNELS})
 if(B70_KV8)   # the int8 pass's int8 KV and int8-score attention
   add_dependencies(probe_int8_kl kernel_pf_attn_prep_kv8 kernel_pf_flash_attn_kv8_raw kernel_pf_attn_gate_kv8
     kernel_pf_attn_prep_kv8_I8S kernel_pf_flash_attn_kv8_raw_pair_I8S)
+endif()
+
+# --- probe_tp_kl: the same on two cards, the partial sums crossing as bf16 and as int8 rows ------
+if(TARGET b70_qwen4exp_prefill AND TARGET b70_inkling2_runtime)
+  add_executable(probe_tp_kl probe_tp_kl.cc)
+  target_include_directories(probe_tp_kl PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  target_link_libraries(probe_tp_kl PRIVATE b70_prefill_host b70_runtime b70_loader b70_model b70_l0 b70_inkling2_runtime
+                        b70_qwen4exp_runtime b70_qwen4exp_prefill pthread)
+  b70_target_kernel_dir(probe_tp_kl)
+  add_dependencies(probe_tp_kl b70-decode)   # every engine kernel
 endif()
 
 # --- probe_fused_small: short chunks' int4 linears without the bf16 slab ------------
@@ -1496,9 +1491,9 @@ add_dependencies(probe_gdn_scan_occ kernel_pf_gdn_scan)
 
 # --- probe_tp: the tensor-parallel probe on two cards, Qwen3.8 first -----------------
 # `probe_tp.cl` is a PROBE kernel (tp_send / tp_wait / tp_ping; the protocol is tp_protocol.h's): no runtime
-# path binds it. The ptp_gemv_* binaries are today's gemv.cl / gemv_i8w.cl at the PER-CARD TP shapes of
+# path binds it. The ptp_gemv_* binaries are the production gemv.cl / gemv_i8w.cl at the PER-CARD TP shapes of
 # tp_shapes.h, each with its one-card production cell's defines (src/kernels/CMakeLists.txt):
-# probe-only names, no production binary changes.
+# probe-only names.
 add_ocloc_kernel(ptp_kernels SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/probe_tp.cl)
 set(PTP_GEMV_CL ${CMAKE_SOURCE_DIR}/src/kernels/gemv.cl)
 set(PTP_TARGETS kernel_ptp_kernels)
@@ -1539,7 +1534,7 @@ foreach(v gemv_M1_K5120_N16384_S1_L1 gemv_M1_K6144_N5120_S4_L0 gemv_M1_K5120_N14
     add_dependencies(probe_tp kernel_${v})
   endif()
 endforeach()
-# `probe_gemv --pair 5120 8192 1 1 ptp_gemv_M1_K5120_N8192_S1_L1` times the tp card's qkv||z as it was
+# `probe_gemv --pair 5120 8192 1 1 ptp_gemv_M1_K5120_N8192_S1_L1` times the tp card's plain qkv||z build
 # against the engine's _KS4 build (Flash-Next's control is pgv_da2_M1_K2560_N8192_S1, above)
 add_dependencies(probe_gemv kernel_ptp_gemv_M1_K5120_N8192_S1_L1)
 # --- probe_tp_pf: tensor-parallel prefill's 2048-row crossing ----------------------------
@@ -1551,13 +1546,14 @@ target_include_directories(probe_tp_pf PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(probe_tp_pf PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
 b70_target_kernel_dir(probe_tp_pf)
 add_dependencies(probe_tp_pf kernel_ptpf_kernels kernel_pf_gemm_T0)
-# --- probe_reset: what Engine::reset()'s persistent fills cost at max_len small vs auto (branch cheap-reset) ---
+# --- probe_reset: what Engine::reset()'s persistent fills cost at max_len small vs auto ---
 add_executable(probe_reset probe_reset.cc)
 target_include_directories(probe_reset PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(probe_reset PRIVATE b70_runtime b70_model b70_l0)
 
 # --- probe_kv8_decode: plain decode attention at depth, production pairs beside the int8 reader's ablations ---
-# kv8_abl_<tag>_M<M>: tools/probe/kv8_decode_ablate.cl (today's reader with one part of the work dropped), timing only.
+# kv8_abl_<tag>_M<M>: tools/probe/kv8_decode_ablate.cl (the production reader with one part of the work dropped), timing
+# only.
 set(PKD_TARGETS)
 if(B70_KV8)
   foreach(_abl "full;" "nok;ABL_K=1" "nov;ABL_V=1" "nokv;ABL_K=1;ABL_V=1" "nosc;ABL_SCALE=1"
@@ -1571,8 +1567,8 @@ if(B70_KV8)
     endforeach()
   endforeach()
 endif()
-# vdpas_abl_<tag>_M<M>[_KV8]: tools/probe/verify_dpas_ablate.cl (main 865da900's attn_verify_dpas with one part of
-# the work dropped, the production levers and 256 GRF), timed against the production pair by probe_kv8_decode.
+# vdpas_abl_<tag>_M<M>[_KV8]: tools/probe/verify_dpas_ablate.cl (attn_verify_dpas with one part of
+# the work dropped, the production settings and 256 GRF), timed against the production pair by probe_kv8_decode.
 if(B70_VERIFY_DPAS AND B70_MTP)
   foreach(_abl "full;" "nok;ABL_K=1" "nokcvt;ABL_KCVT=1" "nov;ABL_V=1" "novcvt;ABL_VCVT=1" "nosc;ABL_SCALE=1"
                "noloads;ABL_K=1;ABL_V=1;ABL_SCALE=1" "noqk;ABL_QK=1" "nosoft;ABL_SOFT=1" "nopv;ABL_PV=1")
@@ -1597,11 +1593,11 @@ if(B70_VERIFY_DPAS AND B70_MTP)
     endforeach()
   endforeach()
 endif()
-# vdpas_vad_<tag>_M<M>[_KV8], tools/probe/verify_dpas_ablate.cl (today's attn_verify_dpas) at
-# the production lever line of each row count - 4 rows the PAIR line (PVX 2), 8 rows the plain KS 4 line, 16 rows the
+# vdpas_vad_<tag>_M<M>[_KV8], tools/probe/verify_dpas_ablate.cl (attn_verify_dpas) at
+# the production settings of each row count - 4 rows the PAIR line (PVX 2), 8 rows the plain KS 4 line, 16 rows the
 # KS 1 line - unablated (`full`, bitwise production) and with one part removed; the bound arms (16 rows: ABL_SDUP +
 # ABL_VONE; 8 rows: ABL_VONE), the 16-row `sdup` / `vone` halves and `noloads` (the repeats of a 32 / 64-row chunk
-# with no reads), `shalf` / `bhalf16` (each sub-group computes only its own key atom of S: option B's halved score
+# with no reads), `shalf` / `bhalf16` (each sub-group computes only its own key atom of S: a halved score
 # chain, alone and with ABL_VONE); int8 at 4 and 8 rows with the two widening removals. Timed by probe_kv8_decode.
 if(B70_VERIFY_DPAS AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
   set(_vad_lv_4 KT=32 PACK_H=0 KS=4 DSPLIT=128 QSPLIT=1 PSPLIT=1 PAIR=1 PVX=2)
@@ -1744,7 +1740,7 @@ if(B70_Q4EXP AND B70_TP)
 endif()
 
 # --- probe_gdn_intra: the GDN intra-chunk stages on real inputs ---------
-# Control: today's pf_gdn_wy entries; D-a: pf_gdn_intra (src/kernels/prefill/pf_gdn_intra.cl), and its
+# Control: the production pf_gdn_wy entries; D-a: pf_gdn_intra (src/kernels/prefill/pf_gdn_intra.cl), and its
 # INTRA_DBG build (A and T written out for the per-stage error). 
 add_executable(probe_gdn_intra probe_gdn_intra.cc)
 target_include_directories(probe_gdn_intra PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -1774,8 +1770,7 @@ add_dependencies(probe_gdn_arms kernel_pf_gdn_scan kernel_pf_gdn_scan_OB kernel_
 # define each: pf_gemm.cl RASTER=1 (the work-group order N-fastest) and pf_dequant_slab.cl BLOCK_STORE=1 (2D
 # block stores). Checked bitwise against the production binaries, then timed interleaved.
 set(_qpg_targets)
-# GEMM arm R1: RASTER=1. (Round 2's PF_DIST 1/3/4 and NO_BARRIER arms were removed with their defines after
-# missing their gate; the record has their numbers.)
+# GEMM arm R1: RASTER=1.
 foreach(V "T0;TRANSB=0" "T0_SILU;TRANSB=0;SILU_EPI=1")
   list(GET V 0 TAG)
   list(SUBLIST V 1 -1 DEFS)
@@ -1802,7 +1797,7 @@ target_link_libraries(probe_qwen_pf_gemm PRIVATE b70_prefill_host b70_runtime b7
 b70_target_kernel_dir(probe_qwen_pf_gemm)
 add_dependencies(probe_qwen_pf_gemm ${PCR_PF_KERNELS} ${_qpg_targets})
 # --- probe_gdn_slots: the GDN step's excess at 8 rows split into the row chain and the
-# per-row snapshots. probe_gdn_plain_M8 is the shipped gdn_step.cl without SPEC_SLOTS at M = 8 (gdn_step's
+# per-row snapshots. probe_gdn_plain_M8 is the production gdn_step.cl without SPEC_SLOTS at M = 8 (gdn_step's
 # Qwen3.8 defines, src/kernels/CMakeLists.txt): no runtime path binds it.
 add_ocloc_kernel(probe_gdn_plain_M8 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/gdn_step.cl
                  DEFINES CTRL_POS=0 CTRL_NACT=1 CTRL_CUR=2 CTRL_OUT=10 CTRL_DEBUG=18 NEGA_OFF=40960 DTBIAS_OFF=41008 M=8)
@@ -1822,7 +1817,7 @@ b70_target_kernel_dir(probe_gdn_slots)
 add_dependencies(probe_gdn_slots kernel_probe_gdn_plain_M8 kernel_gdn_step_slots_M1_N8 kernel_gdn_step_slots_M8_N8
                  kernel_probe_gdn_plain_M16 kernel_probe_gdn_slots_M16_N16)
 
-# --- probe_pf_attn_long: the full-chunk prefill attention deep in the cache, today's binary against PAIR ---------
+# --- probe_pf_attn_long: the full-chunk prefill attention deep in the cache, the RPW 8 binary against PAIR ---------
 # `pfal_H<hpw>` is src/kernels/prefill/pf_flash_attn.cl's PAIR form (two sub-groups share 16 rows of a head) at
 # HPW q-heads a work-group. No production binary binds these.
 set(PFAL_TARGETS "")
@@ -1842,7 +1837,7 @@ if(B70_KV8)
 endif()
 # Qwen3.8's heads. `pfaw*`: the WIDE form (src/kernels/prefill/pf_flash_wide.h: 32 rows of a
 # head over four sub-groups), `pfaw_H<hpw>` with the score product a tile ahead (WIDE_AHEAD 1), `pfaw0_H1` one tile at
-# a time, `pfawq1_H1` with one 32-row Q read a dim atom (the spill fallback). `pfas_*`: the same and today's PAIR at
+# a time, `pfawq1_H1` with one 32-row Q read a dim atom (the spill fallback). `pfas_*`: the same and the PAIR form at
 # FA_SKELETON 1 (softmax arithmetic stubbed; timed, not compared). `pfaq_pair_H2`: PAIR with Q's first 8 dim atoms
 # read from SLM (PAIR_QSLM 4: is SLM a second read port?). No production binary binds any of these.
 set(PFAW_COMMON KT=64 QREG=0 EXP2=1)
@@ -1892,8 +1887,8 @@ target_link_libraries(probe_cpu_roundtrip PRIVATE b70_cpu b70_l0)
 b70_target_kernel_dir(probe_cpu_roundtrip)
 add_dependencies(probe_cpu_roundtrip kernel_rt_probe)
 
-# Inkling: the NVFP4 expert GEMMs at the 4k chunk's shape, today's bf16 form against int8 DPAS forms
-# (ARM 1 exact per-16 block scales, 2 the refused per-32 fold, 3 the int8 core alone).
+# Inkling: the NVFP4 expert GEMMs at the 4k chunk's shape, the bf16 form against int8 DPAS forms
+# (ARM 1 exact per-16 block scales, 2 a per-32 fold of the scales, 3 the int8 core alone).
 set(PIW_TARGETS)
 foreach(kk 2304 1152)
   foreach(arm 1 2 3)
@@ -2109,7 +2104,7 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   # every 2-bit candidate head (kernels::kSmallMTuning's layout-3 rows) at its built draft rows, the production GRF mode
   # (256 from 31 rows): the rows by 2D block reads (XA2D, bitwise) and the rows' DPAS(a, ones) sums read from a table
   # instead of run a column tile (ROWSUM; timing arm here: the probe's table is the weights' bytes). gemm_sm_test holds
-  # every such row bitwise to its rs0_xa0 build (the head's form before both).
+  # every such row bitwise to its rs0_xa0 build.
   # pdf2_gemm_sm_l3_M<M>_K<K>_N<N>_rs<0|1>_xa<0|1>
   foreach(row "2048;248320;7 31" "2048;124160;7" "2304;200064;7 31" "2304;100032;7 31" "2560;248320;7"
               "2560;124160;7" "5120;248320;7 15 31" "5120;124160;7 15 31")
@@ -2144,7 +2139,7 @@ endif()
 
 # --- probe_fn_wide_step ---
 # Qwen3.8-Flash-Next's prefill chunks of 4 / 8 / 16 / 32 rows with context in place, beside the plain step and the
-# 4-row verify, the whole model planned and loaded as b70-serve does (pp or tp). b70-decode's libraries and kernels.
+# 4-row verify, the whole model planned and loaded as b70-serve does. b70-decode's libraries and kernels.
 if(B70_Q4EXP)
   add_executable(probe_fn_wide_step probe_fn_wide_step.cc)
   target_include_directories(probe_fn_wide_step PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -2166,7 +2161,8 @@ if(B70_Q4EXP)
   b70_target_kernel_dir(qwen4_dflash_rounds)
   add_dependencies(qwen4_dflash_rounds b70-decode)
 endif()
-# step_budget.py --draft's bytes of the drafter's attention (a ring a request, the partials written and read again)
+# step_budget.py's byte counts: a decode launch, the prompt pass's folds, experts and host tables, the drafter's
+# attention (a ring a request, the partials written and read again)
 add_test(NAME step_budget_draft_test COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/test_step_budget.py)
 set_tests_properties(step_budget_draft_test PROPERTIES LABELS host TIMEOUT 30)
 
@@ -2258,8 +2254,8 @@ add_executable(loop_guard_replay loop_guard_replay.cc)
 target_link_libraries(loop_guard_replay PRIVATE b70_server b70_tokenizer)
 
 # --- probe_queues: can two compute queues run at once on one card? -----------------
-# `probe_queues.cl` is a PROBE kernel: no runtime path binds `pq_busy`, no production file
-# is touched. probe_queues prints the card's command-queue group table, then times one busy
+# `probe_queues.cl` is a PROBE kernel: no runtime path binds `pq_busy`. probe_queues prints the card's
+# command-queue group table, then times one busy
 # launch alone / two launches in one list / two lists on two queues of one compute group /
 # two immediate lists / one list per compute group, at 4, 16 and 1024 work-groups, plus the
 # host submit cost and one cross-queue signal-wait pair.

@@ -6,8 +6,8 @@
 //           k-tiles of every row tile (o, down) - so the column halves concatenate, tile for tile, to the one-card
 //           weight and the row halves' tiles are disjoint and cover it; int8's row scales whole on both row halves; the
 //           conv kernel projections whole on both cards.
-//   plan    at 262,144 positions a card with the drafter's half fits a 32.53 GB card with the 1.5 GB reserve
-//           (`--max-len auto` = 262,144), printed; a TP plan without a drafter is byte for byte what it was.
+//   plan    at 262,144 positions a card with the drafter's half fits a 32.53 GB card with the default reserve
+//           (`--max-len auto` = 262,144), printed; a TP plan without a drafter counts no drafter bytes.
 // Host only.
 #include <array>
 #include <cstdint>
@@ -21,6 +21,7 @@
 #include "model/dflash.h"
 #include "model/model_desc.h"
 #include "runtime/dflash/dflash_sizes.h"
+#include "runtime/memory_plan.h"
 #include "runtime/tp_plan.h"
 
 namespace {
@@ -181,7 +182,7 @@ void check_plan() {
               "(drafter %.3f, slots %.3f, prefill taps %.3f)\n",
               without.total() / 1e9, with.total() / 1e9, with.drafter / 1e9, with.drafter_slots / 1e9,
               with.drafter_taps / 1e9);
-  const size_t dev = size_t(32.53e9), reserve = size_t(1.5e9);
+  const size_t dev = size_t(32.53e9), reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   CHECK(with.total() + reserve <= dev);
   const uint32_t len = runtime::tp_max_len_that_fits(tc, model::TpCrossing::Folded, {weights, weights}, {dev, dev},
                                                      reserve, 262144, runtime::KvCache::Bf16, pf, false, dp);

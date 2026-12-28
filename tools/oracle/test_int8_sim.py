@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """tools/oracle/int8_sim.py against the engine's C++ rules, by fingerprint (FNV-1a 64 over the
-codes and the scales' bytes). The fingerprints were printed by small programs compiled against
-the repo (2026-10-23, clang++ -std=c++17 -O1 -ffp-contract=off -Isrc):
+codes and the scales' bytes). The fingerprints are printed by small programs compiled against
+the repo (clang++ -std=c++17 -O1 -ffp-contract=off -Isrc):
   * std::mt19937(K)'s sign bits (runtime/prefill/int8_signs.h): K, #negative, FNV of the bits;
   * loader/lm_head_int8.cc quantise_row_int8 over 64 LCG bf16 rows of 2560 (row 5 all zero);
   * pf_int8_test.cc's host reference of pf_quant_had (pinned bitwise to the card's kernel there)

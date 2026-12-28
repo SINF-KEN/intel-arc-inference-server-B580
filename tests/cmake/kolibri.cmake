@@ -1,8 +1,7 @@
 # ==== Kolibri-1 decode (label kolibri) ==== (begin) ====
 # One delimited block for every Kolibri decode registration (and Kolibri's blocks stay apart). Host
-# tests first (they run on the Mac), then the card's (GPU only; validation
-# queue row 24). Real-checkpoint tests SKIP (77) until checkpoint exists; the synthetic
-# checkpoints (tools/oracle/kolibri_ref.py synth) carry KL2 / KL3 before it.
+# tests first, then the card's (GPU only). Real-checkpoint tests SKIP (77) until the checkpoint exists; the synthetic
+# checkpoints (tools/oracle/kolibri_ref.py synth) carry KL2 / KL3 without one.
 # the model table.
 add_executable(kolibri1_test model/kolibri1_test.cc)
 target_include_directories(kolibri1_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -102,7 +101,8 @@ endif()
 # ==== Kolibri-1 decode ==== (end) ====
 
 # ==== Kolibri-1 prefill (labels kolibri;prefill) ==== (begin) ====
-# One delimited block for every prefill registration, after the decode block's. Written blind on the Mac: host tests first (the host checks run them), then the card's; the checkpoint ones SKIP (77)
+# One delimited block for every prefill registration, after the decode block's. Host tests first (the host checks run
+# them), then the card's; the checkpoint ones SKIP (77)
 # until the synthetic sets (kolibri_oracle.sh synth) or, for the real checkpoint, the checkpoint itself exist.
 # the prefill kernels' host twin (tests/kernels/kolibri_pf_ref.h) - the 384-expert sort and its
 # adversaries, the combine == Kolibri's decode chain and torch's fixture row, the windowed flash walk over
@@ -180,7 +180,7 @@ if(B70_TOKENIZER_ENABLED)
   # not define, every tag, a German-heavy text set, corpus.txt's digests, three chat renders' ids).
   # tokenizer.json (9.5 MB) is not vendored: the BF16 release's in the HF cache (Kolibri's export copies it
   # unchanged), or -DB70_KOLIBRI_TOKENIZER_JSON / the environment variable of the same name. Absent:
-  # disabled on the Mac (host_only), SKIP (77) elsewhere.
+  # disabled on a host-only build, SKIP (77) elsewhere.
   b70_hf_snapshot(B70_KOLIBRI_TOKENIZER_JSON models--Aleph-Alpha--Kolibri-1-BF16
     8c8b34899c7bc77b349f7916b07158e3ba29456a /tokenizer.json FILEPATH
     "Kolibri-1's tokenizer.json for kolibri_tokenizer_test (-D or the environment variable)")
@@ -190,7 +190,7 @@ if(B70_TOKENIZER_ENABLED)
   add_test(NAME kolibri_tokenizer_test COMMAND kolibri_tokenizer_test ${CMAKE_SOURCE_DIR}/tests/tokenizer
     ${CMAKE_SOURCE_DIR}/tests/tokenizer/kolibri ${B70_KOLIBRI_TOKENIZER_JSON})
   set_tests_properties(template_kolibri_test kolibri_tokenizer_test PROPERTIES LABELS kolibri SKIP_RETURN_CODE 77)
-  # The 2026-11-04 tool-call item: a 20-turn tool session through the server with the vendored template (every prompt
+  # A 20-turn tool session through the server with the vendored template (every prompt
   # the template's render, by induction; reasoning echoed or not; repaired raw-newline calls), the thinking switches
   # (top-level reasoning_effort included) and a max_tokens cut inside the reasoning, over a scripted engine.
   add_executable(kolibri_session_test server/kolibri_session_test.cc)

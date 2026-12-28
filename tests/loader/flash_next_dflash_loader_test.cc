@@ -15,7 +15,7 @@
 //   3. A packed synthetic export (GPTQ qweight / qzeros / scales + quantization_config): opens as Int4G64 with
 //      require_packed_g64, every linear bitwise the bf16 checkpoint's at-load int4 form; a quantised folder that
 //      leaves a linear in bf16 is refused under require_packed_g64, a wrong qzeros word too.
-//   4. With the real snapshot (on the box): the header check - opens, passes flash_next::check against Flash-Next,
+//   4. With the real snapshot: the header check - opens, passes flash_next::check against Flash-Next,
 //      and its expected names are exactly the shard's tensors. No payload is read.
 #include <unistd.h>
 
@@ -317,7 +317,7 @@ int main(int argc, char** argv) {
   }
   fs::remove_all(dir);
 
-  // --- 4. the real release's header check (on the box) -------------------------------------------------------
+  // --- 4. the real release's header check -------------------------------------------------------
   if (!snapshot.empty()) {
     loader::DraftFormat f;
     const loader::DFlashCheckpoint ck = loader::flash_next::open(snapshot, f);

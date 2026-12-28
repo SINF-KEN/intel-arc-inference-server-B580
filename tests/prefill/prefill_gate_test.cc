@@ -1,23 +1,22 @@
 // prefill_gate_test - the tie-aware golden gate, after
 // `Engine::prefill` instead of after `T` × `ingest({id})`.
 //
-// It is `golden_gate_test`'s section 4 with **two changes and nothing else**:
+// It is `golden_gate_test`'s section 4 with **two differences**:
 //
 //   * ingestion is ONE `prefill(ids)` call rather than one replay per id;
 //   * there is no per-layer tap (the prefill walk writes no
 //     `debug_resid`), so `golden_gate_test`'s sections 2 and 3 - the tap tables
 //     and the per-layer `gdn_state` cosines - collapse to ONE `gdn_state`
 //     comparison after the prefill, per GDN layer, printed with `**LOW**` under
-//     `kBar` and **not gating**, exactly as the 2026-08-25 decision that
-//     `kBar`'s comment records requires.
+//     `kBar` and **not gating** (`kBar`'s comment).
 //
 // Everything else is the machinery itself, not a copy of it:
 // `tests/golden/golden_common.h` is the extracted half of the decode gate, so
 // the decision rule, the masking, the metrics and the golden-file validation
-// are literally the same code. The gate's three clauses are unchanged -
+// are literally the same code. The gate's three clauses are the same:
 // determined rows element-exact, undetermined rows set-membership,
 // teacher-forced after the first divergence of either kind with `forced` set
-// BEFORE the advance (the ordering `golden_gate_test.cc` measured and pinned).
+// BEFORE the advance.
 //
 // argv: [1] golden dir, [2] prompt dir, [3] snapshot,
 //       [4] comma-separated prompt names (default "prose,code,cjk"),
@@ -92,7 +91,7 @@ std::vector<std::string> split_commas(const std::string& s) {
   return out;
 }
 
-// golden_gate_test's Verdict, minus the per-layer tap fields R6 removes.
+// golden_gate_test's Verdict, minus the per-layer tap fields.
 struct Verdict {
   std::string name;
   uint32_t n_prompt = 0, exact = 0;
@@ -108,7 +107,7 @@ struct Verdict {
 
 // The oracle's masked runner-up and whether (top1 - top2) is within one bf16 ulp
 // of top1: the margin a single bf16 rounding of the logits can erase. Used only
-// by argv[7] (accepted near-tie, 2026-09-24).
+// by argv[7] (accepted near-ties).
 bool bf16_near_tie(const float* row, uint32_t used, uint32_t top1, uint32_t* second) {
   uint32_t s2 = top1 == 0 ? 1u : 0u;
   for (uint32_t i = 0; i < used; ++i)
@@ -127,7 +126,7 @@ int main(int argc, char** argv) {
   // golden_common.h: `--judge=<f32 dir>` - the gate judges
   // against the f32 teacher-forced reference; the bf16 golden is printed beside it.
   const std::string judge_dir = golden::take_judge(argc, argv);
-  const golden::AcceptList accept = golden::take_accept(argc, argv);   // known rows (2026-10-23)
+  const golden::AcceptList accept = golden::take_accept(argc, argv);   // known rows
   const std::string gdir = argc > 1 ? argv[1] : "oracle-out";
   const std::string pdir = argc > 2 ? argv[2] : "tests/golden/prompts";
   const std::string snap = argc > 3 ? argv[3] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ";
@@ -185,11 +184,9 @@ int main(int argc, char** argv) {
   // reads them in place of its requant or dequant, the rest as before - the same rows
   eng.set_prefill_resident_budget(size_t(4e9));
   std::printf("prefill backend: %s\n", runtime::prefill_backend_name(backend));
-  // The scan selector's DISPATCH PROOF. A gate run
-  // under a scan selector (gone since the zero-config cleanup) was not evidence unless it said which kernel it
-  // launched: the 2026-09-21 "green" split record was executing `pf_gdn_scan`.
+  // The scan entry's DISPATCH PROOF: the gate says which kernel it launched.
   std::printf("gdn scan entry: %s\n", scan_entry);
-  // The decode list is 12 launches per layer + 6 at the boundary: 774 on Qwen3.8 (645 + 129).
+  // The decode list is 12 launches per layer + 6 at the boundary: 774 on Qwen3.8.
   CHECK_EQ(eng.step().kernel_count + eng.step().folded_launches, size_t(12) * kLayers + 6);   // decode is untouched
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   const size_t gdn_stride = kGdnElems * sizeof(float);
@@ -275,7 +272,7 @@ int main(int argc, char** argv) {
       }
     }
 
-    // ---- 3. the gate, unchanged in semantics --------------------------------
+    // ---- 3. the gate --------------------------------
     const float* glog = g.f32("logits", size_t(T + kGen) * V);
     const int32_t* gtok = g.i32("tokens", kGen);
     std::vector<float> dec(Qwen35::kVocab);
@@ -320,13 +317,13 @@ int main(int argc, char** argv) {
 
       // `ok` (the bf16 golden's token) drives the teacher-forcing; the verdict is the f32
       // judge's when one is given (golden_common.h), else the bf16
-      // golden's as always.
+      // golden's.
       const bool ok = id == uint32_t(gtok[p]);
       const uint32_t jrow_i = p == 0 ? T - 1 : T + p - 1;
       const uint32_t Vj = J ? std::min(J.V, Qwen35::kVocab) : Vcmp;
       const float* jrow = J ? J.row(jrow_i) : grow;
       // The judge's row with the one-bf16-ulp tie rule (golden_common.h judge_row); without a
-      // judge the bf16 golden's exact rule, unchanged.
+      // judge the bf16 golden's exact rule.
       golden::JudgedRow jr;
       if (J) jr = golden::judge_row(jrow, Vj, Qwen35::kVocabUsed);
       else jr.d = gd, jr.top = gd.set[0];
@@ -400,8 +397,7 @@ int main(int argc, char** argv) {
         print_top5("engine", dec.data(), Qwen35::kVocab, Qwen35::kVocabUsed);
         print_top5("golden", grow, V, Qwen35::kVocabUsed);
       }
-      // `forced` BEFORE the advance - golden_gate_test measured and pinned this
-      // ordering (its comment carries the numbers); the replay at the divergence
+      // `forced` BEFORE the advance: the replay at the divergence
       // row is the one that writes the diverging token into the KV cache, the
       // conv ring and the GDN state.
       if (!ok) forced = true;

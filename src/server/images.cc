@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <new>
 #include <stdexcept>
 
@@ -99,18 +100,22 @@ VisionIface::Image VisionIface::encode(const std::string& url, const Probe& prob
   }
   done();
   Image im = d.image;
-  const double decode_s = seconds(t_decode);
-  double tower_s = 0;
+  const double decode_s = d.timed ? im.decode_s : seconds(t_decode);
+  double tower_s = im.tower_s;
+  im.decode_s = im.tower_s = 0;   // as the features are kept; this request's copy gets its times at the end
   {
     const std::lock_guard<std::mutex> tower(tower_mu_);
     if (gone()) throw Cancelled("the request was cancelled before its image's tower run");
     const auto t_tower = std::chrono::steady_clock::now();
     std::vector<uint16_t> features = run(d);
-    tower_s = seconds(t_tower);
-    const uint64_t n = features.size() * 2;
+    if (!d.timed) tower_s = seconds(t_tower);
+    // Allocate the vector object before charging the live bytes. If the shared_ptr control block cannot
+    // be allocated, its constructor invokes this deleter, which restores the charge and frees the vector.
+    auto tracked = std::make_unique<std::vector<uint16_t>>(std::move(features));
+    const uint64_t n = tracked->size() * sizeof(uint16_t);
     *live_ += n;
     im.features = std::shared_ptr<const std::vector<uint16_t>>(
-        new std::vector<uint16_t>(std::move(features)), [live = live_, n](const std::vector<uint16_t>* v) {
+        tracked.release(), [live = live_, n](const std::vector<uint16_t>* v) {
           *live -= n;
           delete v;
         });
@@ -130,7 +135,7 @@ VisionIface::Image VisionIface::encode(const std::string& url, const Probe& prob
   if (!held) {
     kept_.emplace_front(probe.key, im);
     bytes_ += im.features->size() * 2;
-    while (bytes_ > kKeptBytes && kept_.size() > 1) {
+    while (bytes_ > kept_limit_ && kept_.size() > 1) {
       bytes_ -= kept_.back().second.features->size() * 2;
       kept_.pop_back();
     }
@@ -176,7 +181,7 @@ ImagePrompt expand_images(const std::vector<uint32_t>& ids, const std::vector<Vi
 }
 
 ImagePrompt expand_inkling_images(const std::vector<uint32_t>& ids, const std::vector<VisionIface::Image>& images,
-                                  uint32_t pad, uint32_t merge) {
+                                  uint32_t pad, uint32_t merge, std::pair<uint32_t, uint32_t> wrap) {
   check_pads(ids, images.size(), pad);
   ImagePrompt out;
   out.media = std::make_shared<runtime::PromptMedia>();
@@ -189,23 +194,37 @@ ImagePrompt expand_inkling_images(const std::vector<uint32_t>& ids, const std::v
     }
     const VisionIface::Image& im = images[k++];
     const uint32_t tokens = im.grid_t * (im.grid_h / merge) * (im.grid_w / merge);
+    if (wrap.first != 0) {
+      out.ids.push_back(wrap.first);
+      out.keys.push_back(wrap.first);
+    }
     out.media->rows.emplace_back(uint32_t(out.ids.size()), im.features);
     for (uint32_t j = 0; j < tokens; ++j) {
       out.ids.push_back(pad);
       out.keys.push_back(image_key(im.digest, j));
+    }
+    if (wrap.second != 0) {
+      out.ids.push_back(wrap.second);
+      out.keys.push_back(wrap.second);
     }
   }
   for (size_t i = 0; i < images.size(); ++i) key_window(out.keys, out.media->rows[i].at, images[i].digest);
   return out;
 }
 
-std::vector<uint32_t> expand_pads(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& tokens, uint32_t pad) {
+std::vector<uint32_t> expand_pads(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& tokens, uint32_t pad,
+                                  std::pair<uint32_t, uint32_t> wrap) {
   check_pads(ids, tokens.size(), pad);
   std::vector<uint32_t> out;
   size_t k = 0;
   for (const uint32_t id : ids) {
-    if (id != pad) out.push_back(id);
-    else out.insert(out.end(), tokens[k++], pad);
+    if (id != pad) {
+      out.push_back(id);
+    } else {
+      if (wrap.first != 0) out.push_back(wrap.first);
+      out.insert(out.end(), tokens[k++], pad);
+      if (wrap.second != 0) out.push_back(wrap.second);
+    }
   }
   return out;
 }

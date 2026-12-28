@@ -1,5 +1,5 @@
 // Inkling 2 Mini's prefix-cache snapshots on the card, through the server's own path
-// (server::PrefixSession over cli::inkling2::Inkling2EngineAdapterT over runtime::inkling2::Engine):
+// (server::Scheduler over PrefixSlots over cli::inkling2::Inkling2EngineAdapterT over runtime::inkling2::Engine):
 //   inkling2_snapshot_test <snapshot> [kv8]
 // For the plain decode and the drafted one (DSpark, K 7, greedy), each against the same request run cold (reset, one
 // prefill) on the same engine, bitwise:
@@ -10,9 +10,10 @@
 //     64 inside it (its prompt-end snapshot, off the grid, serves the same prompt whole only);
 //   - --prefix-split-last's form: the last prompt id through one decode replay; the same prompt again restores its
 //     len - 1 snapshot and equals it;
+//   - a prompt shorter than the window, again after a longer one filled the rings;
 //   - a reset after a long session (25,000 ids), then a short prompt, equals that prompt right after the engine's start.
-// First, outside the server's path: a 9,076-id prompt prefilled in two calls cut at its grid point (9,024), as a
-// hooked prefill cuts it, or off the grid (9,011, 9,053) equals one prefill - its last logits and first id bitwise.
+// First, outside the server's path: a 9,076-id prompt prefilled in two calls cut at its grid point (9,024), as the
+// prefix cache's calls cut it, or off the grid (9,011, 9,053) equals one prefill - its last logits and first id bitwise.
 // The int8 cache (`kv8`) runs the same with its own store key; `int8` the int8 prompt pass on it. No snapshot: SKIP (77).
 #include <cstdio>
 #include <cstdlib>
@@ -26,7 +27,9 @@
 #include "l0/context.h"
 #include "runtime/inkling2/inkling2_engine.h"
 #include "runtime/prefill_chunks.h"
+#include "server/engine_slots.h"
 #include "server/prefix_cache.h"
+#include "server/request_path.h"
 
 namespace {
 
@@ -50,37 +53,23 @@ struct Turn {
   uint32_t restart;
 };
 
-template <class Adapter>
-Turn request(Adapter& a, server::PrefixSession& session, const std::vector<uint32_t>& prompt, uint32_t n, bool drafted,
-             bool split_last = false) {
-  const server::PrefixSession::Report r = session.begin(prompt, split_last);
-  server::Sampling s;
-  std::vector<uint32_t> out;
-  while (out.size() < n) {
-    const uint32_t before = a.pos();
-    std::vector<uint32_t> run = drafted ? a.step_many(s, 7) : std::vector<uint32_t>{a.step(s)};
-    if (out.size() + run.size() > n) {
-      run.resize(n - out.size());
-      a.truncate_to(before + uint32_t(run.size()));
-    }
-    for (uint32_t id : run) {
-      out.push_back(id);
-      session.fed(id);
-    }
-  }
-  (void)session.end();
-  return {out, r.kind, r.restart};
+Turn request(RequestPath& path, const std::vector<uint32_t>& prompt, uint32_t n, bool split_last = false) {
+  RequestPath::Turn t = path.turn(prompt, n, {}, split_last);
+  return {std::move(t.ids), t.report.kind, t.report.restart};
 }
 
 template <class Adapter>
 int check_mode(Adapter& a, bool drafted, const char* label) {
+  EngineSlots slots(a);
+  if (!drafted) slots.propose = false;
   MallocAlloc alloc;
-  server::PrefixSession cached(a, size_t(8) << 30, &alloc);
-  server::PrefixSession uncached(a, 0, nullptr);
+  RequestPath cached(slots, size_t(8) << 30, &alloc, 7);
+  RequestPath uncached(slots, 0, nullptr, 7);
+  constexpr uint32_t n = 48;
   // The cold run of the same request on the same engine; the cached session no longer holds what the engine holds.
-  const auto cold_run = [&](const std::vector<uint32_t>& prompt, uint32_t n, bool d) {
-    Turn t = request(a, uncached, prompt, n, d);
-    cached.fail();
+  const auto cold_run = [&](const std::vector<uint32_t>& prompt) {
+    Turn t = request(uncached, prompt, n);
+    cached.lose_session();
     return t;
   };
   int bad = 0;
@@ -90,27 +79,26 @@ int check_mode(Adapter& a, bool drafted, const char* label) {
                 got.out.size(), ok ? "identical to the cold run" : "DIFFER");
     if (!ok) ++bad;
   };
-  constexpr uint32_t n = 48;
   const std::vector<uint32_t> first = prompt_ids(5000, 1);
-  const Turn t1 = request(a, cached, first, n, drafted);
-  expect("first turn (cold, stored)", t1, cold_run(first, n, drafted), Kind::Cold);
+  const Turn t1 = request(cached, first, n);
+  expect("first turn (cold, stored)", t1, cold_run(first), Kind::Cold);
 
   std::vector<uint32_t> second = first;
   second.insert(second.end(), t1.out.begin(), t1.out.end());
   const std::vector<uint32_t> more = prompt_ids(700, 2);
   second.insert(second.end(), more.begin(), more.end());
-  expect("follow-up turn", request(a, cached, second, n, drafted), cold_run(second, n, drafted), Kind::Restore);
+  expect("follow-up turn", request(cached, second, n), cold_run(second), Kind::Restore);
 
   std::vector<uint32_t> fork(first.begin(), first.begin() + 4096);
   const std::vector<uint32_t> tail = prompt_ids(1500, 3);
   fork.insert(fork.end(), tail.begin(), tail.end());
-  const Turn tf = request(a, cached, fork, n, drafted);
-  expect("fork after 4096", tf, cold_run(fork, n, drafted), Kind::Restore);
+  const Turn tf = request(cached, fork, n);
+  expect("fork after 4096", tf, cold_run(fork), Kind::Restore);
   if (tf.restart != 4096) {
     std::printf("%s fork after 4096: restarted at %u, not 4096\n", label, tf.restart);
     ++bad;
   }
-  const Turn again = request(a, cached, first, n, drafted);
+  const Turn again = request(cached, first, n);
   expect("the same prompt again (head image)", again, t1, Kind::Restore);
   if (again.restart != first.size()) {
     std::printf("%s same prompt: restarted at %u, not its whole %zu\n", label, again.restart, first.size());
@@ -118,8 +106,8 @@ int check_mode(Adapter& a, bool drafted, const char* label) {
   }
   std::vector<uint32_t> longer = first;
   longer.insert(longer.end(), more.begin(), more.end());
-  const Turn tl = request(a, cached, longer, n, drafted);
-  expect("the first prompt and more", tl, cold_run(longer, n, drafted), Kind::Restore);
+  const Turn tl = request(cached, longer, n);
+  expect("the first prompt and more", tl, cold_run(longer), Kind::Restore);
   if (tl.restart != runtime::prefill_grid_point(first.size())) {
     std::printf("%s the first prompt and more: restarted at %u, not %zu\n", label, tl.restart,
                 size_t(runtime::prefill_grid_point(first.size())));
@@ -127,10 +115,17 @@ int check_mode(Adapter& a, bool drafted, const char* label) {
   }
   // --prefix-split-last: the prompt's last id replayed; its next turn restores the len - 1 snapshot.
   const std::vector<uint32_t> third = prompt_ids(3000, 4);
-  const Turn s1 = request(a, cached, third, n, drafted, true);
+  const Turn s1 = request(cached, third, n, true);
   if (s1.kind != Kind::Cold) ++bad;
-  cached.fail();   // the next begin restores from the store, not from what the engine holds
-  expect("split-last again", request(a, cached, third, n, drafted, true), s1, Kind::Restore);
+  cached.lose_session();   // the next request restores from the store, not from what the engine holds
+  expect("split-last again", request(cached, third, n, true), s1, Kind::Restore);
+  // A prompt shorter than the window, restored over the rings of a longer one: the slots of positions before 0 hold
+  // that one's rows until the restore writes their zeros.
+  const std::vector<uint32_t> brief = prompt_ids(600, 5);
+  const Turn b1 = request(cached, brief, n);
+  if (b1.kind != Kind::Cold) ++bad;
+  (void)request(cached, first, n);
+  expect("a prompt under the window again", request(cached, brief, n), b1, Kind::Restore);
   return bad;
 }
 
@@ -159,14 +154,16 @@ int main(int argc, char** argv) {
                 (unsigned long long)a.kv_form());
 
     // The short prompt right after the engine's start, for the reset check.
-    server::PrefixSession cold(a, 0, nullptr);
+    EngineSlots plain(a), with_drafts(a);
+    plain.propose = false;
+    RequestPath cold(plain, 0, nullptr), cold_drafted(with_drafts, 0, nullptr, 7);
     const std::vector<uint32_t> shortp = prompt_ids(600, 9);
-    const Turn fresh = request(a, cold, shortp, 32, false);
+    const Turn fresh = request(cold, shortp, 32);
 
     int bad = check_mode(a, false, "plain") + check_mode(a, true, "drafted");
 
-    (void)request(a, cold, prompt_ids(25000, 7), 32, true);
-    const Turn after = request(a, cold, shortp, 32, false);
+    (void)request(cold_drafted, prompt_ids(25000, 7), 32);
+    const Turn after = request(cold, shortp, 32);
     std::printf("reset after a 25,000-id session, then 600 ids: %s\n", after.out == fresh.out ? "identical" : "DIFFER");
     if (after.out != fresh.out) ++bad;
     CHECK_EQ(bad, 0);

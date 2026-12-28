@@ -43,9 +43,8 @@ endif()
 # **Every kernel is built with `-cl-fp32-correctly-rounded-divide-sqrt`.** It is
 # not opt-in: OpenCL's default allows 2.5 ulp on `/` and `sqrt`, and this
 # project's whole testing method is a host reference compared bit-exactly (or at
-# a few-ulp bar) against the device. Measured 2026-08-25 while bringing up
-# prep.cl, the device's `1/sqrt(mean + 1e-6)` sat 1-2 ulp under the host's and
-# one x_out element in 5120 fell on the wrong side of a round-to-nearest tie
+# a few-ulp bar) against the device: without it the device's `1/sqrt(mean + 1e-6)`
+# sits 1-2 ulp under the host's, enough to move a value over a round-to-nearest tie
 # (docs/12-kernels.md, "Rounding discipline"). Making it the default rather than
 # a per-kernel OPTION removes the failure mode where a new kernel grows a divide
 # and nobody remembers the flag; kernels with no divide and no sqrt (gemv,
@@ -56,8 +55,7 @@ endif()
 # where IGC reads the switches its -options ignore (-cl-intel-no-prera-scheduling). One rule:
 # `-cl-denorms-are-zero` is FORBIDDEN project-wide -- the 27B's int4 scales go
 # subnormal and flushing them makes the device disagree with both the host
-# reference and the oracle (docs/13-loader.md, "The three data asserts, and what
-# measured them").
+# reference and the oracle (docs/13-loader.md, "Data checks").
 function(add_ocloc_kernel NAME)
   cmake_parse_arguments(K "" "SOURCE" "DEFINES;DEPENDS;OPTIONS;INTERNAL_OPTIONS" ${ARGN})
   set_property(GLOBAL PROPERTY B70_OCLOC_ARGS_${NAME} "${ARGN}")   # its command line, for a twin (add_paged_twin)
@@ -73,6 +71,9 @@ function(add_ocloc_kernel NAME)
   # divide/sqrt every host-comparable kernel needs (see above) and src/kernels
   # on the include path (bf16.h, tp_wire.h).
   set(opts "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -I${B70_KERNEL_SRC_REL}")
+  if(B70_OCLOC_DEVICE STREQUAL "cri")   # i8_i4.h
+    string(APPEND opts " -DI8_I4_DPAS=0")
+  endif()
   foreach(d IN LISTS K_DEFINES)
     string(APPEND opts " -D${d}")
   endforeach()
@@ -94,6 +95,9 @@ function(add_ocloc_kernel NAME)
   endif()
   if(src MATCHES "(^|/)(q4_moe|q4_moe_union|pf_moe_q4gemm|pf_moe_i8)[.]cl$")   # the int3 tiles (EXP_BITS 3)
     list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/q4_exp3.h")
+  endif()
+  if(src MATCHES "(^|/)(pf_moe_i8|pf_moe_w4a8)[.]cl$")
+    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/i8_i4.h")
   endif()
   if(src MATCHES "(^|/)q4_exp_rot[.]cl$")
     list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/tp_mail.h")

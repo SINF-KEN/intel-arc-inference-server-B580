@@ -9,7 +9,7 @@
 3. KL of identical filtered distributions == 0, and the filter matches the
    engine's sample() order (top-k, softmax at temperature, top-p inclusive cut);
 4. ids >= vocab_used never win the argmax, the top-20 or the filter.
-Runs anywhere torch is installed (the reference container, or the Mac).
+Runs anywhere torch is installed.
 """
 import os
 import sys

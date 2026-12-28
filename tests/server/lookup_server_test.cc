@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/normalise.h"
 #include "server/prompt_lookup.h"
@@ -47,7 +48,7 @@ server::Options options(const Config& c) {
 struct Fixture {
   explicit Fixture(const Config& c) : cfg(c) {
     engine.lookup_k = c.lookup ? c.k : 0;
-    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options(c));
+    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options(c), &slots);
     CHECK(server->start());
   }
   ~Fixture() { server->stop(); }
@@ -55,6 +56,7 @@ struct Fixture {
   MockTok tok;
   MockTemplate tmpl;
   MockEngine engine;
+  EngineSlots slots{engine};
   std::unique_ptr<server::Server> server;
 };
 
@@ -226,7 +228,7 @@ void policy_and_counts() {
   };
   const Run p = serve(c, "/v1/completions", completion("one two three", 40, false), fresh);
   CHECK_EQ(p.drafted, size_t(0));
-  CHECK_EQ(p.iterations, size_t(40));
+  CHECK_EQ(p.iterations, size_t(40));   // the last one only consumes the last id, already sent: no drafts
   std::printf("policy: echo %zu iterations / %zu drafts for 120 ids; fresh text 40 plain "
               "iterations\n", r.iterations, r.drafted);
 }
@@ -271,7 +273,8 @@ void refusals() {
   c.lookup = true;
   bool threw = false;
   try {
-    server::Server s({tok, tmpl, engine}, options(c));
+    EngineSlots s_slots(engine);
+    server::Server s({tok, tmpl, engine}, options(c), &s_slots);
   } catch (const std::invalid_argument&) {
     threw = true;
   }
@@ -280,7 +283,8 @@ void refusals() {
   engine.mtp = 3;   // one proposer per server
   threw = false;
   try {
-    server::Server s({tok, tmpl, engine}, options(c));
+    EngineSlots s_slots(engine);
+    server::Server s({tok, tmpl, engine}, options(c), &s_slots);
   } catch (const std::invalid_argument&) {
     threw = true;
   }
@@ -289,7 +293,8 @@ void refusals() {
   c.min_match = 1;
   threw = false;
   try {
-    server::Server s({tok, tmpl, engine}, options(c));
+    EngineSlots s_slots(engine);
+    server::Server s({tok, tmpl, engine}, options(c), &s_slots);
   } catch (const std::invalid_argument&) {
     threw = true;
   }

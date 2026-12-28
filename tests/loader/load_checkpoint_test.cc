@@ -44,7 +44,7 @@ int main(int argc, char** argv) {
   l0::Context ctx(0);
   {
   loader::LoadedModel m = loader::load(ctx, arg);
-  // without `mtp` the head is skipped, exactly as before.
+  // without `mtp` the head is skipped.
   CHECK(m.mtp == nullptr);
   CHECK_EQ(m.report.mtp_bytes, size_t(0));
   CHECK_EQ(m.report.mtp_tensors, size_t(0));

@@ -15,7 +15,7 @@ namespace runtime {
 enum class PrefillBackend {
   L0 [[=common::Name("l0")]],            // every GEMM on the Level Zero list, no host waits (the default)
   L0Int8 [[=common::Name("l0-int8")]],   // L0, with the int4 linears on the h8 int8 path (opt-in): every prompt
-                                         // linear (since 2026-11-21 the mixer linears too)
+                                         // linear, the mixer's too
 };
 
 inline const char* prefill_backend_name(PrefillBackend b) { return common::enum_name(b); }

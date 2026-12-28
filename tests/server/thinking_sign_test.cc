@@ -9,7 +9,9 @@
 //      be used signs with a key for the run only;
 //   6. a shared key file (--thinking-key-file): two servers with their own store directories verify each other's
 //      blocks, the other's restored from its text (its ids are in the signer's store only), and a missing or short
-//      key file is refused with a line naming it.
+//      key file is refused with a line naming it;
+//   7. two thinking blocks of one reply restore each as itself, and a signature over another block's ids restores
+//      from its own text.
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -224,6 +226,33 @@ void case_shared_key() {
   CHECK(ThinkingSigner::key_file_problem(short_key).find("at least 32") != std::string::npos);
 }
 
+// Two thinking blocks of one reply: each has its own ids, so each comes back as itself. A signature over another
+// block's ids (the store's file under those ids holds that block's text) restores from its own text, never as the
+// other block.
+void case_two_blocks() {
+  const std::string dir = temp_dir();
+  ThinkingSigner signer(dir);
+  const std::vector<uint32_t> second_ids = {40, 1184, 264, 5392, 1618};
+  const std::string second = "Now I can call the tool.";
+  const std::string sig_a = signer.sign("model-a", kIds, kText);
+  const std::string sig_b = signer.sign("model-a", second_ids, second);
+  auto r = signer.restore("model-a", sig_a, kText);
+  CHECK_EQ(r.kind, Kind::FromIds);
+  CHECK_EQ(r.text, kText);
+  r = signer.restore("model-a", sig_b, "");
+  CHECK_EQ(r.kind, Kind::FromIds);
+  CHECK(r.ids == second_ids);
+  CHECK_EQ(r.text, second);
+
+  const std::string shared = signer.sign("model-a", kIds, second);   // the first block's ids, the second's text
+  CHECK(shared != sig_a);
+  r = signer.restore("model-a", shared, second);
+  CHECK_EQ(r.kind, Kind::FromText);
+  CHECK_EQ(r.text, second);
+  CHECK_EQ(signer.restore("model-a", shared, "").kind, Kind::Dropped);   // its text was omitted: nothing holds it
+  CHECK_EQ(signer.restore("model-a", sig_a, kText).kind, Kind::FromIds);
+}
+
 }  // namespace
 
 int main() {
@@ -233,6 +262,7 @@ int main() {
   case_missing_entry();
   case_cap_and_unusable();
   case_shared_key();
+  case_two_blocks();
   std::puts("thinking_sign_test: ok");
   return 0;
 }

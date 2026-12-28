@@ -1,7 +1,7 @@
-// prefill fills the MTP head's KV.
+// The prefill fills the MTP head's KV.
 //
 // The head's K/V at position p is a function of (h_p, x[p+1], p) only. The GATE isolates
-// what this task wrote - the chunked head fill - from the main model: the prefill's own
+// the chunked head fill from the main model: the prefill's own
 // post-final-norm rows h_p are read back chunk by chunk (Engine::mtp_prefill_hidden), and
 // the reference fills every row p with the M = 1 decode head on exactly those inputs
 // (draft(1) at pos p + 1 with hh row 0 = h_p and pending x[p+1]; the draft list writes
@@ -10,12 +10,10 @@
 //
 // RECORDED, not gated: the same rows against a run that never prefilled (4096 plain M = 1
 // steps, main model at M = 1 too). That comparison includes the main model's own
-// prefill-vs-decode difference, which is not this plan's: on 2026-09-28 it measured median
-// 0.99971 with 15 rows below 0.9 - rows where the main hidden itself differs (h cosine
-// 0.27 at row 2091). text asked for the per-row 0.9999 bar against that run;
-// the gate moved to the isolating reference above.
+// prefill-vs-decode difference (median 0.99971, 15 rows below 0.9 where the main hidden itself differs), so the
+// isolating reference above is the gate.
 //
-// row n-1 has no next id during prefill. After the prefill, one MTP
+// Row n-1 has no next id during prefill. After the prefill, one MTP
 // iteration: draft(3) fills row n-1 at M = 1 (the reference fill) and verify(3)'s head
 // rows rewrite it at M = 4 from the same inputs; the two must agree at >= 0.9999.
 //

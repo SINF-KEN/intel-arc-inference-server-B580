@@ -20,7 +20,7 @@
 // `b70-decode … --ids p.ids --n 32 > out` is a file of ids.
 //
 // There is no tokenizer here (the tokenizer lives elsewhere): ids in, ids out.
-// tools/oracle/tokenize.py is what turns text into an `--ids` file today.
+// tools/oracle/tokenize.py is what turns text into an `--ids` file.
 #include <print>
 #include <unistd.h>
 
@@ -52,11 +52,15 @@
 #include "cli/tap_dump.h"
 #include "cli/d1.h"
 #include "cli/inkling2_decode.h"
+#include "cli/muse_serve.h"
 #include "runtime/draft_tree.h"
 #include "runtime/inkling2/inkling2_engine.h"
 #include "runtime/inkling2/inkling2_window.h"
 #include "runtime/inkling2/inkling2_tp_engine.h"
 #include "cli/qwen3_decode.h"
+#include "runtime/muse/muse_engine.h"
+#include "runtime/muse/muse_sizes.h"
+#include "runtime/muse/muse_tp_engine.h"
 #include "cli/qwen4exp_decode.h"
 #include "cli/mistral5_decode.h"
 #include "cli/max_len.h"
@@ -90,20 +94,15 @@ using model::Qwen35;
 using cli::kBenchPrompt;
 using cli::kBenchPromptLen;
 
-// The MBU line divides by two measured quantities, and only ONE of them is a
+// The MBU line divides by two quantities, and only ONE of them is a
 // constant:
 //   W  - bytes every token reads. **This is a property of the checkpoint, not
-//        of the engine**, and it is no longer one number:
-//        15.540 GB with a bf16 `lm_head`, 13.673 GB with a packed one (both
-//        measured 2026-08-26). It is therefore read from `LoadReport::
-//        read_per_token`, which is what this load actually made resident, and
-//        printed beside the percentage so a row always says which W it used.
-//        A hardcoded W would have reported the RTN checkpoint's 30.20 t/s as
-//        79.5% of the device when the honest figure is 70.0% (measured
-//        2026-08-26; 30.20 x 15.53998 / 590 = 79.54 against
-//        30.20 x 13.67261 / 590 = 69.99).
+//        of the engine**: 15.540 GB with a bf16 `lm_head`, 13.673 GB with a
+//        packed one. It is therefore read from `LoadReport::read_per_token`,
+//        which is what this load actually made resident, and printed beside
+//        the percentage so a row always says which W it used.
 //   BW - `tools/probe/probe_bw`, 590 GB/s median at 2 GB through the same
-//        Level Zero path this engine submits on (docs/01). That one IS a
+//        Level Zero path this engine submits on (docs/01-hardware.md). That one IS a
 //        device constant.
 constexpr double kDeviceGBs = 590.0;              // GB/s, measured
 
@@ -127,10 +126,11 @@ struct Flags {
   [[=Help("", "print Inkling's memory plan from checkpoint headers (both cards' with --parallel tp)")]] bool plan = false;
   [[=Help("<file>", "whitespace-separated token ids")]] std::string ids;
   [[=Help("<N>", "ids to generate, greedily; t/s on stderr")]] Arg<uint32_t> n;
-  [[=Help("", "run the prompt through the engine's prefill instead of one decode replay per id")]] bool prefill = false;
+  [[=Help("", "run the prompt through the engine's prefill instead of one decode replay per id\n"
+               "(on beside --bench --prefill-length)")]] bool prefill = false;
   [[=Help("S", "off, mtp (the MTP head for --ids, adaptive K <= --spec-max 1..3;\n"
                "Qwen3.8) or dflash (Qwen3.8's DFlash drafter, K <= --spec-max\n"
-               "1..7, one card; --draft-model PATH, required). Inkling accepts mtp or auto\n"
+               "1..7, DSpine 1..15; --draft-model PATH, required). Inkling accepts mtp or auto\n"
                "for its built-in DSpark drafter in --ids and --bench, and dflash with\n"
                "--draft-model for the DFlash 2 drafter.")]]
   Arg<std::string> spec{"off"};   // a developer tool: the plain list unless asked (cli/spec_args.h)
@@ -152,21 +152,22 @@ struct Flags {
   cli::Parallel parallel = cli::Parallel::Auto;
   [[=Help("N", "Qwen3.8-Flash-Next: load only the first N layers (development mode, tp).\n"
                "Without it the whole model loads on two cards: the experts that do not fit\n"
-               "them are read from pinned host memory.")]]
+               "them are computed from host memory.")]]
   Arg<std::string> layers;   // Qwen3.8-Flash-Next
   [[=Help("", "how experts held in host RAM are served: auto picks per step from a\n"
               "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
               "computes them on the CPU.")]]
   runtime::qwen4exp::CpuExperts::Mode host_experts = runtime::qwen4exp::CpuExperts::Mode::Adaptive;
-  [[=Help("", "Qwen3.8-Flash-Next's n-gram table (51.8 GB): ssd reads its rows from the\n"
-              "model's ple-int8/ folder on its drive as each step needs them (wants a fast\n"
-              "NVMe; ~51 GB less host memory), ram pins it in host memory (the same\n"
-              "output), auto: ram when host memory holds it, else ssd.")]]
+  [[=Help("", "the n-gram table of Qwen3.8-Flash-Next (51.8 GB) and Qwen4-35B-A3B: ssd reads\n"
+              "its rows from the model's ple-int8/ folder on its drive as each step needs\n"
+              "them (wants a fast NVMe), ram pins it in host memory (the same output),\n"
+              "auto: ram when host memory holds it, else ssd.")]]
   Arg<cli::qwen4exp::DecodeArgs::PleTable> n_gram_location{cli::qwen4exp::DecodeArgs::PleTable::Ssd};
-  [[=Hidden{}]] Arg<cli::qwen4exp::DecodeArgs::PleTable> ple_table;   // --n-gram-location's name in 1.3.0, still read
-  [[=Help("DIR", "Qwen3.8-Flash-Next: keep its repacked weights in DIR (53 GB int3, 68 GB int4). The\n"
-                 "first load writes them; a later load of the same checkpoint and layout reads\n"
-                 "them instead of repacking (tp 70 -> 42 s). Off without it; other models load without it.")]]
+  [[=Hidden{}]] Arg<cli::qwen4exp::DecodeArgs::PleTable> ple_table;   // --n-gram-location's other spelling
+  [[=Help("DIR", "Qwen3.8-Flash-Next and Qwen4-35B-A3B: keep the repacked weights in DIR (Flash-Next:\n"
+                 "53 GB int3, 68 GB int4). The first load writes them; a later load of the same\n"
+                 "checkpoint and layout reads them instead of repacking. Off without it; other models\n"
+                 "load without it.")]]
   std::string weights_cache;
   [[=Section("\ndeveloper (benchmarks and profiles):\n"),
     =Help("", "ingest --depth synthetic ids, then time --tg generated ones; a markdown row\non stdout. With --ids and --n:"
@@ -204,16 +205,15 @@ struct Flags {
                   "Qwen4-35B-A3B: --ids and --dump-taps take\n"
                   "comma-separated lists, one output a prompt.")]]
   std::string dump_taps;
-  [[=Section("\nstill being measured (they go when their numbers decide):\n"),
+  [[=Section("\nnumber formats:\n"),
     =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
   std::string kv_cache;   // empty: runtime::default_kv_cache()
   [[=Help("int8|int4", "Mistral 5 non-expert dense weights form (int8 default; int4 leaves more VRAM for hot experts).", "int8")]]
   std::string dense_weights;
   [[=Help("",
-          "--prefill-length / --prefill: bf16, or int8 - every prompt linear, the context (it\n"
-          "turns on --kv-cache int8) and the attention scores: 40-47 % faster prompts than bf16\n"
-          "on Qwen3.8-27B; the most likely next token differs at 3 of 585 positions, 0 of 12\n"
-          "long exact-copy tool calls changed.",
+          "--prefill-length / --prefill: bf16, or int8, which is faster and less exact: 62 to\n"
+          "76 % faster prompts on Qwen3.8-27B, 3 to 34 % on the mixture-of-experts models. On\n"
+          "Qwen3.8-27B and Inkling 2 Mini it turns on --kv-cache int8.",
           "l0")]]
   Arg<runtime::PrefillBackend> prefill_backend;
 };
@@ -230,8 +230,9 @@ void usage() {
       "  ids in, ids out (no tokenizer: tools/oracle/tokenize.py turns text into an --ids file);\n"
       "  stdout is one generated id per line, everything else goes to stderr. The model is chosen\n"
       "  from the checkpoint's config.json; the lm_head is int8 and the device memory the plan leaves\n"
-      "  free is the engine's, as b70-serve. Cards: Intel Arc Pro B70, B65, B60 or Intel Arc B580. Two cards must be\n"
-      "  the same model with peer access. ZE_AFFINITY_MASK picks which the driver shows.\n"
+      "  free is the engine's, as b70-serve. Cards: Intel Arc Pro B70, B65, B60 or B580; the Intel D270\n"
+      "  (Crescent Island) has experimental support. Two cards must be the same model with peer\n"
+      "  access. ZE_AFFINITY_MASK picks which the driver shows.\n"
       "\n"
       "  <snapshot-or-repo>  a snapshot directory, or an HF repo id resolved against the local\n"
       "                 cache ($HF_HOME or ~/.cache/huggingface). Never downloads.\n"
@@ -330,14 +331,10 @@ void print_rollup(const char* title, const char* what, std::vector<Agg> rows, ui
 
 // --- --repeats: repeated-run averaging ---------------------
 //
-// The problem it exists for, measured: the profiler reproduces to 0.006% over
-// two runs three minutes apart, but across a day of work on the GPU machine the
-// *untouched* launches of the step drifted +0.30% / +0.50% / +0.56% across
-// three levers - 0.12 to 0.18 ms per comparison. Two levers in a row
-// then missed their in-situ→bench prediction in OPPOSITE directions (L1 by
-// +0.087 ms, L5 by −0.319), which is a resolution limit rather than a missing
-// constant, and every remaining candidate on the menu is smaller than it
-// (reassessment, its section 5.4).
+// A single profile reproduces closely minutes later, but the untouched launches
+// of a step drift by tenths of a percent over a day, which is as large as many
+// of the differences a profile is read for. The spread over repeated sessions
+// says how small a difference a run can resolve.
 //
 // A "session" here is `--steps` instrumented replays run after rewinding
 // `Control::pos` to the post-ingest value, so **every session profiles the
@@ -349,11 +346,9 @@ void print_rollup(const char* title, const char* what, std::vector<Agg> rows, ui
 //
 // **What this measures and what it does not.** Sessions are consecutive inside
 // one process, so the spread they report is short-timescale drift only. It is a
-// LOWER bound on the floor of a before/after comparison between two binaries,
-// which is a comparison across two processes and (usually) two build+sync
-// cycles. The honest attribution floor is the across-PROCESS spread of the same
-// family, obtained by running this command N times; docs/15's instrument
-// section records both and quotes the larger one.
+// LOWER bound on the floor of a comparison between two binaries, which runs in
+// two processes: that floor is the across-PROCESS spread of the same family,
+// obtained by running this command N times.
 struct Stat {
   double mean = 0.0, sd = 0.0, lo = 0.0, hi = 0.0;
   // The sample (n−1) standard deviation: the sessions are a sample of the
@@ -375,11 +370,10 @@ struct Stat {
     s.sd = std::sqrt(ss / double(v.size() - 1));
     return s;
   }
-  // The bar an A/B attribution has to clear. Two binaries measured with R
+  // The bar an A/B attribution has to clear. Two binaries with R
   // sessions each give two means whose difference has standard error
   // sd·sqrt(2/R) (both sides contribute, both are means of R). At 2σ the
-  // resolvable delta is therefore 2·sd·sqrt(2/R) - this is the number docs/15
-  // quotes as the instrument's floor, and it is per family because that is the
+  // resolvable delta is therefore 2·sd·sqrt(2/R) - per family, because that is the
   // unit an attribution is written in.
   double resolvable_2sigma(size_t sessions) const {
     return sessions < 2 ? 0.0 : 2.0 * sd * std::sqrt(2.0 / double(sessions));
@@ -411,9 +405,8 @@ void print_repeat_table(const char* title, const char* what, std::vector<Series>
 int run_profile(l0::Context& ctx, const loader::LoadedModel& model,
                 const std::vector<uint32_t>& ids, uint32_t steps, uint32_t repeats) {
   runtime::DecodeBuffers buffers(ctx, model.max_len, *model.desc);
-  // Two lists over ONE set of buffers - the pattern
-  // tests/runtime/profile_capture_test.cc proved and the golden gate already
-  // used. The plain list does the ingestion (an instrumented one would pay 774
+  // Two lists over ONE set of buffers (tests/runtime/profile_capture_test.cc
+  // checks the pattern). The plain list does the ingestion (an instrumented one would pay 774
   // host-scope flushes on each of ~4096 tokens for a number nobody reads); the
   // profiled list is the one that is measured. Both bake the same allocations,
   // so whichever is replayed advances the same state.
@@ -569,9 +562,8 @@ int run_profile(l0::Context& ctx, const loader::LoadedModel& model,
                instr.labels[i].c_str());
   }
 
-  // The three rollups. `family` is the entry point (what docs/12 has a section
-  // for); `variant` is the compiled binary (what docs/12's per-shape tables and
-  // the probe price); `layer kind` is the GDN / FA / token-boundary split.
+  // The three rollups. `family` is the entry point; `variant` is the compiled
+  // binary; `layer kind` is the GDN / FA / token-boundary split.
   std::vector<model::LayerDesc> layers = model.desc->layer_descs();
   std::vector<Agg> by_family, by_variant, by_kind;
   for (size_t i = 0; i < n; ++i) {
@@ -593,7 +585,7 @@ int run_profile(l0::Context& ctx, const loader::LoadedModel& model,
   }
   print_rollup("per-kernel-family rollup (measured, mean of every profiled replay)", "family",
                by_family, replays, sum_us);
-  print_rollup("per-variant rollup - the rows docs/12 and probe_gemv price", "variant", by_variant,
+  print_rollup("per-variant rollup", "variant", by_variant,
                replays, sum_us);
   print_rollup("per-layer-kind rollup", "layer kind", by_kind, replays, sum_us);
 
@@ -646,17 +638,15 @@ int run_profile(l0::Context& ctx, const loader::LoadedModel& model,
         "  standard error of sd*sqrt(2/R), so a family-level delta below the column is not a\n"
         "  measurement. It is a LOWER bound on the real floor -- these {:d} sessions are\n"
         "  consecutive inside ONE process, so they see short-timescale drift only, while a\n"
-        "  before/after comparison spans two processes and usually a build. The across-process\n"
-        "  figure is in docs/15-step-anatomy.md and it is the one to quote.\n",
+        "  before/after comparison spans two processes and usually a build.\n",
         repeats, repeats);
   }
 
   std::print(
       "\nreading these numbers\n"
-      "  - Per-kernel us are in-situ and flush-free: compare them directly with the\n"
-      "    probe-transplant floors in docs/12 (`gemv` -> Measured) and with docs/05's table.\n"
+      "  - Per-kernel us are in-situ and flush-free.\n"
       "  - The gap is NOT a dispatch cost this engine pays: subtract the flush\n"
-      "    (probe_replay's 0.52 us/kernel is the unprofiled estimate; docs/15 \"The dispatch gap\").\n"
+      "    (probe_replay's 0.52 us/kernel is the unprofiled estimate).\n"
       "  - The fence wall above is inflated by the same flushes and is NOT ms/token.\n"
       "    The recorded step time is the --bench median.\n"
       "  - A mean without a spread is not an attribution: run --repeats R (R >= 5) before\n"
@@ -672,7 +662,7 @@ int run_profile(l0::Context& ctx, const loader::LoadedModel& model,
 // prefix of drafts the main model's argmax agrees with, then commit. The pending id and the
 // accepted drafts are this iteration's ids, printed one per line as the plain loop does;
 // greedy acceptance keeps them equal to the plain run's ids, which is what the test machine's
-// long-context checks diff (queue row 6). The last positions of max_len fall back to K = 0
+// long-context checks diff. The last positions of max_len fall back to K = 0
 // (max_verify_k), and ids past --n are not printed.
 //
 // the same loop over runtime::TpEngine (`--parallel tp --spec mtp`): the engines share the
@@ -936,8 +926,7 @@ int run_inkling(const std::string& path, const Flags& f) {
   if (f.bench || f.profile) {
     if (depth == 0 || depth + needed > model::Inkling2Desc::trained_max_len)
       throw std::runtime_error("Inkling --depth and --tg must fit the trained context");
-    ids.resize(depth);
-    for (size_t i = 0; i < ids.size(); ++i) ids[i] = kBenchPrompt[i % kBenchPromptLen];
+    ids = cli::bench_ids(depth, kBenchPrompt, model::Inkling2Desc::vocab);
     if (!f.ids.empty()) first = read_ids(f.ids, model::Inkling2Desc::vocab);
   } else {
     ids = read_ids(f.ids, model::Inkling2Desc::vocab);
@@ -948,8 +937,8 @@ int run_inkling(const std::string& path, const Flags& f) {
   if (!length.is_auto && (ids.empty() || ids.size() + needed > length.value))
     throw std::runtime_error("Set --max-len to fit the prompt and generated tokens");
 
-  const cli::Hardware hw = cli::hardware_gate();
-  l0::Context ctx(0);
+  const cli::Hardware hw = cli::hardware_gate(f.parallel);
+  l0::Context ctx(cli::active_pair[0]);
   const auto& desc = checkpoint.desc();
   const auto& weights = checkpoint.layout();
   const size_t card = ctx.memory_bytes();
@@ -959,12 +948,12 @@ int run_inkling(const std::string& path, const Flags& f) {
            runtime::inkling2::sizes(desc, weights, length.value, draft, planned_chunk, kv8, int8_pass).memory().total() <=
                card - reserve;
   };
-  // --parallel auto: one card when the asked context fits it, else tp.
-  const bool tp = f.parallel == cli::Parallel::Tp ||
-                  (f.parallel == cli::Parallel::Auto && !length.is_auto && !one_card_fits() && hw.cards >= 2);
+  const bool tp = cli::resolve_parallel(f.parallel, cli::kParallelInkling, hw.cards, 1, hw.no_peer,
+                                        f.dump_taps.empty() ? "" : "--dump-taps reads one card's rows") ==
+                  cli::Parallel::Tp;
   if (tp) cli::require_two_devices_for_tp(hw.cards);
   std::optional<l0::Context> ctx1;
-  if (tp) ctx1.emplace(ctx, 1);
+  if (tp) ctx1.emplace(ctx, cli::active_pair[1]);
   const size_t cards = tp ? std::min(card, ctx1->memory_bytes()) : card;
   if (length.is_auto)
     length.value = tp ? runtime::inkling2::tp_max_len_that_fits(desc, weights, cards, reserve, draft, planned_chunk,
@@ -1189,6 +1178,246 @@ int run_inkling_on(E& engine, const Flags& f, const std::vector<uint32_t>& ids, 
   return 0;
 }
 
+int run_muse(const std::string& path, const Flags& f) {
+  const auto spec = f.spec.given ? f.spec.value : "off";
+  if (spec != "off" && spec != "auto" && spec != "dflash")
+    throw std::runtime_error("--spec " + spec +
+                             ": Muse Glimmer 1.5 drafts with DFlash 2 (--spec dflash or auto) or decodes plain "
+                             "(--spec off)");
+  if (f.draft_model.given && spec != "dflash" && spec != "auto")
+    throw std::runtime_error("--draft-model names the DFlash 2 drafter: use it with --spec dflash or auto");
+  const uint32_t spec_max = f.spec_max.given ? f.spec_max.value : 15u;
+  if (f.spec_max.given && (spec_max == 0 || spec_max > 15))
+    throw std::runtime_error("--spec-max " + std::to_string(spec_max) +
+                             ": Muse Glimmer 1.5's DFlash 2 drafter verifies 1..15 drafts");
+  if (f.layers.given)
+    throw std::runtime_error("--layers belongs to Qwen3.8-Flash-Next; Muse Glimmer 1.5 loads all 52 layers");
+  if (f.parallel != cli::Parallel::Auto && f.parallel != cli::Parallel::One && f.parallel != cli::Parallel::Tp)
+    throw std::runtime_error("--parallel " + std::string(common::enum_name(f.parallel)) +
+                             ": Muse Glimmer 1.5 runs on one card (--parallel 1) or two cards (--parallel tp or auto)");
+  if (f.max_num_seqs.value > 1)
+    throw std::runtime_error("--max-num-seqs " + std::to_string(f.max_num_seqs.value) +
+                             ": b70-decode runs one sequence at a time (use b70-serve for --max-num-seqs > 1)");
+  if (!f.kv_cache.empty())
+    throw std::runtime_error("--kv-cache " + f.kv_cache +
+                             ": Muse Glimmer 1.5 uses its trained 4-bit global / bf16 sliding KV cache; drop the flag");
+  if (f.profile) throw std::runtime_error("--profile: time Muse Glimmer 1.5 with --bench");
+  if (!f.dump_taps.empty()) throw std::runtime_error("--dump-taps: not wired for Muse Glimmer 1.5 in b70-decode");
+  if (int(f.bench) + int(!f.ids.empty() && !f.bench) != 1)
+    throw std::runtime_error("Choose --ids <file> --n <N> or --bench for Muse Glimmer 1.5");
+  if ((f.prefill && f.ids.empty()) || (f.prefill_length.given && (!f.bench || f.depth.given)))
+    throw std::runtime_error("Use --ids with --prefill, or --bench with --prefill-length");
+  if (f.n.given && f.ids.empty()) throw std::runtime_error("--n requires --ids");
+  if (f.tg.given && !f.bench) throw std::runtime_error("--tg requires --bench");
+  const uint32_t asked_chunk = cli::prefill_chunk_asked(f.prefill_chunk);
+  if (asked_chunk > runtime::muse::kPrefillChunk)
+    throw std::runtime_error("--prefill-chunk " + std::to_string(asked_chunk) +
+                             ": Muse Glimmer 1.5 prompt pass takes at most " +
+                             std::to_string(runtime::muse::kPrefillChunk) + " rows");
+  const bool pf_w4a8 = f.prefill_backend.value == runtime::PrefillBackend::L0Int8;
+  const std::string snapshot_dir = loader::resolve_snapshot(path);
+  const model::Muse15Desc desc = model::muse15_desc(loader::read_json(snapshot_dir + "config.json"));
+  std::string dflash_dir;
+  if (spec == "dflash" || spec == "auto") {
+    if (f.draft_model.given) {
+      dflash_dir = loader::resolve_snapshot(f.draft_model.value);
+    } else {
+      try {
+        dflash_dir = loader::resolve_snapshot(cli::muse::kDflashRepo);
+      } catch (const std::runtime_error&) {
+      }
+      if (dflash_dir.empty() && spec == "dflash")
+        throw std::runtime_error("--spec dflash needs the DFlash 2 drafter: hf download " +
+                                 std::string(cli::muse::kDflashRepo));
+    }
+  }
+  const cli::MaxLenArg length = cli::parse_max_len(f.max_len.given ? f.max_len.value : "auto");
+  cli::check_before_load(length, desc.trained_max_len, false);
+
+  std::vector<uint32_t> prompt_ids;
+  std::vector<uint32_t> bench_lens;
+  uint32_t need_len = 0;
+  if (!f.ids.empty()) {
+    if (f.n.value == 0) throw std::runtime_error("--n must be positive");
+    prompt_ids = read_ids(f.ids, desc.vocab);
+    need_len = std::max<uint32_t>(need_len, uint32_t(prompt_ids.size()) + f.n.value);
+  }
+  if (f.bench) {
+    if (f.tg.value == 0) throw std::runtime_error("--tg must be positive");
+    bench_lens = f.prefill_length.given ? prefill_lengths(f.prefill_length) : std::vector<uint32_t>{f.depth.value};
+    for (uint32_t L : bench_lens) {
+      if (L == 0) throw std::runtime_error("--prefill-length / --depth must be positive");
+      need_len = std::max(need_len, L + f.tg.value);
+    }
+  }
+  if (!length.is_auto && need_len > length.value)
+    throw std::runtime_error("Set --max-len to fit the prompt and generated tokens (need " + std::to_string(need_len) +
+                             ")");
+
+  const cli::Hardware hw = cli::hardware_gate(f.parallel);
+  const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
+  const bool draft = !dflash_dir.empty();
+  const bool tp = cli::resolve_parallel(f.parallel, cli::kParallelMuse, hw.cards, 1, hw.no_peer) == cli::Parallel::Tp;
+  if (tp) cli::require_two_devices_for_tp(hw.cards);
+  l0::Context d0(cli::active_pair[0]);
+
+  auto run_engine = [&](auto& engine, bool is_tp) -> int {
+    const uint32_t chunk = asked_chunk ? asked_chunk : (is_tp ? 0u : runtime::muse::kPrefillChunk);
+    std::print(stderr, "load: {:.2f} s ({:.2f} GB{} read/token, {:.2f} GB text weights, {} vision tensors skipped{})\n{}",
+               engine.load_seconds(), double(engine.weight_bytes()) / 1e9, is_tp ? "/card" : "",
+               double(desc.text_weight_bytes()) / 1e9, engine.vision_skipped(), is_tp ? ", tp 2 cards" : "",
+               engine.load_profile());
+    if (draft) {
+      const auto dt0 = std::chrono::steady_clock::now();
+      engine.attach_drafter(dflash_dir);
+      const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - dt0).count();
+      std::print(stderr, "spec dflash: Muse Glimmer 1.5 DFlash 2 drafter loaded in {:.2f} s ({:.2f} GB on {}, K <= {:d})\n",
+                 dt_s, double(engine.drafter()->device_bytes()) / 1e9, is_tp ? "each card" : "card 0", spec_max);
+    }
+
+    std::optional<server::RoundPlanner> planner;   // one for the run, as a server's: what its steps take, it keeps
+    auto generate_spec = [&](uint32_t first, uint32_t total, double& gen_s, uint64_t& rounds, uint64_t& proposed,
+                             uint64_t& accepted) {
+      std::vector<uint32_t> out;
+      out.reserve(total);
+      if (total <= 1) {
+        out.push_back(first);
+        gen_s = 0.0;
+        return out;
+      }
+      cli::muse::MuseEngineAdapterT<std::decay_t<decltype(engine)>> adapter(engine, desc.vocab, spec_max);
+      bool stop_on = true;
+      if (const char* v = std::getenv("B70_CONFIDENCE_CUT")) {
+        const std::string s = v;
+        if (s != "on" && s != "off") throw std::runtime_error("B70_CONFIDENCE_CUT=" + s + ": on or off");
+        stop_on = (s == "on");
+      }
+      if (stop_on) {
+        if (!planner) planner.emplace(cli::muse::round_planner(engine));
+        adapter.set_planner(&*planner, /*deepest=*/false);
+      }
+      const server::Sampling greedy;
+      const auto t0 = std::chrono::steady_clock::now();
+      adapter.prompt_read(first);
+      while (out.size() + 1 < total) {
+        const uint32_t k = std::min(spec_max, total - uint32_t(out.size()) - 2);
+        const std::vector<uint32_t> run = adapter.step_many(greedy, k);
+        out.insert(out.end(), run.begin(), run.end());
+        ++rounds;
+        proposed += adapter.drafted(k);
+        accepted += run.size() - 1;
+      }
+      out.push_back(*adapter.pending_id(greedy));
+      adapter.flush_commit();
+      gen_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      return out;
+    };
+
+    if (!prompt_ids.empty()) {
+      uint32_t first = 0;
+      double pf_s = 0.0;
+      if (f.prefill) {
+        first = engine.prefill(prompt_ids, &pf_s, nullptr, chunk);
+        std::print(stderr, "pp: {:d} ids in {:.1f} ms ({:.2f} t/s), chunk {:d}, prefill {}{}\n", prompt_ids.size(),
+                   pf_s * 1e3, double(prompt_ids.size()) / pf_s, chunk ? chunk : runtime::muse::kPrefillChunk,
+                   pf_w4a8 ? "l0-int8" : "l0", is_tp ? " (tp, 2 chunks in flight)" : "");
+      } else {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < prompt_ids.size(); ++i) first = engine.step(prompt_ids[i], uint32_t(i));
+        pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} t/s)\n", prompt_ids.size(), pf_s * 1e3,
+                   double(prompt_ids.size()) / pf_s);
+      }
+      std::vector<uint32_t> out;
+      double gen_s = 0.0;
+      uint64_t rounds = 0, proposed = 0, accepted = 0;
+      if (draft) {
+        out = generate_spec(first, f.n.value, gen_s, rounds, proposed, accepted);
+      } else {
+        out.reserve(f.n.value);
+        out.push_back(first);
+        if (f.n.value > 1) {
+          auto rest = engine.generate(f.n.value - 1, &gen_s);
+          out.insert(out.end(), rest.begin(), rest.end());
+        }
+      }
+      if (!f.bench) {
+        for (uint32_t id : out) std::println("{}", id);
+        std::fflush(stdout);
+      }
+      if (f.n.value > 1) {
+        const double tps = double(f.n.value - 1) / gen_s;
+        std::print(stderr, "tg: {:d} ids in {:.1f} ms ({:.2f} t/s, {:.2f} ms/tok)", f.n.value - 1, gen_s * 1e3, tps,
+                   gen_s * 1e3 / double(f.n.value - 1));
+        if (draft && rounds > 0)
+          std::print(stderr, " | dflash {:d} rounds, {:d}/{:d} drafts accepted ({:.1f}%)", (unsigned long long)rounds,
+                     (unsigned long long)accepted, (unsigned long long)proposed,
+                     proposed ? 100.0 * double(accepted) / double(proposed) : 0.0);
+        std::print(stderr, "\n");
+      }
+    }
+
+    if (f.bench) {
+      const double w_gb = double(engine.weight_bytes()) * (is_tp ? 2.0 : 1.0) / 1e9;
+      const double bw_gbs = kDeviceGBs * (is_tp ? 2.0 : 1.0);
+      std::println("| model | backend | pp | pp t/s | tg | tg t/s | ms/tok | MBU (W={:.2f} GB) |", w_gb);
+      std::println("|---|---|---:|---:|---:|---:|---:|---:|");
+      for (uint32_t L : bench_lens) {
+        engine.reset();
+        std::vector<uint32_t> ids(L);
+        ids[0] = desc.bos;
+        for (uint32_t i = 1; i < L; ++i) ids[i] = kBenchPrompt[(i - 1) % kBenchPromptLen];
+        double pf_s = 0.0;
+        const uint32_t first = engine.prefill(ids, &pf_s, nullptr, chunk);
+        double tg_s = 0.0;
+        uint64_t rounds = 0, proposed = 0, accepted = 0;
+        if (draft)
+          (void)generate_spec(first, f.tg.value + 1, tg_s, rounds, proposed, accepted);
+        else
+          (void)engine.generate(f.tg.value, &tg_s);
+        const double pp_tps = double(L) / pf_s;
+        const double tg_tps = double(f.tg.value) / tg_s;
+        const double ms_tok = tg_s * 1e3 / double(f.tg.value);
+        const double mbu = tg_tps * w_gb / bw_gbs * 100.0;
+        std::println("| Muse Glimmer 1.5{}{} | {} | {} | {:.1f} | {} | {:.2f} | {:.2f} | {:.1f}% |",
+                     is_tp ? " tp" : "", draft ? " dflash" : "", pf_w4a8 ? "l0-int8" : "l0", L, pp_tps, f.tg.value,
+                     tg_tps, ms_tok, mbu);
+        std::fflush(stdout);
+      }
+    }
+    return 0;
+  };
+
+  if (tp) {
+    l0::Context d1(d0, cli::active_pair[1]);
+    const size_t capacity = std::min(d0.memory_bytes(), d1.memory_bytes());
+    const size_t drafter_bytes = draft ? runtime::muse::muse_dflash_bytes(desc, 1, 2) : 0;
+    const runtime::PoolShape pool = runtime::muse::served_pool(desc, 1, capacity, reserve, length.is_auto, length.value,
+                                                               pf_w4a8, 0, drafter_bytes, 2);
+    if (need_len > pool.cap)
+      throw std::runtime_error("Muse Glimmer 1.5 TP planned max_len " + std::to_string(pool.cap) +
+                               " is below needed length " + std::to_string(need_len));
+    runtime::muse::MuseTpEngine engine(d0, d1, snapshot_dir, pool.cap, /*taps=*/false, pf_w4a8,
+                                       /*deterministic=*/false, 1, pool.pages,
+                                       runtime::muse::pool_base(pool.pages, pf_w4a8));
+    engine.set_weight_cache_budget(
+        runtime::muse::weight_cache_budget(desc, d0.memory_bytes(), reserve, pool, pf_w4a8, 0, drafter_bytes, 2),
+        runtime::muse::weight_cache_budget(desc, d1.memory_bytes(), reserve, pool, pf_w4a8, 0, drafter_bytes, 2));
+    return run_engine(engine, /*is_tp=*/true);
+  }
+  const size_t drafter_bytes = draft ? runtime::muse::muse_dflash_bytes(desc, 1, 1) : 0;
+  const runtime::PoolShape pool = runtime::muse::served_pool(desc, 1, d0.memory_bytes(), reserve, length.is_auto,
+                                                             length.value, pf_w4a8, 0, drafter_bytes);
+  if (need_len > pool.cap)
+    throw std::runtime_error("Muse Glimmer 1.5 planned max_len " + std::to_string(pool.cap) +
+                             " is below needed length " + std::to_string(need_len));
+  runtime::muse::MuseEngine engine(d0, snapshot_dir, pool.cap, /*taps=*/false, pf_w4a8, /*deterministic=*/false, 1,
+                                   pool.pages, runtime::muse::pool_base(pool.pages, pf_w4a8));
+  engine.set_weight_cache_budget(
+      runtime::muse::weight_cache_budget(desc, d0.memory_bytes(), reserve, pool, pf_w4a8, 0, drafter_bytes));
+  return run_engine(engine, /*is_tp=*/false);
+}
+
 int run(int argc, char** argv) {
   std::string path;
   Flags f;
@@ -1224,8 +1453,35 @@ int run(int argc, char** argv) {
                                      f.n.value, f.bench, f.depth.given ? f.depth.value : 0u,
                                      f.tg.given ? f.tg.value : 0u, dw, blocks_lim, opt, ram_budget);
   }
+  const bool muse = !inkling && cli::muse::is_muse15(path);
   if (f.plan) {
-    if (!inkling) throw std::runtime_error("--plan requires an Inkling 2 Mini checkpoint");
+    if (muse) {
+      const std::string dir = loader::resolve_snapshot(path);
+      const model::Muse15Desc desc = model::muse15_desc(loader::read_json(dir + "config.json"));
+      const uint32_t tp_world = f.parallel == cli::Parallel::Tp ? 2u : 1u;
+      const bool pf_w4a8 = f.prefill_backend.value == runtime::PrefillBackend::L0Int8;
+      const cli::MaxLenArg length = cli::parse_max_len(f.max_len.given ? f.max_len.value : "auto");
+      const size_t cap = size_t(32650) << 20;
+      const size_t res = size_t(runtime::kDefaultReserveGb * 1e9);
+      const uint32_t seqs = f.max_num_seqs.value;
+      const bool draft = (f.spec.given ? f.spec.value : "off") != "off";
+      const size_t df_b = draft ? runtime::muse::muse_dflash_bytes(desc, seqs, tp_world) : 0;
+      if (seqs == 0 || seqs > runtime::muse::max_seqs(tp_world))
+        throw std::runtime_error("--max-num-seqs " + std::to_string(seqs) + ": Muse Glimmer 1.5 serves up to " +
+                                 std::to_string(runtime::muse::max_seqs(tp_world)) + " requests at once here");
+      const runtime::PoolShape pool =
+          runtime::muse::served_pool(desc, seqs, cap, res, length.is_auto, length.value, pf_w4a8, 0, df_b, tp_world);
+      const runtime::muse::Sizes s = runtime::muse::sizes(desc, pool, pf_w4a8, tp_world);
+      std::println("Muse Glimmer 1.5 plan (TP={}, {}, seqs={}, max_len={}):", tp_world, pf_w4a8 ? "l0-int8" : "l0", seqs,
+                   pool.cap);
+      std::println("  kv pool: {:d} pages of {:d}, {:d} tokens for all requests together", pool.pages, runtime::kKvPage,
+                   pool.positions());
+      std::println("  weights {:.2f} GB, kv {:.2f} GB, decode {:.2f} GB, prefill {:.2f} GB, drafter {:.2f} GB -> total {:.2f} GB/card",
+                   double(s.weights) / 1e9, double(s.kv) / 1e9, double(s.decode) / 1e9, double(s.prefill) / 1e9,
+                   double(df_b) / 1e9, double(s.total() + df_b) / 1e9);
+      return 0;
+    }
+    if (!inkling) throw std::runtime_error("--plan requires an Inkling 2 Mini or Muse Glimmer 1.5 checkpoint");
     return cli::inkling2::plan(path, cli::parse_max_len(f.max_len.given ? f.max_len.value : "auto"),
                                f.spec.given ? f.spec.value : "auto",
                                !f.kv_cache.empty() && cli::parse_kv_cache_arg(f.kv_cache) == runtime::KvCache::Int8,
@@ -1239,11 +1495,11 @@ int run(int argc, char** argv) {
   if (n_gram.given && !cli::qwen4exp::is_qwen4exp(path))
     throw std::runtime_error(cli::qwen4exp::ple_table_refusal(common::enum_name(ple_table)));
   if (!f.weights_cache.empty() && !cli::qwen4exp::is_qwen4exp(path))   // the others load in 10-20 s, little of it repack
-    std::print(stderr, "--weights-cache: only Qwen3.8-Flash-Next's load reads repacked weights from it; ignored for this "
-               "model\n");
+    std::print(stderr, "--weights-cache is for Qwen3.8-Flash-Next and Qwen4-35B-A3B; ignored for this model\n");
   if (f.audio_seconds.given && !cli::d1::is_d1(path))
     throw std::runtime_error("--audio-seconds times d1-Omni-2B's audio encoder; this model has none");
   if (inkling) return run_inkling(path, f);
+  if (cli::muse::is_muse15(path)) return run_muse(path, f);
   if (cli::d1::is_d1(path)) {
     if (!f.bench) throw std::runtime_error("d1-Omni-2B answers through b70-serve's POST /v1/d1/slots; b70-decode runs "
                                            "its --bench (--prefill-length a,b,... or --audio-seconds a,b,...)");
@@ -1278,7 +1534,7 @@ int run(int argc, char** argv) {
            repeats = f.repeats.value;
   cli::MaxLenArg max_len_arg = cli::parse_max_len(f.max_len.value);
   uint32_t max_len = max_len_arg.value;   // 0 for auto until cli::settle
-  // The zero-config cleanup: the engine decides the device memory the plan leaves free
+  // The engine decides the device memory the plan leaves free
   // (runtime::kDefaultReserveGb), the lm_head (int8, as b70-serve - loader::LmHeadForm stays the tests'
   // seam for the checkpoint's bf16 head) and the card (card 0 of what Level Zero shows; two cards: 0 and 1).
   const size_t mem_reserve = size_t(runtime::kDefaultReserveGb * 1e9);
@@ -1394,8 +1650,8 @@ int run(int argc, char** argv) {
   // max_len bound, the id vector, the tg row's depth column - is one number.
   if (have_prefill_len) depth = prefill_len;
   // Both synthetic modes exist to measure a step at a context depth, and the
-  // cost of a step depends on that depth (attention's live-block count is the
-  // measured example - docs/15). Depth 0 measures a shape nobody runs.
+  // cost of a step depends on that depth (attention's live-block count grows
+  // with it). Depth 0 measures a shape nobody runs.
   if (synthetic && depth == 0)
     throw std::runtime_error("--depth 0 would ingest nothing; --bench and --profile both measure"
                              " a step at a context depth");
@@ -1494,22 +1750,14 @@ int run(int argc, char** argv) {
   const uint32_t asked_cap = have_prefill_len || prefill ? runtime::prefill_chunk_cap_for(pp_chunk, desc) : 0;
   if (dflash.on) cli::dflash::resolve_format(dflash, &desc);
   if (synthetic) {
-    ids.resize(depth);
-    for (uint32_t i = 0; i < depth; ++i) ids[i] = kBenchPrompt[i % kBenchPromptLen];
+    ids = cli::bench_ids(depth, kBenchPrompt, Qwen35::kVocab);
   }
 
-  const cli::Hardware hw = cli::hardware_gate();
-  // --parallel auto (the zero-config cleanup): one card when the model and the asked context fit it, else
-  // tensor parallel (cli::fits_one_card, from the checkpoint's descriptor before the load).
-  if (pipe.mode == cli::Parallel::Auto &&
-      !cli::fits_one_card(snapshot_dir, max_len_arg, mtp_on, kv_cache, pp_path, hw.card_bytes, mem_reserve, 0)) {
-    std::print(stderr, "parallel: auto -> tp (the model and the context do not fit one card)\n");
-    if (hw.cards < 2)
-      throw std::runtime_error("--parallel auto: this model at this --max-len does not fit one card and Level Zero "
-                               "shows one - a shorter --max-len, or both cards visible (ZE_AFFINITY_MASK=0,1)");
-    pipe.mode = cli::Parallel::Tp;
-    cli::check_tp(pipe, {dflash.on, profile});
-  }
+  const cli::Hardware hw = cli::hardware_gate(f.parallel);
+  if (pipe.tp()) cli::require_not_four_for_tp(hw.cards);   // as given: auto picks its own pair
+  pipe.mode = cli::resolve_parallel(pipe.mode, cli::kParallelQwen38, hw.cards, 1, hw.no_peer,
+                                    dflash.on ? "b70-decode runs the DFlash drafter on one card; b70-serve on two as well"
+                                    : profile ? "--profile instruments one device's list" : "");
   // tensor parallel, its own flow (cli/tp_decode.h).
   if (pipe.tp()) {
     cli::TpDecodeArgs ta;
@@ -1543,8 +1791,8 @@ int run(int argc, char** argv) {
     return loader::load(ctx, snapshot_dir, cli::load_len(max_len_arg, trained), /*mtp=*/mtp_on, lm_head);
   }();
   cli::dflash::main_candidate_head(ctx, model, mtp_on);   // before the plan
-  // the drafter beside the target, before the plan. Its load line goes to stderr like the target's (validation
-  // row 55, 2026-10-27: on stdout it put a line ahead of the ids and r55.decode's cmp against the plain run failed).
+  // the drafter beside the target, before the plan. Its load line goes to stderr like the target's: stdout carries only
+  // the ids.
   std::unique_ptr<cli::dflash::Loaded> drafter_load;
   if (dflash.on) {
     StdoutToStderr redirect;
@@ -1597,7 +1845,7 @@ int run(int argc, char** argv) {
     eng.set_prefill_chunk_cap(settled.chunk_cap);   // the cap the plan counted
     eng.set_prefill_resident_budget(spare);
     std::print(stderr, "prefill backend: {}\n", runtime::prefill_backend_name(eng.prefill_backend()));
-    cli::notice_int8_prefill(eng.prefill_backend(), *eng.model().desc);
+    cli::notice_int8_prefill(eng.prefill_backend(), "Qwen3.8-27B");
     eng.prepare_prefill();
     std::print(stderr, "prefill: resident {} slabs {:.3f} GB (the memory the plan leaves free)\n",
                eng.prefill_backend() == runtime::PrefillBackend::L0Int8 ? "int8 linear" : "bf16 mixer",
@@ -1606,7 +1854,7 @@ int run(int argc, char** argv) {
   // every device byte this engine holds, before the first prefill.
   std::print(stderr, "{}\n", eng.memory_line().c_str());
   if (bench && ids_run) {
-    cli::ids_before_bench(eng, prompt, n, prefill, pp_chunk);
+    cli::ids_before_bench(eng, prompt, n, prefill, have_prefill_len, pp_chunk);
   }
   // --prefill-length a,b,...: every length on this load, in the order given, each from the loaded state (reset
   // between them, as --ids beside --bench)
@@ -1672,9 +1920,9 @@ int run(int argc, char** argv) {
                eng.last_gen_ms(), eng.last_fence_ms(), host_ms, ms_per_token,
                eng.last_fence_ms() / double(tg), host_ms / double(tg));
 
-    // MBU against the two measured constants, spelled out so the reader can
+    // MBU against the two constants, spelled out so the reader can
     // check the arithmetic without leaving the terminal. The kernel-count line
-    // is an *estimate* carried from probe_replay (0.52 µs/kernel; docs/15 "The dispatch gap") -
+    // is an *estimate* (0.52 µs a kernel, tools/probe/probe_replay) -
     // it is what the captured list costs in dispatch alone, and it is printed
     // beside the fence time to show how little of the fence it can explain.
     const double bytes_per_token = double(eng.model().report.read_per_token) / 1e9;
@@ -1704,7 +1952,7 @@ int run(int argc, char** argv) {
                                  (kv_cache == runtime::KvCache::Int8 ? " int8-kv" : "");
     std::print("| b70-decode {}{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, head_tag.c_str(), len, tg,
                eng.last_tok_per_s(), ms_per_token);
-    // The tg row above is byte-identical to what it always was, and the pp row
+    // The pp row
     // is a SECOND line rather than extra columns on it, so every existing parser
     // of the benchmark record's table keeps working (interfaces.md's CLI contract;
     // the benchmark harness reads both with --prefill-length).

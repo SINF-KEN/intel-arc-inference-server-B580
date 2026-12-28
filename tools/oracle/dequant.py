@@ -5,7 +5,7 @@ dequant_gptq computes w = (q - 8) * scale with the product in fp32 and ONE
 cast to bf16 - the same single-rounding path as common::f32_to_bf16 on the
 C++ side, which is what makes the fixture bit-exact comparable.
 
-Conventions (docs/02, docs/03): qweight int32 [K/8, N], nibble i of word
+Conventions (docs/02-formats.md, docs/03-models.md): qweight int32 [K/8, N], nibble i of word
 (r, n) is k = r*8 + i (low nibble first); scales f16 [K/64, N]; symmetric,
 zero point 8 (the checkpoint's v1 qzeros store 7 == zero-1; dropped).
 
@@ -67,6 +67,20 @@ def mxfp8_to_f32(values, scales):
     if (scales == 255).any():
         raise ValueError("MXFP8 has an E8M0 NaN scale")
     return torch.ldexp(values.float(), (scales.int() - 127).repeat_interleave(32, dim=-1))
+
+
+def dequant_fractional_q4(packed: torch.Tensor, scale: torch.Tensor, offset: torch.Tensor,
+                          group_size: int = 256) -> torch.Tensor:
+    """Muse Glimmer 1.5 fractional_q4: uint8 [N, K/2] + f16 [N, K/gs] scale/offset -> bf16 [N, K].
+
+    Low nibble is the even column, high nibble is the odd column; w = bf16((q + offset) * scale)
+    computed in fp32 with one round-to-nearest-even cast to bf16 (src/common/fq4.h).
+    """
+    assert packed.dtype == torch.uint8 and scale.dtype == torch.float16 and offset.dtype == torch.float16
+    q = torch.stack((packed & 0x0F, packed >> 4), dim=-1).reshape(packed.shape[0], -1)
+    N, K = q.shape
+    w = (q.float().view(N, K // group_size, group_size) + offset.float()[..., None]) * scale.float()[..., None]
+    return w.view(N, K).to(torch.bfloat16)
 
 def main() -> None:
     ap = argparse.ArgumentParser()

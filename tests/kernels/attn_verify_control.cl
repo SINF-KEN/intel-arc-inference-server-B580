@@ -1,5 +1,5 @@
-// attn_verify_control.cl: src/kernels/attn_verify_dpas.cl frozen at main 865da900, byte for byte below this
-// comment, for tests/kernels/attn_verify_bitwise_test.cc's comparisons. Never edit; never bound by the engine.
+// attn_verify_control.cl: a frozen copy of src/kernels/attn_verify_dpas.cl
+// for tests/kernels/attn_verify_bitwise_test.cc's comparisons. Its code never changes; never bound by the engine.
 // attn_verify_dpas.cl - the verify step's attention on DPAS, in v2's blocking and partials.
 //
 // `attn_verify_dpas` (bf16 KV) / `attn_verify_dpas_kv8` (int8 KV, KV8 = 1) replace attn_v2.cl's
@@ -48,11 +48,11 @@
 //     as the DPAS A operand - S's layout, so P goes to PV with no data movement; V by the
 //     VNNI-transform 2D read (KV8: the 8-bit transform read, key pairs widened to exact bf16);
 //   PSPLIT = 1: P = hi + lo like q's (QSPLIT), two DPAS per key atom pair (hi first) - ~16 significant
-//     bits of p; PSPLIT = 0: hi alone. Why 1 ships (2026-11-04, docs/07-open-questions.md, "Recently answered"): P's
+//     bits of p; PSPLIT = 0: hi alone. Why 1: P's
 //     bf16 rounding (2^-9 a weight) is not averaged away on real heads - their blocks' P V partly
 //     cancel in the merge, so a row's error grows to 1 - cos ~2e-5 against fp64 (v2: ~1e-8), and over
-//     16 FA layers that moved a DFlash verify row's logits by up to 9 and its argmax off the f32 top
-//     (t6_usage-loader, position 103). Random-data tests (cos ~0.99999 either way) cannot see it.
+//     16 FA layers that moves a DFlash verify row's logits by up to 9 and its argmax off the f32 top.
+//     Random-data tests (cos ~0.99999 either way) cannot see it.
 // The KS slices of a row block merge in SLM in slice order 0, 1, ..., KS - 1 (attn_reduce_v2's
 // formulas: nmx = max; a = exp(m_a - nmx), b = exp(m_b - nmx); sm = fma(sm_a, a, sm_b b),
 // acc = fma(acc_a, a, acc_b b); both -INF: unchanged), the last slice writing the partial.
@@ -65,14 +65,14 @@
 // its state bit for bit (corr = exp(0) = 1, p = 0, 0 x V = 0; or the whole-skip above); a DPAS output
 // row depends only on its A row; the row max and sum are per row (one component of the sub-group
 // reductions). So nothing in a row's result depends on M, its slot, or the other rows - PROVIDED one
-// lever setting (KT, KS, DSPLIT, QSPLIT, PSPLIT, GRF) serves every M of a KV form (one CMake
-// line per form). PACK changes a row's slot only. Checked bitwise on the card, not assumed.
+// setting (KT, KS, DSPLIT, QSPLIT, PSPLIT, GRF) serves every M of a KV form (one CMake
+// line per form). PACK changes a row's slot only. The tests check it bitwise on the card.
 //
 // ---------------------------------------------------------------------------------------------
-// The levers (one define each; tools/probe sweeps them from this source) and what #errors
+// The build options (one define each) and what #errors
 // ---------------------------------------------------------------------------------------------
-//   M       2..8 (16: the probe's record only - no reduce or list exists there)
-//   KT      32 | 64            keys per tile (16 is not built: the PV loop takes key atoms in pairs)
+//   M       2..8 (16: no reduce or list exists there)
+//   KT      32 | 64            keys per tile (not 16: the PV loop takes key atoms in pairs)
 //   PACK_H  0 (g) | 1 (h)
 //   KS      1 | 2 | 4 | 8      key slices per work-group
 //   DSPLIT  256 | 128          output dims per sub-group
@@ -88,7 +88,7 @@
 // builds the 1024-lane shapes at 128 GRF only. SLM: q (RB x 4 KB, x 2 at QSPLIT) + the slice merge
 // (RB x 8 KB at KS > 1) <= 128 KB.
 //
-// Heads: Qwen3.8's 24 q / 4 kv (Agnes shares them) only; another model's heads keep v2 (the rule).
+// Heads: Qwen3.8's 24 q / 4 kv only; another model's heads keep v2 (the rule).
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
@@ -138,7 +138,7 @@
 #define NKA (KT / 16)                 /* key atoms per tile */
 #define DS (HD / DSPLIT)              /* sub-groups sharing a row block */
 #define NDD (DSPLIT / 16)             /* dim atoms a sub-group owns */
-#define SSCALE 0.0625f                /* attn_v2's shipped form: exp and 1/16 */
+#define SSCALE 0.0625f                /* attn_v2's form: exp and 1/16 */
 #if PACK_H
 #define MB ((M + 7) / 8)
 #define RB (GQA * MB)
@@ -231,7 +231,7 @@ inline void merge1(float* ma, float* sa, float* aa, float mb, float sb, float ab
 #define K_AT(p, i) bf16f(kv_k[((size_t)(p) * KV_HEADS + j) * HD + (i)])
 #define V_AT(p, i) bf16f(kv_v[((size_t)(p) * KV_HEADS + j) * HD + (i)])
 #endif
-// The eager work-group: 64 work-items whatever the levers; work-item i runs
+// The eager work-group: 64 work-items whatever the options; work-item i runs
 // the pairs i, i + 64, ... (pair = qhl M + m).
 #define EAGER_WG 64
 

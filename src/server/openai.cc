@@ -1,13 +1,16 @@
 #include "server/openai.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
 #include <format>
 #include <iterator>
 #include <limits>
 #include <utility>
 
+#include "server/json_exact.h"
 #include "server/json_struct.h"
 
 namespace server {
@@ -160,8 +163,8 @@ Choice chunk_choice(const Request& r, ChunkDelta delta, const std::string& text)
 
 ToolCallOut tool_call_out(const ToolCall& call) {
   // (A string argument cut inside a character by the model's output must not throw out of the response body: replace.)
-  return {.id = call.id,
-          .function = {call.name, call.arguments.dump(-1, ' ', false, json::error_handler_t::replace)}};
+  // An integer of more than 64 bits goes out with the digits the model wrote (server/json_exact.h).
+  return {.id = call.id, .function = {call.name, dump_exact(call.arguments)}};
 }
 
 // The image a content part names: OpenAI's image_url ({"url": ...} or the URL alone), the Responses API's
@@ -183,17 +186,46 @@ const ojson* image_ref(const ojson& part) {
   return nullptr;
 }
 
-// Messages as OpenAI clients send them: content may be null (an assistant turn
-// holding only tool calls) or a list of text and image parts; tool-call arguments arrive as a
-// JSON string and the chat template iterates them as an object (parsed in its own key order, as vLLM's json.loads).
-ojson normalize_message(const ojson& message) {
+// A content part of a reasoning type without a `text` of its own, and the reasoning it holds (empty: none to read).
+bool reasoning_part(const ojson& part, std::string& reasoning) {
+  if (!part.is_object() || (part.contains("text") && part.at("text").is_string())) return false;
+  const std::string type = part.value("type", ojson()).is_string() ? part.at("type").get<std::string>() : "";
+  if (type != "thinking" && type != "redacted_thinking" && type != "reasoning" && type != "reasoning_text" &&
+      type != "summary_text")
+    return false;
+  if (part.contains("thinking") && part.at("thinking").is_string()) reasoning = part.at("thinking").get<std::string>();
+  if (part.contains("summary") && part.at("summary").is_array())
+    for (const ojson& item : part.at("summary"))
+      if (item.is_object() && item.contains("text") && item.at("text").is_string())
+        reasoning += (reasoning.empty() ? "" : "\n\n") + item.at("text").get<std::string>();
+  return true;
+}
+
+// Messages as OpenAI clients send them: content may be null, or left out of an assistant turn, which reads as null (a
+// turn holding only tool calls), or a list of text and image parts; tool-call arguments arrive as a
+// JSON string and the chat template iterates them as an object (parsed in its own key order, as vLLM's json.loads, an
+// integer of any length kept digit by digit as Python keeps it: server/json_exact.h).
+ojson normalize_message(const ojson& message, bool developer_role) {
   ojson out = message;
-  // OpenAI's `developer` role is the newer name for `system`; the chat templates know `system` only.
-  if (out.at("role") == "developer") out["role"] = "system";
-  const ojson& content = message.at("content");
+  // OpenAI's `developer` role is the newer name for `system`: a template that knows `system` only gets that; one
+  // with a developer role of its own (`developer_role`) gets the message as it was sent.
+  if (!developer_role && out.at("role") == "developer") out["role"] = "system";
+  static const ojson kNull;
+  const ojson& content = message.contains("content") ? message.at("content") : kNull;
+  if (content.is_null()) out["content"] = nullptr;
   if (content.is_array()) {
+    std::vector<size_t> left_out;
     for (size_t i = 0; i < content.size(); ++i) {
       const ojson& part = content[i];
+      // A reasoning part that holds its text under another key ({"type": "thinking", "thinking": ...}, {"type":
+      // "reasoning", "summary": [{"text": ...}]}, a redacted one with none): for a template with a place for it
+      // (`developer_role`'s) the part {"type": "reasoning", "text": ...}; for any other it is left out, as no template
+      // writes reasoning from the content.
+      if (std::string reasoning; reasoning_part(part, reasoning)) {
+        if (developer_role && !reasoning.empty()) out["content"][i] = ojson{{"type", "reasoning"}, {"text", reasoning}};
+        else left_out.push_back(i);
+        continue;
+      }
       // an image part in any of its forms becomes {"type": "image_url", "image_url": {"url": ...}} - the server takes
       // it where the model's vision tower is loaded and refuses it otherwise. A video / audio / file part is refused
       // by name - no served model loads its encoder. A text-bearing part of another type (input_text) stays text.
@@ -211,9 +243,22 @@ ojson normalize_message(const ojson& message) {
         invalid("content part of type '" + part.at("type").get<std::string>() +
                 "' is refused: this server takes text and images - no video or audio encoder is loaded");
       }
+      // an assistant's refusal part (OpenAI's {"type": "refusal", "refusal": ...}) is the text it holds
+      if (part.is_object() && part.value("type", ojson()) == "refusal" && part.contains("refusal") &&
+          part.at("refusal").is_string()) {
+        out["content"][i] = ojson{{"type", "text"}, {"text", part.at("refusal")}};
+        continue;
+      }
       if (!part.is_object() || !part.contains("text") || !part.at("text").is_string()) {
         invalid("content parts must be text or image parts");
       }
+    }
+    for (size_t n = left_out.size(); n-- > 0;) out["content"].erase(left_out[n]);
+    static std::atomic<bool> said{false};
+    if (!left_out.empty() && !said.exchange(true)) {
+      std::fprintf(stderr, "a reasoning part of a message's content is left out of the prompt (reasoning is read from "
+                           "reasoning_content); said once\n");
+      std::fflush(stderr);
     }
   } else if (!content.is_string() && !content.is_null()) {
     invalid("content must be a string");
@@ -224,7 +269,8 @@ ojson normalize_message(const ojson& message) {
       ojson& fn = call.at("function");
       if (fn.contains("arguments") && fn.at("arguments").is_string()) {
         const std::string text = fn.at("arguments").get<std::string>();
-        ojson parsed = text.empty() ? ojson::object() : ojson::parse(text, nullptr, false);
+        if (json_nests_past(text)) invalid("tool call arguments nest more than " + std::to_string(kMaxJsonDepth) + " levels deep");
+        ojson parsed = text.empty() ? ojson::object() : parse_exact(text);
         if (parsed.is_discarded() || !parsed.is_object()) {
           // name the call - a template that iterates the arguments (it may raise
           // on a string) must never see one, and the client must see which call it sent wrong.
@@ -372,8 +418,9 @@ void set_tool_choice(Request& r, Request::ToolChoice choice, const std::string& 
   r.tool_choice_name = name;
 }
 
-Request parse_request(const std::string& body, bool chat, const Sampling& defaults) {
+Request parse_request(const std::string& body, bool chat, const Sampling& defaults, bool developer_role) {
   // Parsed in the body's key order; messages and tools are taken out as they are (the template prints that order).
+  if (json_nests_past(body)) invalid(body_too_deep());
   ojson request;
   try {
     request = ojson::parse(body);
@@ -396,15 +443,18 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
     const ojson& messages = request.at("messages");
     if (!messages.is_array()) invalid("messages must be an array");
     if (messages.empty()) invalid("messages must not be empty");
-    for (const ojson& message : messages) {
+    for (size_t m = 0; m < messages.size(); ++m) {
+      const ojson& message = messages[m];
       if (!message.is_object()) invalid("messages entries must be objects");
       if (!message.contains("role") || !message.at("role").is_string()) {
         invalid("message role must be a string");
       }
-      if (!message.contains("content")) invalid("content must be a string");
+      if (!message.contains("content") && message.at("role") != "assistant")
+        invalid("messages[" + std::to_string(m) + "]: a message of role '" + message.at("role").get<std::string>() +
+                "' needs content (the key is missing)");
     }
     out.messages = ojson::array();
-    for (const ojson& message : messages) out.messages.push_back(normalize_message(message));
+    for (const ojson& message : messages) out.messages.push_back(normalize_message(message, developer_role));
     out.tools = request.contains("tools") ? std::move(request.at("tools")) : ojson(nullptr);
     // "auto", "none", "required" or {"type": "function", "function": {"name": ...}}; null and allowed_tools are auto
     if (const auto c = request.find("tool_choice"); c != request.end() && !c->is_null()) {

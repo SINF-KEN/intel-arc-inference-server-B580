@@ -1,4 +1,5 @@
 #pragma once
+#include "l0/error.h"
 #include "l0/queue.h"
 
 namespace l0 {
@@ -17,8 +18,19 @@ class Fence {
   // caller can drain the queue and wait again. A pipeline-parallel step never waits
   // without a bound.
   bool wait_for(uint64_t timeout_ns);
+  // Queue::execute's: the submission the next wait is for.
+  void submitted(const std::shared_ptr<Submissions>& queue, uint64_t n) {
+    queue_ = queue;
+    n_ = n;
+  }
 
  private:
+  void ended() {
+    if (queue_) queue_->waited(n_);
+  }
   ze_fence_handle_t f_ = nullptr;
+  Overdue overdue_;
+  std::shared_ptr<Submissions> queue_;   // the submission it stands for (submitted())
+  uint64_t n_ = 0;
 };
 }  // namespace l0

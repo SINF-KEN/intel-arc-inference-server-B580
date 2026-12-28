@@ -136,7 +136,7 @@ void check_qwen38_shapes(const ModelDesc& d) {
   CHECK_EQ(d.fa_gqa(), uint32_t(6));
   CHECK(!d.tied_embeddings);
   CHECK_EQ(d.mtp_intermediate, uint32_t(17408));
-  CHECK_EQ(d.mtp_checkpoint_bytes(), size_t(849398784));    // docs/03: 0.849 GB
+  CHECK_EQ(d.mtp_checkpoint_bytes(), size_t(849398784));    // docs/03-models.md: 0.849 GB
   CHECK_EQ(d.mtp_checkpoint_tensors(), size_t(15));
   const loader::SmallLayout sl = d.small_layout();
   const loader::SmallLayout& q = loader::kQwen38Small;
@@ -165,7 +165,7 @@ int main() {
   CHECK_EQ(q.intermediate_suffix(), std::string());
   check_layers(q);
   check_qwen38_shapes(q);
-  // Qwen3.8's MLP rows are exactly the measured production map.
+  // Qwen3.8's MLP rows are exactly the production map.
   CHECK_EQ(q.shape(LinearId::GateUp).N, uint32_t(34816));
   CHECK_EQ(q.shape(LinearId::GateUp).S, uint32_t(8));
   CHECK_EQ(q.shape(LinearId::Down).K, uint32_t(17408));
@@ -197,13 +197,13 @@ int main() {
             w.find("Qwen3_5ForConditionalGeneration") != std::string::npos;
   }
   CHECK(threw);
-  // Agnes 3.0 Flash was dropped (2026-11-07): its architecture is refused by name.
+  // Agnes 3.0 Flash's architecture is refused by name.
   bool agnes_refused = false;
   try {
     model::desc_for_architecture("AgnesForConditionalGeneration");
   } catch (const std::runtime_error& e) {
     const std::string w = e.what();
-    agnes_refused = w.find("Agnes 3.0 Flash") != std::string::npos && w.find("dropped") != std::string::npos;
+    agnes_refused = w.find("Agnes 3.0 Flash") != std::string::npos && w.find("not supported") != std::string::npos;
   }
   CHECK(agnes_refused);
 

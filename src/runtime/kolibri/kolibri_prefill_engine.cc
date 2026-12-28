@@ -167,7 +167,6 @@ void KolibriEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
 
 // Kolibri DSpark: the staged rows [n][taps][hidden] (pf_taps_) at positions pos .. pos + n - 1 through the
 // drafter's projection, 8 a replay (no projection at prefill width is built).
-// TODO(card): 256 replays for a 2048-row window - measure; a prefill-width projection (DFlash's project_wide) is the lever.
 void KolibriEngine::drafter_project_staged(uint32_t pos, uint32_t n) {
   const size_t row = drafter_->tap_layers().size() * size_t(model_.desc.hidden) * 2;
   require(pf_taps_ && pf_taps_->size() >= size_t(n) * row,

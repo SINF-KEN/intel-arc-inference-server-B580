@@ -6,7 +6,8 @@
 // Every build gets the same weights (int8: [N/16][K/16][16 k][16 n] tiles + fp32 column scales; int4: layout 1's
 // 544-byte tiles, finite f16 scales; int2: the 2-bit head's 288-byte tiles) and the same M bf16 rows, the weights in NB copies cycled past the L2 as a pass
 // reads them (once each). Rounds run the builds in a rotating order after a warm-up; a build's line is the median of
-// its rounds' us a launch and its GB/s over the weight bytes, and its largest difference from the first build's output
+// its rounds' us a launch and its GB/s over the weight bytes, and its largest difference from the first listed build's
+// output
 // (the S slices summed in order; S is the output's slices of that build - 1 for an in-work-group split).
 #include <algorithm>
 #include <cmath>

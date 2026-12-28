@@ -1,19 +1,15 @@
-// P-C: oneDNN's `bf16_int4` W4A16 matmul -- the exact primitive vLLM's own
+// oneDNN's `bf16_int4` W4A16 matmul -- the exact primitive vLLM's own
 // prefill GEMM path uses (`int4_gemm_w4a16 -> dnnl matmul -> gemmstone`).
-// REFERENCE TARGET, not a candidate for adoption:
-// its purpose is to set the rate an own in-kernel int4 GEMM would need to beat
-// the two-pass dequant+bf16-GEMM path.
-//
-// Pre-registration: docs/08-decode-vs-prefill.md ("How prefill got here")
-// (folded there), committed before this file was built or run.
+// A REFERENCE TARGET, not part of the engine: the rate an in-kernel int4 GEMM has to beat
+// the two-pass dequant+bf16-GEMM path by.
 //
 // This probe calls oneDNN's plain C++ primitive API directly (no vllm-xpu-
 // kernels machinery: no GpuEngineManager/primitive cache, no torch) --
 // `dnnl::sycl_interop::make_engine/make_stream` over the probe's own in-order
 // sycl queue, the integration pattern read out of vllm-xpu-kernels'
 // `onednn_runtime.h`. Built stand-alone by icpx (tools/probe/onednn/CMakeLists.txt). The
-// weight layout is the K-contiguous-per-N repack already
-// priced (`out[n·K/8+r] = qweight[r·N+n]`, no XOR: oneDNN carries GPTQ v1's
+// weight layout is the K-contiguous-per-N repack
+// (`out[n·K/8+r] = qweight[r·N+n]`, no XOR: oneDNN carries GPTQ v1's
 // zero=8 as a scalar zero-point ATTRIBUTE, not a bit-flip on the weight).
 #include <algorithm>
 #include <array>
@@ -34,7 +30,7 @@
 #include <oneapi/dnnl/dnnl.hpp>
 #include <oneapi/dnnl/dnnl_sycl.hpp>
 
-// dnnl.hpp does not touch printf, but keep the discipline the SYCL probes kept.
+// SYCL headers can define printf as a macro.
 #undef printf
 
 #include "common/bf16.h"
@@ -73,15 +69,12 @@ constexpr uint32_t kMs[] = {1024, 2048, 4096};
 
 // ---------------------------------------------------------------------------
 // Weight layout, host side. Layout 0 (our loader's native format, and the
-// starting shape both sycl-tla's mixed mainloop and oneDNN's W4A16 path share):
+// starting shape of oneDNN's W4A16 path):
 // `qweight [K/8][N]` u32, N-contiguous, unsigned nibbles.
 // oneDNN's `int4_gemm_w4a16.h` wants K-contiguous PER N -- `ldb =
 // mat2.strides()[dim-1]*8` only produces `ldb == K` if the physical byte order
-// is already K-contiguous. That repack is EXACTLY A23's u32 transpose, minus
-// the `^8` XOR (oneDNN's scalar zero-point attribute carries GPTQ v1's zero=8
-// itself; sycl-tla's mixed mainloop needed the XOR because IT used a SIGNED
-// int4b_t operand with no zero tensor at all -- two different ways to the same
-// dequant, priced once at A23).
+// is already K-contiguous. The repack is a u32 transpose with no
+// `^8` XOR: oneDNN's scalar zero-point attribute carries GPTQ v1's zero=8.
 // ---------------------------------------------------------------------------
 std::vector<uint32_t> repack_k_contig(const uint32_t* qw, uint32_t K, uint32_t N) {
   const uint32_t words_per_row = K / 8;
@@ -91,7 +84,7 @@ std::vector<uint32_t> repack_k_contig(const uint32_t* qw, uint32_t K, uint32_t N
   return out;
 }
 
-// tools/oracle/dequant.py:44-45, verbatim (A23's S7): fp32 product, ONE cast
+// tools/oracle/dequant.py's arithmetic: fp32 product, ONE cast
 // to bf16. `unsigned_q` is the checkpoint nibble as stored, before any repack.
 inline uint16_t oracle_bf16(uint32_t unsigned_q, uint16_t f16_scale) {
   return common::f32_to_bf16((float(unsigned_q) - 8.0f) * common::f16_to_f32(f16_scale));
@@ -117,7 +110,7 @@ Int4Matrix synthetic_matrix(uint32_t K, uint32_t N, uint32_t seed) {
   return m;
 }
 
-// The one real production matrix (A23's own choice, for direct comparability):
+// The one real production matrix:
 // layer 0's fused `in_proj_qkv || in_proj_z`, K=5120, N=16384.
 Int4Matrix real_qkvz(const std::string& snapshot) {
   loader::SafetensorsSet set(snapshot);
@@ -166,7 +159,7 @@ struct Prim {
 // LOGICAL dims {K,N}, physical strides {1,K} -- K-contiguous per N, the
 // repacked buffer's actual byte layout, no reinterpretation needed. Scale md:
 // the checkpoint's own compact shape {K/64,N}, f16, row-major -- identical to
-// what our loader already carries (A21's S3: no scale bridge). Zero point:
+// what our loader already carries (no scale bridge). Zero point:
 // scalar s8, the GPTQ v1 symmetric convention (mask 0, no groups).
 Prim make_matmul(engine& eng, uint32_t M, uint32_t K, uint32_t N) {
   memory::desc src_md({M, K}, memory::data_type::bf16, {K, 1});
@@ -180,8 +173,7 @@ Prim make_matmul(engine& eng, uint32_t M, uint32_t K, uint32_t N) {
   attr.set_fpmath_mode(fpmath_mode::bf16, true);
 
   matmul::primitive_desc pd(eng, src_md, wei_md, dst_md, attr);
-  // P-C follow-up (docs/08-decode-vs-prefill.md ("How prefill got here")): the original probe never recorded which oneDNN
-  // implementation was actually dispatched -- print it so a JIT gemmstone
+  // Print which oneDNN implementation was dispatched, so a JIT gemmstone
   // kernel can be told apart from a reference/fallback path.
   std::printf("# impl_info_str M=%u K=%u N=%u: %s\n", M, K, N, pd.impl_info_str());
   std::fflush(stdout);
@@ -236,8 +228,8 @@ void* usm_upload(sycl::queue& q, const void* host, size_t bytes) {
 }
 
 // ---------------------------------------------------------------------------
-// review finding 2: `--verify-rows` - the token's int4 linears through oneDNN at a
-// verify's 16 / 32 / 64 rows in the configuration timed on 2026-11-15 (29.12 / 35.02 / 42.51 ms a token): bf16
+// `--verify-rows` - the token's int4 linears through oneDNN at a
+// verify's 16 / 32 / 64 rows: bf16
 // rows, u4 weights K-contiguous per column (tag ba, element k of column n in byte n K/2 + k/2, even k in the low
 // nibble), bf16 g64 scales and u8 g64 zero points of 8, f32 out, fpmath bf16. Three checks:
 //   (1) rows 0 and M - 1 against the fp64 reference of the same inputs, every column (gemm_sm's N2 rule: |err| <=

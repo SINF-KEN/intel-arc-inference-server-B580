@@ -11,15 +11,15 @@
 // Loads are pf_gemm.cl's verified idioms: K^T via the TRANSB transposed 32-bit read, V
 // via the !TRANSB VNNI-transform read, Q via the 16-bit A read (8 rows instead of 32).
 //
-// Numerics (not negotiable, the correctness bar depends on them): fp32 scores times
+// Numerics (the correctness bar depends on them): fp32 scores times
 // ATTN_SCALE; the mask covers key <= pos + row AND key < depth; fp32 online softmax
 // with `exp`, never `native_exp`; P = exp(s - m) rounded to bf16 as the PV operand;
 // O / l at the end.
 //
 // FA_Q_HEADS / FA_KV_HEADS (e.g.
 // 16 / 2, GQA 8, HPW 8) and EXP2 as src/kernels/prefill/pf_flash_attn.cl has them - at KT 64 RPW 8 QREG 0 EXP2 1
-// this is today's kernel text, so an arm that differs from it only in RPW / QREG can be compared bitwise. Unset
-// (every spec-6 arm): Qwen3.8's 24 / 4, `exp`. NOTE: RPW is the query rows a WORK-GROUP covers a head; a sub-group
+// this is that kernel's text, so an arm that differs from it only in RPW / QREG can be compared bitwise. Unset:
+// Qwen3.8's 24 / 4, `exp`. NOTE: RPW is the query rows a WORK-GROUP covers a head; a sub-group
 // still owns 8 rows (16 rows x 256 dims of fp32 O alone is 256 GRF), so RPW 16 / 32 change the work-group shape
 // (more sub-groups sharing each K / V tile through the caches) and, with QREG 1, whether Q is reloaded per tile.
 //

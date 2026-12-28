@@ -3,11 +3,11 @@
 # adds \p{M}), so qwen4exp_tokenizer_test holds the engine's tokenizer to
 # tools/tokenizer/dump_qwen4exp.py's fixture (tests/tokenizer/qwen4exp_tokenizer.json: 24 texts, the added tokens
 # both ways, corpus.txt's digests, three renders' ids) and the template to its hash (c3cf9e34... = Qwen3.8's)
-# and the agnes_template_* renders (Qwen3.8's template, named after the dropped model they were first dumped for). Nothing of the release is vendored (its licence text unread): the original's small
-# files are the synthetic checkpoint's (make_synth.py copies them; validation: r31.synth), or
+# and the agnes_template_* renders (Qwen3.8's template). Nothing of the release is vendored: the original's small
+# files are the synthetic checkpoint's (make_synth.py copies them), or
 # -DB70_Q4EXP_TOKENIZER_JSON / the environment variable of the same name (a directory holding the original's
-# tokenizer.json, tokenizer_config.json, chat_template.jinja and generation_config.json). Absent: disabled on the
-# Mac (host_only), SKIP (77) elsewhere.
+# tokenizer.json, tokenizer_config.json, chat_template.jinja and generation_config.json). Absent: disabled in a
+# host-only build, SKIP (77) elsewhere.
 if(B70_TOKENIZER_ENABLED)
   set(B70_Q4EXP_TOKENIZER_JSON "${B70_Q4EXP_SYNTH_DIR}/ours/ckpt/tokenizer.json"
     CACHE FILEPATH "Qwen3.8-Flash-Next's (the original's) tokenizer.json for qwen4exp_tokenizer_test, its small files beside it")
@@ -33,7 +33,7 @@ endif()
 # the conflicts refused, protocol tokens inside content as plain text, preserve_thinking, the golden and tool-call sets)
 # through POST /tokenize equal to the encoder's ids, and the output parser after "<think>" / "<think></think>".
 # tokenizer.json is not vendored: the release's tokenizer-compat/ copy in the HF cache (an export carries the same
-# file at its top level), or -DB70_QWEN4_TOKENIZER_JSON. Absent: disabled on the Mac (host_only), SKIP (77) elsewhere.
+# file at its top level), or -DB70_QWEN4_TOKENIZER_JSON. Absent: disabled on a host-only build, SKIP (77) elsewhere.
 if(B70_TOKENIZER_ENABLED)
   b70_hf_snapshot(B70_QWEN4_TOKENIZER_JSON models--Qwen--Qwen4-35B-A3B c06f0c19d9411aba77f8d5948f69ae825c7161cb
     /tokenizer-compat/tokenizer.json FILEPATH "Qwen4's tokenizer.json for qwen4_chat_test (-D or the HF cache)")
@@ -51,7 +51,7 @@ set_tests_properties(qwen4exp_snapshot_test PROPERTIES LABELS qwen4exp TIMEOUT 3
 # runtime/gpu_state.h - the rules and walks on a fixture, Flash-Next's reflected sums against the
 # hand-written ones. Host only. Then the two builds that must fail (excluded from all; each test builds its target and
 # passes on the refusal's text): a sizes member without an annotation, a buffer without a sizes member.
-b70_unit_test(gpu_state_test runtime/gpu_state_test.cc b70_qwen4exp_plan)
+b70_unit_test(gpu_state_test runtime/gpu_state_test.cc b70_qwen4exp_plan b70_muse_model)
 set_tests_properties(gpu_state_test PROPERTIES LABELS qwen4exp)
 foreach(_case unannotated unplanned)
   string(TOUPPER ${_case} _CASE)
@@ -83,7 +83,14 @@ if(B70_Q4EXP)
   # the int8 KV cache - a prefix cache hit bitwise cold, one card with the head
   add_test(NAME qwen4exp_snapshot_gpu_synth_kv8_test COMMAND qwen4exp_snapshot_gpu_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt
     ${_q4snap_ids} mtp kv8)
-  set_tests_properties(qwen4exp_snapshot_gpu_synth_test
+  # the PLE table on the drive, and a launch the driver refuses while the card's list waits for its rows
+  add_test(NAME qwen4exp_snapshot_gpu_synth_ssd_test COMMAND qwen4exp_snapshot_gpu_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt
+    ${_q4snap_ids} ssd)
+  # after a refused launch, a list whose work never ends: the process ends by itself, with an error's exit code
+  add_test(NAME qwen4exp_snapshot_gpu_synth_stuck_test COMMAND qwen4exp_snapshot_gpu_test
+    ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt ${_q4snap_ids} ssd stuck)
+  set_tests_properties(qwen4exp_snapshot_gpu_synth_test qwen4exp_snapshot_gpu_synth_ssd_test
+    qwen4exp_snapshot_gpu_synth_stuck_test
     qwen4exp_snapshot_gpu_synth_mtp_test qwen4exp_snapshot_gpu_synth_kv8_test
     PROPERTIES LABELS "checkpoint;qwen4exp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
 endif()
@@ -169,7 +176,7 @@ if(B70_Q4EXP AND B70_MTP)
   # On the card (GPU only; SKIP 77 without the synthetic checkpoint): qwen4exp_mtp_test - M1 the head
   # against port on tools/oracle/qwen4exp_mtp_fixture.py's data (both norm forms; SKIPs without the fixture),
   # M2 verify rows bitwise the plain steps, M3 greedy lossless at K = 1..3 (and the head off), the verify's cost and
-  # per-layer expert union; one card; our export's --layers 18 when present.
+  # per-layer expert union; one card, on the synthetic checkpoint.
   add_executable(qwen4exp_mtp_test runtime/qwen4exp_mtp_test.cc)
   b70_target_kernel_dir(qwen4exp_mtp_test)
   target_include_directories(qwen4exp_mtp_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
@@ -214,12 +221,10 @@ if(B70_Q4EXP AND B70_MTP)
   set(_q4m ${B70_Q4EXP_MTP_FIXTURE_DIR})
   set(_q4m_ids ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids)
   add_test(NAME qwen4exp_mtp_synth_test COMMAND qwen4exp_mtp_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt ${_q4m}/ours ${_q4m_ids})
-  add_test(NAME qwen4exp_mtp_layers_test COMMAND qwen4exp_mtp_test ${B70_Q4EXP_SNAPSHOT} ${_q4m}/ours-L18 ${_q4m_ids}
-    layers:18 int8)
   # two requests' state in one engine, each bitwise itself alone
   add_test(NAME qwen4exp_mtp_seqs_test COMMAND qwen4exp_mtp_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt ${_q4m}/ours
     ${_q4m_ids} seqs)
-  set_tests_properties(qwen4exp_mtp_synth_test qwen4exp_mtp_layers_test qwen4exp_mtp_seqs_test
+  set_tests_properties(qwen4exp_mtp_synth_test qwen4exp_mtp_seqs_test
     PROPERTIES LABELS "checkpoint;qwen4exp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
   # The Qwen4 shape sets' synthetics (tools/box_validate/qwen4exp_oracle.sh synth-shape <set> makes <dir>/<set>/ckpt (+
   # ckpt-ple-int8 on q4m), its golden sets and <dir>/<set>/mtp): decode, the prompt pass (one chunk and the 4k walk),
@@ -486,7 +491,7 @@ if(B70_Q4EXP AND B70_MTP)
       endforeach()
     endif()
     foreach(mode plain mtp)
-      add_test(NAME qwen4exp_tp_mtp_${mode}_test COMMAND qwen4exp_tp_mtp_test ${B70_Q4EXP_SNAPSHOT}
+      add_test(NAME qwen4exp_tp_mtp_${mode}_test COMMAND qwen4exp_tp_mtp_test ${B70_FLASH_NEXT_SNAPSHOT}
         ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} ${CMAKE_BINARY_DIR}/qwen4exp_tp_mtp_ids.u32)
       set_tests_properties(qwen4exp_tp_mtp_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;tp" SKIP_RETURN_CODE 77
         TIMEOUT 3600)
@@ -507,6 +512,13 @@ if(B70_Q4EXP AND B70_MTP)
         list(APPEND _q4tpw kernel_attn_prep_M16_Q12KV1_KV8 kernel_q4_qsa_attn_M16_T32_Q12KV1_KV8)
       endif()
       add_dependencies(qwen4exp_tp_mtp_test ${_q4tpw} ${B70_Q4EXP_WIDE_KERNELS})
+      # one card's submit refused beside the other's running list
+      add_test(NAME qwen4exp_tp_refused_synth_test COMMAND qwen4exp_tp_mtp_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt
+        ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids refused unused 0)
+      add_test(NAME qwen4exp_tp_crossing_int8_synth_test COMMAND qwen4exp_tp_mtp_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt
+        ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids crossing-int8 unused 0)
+      set_tests_properties(qwen4exp_tp_refused_synth_test qwen4exp_tp_crossing_int8_synth_test PROPERTIES LABELS "checkpoint;qwen4exp;tp"
+        SKIP_RETURN_CODE 77 TIMEOUT 600)
       # the 8-row verify lists under tp (the head's engine captures them): W1-W5, bf16 and int8 KV
       get_property(_q4tpe GLOBAL PROPERTY B70_Q4EXP_TP_EIGHT_KERNELS)
       get_property(_q4e GLOBAL PROPERTY B70_Q4EXP_EIGHT_KERNELS)
@@ -560,9 +572,9 @@ if(B70_Q4EXP AND B70_MTP)
       TIMEOUT 3600)
   endif()
 endif()
-# b70-serve serves this family (src/cli/qwen4exp_serve.h; cli_reject_qwen4exp_serve is gone). The
-# adapter: cli::pp::PipelineEngineAdapterT instantiated over Qwen4ExpEngine (an object library - the Mac's
-# Level Zero syntax check compiles it; b70-serve links the same instantiation). The refusals before the device, each by
+# b70-serve serves this family (src/cli/qwen4exp_serve.h). The
+# adapter: cli::pp::PipelineEngineAdapterT instantiated over Qwen4ExpEngine (an object library: a compile check without
+# a device; b70-serve links the same instantiation). The refusals before the device, each by
 # name (tests/model/qwen4exp: the model_type stub; tests/model/qwen4exp-q38tok: the stub with Qwen3.8's split regex).
 if(B70_Q4EXP)
   add_library(qwen4exp_adapter_compile OBJECT cli/qwen4exp_adapter_compile.cc)

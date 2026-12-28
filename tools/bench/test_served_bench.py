@@ -34,7 +34,7 @@ RECORDS = [
     {"set": "toolcall", "name": "t8_read-box", "completion_tokens": MIN_TIMED_IDS, "gen_tps": 135.0},
 ]
 
-# A greedy continuation of the old raw prose prompt that loops: one sentence for all 256 ids.
+# A greedy continuation of a raw prose prompt that loops: one sentence for all 256 ids.
 LOOP = "\n" + "The morning sun crept over the rooftops, and the harbour came alive with the sound of seagulls and " \
     "the creaking of ropes.\n" * 8 + "The morning sun crept over the"
 PARAGRAPH = ("The harbour at dawn was quiet enough to hear the ropes creak against the bollards. Gulls traded places "

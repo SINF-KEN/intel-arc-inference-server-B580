@@ -1,6 +1,5 @@
 // probe_flash_attn - the flash-attention tile probe.
 //
-//
 //   probe_flash_attn <pos> <C> [--arms all|none|<name>[,<name>...]] [--qscale S]
 //                    [--bar B] [--time]
 //
@@ -21,8 +20,6 @@
 // profiler), a 20-iteration warm-up of every path, then 11 interleaved rounds, each
 // timing the control and then every surviving arm; the headline is the median PAIRED
 // ratio control / arm with its range.
-//
-// PROBE-ONLY: no production file is edited.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

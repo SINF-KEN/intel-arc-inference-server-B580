@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <utility>
 
+#include "server/json_exact.h"
+
 namespace server {
 namespace {
 
@@ -59,7 +61,8 @@ struct Parts {
 void add_block(Parts& parts, const ojson& block, const std::string& where) {
   const std::string type = type_of(block);
   if (type == "text") {
-    parts.text(string_field(block, "text", "a text block"));
+    // an empty text block holds nothing to render (and must not leave its blank line between its neighbours)
+    if (const std::string text = string_field(block, "text", "a text block"); !text.empty()) parts.text(text);
   } else if (type == "image") {
     parts.image(block);
   } else {
@@ -104,13 +107,12 @@ const char* error_type(int status) {
 
 }  // namespace
 
-Request parse_messages(const std::string& body, const Sampling& defaults, const ThinkingRestore& restore) {
-  ojson request;
-  try {
-    request = ojson::parse(body);
-  } catch (const json::parse_error&) {
-    invalid("invalid JSON body");
-  }
+Request parse_messages(const std::string& body, const Sampling& defaults, const ThinkingRestore& restore,
+                       bool turn_order) {
+  if (json_nests_past(body)) invalid(body_too_deep());
+  // (a tool_use block's input keeps an integer of any length digit by digit: server/json_exact.h)
+  ojson request = parse_exact(body);
+  if (request.is_discarded()) invalid("invalid JSON body");
   if (!request.is_object()) invalid("request body must be an object");
 
   Request out;
@@ -149,12 +151,21 @@ Request parse_messages(const std::string& body, const Sampling& defaults, const 
     }
     if (!content.is_array()) invalid(where + ".content must be a string or an array of content blocks");
 
-    Parts parts;
-    ojson calls = ojson::array();
-    std::vector<ThinkingKept> kept;
+    // The turn's blocks as messages. A user turn and, without `turn_order`, an assistant turn are one message: the
+    // thinking, the text and images, the calls. With `turn_order` an assistant turn is a run of them wherever the
+    // blocks go back in that order (a thinking block after anything, text after a call), so the template writes every
+    // block where the model wrote it.
+    struct Segment {
+      Parts parts;
+      ojson calls = ojson::array();
+      std::vector<ThinkingKept> kept;
+      bool empty() const { return parts.list.empty() && calls.empty() && kept.empty(); }
+    };
+    std::vector<Segment> segments(1);
     bool results = false;
     for (const ojson& block : content) {
       const std::string type = type_of(block);
+      Segment& seg = segments.back();
       if (type == "tool_result" && role == "user") {
         // a tool message, before the turn's other blocks (the API puts the results first)
         ojson result = content_of(block.contains("content") ? block.at("content") : ojson(), where + " tool_result");
@@ -172,10 +183,10 @@ Request parse_messages(const std::string& body, const Sampling& defaults, const 
         ojson input = block.contains("input") ? block.at("input") : ojson::object();
         if (input.is_null()) input = ojson::object();
         if (!input.is_object()) invalid(where + ": a tool_use block's input must be an object");
-        calls.push_back(ojson{{"id", string_field(block, "id", "a tool_use block")},
-                              {"type", "function"},
-                              {"function", {{"name", string_field(block, "name", "a tool_use block")},
-                                            {"arguments", std::move(input)}}}});
+        seg.calls.push_back(ojson{{"id", string_field(block, "id", "a tool_use block")},
+                                  {"type", "function"},
+                                  {"function", {{"name", string_field(block, "name", "a tool_use block")},
+                                                {"arguments", std::move(input)}}}});
       } else if ((type == "thinking" || type == "redacted_thinking") && role == "assistant") {
         ThinkingIn in;
         in.redacted = type == "redacted_thinking";
@@ -185,28 +196,42 @@ Request parse_messages(const std::string& body, const Sampling& defaults, const 
                              ? block.at("signature").get<std::string>() : "";
         }
         ThinkingKept k = restore ? restore(in) : ThinkingKept{};
-        if (k.keep) kept.push_back(std::move(k));
+        if (!k.keep) continue;
+        if (turn_order && !seg.empty()) segments.emplace_back();
+        segments.back().kept.push_back(std::move(k));
       } else if (type == "thinking" || type == "redacted_thinking") {
         // only an assistant turn has reasoning: elsewhere it is nothing the model wrote
       } else {
-        add_block(parts, block, where);
+        Parts added;
+        add_block(added, block, where);
+        if (added.list.empty()) continue;
+        if (turn_order && role == "assistant" && !seg.calls.empty()) segments.emplace_back();
+        Parts& parts = segments.back().parts;
+        if (added.list[0].at("type") == "text") parts.text(added.list[0].at("text").get<std::string>());
+        else parts.list.push_back(std::move(added.list[0]));
       }
     }
     if (role == "user") {
       // a turn of tool results alone is its tool messages
+      const Parts& parts = segments[0].parts;
       if (!parts.list.empty() || !results) out.messages.push_back(ojson{{"role", "user"}, {"content", parts.content()}});
       continue;
     }
-    ojson assistant{{"role", "assistant"}, {"content", parts.content()}};
-    if (!kept.empty()) {
-      std::string text;
-      for (const ThinkingKept& k : kept) text += (text.empty() ? "" : "\n\n") + k.text;
-      assistant["reasoning_content"] = text;
-      // the exact ids stand for the reasoning only where they are the whole of it
-      if (kept.size() == 1 && !kept[0].ids.empty()) out.reasoning_ids[out.messages.size()] = kept[0].ids;
+    for (size_t i = 0; i < segments.size(); ++i) {
+      Segment& seg = segments[i];
+      ojson assistant{{"role", "assistant"}, {"content", seg.parts.content()}};
+      if (!seg.kept.empty()) {
+        std::string text;
+        for (const ThinkingKept& k : seg.kept) text += (text.empty() ? "" : "\n\n") + k.text;
+        assistant["reasoning_content"] = text;
+        // the exact ids stand for the reasoning only where they are the whole of it
+        if (seg.kept.size() == 1 && !seg.kept[0].ids.empty()) out.reasoning_ids[out.messages.size()] = seg.kept[0].ids;
+      }
+      if (!seg.calls.empty()) assistant["tool_calls"] = std::move(seg.calls);
+      // text the turn goes on after is no answer: the template's message to the user would end the turn there
+      else if (i + 1 < segments.size() && !seg.parts.list.empty()) assistant["recipient"] = "commentary";
+      out.messages.push_back(std::move(assistant));
     }
-    if (!calls.empty()) assistant["tool_calls"] = std::move(calls);
-    out.messages.push_back(std::move(assistant));
   }
   if (out.messages.back().at("role") == "assistant")
     invalid("the last message is an assistant turn: this server does not continue a prefilled answer; end with a "
@@ -221,7 +246,7 @@ Request parse_messages(const std::string& body, const Sampling& defaults, const 
       if (!tool.contains("input_schema")) continue;
       ojson fn{{"name", string_field(tool, "name", "a tool")}};
       if (tool.contains("description") && tool.at("description").is_string()) fn["description"] = tool.at("description");
-      fn["parameters"] = tool.at("input_schema");
+      fn["parameters"] = without_big_integers(tool.at("input_schema"));
       // a strict tool's arguments follow its input_schema (server/structured_output.h); the prompt's tools stay as
       // they were
       if (tool.contains("strict") && tool.at("strict") == true) {
@@ -240,9 +265,9 @@ Request parse_messages(const std::string& body, const Sampling& defaults, const 
   // structured output: output_config.format, or the earlier beta's output_format
   try {
     if (const auto oc = request.find("output_config"); oc != request.end() && oc->is_object() && oc->contains("format"))
-      read_output_format(oc->at("format"), out.structured);
+      read_output_format(without_big_integers(oc->at("format")), out.structured);
     else if (const auto of = request.find("output_format"); of != request.end())
-      read_output_format(*of, out.structured);
+      read_output_format(without_big_integers(*of), out.structured);
   } catch (const SchemaError& e) {
     invalid(e.what());
   }
@@ -329,15 +354,22 @@ std::string tool_use_id(const std::string& call_id) {
   return "toolu_" + (call_id.starts_with("call_") ? call_id.substr(5) : call_id);
 }
 
-std::string message_body(const std::string& id, const std::string& model, const ParsedOutput& parsed,
-                         const std::string& signature, bool omit_thinking, const StopReason& stop, const Usage& u) {
+std::string message_body(const std::string& id, const std::string& model, const std::vector<ReplyBlock>& blocks,
+                         bool omit_thinking, const StopReason& stop, const Usage& u) {
   ojson content = ojson::array();
-  if (!parsed.reasoning.empty())
-    content.push_back(ojson{{"type", "thinking"},
-                            {"thinking", omit_thinking ? std::string() : parsed.reasoning},
-                            {"signature", signature}});
-  if (!parsed.content.empty()) content.push_back(ojson{{"type", "text"}, {"text", parsed.content}});
-  for (const ToolCall& call : parsed.tool_calls) content.push_back(tool_use_block(call));
+  for (const ReplyBlock& b : blocks) {
+    if (b.kind == Delta::Call) {
+      content.push_back(tool_use_block(b.call));
+    } else if (b.text.empty()) {
+      continue;
+    } else if (b.kind == Delta::Reasoning) {
+      content.push_back(ojson{{"type", "thinking"},
+                              {"thinking", omit_thinking ? std::string() : b.text},
+                              {"signature", b.signature}});
+    } else {
+      content.push_back(ojson{{"type", "text"}, {"text", b.text}});
+    }
+  }
   const ojson body{{"id", id},
                    {"type", "message"},
                    {"role", "assistant"},
@@ -346,7 +378,7 @@ std::string message_body(const std::string& id, const std::string& model, const 
                    {"stop_reason", stop.reason},
                    {"stop_sequence", stop.sequence ? ojson(*stop.sequence) : ojson(nullptr)},
                    {"usage", messages_usage(u)}};
-  return body.dump(-1, ' ', false, json::error_handler_t::replace);
+  return dump_exact(body);
 }
 
 MessagesStream::MessagesStream(std::string id, std::string model, bool omit_thinking, Sign sign)
@@ -381,6 +413,7 @@ std::string MessagesStream::close(const std::vector<uint32_t>* ids) {
                                               {"index", index_},
                                               {"delta", {{"type", "signature_delta"}, {"signature", signature}}}});
     thinking_.clear();
+    reasoning_ids_.clear();   // the next thinking block has its own
   }
   out += event("content_block_stop", ojson{{"type", "content_block_stop"}, {"index", index_}});
   block_ = Block::None;
@@ -415,7 +448,7 @@ std::string MessagesStream::delta(const Delta& d) {
   }
   out += close(nullptr);
   ojson block = tool_use_block(d.call);
-  const std::string input = block.at("input").dump(-1, ' ', false, json::error_handler_t::replace);
+  const std::string input = dump_exact(block.at("input"));
   block["input"] = ojson::object();
   out += open(Block::Tool, std::move(block));
   out += event("content_block_delta", ojson{{"type", "content_block_delta"},
@@ -424,8 +457,8 @@ std::string MessagesStream::delta(const Delta& d) {
   return out + close(nullptr);
 }
 
-std::string MessagesStream::end(const StopReason& stop, const Usage& u, const std::vector<uint32_t>& out_ids) {
-  std::string out = close(reasoning_ids_.empty() ? &out_ids : nullptr);
+std::string MessagesStream::end(const StopReason& stop, const Usage& u, const std::vector<uint32_t>& open_ids) {
+  std::string out = close(reasoning_ids_.empty() ? &open_ids : nullptr);
   out += event("message_delta", ojson{{"type", "message_delta"},
                                       {"delta", {{"stop_reason", stop.reason},
                                                  {"stop_sequence", stop.sequence ? ojson(*stop.sequence) : ojson(nullptr)}}},

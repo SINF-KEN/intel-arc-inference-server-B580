@@ -1,4 +1,4 @@
-// Qwen3.8-Flash-Next's MoE prompt-pass glue against the forms it replaced, on the
+// Qwen3.8-Flash-Next's MoE prompt-pass glue against the plain forms, on the
 // card with synthetic data (no checkpoint):
 //   1. route    the prefill's q4_route (_P768, ROUTE_SG: one sub-group a token) against decode's binary (the 256-lane
 //               form) on the same logits - every word of every route row (ids, order, weights, the shared gate, the
@@ -15,8 +15,8 @@
 //   3. combine  q4_pf_moe_combine (16-byte pieces) and q4_pf_moe_combine_tp (a tp card's) against the one-column
 //               builds (_C1): every output word
 //   4. plan     the direct expert GEMMs (part 2's _SHX gate||up, one card's bf16 down 640 x 2560 and a tp
-//               card's down 320 x 2560; the _TBL ones keep the old plan) on the spill-free register plan against
-//               their _DB twins (the register double buffer they replaced) on the same inputs: every output word
+//               card's down 320 x 2560; the _TBL ones keep the register double buffer) on the spill-free register plan
+//               against their _DB twins (the register double buffer) on the same inputs: every output word
 // The builds' spill sizes are printed (spill 0 required of the new route, gather and combines and of the four direct
 // expert GEMMs; the plain gate||up, the _TBL ones and the _DB twins spill). `--time` adds each kernel's
 // time old against new at C 2048 (interleaved pairs after a warm-up round). `--q4m` alone: the one-card expert GEMMs
@@ -24,10 +24,12 @@
 // Qwen4-35B-A3B's tp card gate||up, the _AIX binary against the gather + _SHX at 2048, 4096 and 8192 rows (tp_aix below).
 // `--moe-i8-x3 [--time]` alone: an int3 layer's int8 experts on a Flash-Next tp card against the int4 forms (moe_i8_x3
 // below).
-// `--x3-against <i8|q4gemm>` alone: the extra forms of an int3 layer's prompt-pass experts against the public _X3
+// `--x3-against <i8|q4gemm>` alone: the extra forms of an int3 layer's prompt-pass experts against the plain _X3
 // binaries, bitwise and timed (x3_against below).
-// `--form-against` alone: the extra forms of the l0 pass's int4 expert GEMMs against the public binaries, bitwise and
+// `--form-against` alone: the extra forms of the l0 pass's int4 expert GEMMs against the plain binaries, bitwise and
 // timed (form_against below).
+// `--glue-form-against` alone: the extra forms of the sort's scatter, the routed gather and a tp card's combine against
+// the plain binaries, bitwise and timed (glue_form_against below).
 // `--had-f32 [--time]` alone: Qwen3.8's GDN head and attention gates (one card, a tp card; both KV forms) in the int8
 // prompt pass's fp32-operand forms (runtime/prefill/fp32_operands.h): the _F32_DUMP binary's fp32 product rounds to
 // the bf16 head's / gate's rows, its words and scales are tests/kernels/rotq_ref.h's of that product, the _F32 binary
@@ -412,6 +414,223 @@ int glue_against(Dev& d, const GlueOpts& o, const std::vector<uint32_t>& rows, c
   return 0;
 }
 
+// ---- --glue-form-against ---------------------------------------------------------------------------------------
+// qwen4exp_pf_glue_test --glue-form-against [--rows 1,37,63,64,65,2048,4096] [--shapes fn,q4m] [--same 1] [--b-dir D]
+//     [--time-from 2048] [--pairs 15]
+// The extra forms of the MoE glue - the sort's pf_moe_scatter, q4_pf_gather_routed and a tp card's
+// q4_pf_moe_combine_tp (extra_<variant>.bin) - against the plain binaries, both loaded
+// in one process, at C rows of Flash-Next's (fn) and Qwen4-35B-A3B's (q4m) shapes. The routes: random top-k, and
+// skewed (all but one of a token's experts from top_k + 2 hot ones); the plain histogram and scan make the inputs.
+// Every output buffer is filled with a poison word first and compared over its whole length, and what lies past the
+// plain kernel's own output (the shared expert's rows of xg, the tokens past C, the rows past the chunk's tiles) must
+// still hold it. From --time-from rows each kernel is timed A (plain) B (form), B A ... (medians of --pairs pairs
+// after a warm-up). --same 1 runs B on A's binary: the identical-binary row, 1.00 within 1 %. --b-dir takes the forms
+// from another directory: <D>/extra_<variant>.bin, else <D>/<variant>.bin (a form built by hand with other defines).
+// A variant without a form prints "no form"; exit 77 where none of the asked shapes' has one.
+struct GlueFormOpts {
+  std::string b_dir;   // empty: this build's kernel dir
+  bool same = false;
+  uint32_t time_from = 2048;
+  int pairs = 15;
+};
+// B's binaries of one shape's three kernels, empty where a variant has none
+struct GlueForms {
+  std::string scatter, gather, combine;
+};
+void glue_form_against(Dev& d, const GlueFormOpts& o, const GlueForms& fm, const qk::Q4Shapes& sh, uint32_t C, bool skew) {
+  constexpr uint32_t kPoison = 0xA5A5A5A5u, kPast = 3;   // kPast: the combine's token groups launched past C
+  const uint32_t E = sh.experts, TK = sh.top_k, D = sh.hidden;
+  const moe_ref::Shape ms{E, TK, D, sh.inter, qk::router_n(sh)};
+  const uint32_t T = pf_moe_ref::tmax(ms, C), R = T * kTm, ib = pf_moe_ref::items_bound(ms, C, kMi), nblk = (C + 63) / 64;
+  const auto pub = [](const std::string& v) { return kernels::kernel_dir() + "/" + v + ".bin"; };
+  std::mt19937 rng(2 * C + skew);
+
+  // the route rows: words no kernel here reads hold junk
+  std::uniform_real_distribution<float> uw(0.01f, 0.4f);
+  std::vector<uint32_t> routes(size_t(C) * kRw), ids(E), hot(TK + 2);
+  for (uint32_t& w : routes) w = rng();
+  std::iota(ids.begin(), ids.end(), 0u);
+  for (uint32_t j = 0; j < TK + 2; ++j) hot[j] = j % 2 ? (hot[j - 1] + E / 2) % E : (37 * j + 3) % E;   // 512: a lane's two
+  for (uint32_t t = 0; t < C; ++t) {
+    uint32_t* r = routes.data() + size_t(t) * kRw;
+    uint32_t* id = r + qk::route::kIds;
+    if (skew) {
+      std::shuffle(hot.begin(), hot.end(), rng);
+      std::copy_n(hot.begin(), TK, id);
+      do id[t % TK] = rng() % E;
+      while (std::find(hot.begin(), hot.end(), id[t % TK]) != hot.end());
+    } else {
+      std::shuffle(ids.begin(), ids.end(), rng);
+      std::copy_n(ids.begin(), TK, id);
+      if (t % 50 == 36) id[3] = E + 5;   // past the last expert: clamped to it
+    }
+    // three weights a token over its slots and gate, so equal products cancel; every other token's keep more bits than
+    // the router's bf16, so a product is rounded
+    float w3[3];
+    for (float& w : w3) w = t % 2 ? uw(rng) : common::bf16_to_f32(common::f32_to_bf16(uw(rng)));
+    for (uint32_t k = 0; k < TK; ++k) std::memcpy(&r[qk::route::kWeights + k], &w3[rng() % 3], 4);
+    std::memcpy(&r[qk::route::kSharedGate], &w3[rng() % 3], 4);
+  }
+  const l0::Mem rt = d.up(routes);
+
+  // one output buffer of the two arms; the plain kernel writes nothing past `written` bytes
+  struct Out {
+    const l0::Mem* m;   // [2]
+    size_t written;
+  };
+  const auto against = [&](const char* entry, const std::string& v, const std::string& form, uint32_t gx, uint32_t gy,
+                           const std::function<void(l0::Kernel&, int)>& bind, const std::vector<Out>& outs) {
+    K a(d, v, entry, 0, pub(v)), b(d, v, entry, 0, form);
+    bind(a.k, 0);
+    bind(b.k, 1);
+    const auto la = [&](l0::CmdList& l) { l.launch(a.k, gx, gy); };
+    const auto lb = [&](l0::CmdList& l) { l.launch(b.k, gx, gy); };
+    d.run(la);
+    d.run(lb);
+    size_t bytes = 0, differ = 0, first = 0, spoilt = 0, set = 0;
+    for (const Out& u : outs) {
+      const std::vector<uint8_t> p = d.read<uint8_t>(u.m[0], u.m[0].size()), q = d.read<uint8_t>(u.m[1], u.m[1].size());
+      for (size_t i = 0; i < p.size(); ++i) {
+        if (p[i] != q[i] && differ++ == 0) first = bytes + i;
+        if (i < u.written) set += p[i] != 0xA5;
+        else spoilt += p[i] != 0xA5;
+      }
+      bytes += p.size();
+    }
+    std::printf("%s %s C %u %s [%s]%s: %zu of %zu bytes differ", sh.name, skew ? "skewed" : "random", C, entry,
+                form.substr(form.rfind('/') + 1).c_str(), o.same ? " same binary" : "", differ, bytes);
+    if (differ) std::printf(" (the first at byte %zu)", first);
+    if (C >= o.time_from) {
+      bind(b.k, 0);   // both arms on A's buffers: where a buffer lies alone moves the same binary's time
+      const Dev::Pair t = d.time_pair(la, lb, o.pairs);
+      std::printf("; %.1f -> %.1f us (%.4fx)", t.a, t.b, t.ratio);
+    }
+    std::printf("; spill %u -> %u B\n", a.spill(), b.spill());
+    CHECK_EQ(differ, size_t(0));
+    CHECK_EQ(spoilt, size_t(0));
+    CHECK(set != 0);
+  };
+
+  // the sort: the plain histogram and scan, whose padding and shared rows both arms' row_tok start from
+  const std::string sv = kernels::pf_moe_sort_mw_variant(E, TK);
+  const l0::Mem cnt = d.filled(size_t(nblk) * E * 4, kPoison), hdr = d.filled(qk::pf_hdr::words() * 4, kPoison),
+                tiles = d.filled(size_t(T) * 8, kPoison), items = d.filled(size_t(ib) * 16, kPoison);
+  const l0::Mem row_tok[2] = {d.filled(size_t(R) * 4, kPoison), d.filled(size_t(R) * 4, kPoison)};
+  const l0::Mem pair_row[2] = {d.filled(size_t(nblk) * 64 * TK * 4, kPoison), d.filled(size_t(nblk) * 64 * TK * 4, kPoison)};
+  K hist(d, sv, "pf_moe_hist", 0, pub(sv)), scan(d, sv, "pf_moe_scan", 0, pub(sv)), scat(d, sv, "pf_moe_scatter", 0, pub(sv));
+  hist.k.arg_ptr(0, rt.ptr());
+  hist.k.arg_ptr(1, cnt.ptr());
+  hist.k.arg(2, C);
+  const void* sa[5] = {cnt.ptr(), hdr.ptr(), tiles.ptr(), row_tok[0].ptr(), items.ptr()};
+  for (uint32_t i = 0; i < 5; ++i) scan.k.arg_ptr(i, sa[i]);
+  scan.k.arg(5, C);
+  scan.k.arg(6, T);
+  scan.k.arg(7, ib);
+  const auto bind_scatter = [&](l0::Kernel& k, int a) {
+    const void* p[4] = {rt.ptr(), cnt.ptr(), row_tok[a].ptr(), pair_row[a].ptr()};
+    for (uint32_t i = 0; i < 4; ++i) k.arg_ptr(i, p[i]);
+    k.arg(4, C);
+  };
+  d.run([&](l0::CmdList& l) {
+    l.launch(hist.k, nblk);
+    l.launch(scan.k, 1);
+  });
+  d.imm.copy(row_tok[1].ptr(), row_tok[0].ptr(), row_tok[0].size());
+  bind_scatter(scat.k, 0);
+  d.run([&](l0::CmdList& l) { l.launch(scat.k, nblk); });
+  const std::vector<uint32_t> h = d.read<uint32_t>(hdr, qk::pf_hdr::words());
+  const uint32_t Rs = h[qk::pf_hdr::kSharedRow];
+  CHECK_EQ(h[qk::pf_hdr::kC], C);
+  CHECK(Rs + C <= R);
+  if (!fm.scatter.empty())
+    against("pf_moe_scatter", sv, fm.scatter, nblk, 1, bind_scatter,
+            {{row_tok, size_t(h[qk::pf_hdr::kRows]) * 4}, {pair_row, size_t(C) * TK * 4}});
+
+  if (!fm.gather.empty()) {   // any words: a copy
+    std::vector<uint32_t> xh(size_t(C) * D / 2);
+    for (uint32_t& w : xh) w = rng();
+    const l0::Mem x = d.up(xh);
+    const l0::Mem xg[2] = {d.filled(size_t(R) * D * 2, kPoison), d.filled(size_t(R) * D * 2, kPoison)};
+    against("q4_pf_gather_routed", qk::pf_moe_variant(sh), fm.gather, R, 1,
+            [&](l0::Kernel& k, int a) {
+              const void* p[4] = {x.ptr(), hdr.ptr(), row_tok[0].ptr(), xg[a].ptr()};
+              for (uint32_t i = 0; i < 4; ++i) k.arg_ptr(i, p[i]);
+            },
+            {{xg, size_t(Rs) * D * 2}});
+  }
+
+  if (!fm.combine.empty()) {
+    // The down's rows: a quarter of the words +-2^20, the rest in [-1, 1), so a column's sum depends on the order of its
+    // terms; every 97th column all -0 (the sum from +0 gives +0), the next one subnormal.
+    std::vector<uint16_t> yh(size_t(R) * D);
+    for (size_t i = 0; i < yh.size(); ++i) {
+      const uint32_t u = rng(), c = uint32_t(i % D) % 97;
+      yh[i] = c == 5          ? uint16_t(0x8000)
+              : c == 6        ? uint16_t(u & 0x807Fu)
+              : (u >> 30) == 0 ? uint16_t(u & 1u ? 0xC980 : 0x4980)
+                              : common::f32_to_bf16(float(int32_t(u << 2)) * 0x1p-31f);
+    }
+    // the inputs tell an order apart: columns of the first tokens whose sum changes when the terms are added backwards
+    const std::vector<uint32_t> pr = d.read<uint32_t>(pair_row[0], size_t(C) * TK);
+    size_t turned = 0;
+    for (uint32_t t = 0; t < std::min(C, 16u); ++t)
+      for (uint32_t n = 0; n < D; ++n) {
+        const auto term = [&](uint32_t k) {   // k TK: the shared expert's
+          float w;
+          std::memcpy(&w, &routes[size_t(t) * kRw + (k < TK ? qk::route::kWeights + k : qk::route::kSharedGate)], 4);
+          return common::bf16_to_f32(yh[size_t(k < TK ? pr[size_t(t) * TK + k] : Rs + t) * D + n]) * w;
+        };
+        float up = 0.0f, down = 0.0f;
+        for (uint32_t k = 0; k <= TK; ++k) {
+          up += term(k);
+          down += term(TK - k);
+        }
+        turned += common::f32_to_bf16(up) != common::f32_to_bf16(down);
+      }
+    CHECK(turned != 0);
+    const l0::Mem y = d.up(yh);
+    const l0::Mem out[2] = {d.filled(size_t(C + kPast) * D * 2, kPoison), d.filled(size_t(C + kPast) * D * 2, kPoison)};
+    against("q4_pf_moe_combine_tp", qk::tp_pf_combine_variant(sh), fm.combine, D / qk::kPfCombineCols, C + kPast,
+            [&](l0::Kernel& k, int a) {
+              const void* p[5] = {rt.ptr(), hdr.ptr(), pair_row[0].ptr(), y.ptr(), out[a].ptr()};
+              for (uint32_t i = 0; i < 5; ++i) k.arg_ptr(i, p[i]);
+              k.arg(5, C);
+            },
+            {{out, size_t(C) * D * 2}});
+  }
+}
+
+int glue_form_against(Dev& d, const GlueFormOpts& o, const std::vector<uint32_t>& rows, const std::vector<std::string>& shapes) {
+  const std::string& dir = kernels::kernel_dir();
+  const auto there = [](const std::string& f) { return std::ifstream(f).good(); };
+  const auto form = [&](const std::string& v) -> std::string {
+    const std::string at = (o.b_dir.empty() ? dir : o.b_dir) + "/", own = dir + "/" + v + ".bin";
+    if (there(own)) {
+      if (o.same) return own;
+      if (there(at + "extra_" + v + ".bin")) return at + "extra_" + v + ".bin";
+      if (!o.b_dir.empty() && there(at + v + ".bin")) return at + v + ".bin";
+    }
+    std::printf("%s: no form\n", v.c_str());
+    return "";
+  };
+  bool ran = false;
+  for (const auto& [name, sh] : {std::pair{"fn", &qk::kFlashNext}, std::pair{"q4m", &qk::kQwen4Moe}}) {
+    if (std::find(shapes.begin(), shapes.end(), name) == shapes.end()) continue;
+    const GlueForms fm{form(kernels::pf_moe_sort_mw_variant(sh->experts, sh->top_k)), form(qk::pf_moe_variant(*sh)),
+                       form(qk::tp_pf_combine_variant(*sh))};
+    if (fm.scatter.empty() && fm.gather.empty() && fm.combine.empty()) continue;
+    ran = true;
+    for (const uint32_t C : rows)
+      for (const bool skew : {false, true}) glue_form_against(d, o, fm, *sh, C, skew);
+  }
+  if (!ran) {
+    std::printf("SKIP: no extra form of the MoE glue is built for these shapes\n");
+    return 77;
+  }
+  std::printf("qwen4exp_pf_glue_test --glue-form-against OK\n");
+  return 0;
+}
+
 // ---- 2. the gather and the gate||up ------------------------------------------------------------------------------
 // One shape's expert weights (K x N): the 512 ids' blocks direct (every id its own copy of a pool block) and as the
 // table row (u64 [512]; ids divisible by 5 in pinned host memory), the shared expert's int4 block.
@@ -733,7 +952,7 @@ void downs(Dev& d, const Sorted& s, bool timing) {
 // ---- --q4m ------------------------------------------------------------------------------------------------------
 // The one-card expert GEMMs at a 4096-row chunk, Qwen4-35B-A3B's (hidden 2048, inter 512, 256 experts top 8) and
 // Flash-Next's (2560, 640, 512 top 10), each with its shared expert: the bound gate||up (_AIX) and down against their
-// _CVT0 builds (pf_moe_q4gemm.cl Q4_CVT 0, the int4 conversion they replaced) on the same random int4 blocks and bf16
+// _CVT0 builds (pf_moe_q4gemm.cl Q4_CVT 0, the other int4 conversion) on the same random int4 blocks and bf16
 // rows - every output word, and the time (A then B, twice), TFLOP/s over the useful rows. Routes: random top-k, then
 // even (token t's slot j to expert (k t + j) mod E: Qwen4-35B-A3B's 128 rows an expert, no padded row); the host sort's
 // 64-row items.
@@ -1103,13 +1322,13 @@ void moe_i8_x3(Dev& d, uint32_t C, bool time) {
 
 // ---- --x3-against ----------------------------------------------------------------------------------------------
 // qwen4exp_pf_glue_test --x3-against <i8|q4gemm> [--rows 512,2048,8192] [--same 1]
-// The extra forms of an int3 layer's prompt-pass experts on a Flash-Next tp card (extra_<variant>.bin from the
-// build's kernels-extra/) against the public _X3 binaries, both loaded in one process: i8 the int8 pass's
+// The extra forms of an int3 layer's prompt-pass experts on a Flash-Next tp card (extra_<variant>.bin)
+// against the plain _X3 binaries, both loaded in one process: i8 the int8 pass's
 // pf_moe_i8gu_K2560_N640[_TBL]_X3 (bf16 h and int8 h) and pf_moe_i8dn_K320_N2560[_TBL]_X3; q4gemm the l0 pass's
 // pf_moe_q4gemm_K2560_N640_SILU[_TBL]_SHX_X3 and pf_moe_q4gemm_K320_N2560[_TBL]_X3. Random top-k routes at C rows,
 // the routed blocks int3 (as --moe-i8-x3), the shared one int4: every byte of every output buffer equal, then each
-// kernel timed A (public) B (form), B A ... (medians of 15 pairs after a warm-up). --same 1 runs B on A's binary: the
-// identical-binary row, 1.00 within 1 %. A variant without a form runs its public binary on both arms ("no form");
+// kernel timed A (plain) B (form), B A ... (medians of 15 pairs after a warm-up). --same 1 runs B on A's binary: the
+// identical-binary row, 1.00 within 1 %. A variant without a form runs its plain binary on both arms ("no form");
 // exit 77 where neither of a pair has one.
 int x3_against(Dev& d, bool q4, uint32_t C, bool same) {
   moe_ref::Shape sh{kE, kK, kD, qk::tp_inter(qk::kFlashNext), kRn};
@@ -1171,7 +1390,7 @@ int x3_against(Dev& d, bool q4, uint32_t C, bool same) {
       std::printf("SKIP: neither extra_%s.bin nor extra_%s.bin is built\n", gv.c_str(), dv.c_str());
       return 77;
     }
-    // B a variant's form where it has one (a variant without reads its public binary twice: its row 1.00)
+    // B a variant's form where it has one (a variant without reads its plain binary twice: its row 1.00)
     const auto file = [&](const std::string& v, int a) {
       return dir + "/" + (a == 1 && !same && has(v) ? "extra_" : "") + v + ".bin";
     };
@@ -1267,11 +1486,11 @@ int x3_against(Dev& d, bool q4, uint32_t C, bool same) {
 
 // ---- --form-against --------------------------------------------------------------------------------------------
 // qwen4exp_pf_glue_test --form-against [--rows 2048,4096,8192] [--shapes q4m,fn,q4m-tp,fn-tp] [--same 1] [--b-dir D]
-// The extra forms of the l0 pass's int4 expert GEMMs (extra_<variant>.bin from the build's kernels-extra/) against
-// the public binaries, both loaded in one process: the gate||up (_SHX: the routed rows gathered, the shared expert's
+// The extra forms of the l0 pass's int4 expert GEMMs (extra_<variant>.bin) against
+// the plain binaries, both loaded in one process: the gate||up (_SHX: the routed rows gathered, the shared expert's
 // from x; _AIX where the shape has it: every row from x through the sort's row table) and the down, direct and _TBL,
 // one card's and a tp card's shapes. Random top-k routes at C rows: every byte of the output buffer equal, then the
-// kernel timed A (public) B (form), B A ... (medians of 15 pairs after a warm-up). --same 1 runs B on A's binary: the
+// kernel timed A (plain) B (form), B A ... (medians of 15 pairs after a warm-up). --same 1 runs B on A's binary: the
 // identical-binary row, 1.00 within 1 %. --b-dir takes the forms from another directory (<D>/<variant>.bin: a form
 // built by hand with other defines). A variant without a form is left out (run with --same 1); exit 77 where no
 // variant of the asked shapes has one.
@@ -1662,7 +1881,7 @@ void tp_combine(Dev& d, moe_ref::Shape sh, const qk::Q4Shapes& qs, uint32_t C) {
 // The int8 prompt pass's GDN head ending in the rotation and quantisation (pf_gated_head_had) against the head's bf16
 // rows and pf_quant_had over them, as the GDN walk runs them: C rows in calls of w (each call's head, then one quant
 // over the C rows; or each call's pf_gated_head_had) at the card's v heads (one card, or a tp card's half), the qkv||z
-// partials as bf16 words (_PB) - every int8 word and scale. `timing`: the walk's launches old against new
+// partials as bf16 words (_PB) - every int8 word and scale. `timing`: the walk's launches, separate against fused
 // (interleaved pairs after a warm-up round).
 void had_fold(Dev& d, const qk::Q4Shapes& sh, bool tp, uint32_t C, uint32_t w, bool timing) {
   const uint32_t gk = tp ? sh.gdn_k_heads / 2 : sh.gdn_k_heads, gv = tp ? sh.gdn_v_heads / 2 : sh.gdn_v_heads;
@@ -2306,6 +2525,23 @@ int main(int argc, char** argv) {
     }
     std::printf("qwen4exp_pf_glue_test --form-against OK\n");
     return 0;
+  }
+  if (argc > 1 && std::string(argv[1]) == "--glue-form-against") {
+    GlueFormOpts o;
+    std::vector<uint32_t> rows = {1, 37, 63, 64, 65, 2048, 4096};
+    std::vector<std::string> shapes = {"fn", "q4m"};
+    for (int i = 2; i + 1 < argc; i += 2) {
+      const std::string k = argv[i], v = argv[i + 1];
+      if (k == "--rows") {
+        rows.clear();
+        for (const std::string& r : split_csv(v)) rows.push_back(uint32_t(std::stoul(r)));
+      } else if (k == "--shapes") shapes = split_csv(v);
+      else if (k == "--same") o.same = v != "0";
+      else if (k == "--b-dir") o.b_dir = v;
+      else if (k == "--time-from") o.time_from = uint32_t(std::stoul(v));
+      else if (k == "--pairs") o.pairs = std::stoi(v);
+    }
+    return glue_form_against(d, o, rows, shapes);
   }
   if (argc > 2 && std::string(argv[1]) == "--glue-against") {
     GlueOpts o;

@@ -2,7 +2,7 @@
 """Reference ids for tests/server/prompt_order_test.cc: one agentic session's turns N and N+1 (Qwen3.8).
 
     dump_prompt_order.py <Qwen3.8 snapshot> [out.json]    (default tests/server/prompt_order_cases.json)
-    (on the Mac: uv run --no-project --with transformers --with jinja2 python -I tools/tokenizer/dump_prompt_order.py <snap>)
+    (for example: uv run --no-project --with transformers --with jinja2 python -I tools/tokenizer/dump_prompt_order.py <snap>)
 
 Each case is a session at turn N: the messages as an OpenAI client sends them (a history whose assistant tool calls
 carry `arguments` as a JSON STRING, keys in a non-alphabetical order), the text the model writes next (one or more

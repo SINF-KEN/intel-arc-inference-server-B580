@@ -1,12 +1,15 @@
-// runtime::draft_tree: a best-first draft tree from DSpine's pairwise table, its list description and the greedy
-// acceptance along it. On random tables (2000 of them, 7 and 15 nodes, depth 15): every taken node's parent is taken
+// runtime/draft_tree.h: a best-first draft tree from a drafter's log-probabilities, the tables its verify reads, the
+// greedy acceptance along it and the rows its commit moves. On random tables (2000 of them, 7 and 15 nodes, depth 15): every taken node's parent is taken
 // and comes first, the walk's chain is rows 1..d, every taken node is at least as probable as every node left on the
 // frontier, the ancestor masks are the parents' paths and the GDN order is runtime::tree_schedule's; a table whose
-// chain dominates gives the chain list exactly; the acceptance follows the target's picks down the tree.
+// chain dominates gives the chain list exactly; the acceptance follows the target's picks down the tree; the first n
+// nodes of a deeper order are the order of n; each row's 32 bytes (TreeRow) hold its path and the visiting order; the
+// moves put any path's rows where a chain's are.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <print>
 #include <random>
 #include <set>
@@ -97,6 +100,34 @@ void check_tree(const DFlashDraftOut& o, uint32_t nodes) {
   for (uint32_t r = 0; r < 16; ++r) out[r] = 99;   // off the tree
   for (size_t i = 0; i + 1 < want.size(); ++i) out[want[i]] = t.id[want[i + 1]];
   CHECK(runtime::tree_accept(t, out) == want);
+
+  // a smaller tree is the first nodes of a larger one's order
+  const runtime::TreeOrder all = runtime::tree_order(o, 15, 15);
+  const runtime::DraftTree cut = runtime::tree_of(o, all, nodes);
+  CHECK(cut.rows == t.rows && std::equal(cut.id, cut.id + 16, t.id) && std::equal(cut.parent, cut.parent + 16, t.parent));
+  CHECK(std::ranges::is_sorted(all.kept(), std::greater<>()));
+
+  // the rows' table: a row's path is its ancestors' places in depth order, and the order the state visits them
+  runtime::TreeRow row[16];
+  runtime::tree_rows({t.parent, t.rows}, row);
+  for (uint32_t r = 0; r < t.rows; ++r) {
+    CHECK_EQ(uint32_t(row[r].depth), uint32_t(t.depth[r]));
+    CHECK_EQ(uint32_t(row[r].index), r);
+    uint32_t at = r;
+    for (uint32_t d = t.depth[r] + 1; d-- > 0; at = t.parent[at]) CHECK_EQ(uint32_t(row[r].path[d]), at);
+    for (uint32_t d = t.depth[r] + 1; d < 16; ++d) CHECK_EQ(uint32_t(row[r].path[d]), uint32_t(TREE_NONE));
+    CHECK_EQ(uint32_t(row[r].visit), uint32_t(steps[r].row));
+    CHECK_EQ(uint32_t(row[r].restore), uint32_t(uint8_t(steps[r].restore)));
+    CHECK_EQ(uint32_t(row[r].save), uint32_t(uint8_t(steps[r].save)));
+    for (uint8_t z : row[r].zero) CHECK_EQ(uint32_t(z), 0u);
+  }
+
+  // the commit: the moves, done one after another on rows across a ring's end, put the path where a chain's rows are
+  std::vector<uint32_t> ring(32);
+  const auto place = [](uint32_t i) { return (25 + i) % 32; };
+  for (uint32_t r = 0; r < t.rows; ++r) ring[place(r)] = 100 + r;
+  runtime::path_moves(want, [&](uint32_t from, uint32_t to) { ring[place(to)] = ring[place(from)]; });
+  for (uint32_t i = 0; i < want.size(); ++i) CHECK_EQ(ring[place(i)], 100u + want[i]);
 }
 
 }  // namespace
@@ -118,6 +149,17 @@ int main() {
   for (uint32_t r = 1; r < 16; ++r) CHECK_EQ(t.id[r], o.cand_row(r - 1)[o.chosen_at(r - 1)]);
   CHECK(std::memcmp(&a, &b, sizeof(a)) == 0);
   for (uint32_t i = 0; i < 16; ++i) CHECK(b.sched[i][0] == i && b.sched[i][1] == TREE_NONE && b.sched[i][2] == TREE_NONE);
+  // the chain's rows, and the parents it takes for one
+  const std::vector<uint8_t> line{0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, side{0, 0, 1, 1};
+  CHECK(runtime::is_chain(line) && runtime::is_chain({}) && !runtime::is_chain(side));
+  runtime::TreeRow row[16];
+  runtime::tree_rows(line, row);
+  for (uint32_t r = 0; r < 16; ++r) {
+    CHECK(row[r].depth == r && row[r].index == r && row[r].visit == r);
+    CHECK(row[r].restore == TREE_NONE && row[r].save == TREE_NONE);
+    for (uint32_t d = 0; d < 16; ++d) CHECK_EQ(uint32_t(row[r].path[d]), d <= r ? d : uint32_t(TREE_NONE));
+  }
+  runtime::path_moves(std::vector<uint8_t>{0, 1, 2, 3}, [](uint32_t, uint32_t) { CHECK(false); });   // a chain moves none
   std::println("draft_tree_test: OK (2000 random tables at 7 and 15 nodes, a dominant chain is the chain list)");
   return 0;
 }

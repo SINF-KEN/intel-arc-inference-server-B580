@@ -27,9 +27,8 @@
 //            (the next q4_hc_combine_norm folds it, x the block's inject weights)
 //
 // **The expert address** - the ONE place a routed expert's weights are found from its id:
-// Q4_EXPERT_GU / Q4_EXPERT_DN below. (the expert-offload tier) replaces exactly these two lines with its
-// indirection table, without touching the list or anything else here. (The plan's src/kernels/qwen4exp/q4_expert.h:
-// no kernel source in this tree #includes - ocloc's include resolution is unproven blind - so the macro lives here.)
+// Q4_EXPERT_GU / Q4_EXPERT_DN below. tools/probe/mk_offload_kernel.py replaces exactly these two lines with an
+// indirection table; the list and everything else here stay the same.
 //
 // **Portability**: sub-group block reads under cl_intel_subgroups, the plain loads they equal otherwise, every
 // cross-lane step through SLM.
@@ -40,7 +39,11 @@
 #endif
 #define SG 16
 #define GROUP 64
+#if defined(EXP_BITS) && EXP_BITS == 8
+#define TILE_U32 264                /* int8 layout 1: 256 u32 of codes + 8 u32 of f16 scales */
+#else
 #define TILE_U32 136                /* layout 1: 128 u32 of nibbles + 8 u32 of f16 scales */
+#endif
 #define RW 32                       /* route row words (kernels::qwen4exp::route::kWords) */
 #define R_IDS 0
 #define R_W 16
@@ -182,8 +185,7 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
 // below every candidate, so a candidate's RANK over the candidates is its RANK over all 512 (the ids and p unchanged).
 // ROUTE_HANDOFF (_HO: the layers whose host-RAM experts the CPU computes, qwen4exp_cpu_experts.h): the hand-off's
 // host copies written here - the row's route words into route_host as into route, and x's row (ROUTE_HID bf16) into
-// x_host - in place of two list copies after the launch (Flash-Next tp 8-row verify: ~7.7 us a layer before
-// q4_moe_plan, 0.37 ms of an 18.3 ms list).
+// x_host - in place of two list copies after the launch.
 #ifndef ROUTE_HANDOFF
 #define ROUTE_HANDOFF 0
 #endif
@@ -323,6 +325,15 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
 #ifndef EXP_ROT
 #define EXP_ROT 0
 #endif
+// EXP_BITS 8 (the `_X8` binaries, the W8A16 export): every expert's tiles, the shared one's too, are int8 (TILE_U32
+// 264: word j of the lane's column holds k 4j .. 4j + 3, code + 128 in byte k % 4, the f16 scales at word 256) and
+// tile_dot is dot4 a word in k order. No rotation, no CPU route.
+#if EXP_BITS != 4 && EXP_BITS != 3 && EXP_BITS != 8
+#error "q4_moe: EXP_BITS 4, 3 or 8"
+#endif
+#if EXP_BITS == 8 && EXP_ROT
+#error "q4_moe EXP_BITS 8: the int8 experts are stored unrotated"
+#endif
 #if EXP_BITS == 3
 #if !EXP_ROT
 #error "q4_moe EXP_BITS 3: the int3 experts are stored rotated (EXP_ROT 1)"
@@ -440,6 +451,34 @@ inline void load_tile8(const __global uint* restrict tile, uint lane, uint* wv) 
   wv[0] = b.s0; wv[1] = b.s1; wv[2] = b.s2; wv[3] = b.s3;
   wv[4] = b.s4; wv[5] = b.s5; wv[6] = b.s6; wv[7] = b.s7;
 }
+#if EXP_BITS == 8
+// 4 int8 codes of a word times 4 consecutive activations: signext8(q ^ 0x80) == q - 128 for every byte q, the products
+// added in k order from 0 (gemv.cl's LAYOUT 4 dot4_i8).
+inline float dot4_i8(uint word, ushort4 xv) {
+  const uint u = word ^ 0x80808080u;
+  float a = 0.f;
+  a += (float)(((int)(u << 24)) >> 24) * bf16f(xv.s0);
+  a += (float)(((int)(u << 16)) >> 24) * bf16f(xv.s1);
+  a += (float)(((int)(u <<  8)) >> 24) * bf16f(xv.s2);
+  a += (float)(((int)(u      )) >> 24) * bf16f(xv.s3);
+  return a;
+}
+// tile_dot over int8 tiles: 16 words a k-group (two block reads), dot4_i8 each.
+inline float tile_dot(const __global uint* restrict tile, const __global ushort* restrict xr,
+                      uint g0, uint g1, uint lane) {
+  float acc = 0.f;
+  for (uint g = g0; g < g1; ++g, tile += TILE_U32) {
+    const uint8 b0 = intel_sub_group_block_read8(tile), b1 = intel_sub_group_block_read8(tile + 128);
+    const uint wv[16] = {b0.s0, b0.s1, b0.s2, b0.s3, b0.s4, b0.s5, b0.s6, b0.s7,
+                         b1.s0, b1.s1, b1.s2, b1.s3, b1.s4, b1.s5, b1.s6, b1.s7};
+    const float scale = vload_half(lane, (const __global half*)(tile + 256));
+    float gacc = 0.f;
+    for (uint j = 0; j < 16; ++j) gacc += dot4_i8(wv[j], vload4(0, xr + g * GROUP + j * 4));
+    acc += gacc * scale;
+  }
+  return acc;
+}
+#else
 inline float tile_dot(const __global uint* restrict tile, const __global ushort* restrict xr,
                       uint g0, uint g1, uint lane) {
   float acc = 0.f;
@@ -471,6 +510,7 @@ inline float tile_dot(const __global uint* restrict tile, const __global ushort*
   }
   return acc;
 }
+#endif
 #if EXP_BITS == 3
 // tile_dot over int3 tiles: the same nibble words (load_tile3), products and sums as tile_dot's.
 inline float tile_dot3(const __global uint* restrict tile, const __global ushort* restrict xr,

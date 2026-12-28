@@ -9,7 +9,7 @@
 //      turn N (a history whose tool calls carry arguments as a JSON string, keys not alphabetical), the engine writes
 //      the case's calls, and turn N+1 echoes the server's own response back as an OpenAI client does (arguments the
 //      server's string) plus the tool results. Both prompts must be transformers' ids, and turn N+1 must start with
-//      turn N's prompt + the generated ids + EOS: what the prefix cache holds after turn N (PrefixSession's resident),
+//      turn N's prompt + the generated ids + EOS: what the prefix cache holds after turn N (the slot's resident session),
 //      so the next turn restores it instead of prefilling the history again. Nested objects, unicode, numbers, empty
 //      arguments, several calls in one turn.
 //
@@ -26,6 +26,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
 #include "tokenizer/chat_template.h"
@@ -92,7 +93,7 @@ constexpr uint32_t kImEnd = 248046;
 
 struct Fixture {
   explicit Fixture(const std::string& snap)
-      : tok(snap + "/tokenizer.json"), tmpl(snap), server({tok, tmpl, engine}, options()) {
+      : tok(snap + "/tokenizer.json"), tmpl(snap), server({tok, tmpl, engine}, options(), &slots) {
     CHECK(server.start());
   }
   ~Fixture() { server.stop(); }
@@ -118,6 +119,7 @@ struct Fixture {
   RealTok tok;
   RealTemplate tmpl;
   LongEngine engine;
+  EngineSlots slots{engine};
   server::Server server;
 };
 

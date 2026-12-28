@@ -9,8 +9,7 @@
 // this ONE home of the rule.
 //
 // The reference shape is Qwen3.8's - the shape src/kernels/*.cl bake by default
-// and every earlier binary was built at - and it carries NO suffix, so every
-// Qwen3.8 binary keeps its name and its ocloc command line. Another model's shapes name a binary that
+// - and it carries NO suffix. Another model's shapes name a binary that
 // exists only once a CMake block builds it with the matching defines (a model's
 // decode build); until then capture throws on the missing file, the same guard
 // `kernels::path` gives every variant.

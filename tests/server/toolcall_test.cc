@@ -143,6 +143,96 @@ void case_value_with_tags() {
   CHECK_EQ(p.content, std::string(""));
 }
 
+void case_value_quotes_calls() {
+  // a value that quotes whole calls (a file about the call format), one inside another too, stays in one piece; the
+  // call after it is its own.
+  const std::string inner =
+      "<tool_call>\n<function=read>\n<parameter=filePath>\n/q\n</parameter>\n</function>\n</tool_call>";
+  const std::string outer = "<tool_call>\n<function=edit>\n<parameter=newString>\n" + inner +
+                            "\n</parameter>\n</function>\n</tool_call>";
+  const auto edit = [](const std::string& value) {
+    return "<tool_call>\n<function=edit>\n<parameter=filePath>\n/w/a.md\n</parameter>\n<parameter=newString>\n" + value +
+           "\n</parameter>\n</function>\n</tool_call>";
+  };
+  const std::string next =
+      "\n<tool_call>\n<function=read>\n<parameter=filePath>\n/b\n</parameter>\n</function>\n</tool_call>";
+  for (const std::string& value : {"# Calls\n" + inner + "\nand\n" + inner + "\nend", outer, inner}) {
+    const ParsedOutput p = parse_checked(edit(value) + next, false, kTools);
+    CHECK_EQ(p.tool_calls.size(), 2U);
+    CHECK_EQ(p.tool_calls[0].name, std::string("edit"));
+    CHECK_EQ(p.tool_calls[0].arguments.at("filePath"), std::string("/w/a.md"));
+    CHECK_EQ(p.tool_calls[0].arguments.at("newString"), value);
+    CHECK_EQ(p.tool_calls[1].arguments.at("filePath"), std::string("/b"));
+    CHECK_EQ(p.content, std::string(""));
+  }
+  // only the opening quoted: the first close is the call's.
+  const std::string open = "starts with <tool_call>\n<function=read> and";
+  const ParsedOutput o = parse_checked(edit(open) + next, false, kTools);
+  CHECK_EQ(o.tool_calls.size(), 2U);
+  CHECK_EQ(o.tool_calls[0].arguments.at("newString"), open);
+  // cut by the end of generation after a quoted call: dropped whole, never the part up to the quoted close.
+  const std::string whole = edit("# Calls\n" + inner + "\nmore text");
+  const ParsedOutput c = parse_checked(whole.substr(0, whole.find("more") + 4), false, kTools);
+  CHECK(c.tool_calls.empty());
+  CHECK(c.content.empty());
+}
+
+void case_value_quotes_parameters() {
+  const auto edit = [](const std::string& old_text, const std::string& new_text, const std::string& more = "") {
+    return "<tool_call>\n<function=edit>\n<parameter=filePath>\n/w/a.md\n</parameter>\n<parameter=oldString>\n" + old_text +
+           "\n</parameter>\n" + more + "<parameter=newString>\n" + new_text + "\n</parameter>\n</function>\n</tool_call>";
+  };
+  const auto args = [](const ParsedOutput& p) {
+    CHECK_EQ(p.tool_calls.size(), 1U);
+    CHECK(p.content.empty());
+    return json(p.tool_calls.at(0).arguments);
+  };
+  // a value that quotes parameters, tags and all - one, two lines of them, names the tool has, text around them - is
+  // that value: none of the quoted ones becomes a parameter of the call
+  const std::string one = "<parameter=a>\n1\n</parameter>";
+  const std::string two = one + "\n<parameter=b>\n2\n</parameter>";
+  const std::string own = "<parameter=filePath>\n/q\n</parameter>\n<parameter=newString>\ny\n</parameter>";
+  for (const std::string& value : {one, two, own, "see:\n" + two + "\nend", two + "\n" + two}) {
+    CHECK(args(parse_checked(edit(value, "x"), false, kTools)) ==
+          json({{"filePath", "/w/a.md"}, {"oldString", value}, {"newString", "x"}}));
+    CHECK(args(parse_checked(edit("x", value), false, kTools)) ==
+          json({{"filePath", "/w/a.md"}, {"oldString", "x"}, {"newString", value}}));
+    CHECK(args(parse_checked(edit(value, value), false, kTools)) ==
+          json({{"filePath", "/w/a.md"}, {"oldString", value}, {"newString", value}}));
+  }
+  // a parameter the tool does not have, after a file's content and after a quoted pair: a parameter of the call
+  for (const std::string& value : {std::string("int main() {\n  return 0;\n}"), two}) {
+    CHECK(args(parse_checked(edit(value, "x", "<parameter=mode>\n7\n</parameter>\n"), false, kTools)) ==
+          json({{"filePath", "/w/a.md"}, {"oldString", value}, {"mode", 7}, {"newString", "x"}}));
+  }
+  // an opening alone, a close alone: the value up to the first close that the call goes on after
+  for (const std::string& value : {std::string("the <parameter=a> tag"), std::string("the </parameter> tag"),
+                                   std::string("</parameter> then <parameter=a>")}) {
+    CHECK(args(parse_checked(edit(value, "x"), false, kTools)) ==
+          json({{"filePath", "/w/a.md"}, {"oldString", value}, {"newString", "x"}}));
+  }
+  // a strict tool's value ends at the first close the call goes on after, as its grammar writes it
+  json strict = kTools;
+  strict[1]["function"]["strict"] = true;
+  const ParsedOutput s = parse_checked(edit(two, "x"), false, strict);
+  CHECK_EQ(s.tool_calls.size(), 1U);
+  CHECK_EQ(s.tool_calls[0].arguments.at("oldString"), std::string("<parameter=a>\n1"));
+  // ... and so do its values that the grammar allows: an opening alone in one, a close inside a line in a later one
+  const std::string lone = "the <parameter=a> tag", inside = "a </parameter> inside a line";
+  CHECK(args(parse_checked(edit(lone, inside), false, strict)) ==
+        json({{"filePath", "/w/a.md"}, {"oldString", lone}, {"newString", inside}}));
+  // cut inside the quoted lines: no call
+  const std::string whole = edit(two, "x");
+  const ParsedOutput c = parse_checked(whole.substr(0, whole.find("<parameter=b>") + 16), false, kTools);
+  CHECK(c.tool_calls.empty());
+  CHECK(c.content.empty());
+  // the same call where the reasoning was left open
+  OutputStream open(true, kTools);
+  const ParsedOutput r = server::fold_output(open, "plan\n" + edit(two, "x"));
+  CHECK_EQ(r.reasoning, std::string("plan"));
+  CHECK(args(r) == json({{"filePath", "/w/a.md"}, {"oldString", two}, {"newString", "x"}}));
+}
+
 void case_reasoning_mentions_tags() {
   // reasoning is never parsed for calls.
   const std::string text =
@@ -259,6 +349,136 @@ void case_request_without_tools() {
   }
 }
 
+// Text whose reasoning never closes, read whole, at every split into two pieces and byte by byte: always the same.
+ParsedOutput parse_open(const std::string& text, bool eos = true, bool open_calls = true, bool parse_calls = true) {
+  const auto read = [&](const std::vector<std::string>& pieces) {
+    OutputStream s(true, kTools);
+    s.set_open_calls(open_calls);
+    s.set_parse_calls(parse_calls);
+    std::vector<Delta> all;
+    for (const std::string& p : pieces) {
+      const std::vector<Delta> d = s.push(p);
+      all.insert(all.end(), d.begin(), d.end());
+    }
+    const std::vector<Delta> d = s.finish(eos);
+    all.insert(all.end(), d.begin(), d.end());
+    return collect(all);
+  };
+  const ParsedOutput whole = read({text});
+  for (size_t at = 1; at < text.size(); ++at) {
+    if (!same(whole, read({text.substr(0, at), text.substr(at)}))) {
+      std::fprintf(stderr, "split at %zu differs for: %s\n", at, text.c_str());
+      CHECK(false);
+    }
+  }
+  std::vector<std::string> bytes;
+  for (const char c : text) bytes.emplace_back(1, c);
+  CHECK(same(whole, read(bytes)));
+  return whole;
+}
+
+// Everything is the reasoning, verbatim.
+void check_reasoning(const ParsedOutput& p, const std::string& text) {
+  if (p.reasoning != text) std::fprintf(stderr, "reasoning: %s\n     want: %s\n", p.reasoning.c_str(), text.c_str());
+  CHECK(p.reasoning == text);
+  CHECK(p.content.empty());
+  CHECK(p.tool_calls.empty());
+}
+
+void case_open_thinking() {
+  const std::string call =
+      "<tool_call>\n<function=read>\n<parameter=filePath>\n/w/x.cc\n</parameter>\n<parameter=offset>\n12\n</parameter>\n"
+      "</function>\n</tool_call>";
+  const std::string bare = "<tool_call>\n<function=read>\n</function>\n</tool_call>";
+  const auto edit = [](const std::string& value) {
+    return "<tool_call>\n<function=edit>\n<parameter=newString>\n" + value + "\n</parameter>\n</function>\n</tool_call>";
+  };
+  // the reasoning ends in one call, in several, or is nothing else
+  ParsedOutput p = parse_open("\nplan <b> it.\n\n" + call);
+  CHECK_EQ(p.reasoning, std::string("plan <b> it."));
+  CHECK(p.content.empty());
+  CHECK_EQ(p.tool_calls.size(), 1U);
+  CHECK_EQ(p.tool_calls[0].name, std::string("read"));
+  CHECK_EQ(nlohmann::json(p.tool_calls[0].arguments), json({{"filePath", "/w/x.cc"}, {"offset", 12}}));
+  p = parse_open("plan\n" + call + "\n" + bare + edit("a </b> <c>") + "\n \n");
+  CHECK_EQ(p.reasoning, std::string("plan"));
+  CHECK_EQ(p.tool_calls.size(), 3U);
+  CHECK(p.tool_calls[1].arguments.empty());
+  CHECK_EQ(p.tool_calls[2].arguments.at("newString"), std::string("a </b> <c>"));
+  p = parse_open(call);
+  CHECK(p.reasoning.empty());
+  CHECK_EQ(p.tool_calls.size(), 1U);
+  // a call or a tag mentioned before the ending stays reasoning
+  for (const std::string& mention : {std::string("I write <tool_call> with <function=read> now."), call + "\nor rather",
+                                     std::string("<tool_call>\n<function=read>\nx"), std::string("<tool_call><tool_call>x")}) {
+    p = parse_open(mention + "\n" + call);
+    CHECK_EQ(p.reasoning, mention);
+    CHECK_EQ(p.tool_calls.size(), 1U);
+  }
+  // a value that quotes a whole call is the value; one that quotes only an opening leaves the call unsettled
+  p = parse_open("plan\n" + edit("# Calls\n" + call + "\nend"));
+  CHECK_EQ(p.reasoning, std::string("plan"));
+  CHECK_EQ(p.tool_calls.size(), 1U);
+  CHECK_EQ(p.tool_calls[0].arguments.at("newString"), "# Calls\n" + call + "\nend");
+  check_reasoning(parse_open("plan\n" + edit("starts with <tool_call>\n<function=read> and")),
+                  "plan\n" + edit("starts with <tool_call>\n<function=read> and"));
+
+  // more text after the call; text between its tags; a tool the request does not have, alone and after a known one
+  check_reasoning(parse_open("plan\n" + call + "\nNo, wait."), "plan\n" + call + "\nNo, wait.");
+  const std::string between = "<tool_call>\n<function=read>\n<parameter=filePath>\n/a\n</parameter>\nso\n</function>\n</tool_call>";
+  check_reasoning(parse_open("plan\n" + between), "plan\n" + between);
+  for (const char* name : {"rea", "reads", "write"}) {
+    const std::string unknown = std::string("<tool_call>\n<function=") + name + ">\n</function>\n</tool_call>";
+    check_reasoning(parse_open("plan\n" + unknown), "plan\n" + unknown);
+    check_reasoning(parse_open("plan\n" + call + "\n" + unknown), "plan\n" + call + "\n" + unknown);
+  }
+  // cut anywhere: reasoning, its trailing whitespace dropped
+  for (size_t n = 0; n < call.size(); ++n) {
+    std::string want = "plan\n" + call.substr(0, n);
+    while (want.back() == '\n') want.pop_back();
+    check_reasoning(parse_open("plan\n" + call.substr(0, n)), want);
+  }
+  // not ended by the model; no call in open thinking wanted; a request without tools
+  check_reasoning(parse_open("plan\n" + call, false), "plan\n" + call);
+  check_reasoning(parse_open("plan\n" + call, true, false), "plan\n" + call);
+  check_reasoning(parse_open("plan\n" + call, true, true, false), "plan\n" + call);
+  // the reasoning closes after the call: reasoning, and the answer's own call is the call
+  p = parse_open("plan\n" + call + "\n</think>\n\nReading.\n" + bare);
+  CHECK_EQ(p.reasoning, "plan\n" + call);
+  CHECK_EQ(p.content, std::string("Reading.\n"));
+  CHECK_EQ(p.tool_calls.size(), 1U);
+  CHECK(p.tool_calls[0].arguments.empty());
+
+  // What a stream holds: from the marker on, until the text can no longer be calls.
+  {
+    OutputStream s(true, kTools);
+    CHECK_EQ(collect(s.push("plan\n<tool_")).reasoning, std::string("plan"));
+    CHECK(s.push("call>\n<function=re").empty());
+    CHECK_EQ(collect(s.push("ally")).reasoning, std::string("\n<tool_call>\n<function=really"));
+    CHECK(s.push("\n" + call + "\n").size() == 0);
+    CHECK_EQ(collect(s.push("x")).reasoning, "\n" + call + "\nx");
+    CHECK(s.push(call).empty());
+    const std::vector<Delta> d = s.finish();
+    CHECK_EQ(d.size(), 1U);
+    CHECK(d[0].kind == Delta::Call);
+    CHECK_EQ(d[0].open_bytes, call.size());
+  }
+  // ... and at most kMaxHeld bytes of it: a longer call is reasoning
+  for (const size_t piece : {size_t(4096), size_t(1) << 30}) {
+    const std::string big = edit(std::string(OutputStream::kMaxHeld, 'x'));
+    OutputStream s(true, kTools);
+    std::vector<Delta> all;
+    for (size_t at = 0; at < big.size(); at += piece) {
+      const std::vector<Delta> d = s.push(big.substr(at, piece));
+      all.insert(all.end(), d.begin(), d.end());
+    }
+    CHECK(!all.empty());
+    const std::vector<Delta> d = s.finish();
+    all.insert(all.end(), d.begin(), d.end());
+    check_reasoning(collect(all), big);
+  }
+}
+
 void case_thinking_off() {
   const std::string text = "plain\n</think>\n\nnot split";
   const ParsedOutput p = parse_checked(text, false, kTools);
@@ -277,12 +497,15 @@ int main(int argc, char** argv) {
   }
   case_golden(argv[1], argv[2]);
   case_value_with_tags();
+  case_value_quotes_calls();
+  case_value_quotes_parameters();
   case_reasoning_mentions_tags();
+  case_open_thinking();
   case_truncated();
   case_split_tags();
   case_no_tools();
   case_thinking_off();
   case_request_without_tools();
-  std::printf("toolcall_test OK: 8 cases\n");
+  std::printf("toolcall_test OK: 11 cases\n");
   return 0;
 }

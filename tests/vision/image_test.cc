@@ -177,6 +177,53 @@ void processor_config_cases() {
   expect_error(replaced("\"merge_size\": 2,", "\"merge_size\": 2, \"do_normalize\": false,"), "do_normalize");
   expect_error(replaced("\"merge_size\": 2,", "\"merge_size\": 2, \"resample\": 2,"), "resample");
   std::filesystem::remove_all(dir);
+
+  // The tower and processor must agree on the geometry before either path allocates a grid. These are host-only
+  // checks: no card or weight file is needed to refuse a mismatched snapshot pair.
+  vision::check_tower_processor_compatibility(16, 2, 2, cfg);
+  auto bad_cfg = cfg;
+  bad_cfg.patch = 8;
+  expect_refusal([&] { vision::check_tower_processor_compatibility(16, 2, 2, bad_cfg); }, "disagree");
+  bad_cfg = cfg;
+  bad_cfg.temporal_patch = 4;
+  expect_refusal([&] { vision::check_tower_processor_compatibility(16, 2, 2, bad_cfg); }, "disagree");
+  bad_cfg = cfg;
+  bad_cfg.merge = 4;
+  expect_refusal([&] { vision::check_tower_processor_compatibility(16, 2, 2, bad_cfg); }, "disagree");
+}
+
+void identity_cases() {
+  const auto root = std::filesystem::temp_directory_path() / "b70_image_test_identity";
+  std::filesystem::remove_all(root);
+  const auto a = root / "a", b = root / "b";
+  std::filesystem::create_directories(a);
+  std::filesystem::create_directories(b);
+  const std::string config = R"({"vision_config":{"out_hidden_size":2048}})";
+  const std::string index = R"({"weight_map":{}})";
+  for (const auto* dir : {&a, &b}) {
+    write_text(*dir / "config.json", config);
+    write_text(*dir / "model.safetensors.index.json", index);
+  }
+  const std::string id = vision::snapshot_identity(a.string());
+  CHECK(id.size() == 64);
+  CHECK(id == vision::snapshot_identity(b.string()));  // the same export at another path is the same model
+  write_text(a / "config.json", config + "\n");
+  CHECK(id != vision::snapshot_identity(a.string()));
+  write_text(a / "config.json", config);
+  write_text(a / "model.safetensors.index.json", index + "\n");
+  CHECK(id != vision::snapshot_identity(a.string()));
+  std::filesystem::remove_all(root / "empty");
+  CHECK(vision::snapshot_identity((root / "empty").string()).empty());
+
+  const auto cfg = vision::processor_config(g_dir);
+  const std::string processor = vision::processor_identity(cfg);
+  auto changed = cfg;
+  changed.max_pixels += 1;
+  CHECK(processor != vision::processor_identity(changed));
+  changed = cfg;
+  changed.mean[0] = 0.25f;
+  CHECK(processor != vision::processor_identity(changed));
+  std::filesystem::remove_all(root);
 }
 
 // ---------------------------------------------------------------- data URLs
@@ -593,6 +640,7 @@ int main(int argc, char** argv) {
   smart_resize_sweep();
   min_pixels_cases();
   processor_config_cases();
+  identity_cases();
   data_url_cases();
   Tally t;
   fixture_cases(t);

@@ -1,19 +1,12 @@
-// attn_v2.cl - decode attention at depth, v2. The pair
-// `attn_decode_v2` + `attn_reduce_v2` replaced attn.cl's `attn_decode` +
-// `attn_reduce` (v1, now a test-only reference: zero-config cleanup, 2026-11-06).
-// `attn_prep` (attn.cl) is shared and unchanged: v2 reads the same attn_q / attn_gate
-// and the same KV caches, and writes the same attn_out.
-//
-// It is winner `P0_L2_D1_Q1_E1` (tools/probe/probe_decode_attn.cl), shipped in its exp form `P0_L2_D1_Q1` (see
-// below), with two changes the probe did not have:
+// attn_v2.cl - the decode attention, v2: the pair
+// `attn_decode_v2` + `attn_reduce_v2`. attn.cl's `attn_decode` + `attn_reduce` (v1) are its test reference;
+// `attn_prep` (attn.cl) is shared: v2 reads v1's attn_q / attn_gate
+// and KV caches, and writes the same attn_out.
 //
 //  1. **The stride is per ROW and a function of that row's key count alone.** Row m of
 //     a step attends to L_m = pos + m + 1 positions and walks them in blocks of
 //         ppw(L) = max(64, roundup64(ceil(L / TGT))),   TGT = 32
-//     positions per work-group (at most TGT blocks for any L). The probe used one
-//     stride per launch from pos + n_active, so an M = 4 verify row m and the M = 1
-//     step at pos + m could block the same keys differently (a last-ulp reassociation).
-//     Here row m of any launch sees exactly the blocks, waves and orders of the M = 1
+//     positions per work-group (at most TGT blocks for any L). Row m of any launch sees exactly the blocks, waves and orders of the M = 1
 //     step at pos + m, so verify rows are bitwise the plain steps (tested by
 //     tests/kernels/attn_v2_test.cc). ppw is a step function of L that moves every
 //     2048 keys, so the rows of one launch (L spans <= 3) have at most two strides:
@@ -28,7 +21,7 @@
 //     The V 2D block read takes the surface height from `last + 1`, not MAXLEN, so a
 //     wave's rows past the last written position read as zero and never past the cache.
 //
-// The wave (DOT 1 of the probe): grid (4, TGT), work-group 256 = 16 sub-groups of 16,
+// The wave: grid (4, TGT), work-group 256 = 16 sub-groups of 16,
 // sub-group s owns position p0 + s of a 16-position wave. K by two sub-group block
 // reads per row (lane l element t = dim l + 16 t - attn.cl's order), V by one 2D block
 // read per sub-group per wave (16 positions x 16 dims, lane = dim). One K/V wave feeds
@@ -37,9 +30,7 @@
 // barrier per wave publishes the raw dots (double-buffered SLM by a wave counter that
 // runs across the two row groups); lane s computes position s's weight and the weights
 // are broadcast in ascending s for the sum and the V fma (attn.cl's orders).
-// Scores use attn.cl's `exp` and 1/16 scale. The exp2 form with log2(e) folded into the
-// scale failed the golden gate (cjk row 9 flips) and was
-// removed in the zero-config cleanup (2026-11-06); the command lines keep an inert -DEXP2=0.
+// Scores use attn.cl's `exp` and 1/16 scale; the command lines' -DEXP2=0 is inert.
 //
 // Masking: row m's bound is pos + m. A position past it scores -INF, weight exactly 0,
 // which adds +-0 to the sums - so a longer walk (the verify's group end) is neutral to

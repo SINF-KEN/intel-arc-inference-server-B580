@@ -69,7 +69,7 @@ inline std::string argmax2_variant() { return std::string(variant(kDecodeVariant
 inline constexpr unsigned kCandidateUsed = 127998, kCandidates = 128;
 inline std::string candidate_variant() { return std::string(variant(kDecodeVariants, "candidate")); }
 
-// The attention arm's GEMV rows (the int4 arm's S from the descriptor: PROVISIONAL S2 / S4). `M`: Kolibri DSpark's
+// The attention arm's GEMV rows (the int4 arm's S from the descriptor: S2 / S4). `M`: Kolibri DSpark's
 // verify lists run them at M = K + 1 rows (gemv.cl / gemv_bf16.cl / gemv_i8w.cl compute each row as at M = 1).
 inline std::string qkv_variant(model::KolAttnForm a, unsigned qkv_s = 2, unsigned M = 1) {
   return a == model::KolAttnForm::Int4 ? gemv_variant(M, kHidden, kQkvN, qkv_s, 0)

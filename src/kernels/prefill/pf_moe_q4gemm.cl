@@ -1,8 +1,6 @@
 // pf_moe_q4gemm - MoE prefill: the grouped expert GEMM of a prefill chunk read
-// straight from the int4 layout-1 expert blocks. pf_moe_gemm.cl's bf16 form needed every block of the layer
-// converted to bf16 in a separate pass each chunk (pf_moe_dequant_*: 4.9 ms a layer and chunk, the whole array
-// written and read back); here each sub-group converts its own B columns in registers as the k loop reaches them,
-// so only the int4 bytes cross memory. Probe: tools/probe/probe_moe_prefill arm F1.a8b2m1n8.c2 - the probe measured the other forms and why this one.
+// straight from the int4 layout-1 expert blocks: each sub-group converts its own B columns in registers as the k loop
+// reaches them, so only the int4 bytes cross memory.
 //
 // pf_moe_q4gemm(items, A, W, W_sh, out): grid (N / WG_N, ibound) - the n-blocks on dimension 0, so a work item's
 // work-groups are dispatched together and read its A rows into L2 once. Work-group (n-block, item) computes the
@@ -48,7 +46,7 @@
 #ifndef WGN
 #define WGN 8           /* sub-groups a work-group, along n */
 #endif
-// E1 register plan (research 2026-11-18, probe_moe_prefill's q4.* arms): NODB 1 loads a group's weights at its top
+// The register plan: NODB 1 loads a group's weights at its top
 // instead of holding the next group's in registers; PF_W > 0 then prefetches the weight tiles PF_W groups ahead into
 // L1, PF_A 1 the next 32-k step's A; AK16 1 reads A per k16 half. The same words, the same DPAS chain.
 #ifndef NODB
@@ -78,9 +76,7 @@
 // out[t][n] = rne(sum + f32(rne(acc)) x sg) - the same fp32 chain in the same order, the shared row's rne(acc) the
 // value the plain epilogue would have stored, so the shared expert's rows are neither written nor read back. The
 // work-group's shared rows go through local memory (one barrier, past the work-group's uniform returns) and each row is
-// combined by one sub-group over the work-group's 256 columns in 256-byte reads; read straight from the
-// accumulators, 64 bytes a read and a row at a time, the pair ran x1.07-1.43 of the down + combine
-// (qwen4exp_pf_glue_test --tp-combine).
+// combined by one sub-group over the work-group's 256 columns in 256-byte reads.
 #ifndef COMBINE_TP
 #define COMBINE_TP 0
 #endif
@@ -90,15 +86,13 @@
 #endif
 // A_IDX 1 (the _AIX gate||up binary): every A row is read from the chunk's x through the sort's row table (`A` is x
 // [C][K], `row_tok` the extra argument after `out`: sorted row r is token row_tok[r], NONE a zero row), so the gather's
-// copy of the rows (pf_moe_gather_routed, q4_pf_gather_routed) is not written. A 2D block read cannot gather (one
-// sub-group block read a row and 32 k ran 12x slower), so the work-group stages each 64-k group of its item's 64 rows
+// copy of the rows (pf_moe_gather_routed, q4_pf_gather_routed) is not written. A 2D block read cannot gather, so the
+// work-group stages each 64-k group of its item's 64 rows
 // in local memory as the DPAS A register image ([8-row block][k16][row][lane]): lane j reads row j / A_LPR's share of
 // the group one group ahead and stores it, and every sub-group reads its af[a] with one 256-byte local block read.
 // Three buffers and the split barrier (MS > 1's): group g + 1's store goes to the buffer group g - 2's DPAS read, which
 // every sub-group finished before it arrived at g - 1. The staging is paid once a work-group, so the work-group spans
-// the whole N (WGN 32 at N 1024): at a 4096-row chunk (hidden 2048, inter 512, random top-8 routes) gather + gate||up took
-// 2.461 ms, this 2.069 ms (WGN 16: 2.122, WGN 8: 2.346); at 2048 rows 1.225 against 1.213, at 37 rows 0.418 against
-// 0.441. The same A words, the same chain: bitwise the gathered form.
+// the whole N (WGN 32 at N 1024). The same A words, the same chain: bitwise the gathered form.
 #ifndef A_IDX
 #define A_IDX 0
 #endif
@@ -133,8 +127,6 @@
 // Q4_CVT (int4 blocks): how a k16 half's 16 values become the bf16 pair image, the same words either way. 1 (default)
 // q4_word: eight nibbles a word from four shifts and one vector conversion into the pair image; 0 q4_pair: eight
 // shifts, masks, fmas and conversions a word, each pair packed by shift and or (the test-only _CVT0 binaries).
-// qwen4exp_pf_glue_test --q4m, 4096 rows, card 0: Qwen4-35B-A3B's gate||up (_AIX) 2077 -> 1827 us (x0.85 random routes,
-// x0.86 balanced), its down 1211 -> 1132 (x0.94); 0 words differ.
 #ifndef Q4_CVT
 #define Q4_CVT 1
 #endif
@@ -153,10 +145,20 @@ void __builtin_IB_lsc_prefetch_global_uint(const __global uint* base, int off, e
 // EXP_BITS 3 (the `_X3` binaries, Flash-Next's int3 routed experts): a routed item's block is int3 tiles (q4_exp3.h:
 // the same nibble words for q4_half, read from the planes); the shared expert's items stay int4. Its A rows are the
 // rotated ones (the gather's from x_rot, the down's h rotated in place: q4_exp_rot.cl) - nothing here changes for it.
+// EXP_BITS 8 (the `_X8` binaries, the W8A16 export): every item's block, the shared expert's too, is int8 tiles
+// (TILE8_U32 264: word j of the lane's column holds k 4j .. 4j + 3, code + 128 in byte k % 4, the f16 scales at word
+// 256); the B value rne((q - 128) x scale), the product exact in f32 (pf_dequant_slab.cl's LAYOUT 4 value).
 #ifndef EXP_BITS
 #define EXP_BITS 4
 #endif
-#if EXP_BITS == 3
+#if EXP_BITS == 8
+#if WFMT != 0 || MS > 1
+#error "pf_moe_q4gemm EXP_BITS 8: the GPTQ tile path (WFMT 0), one sub-group a unit"
+#endif
+#define TILE8_U32 264
+#define BLK_U32 ((size_t)(N / 16) * (K / GROUP) * TILE8_U32)
+#define WPG 16
+#elif EXP_BITS == 3
 #if WFMT != 0 || PF_W || COMBINE_TP || A_IDX
 #error "pf_moe_q4gemm EXP_BITS 3: the int4 tile path (WFMT 0) without the tile-strided prefetch, the combine or A_IDX"
 #endif
@@ -164,6 +166,9 @@ void __builtin_IB_lsc_prefetch_global_uint(const __global uint* base, int off, e
 #define BLK_U32 ((size_t)(N / 16) * (K / GROUP) * TILE3_U32)
 #else
 #define BLK_U32 ((size_t)(N / 16) * (K / GROUP) * TILE_U32 + EXPERT_OUTER_WORDS)
+#endif
+#ifndef WPG
+#define WPG 8   /* a group's words of a column */
 #endif
 #if N % WG_N != 0 || K % GROUP != 0
 #error "pf_moe_q4gemm: N whole work-group blocks, K whole 64-k groups"
@@ -182,6 +187,22 @@ inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
 #endif
 
 #if WFMT == 0
+#if EXP_BITS == 8
+// Four words (16 k) of one column -> one k16 half's 8 VNNI pairs (k 2p low, 2p + 1 high) of rne((q - 128) x scale).
+inline int8 i8_half(uint w0, uint w1, uint w2, uint w3, float scale) {
+  const uint w[4] = {w0 ^ 0x80808080u, w1 ^ 0x80808080u, w2 ^ 0x80808080u, w3 ^ 0x80808080u};
+  float16 f;
+  f.s0 = (float)(((int)(w[0] << 24)) >> 24) * scale; f.s1 = (float)(((int)(w[0] << 16)) >> 24) * scale;
+  f.s2 = (float)(((int)(w[0] << 8)) >> 24) * scale;  f.s3 = (float)(((int)w[0]) >> 24) * scale;
+  f.s4 = (float)(((int)(w[1] << 24)) >> 24) * scale; f.s5 = (float)(((int)(w[1] << 16)) >> 24) * scale;
+  f.s6 = (float)(((int)(w[1] << 8)) >> 24) * scale;  f.s7 = (float)(((int)w[1]) >> 24) * scale;
+  f.s8 = (float)(((int)(w[2] << 24)) >> 24) * scale; f.s9 = (float)(((int)(w[2] << 16)) >> 24) * scale;
+  f.sa = (float)(((int)(w[2] << 8)) >> 24) * scale;  f.sb = (float)(((int)w[2]) >> 24) * scale;
+  f.sc = (float)(((int)(w[3] << 24)) >> 24) * scale; f.sd = (float)(((int)(w[3] << 16)) >> 24) * scale;
+  f.se = (float)(((int)(w[3] << 8)) >> 24) * scale;  f.sf = (float)(((int)w[3]) >> 24) * scale;
+  return as_int8(intel_convert_bfloat1616_as_ushort16(f));
+}
+#endif
 #if Q4_CVT
 // Each nibble read where it lies at bits 12..15 (n3) or 16..19 (n4) of the word or of one of four shifts of it (eight
 // nibbles from four shifts, not eight), under the exponent of 2^23: f = 2^23 + q 2^12 (2^16), and
@@ -306,8 +327,8 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
   if (e == EXPERTS) Ab = XC + (size_t)(mb - hdr[1]) * K;
 #endif
   const int a_w = K * 2, a_p = K * 2;
-  // The A reads are one 32-row block each, the row offset in the BASE and the k offset in the base too (IGC 2.41
-  // kept a 2D read's first coordinate across a loop when it moved in the coordinate: pf_gemm_q4.cl, 2026-11-08).
+  // The A reads are one 32-row block each, the row offset in the BASE and the k offset in the base too (IGC
+  // keeps a 2D read's first coordinate across a loop when it moves in the coordinate: pf_gemm_q4.cl).
   // a 64-row sub-group over a 32-row item (an expert's odd last tile) runs its first 32 rows' DPAS only -
   // uniform across the work-group; the rows it skips are past the item and never stored.
   const bool full = NA == 4 || rows >= 64u;
@@ -395,9 +416,20 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
     }
 #endif
 #else
-  uint wq[NB][8];
+  uint wq[NB][WPG];
   float sc[NB];
-#if EXP_BITS == 3
+#if EXP_BITS == 8
+#define LOAD_GROUP(gg, WQ, SC)                                                                     \
+  _Pragma("unroll") for (int b = 0; b < NB; ++b) {                                                 \
+    __global const uint* tl = Wb + ((size_t)((nb + 16u * (uint)b) / 16u) * G + (gg)) * TILE8_U32; \
+    const uint8 v = intel_sub_group_block_read8(tl), u = intel_sub_group_block_read8(tl + 128);    \
+    WQ[b][0] = v.s0; WQ[b][1] = v.s1; WQ[b][2] = v.s2; WQ[b][3] = v.s3;                            \
+    WQ[b][4] = v.s4; WQ[b][5] = v.s5; WQ[b][6] = v.s6; WQ[b][7] = v.s7;                            \
+    WQ[b][8] = u.s0; WQ[b][9] = u.s1; WQ[b][10] = u.s2; WQ[b][11] = u.s3;                          \
+    WQ[b][12] = u.s4; WQ[b][13] = u.s5; WQ[b][14] = u.s6; WQ[b][15] = u.s7;                        \
+    SC[b] = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tl + 256)));     \
+  }
+#elif EXP_BITS == 3
 // a routed item's int3 tile (uniform across the work-group: one expert an item), the shared expert's int4 one
 #define LOAD_GROUP(gg, WQ, SC)                                                                     \
   _Pragma("unroll") for (int b = 0; b < NB; ++b) {                                                 \
@@ -426,10 +458,18 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
 #if PF_W
   // A lane's 64-byte line of a 544-byte tile (lanes 0-8 cover it at either 32-byte phase), PF_W groups ahead, into L1
   // (OpenCL's prefetch() lowers to an L3-only message).
+#if EXP_BITS == 8
+  // an int8 tile's 1,056 bytes: a lane's 64-byte line each, the scales' last 32 bytes left to the read
+  const uint pf_off = 16u * get_sub_group_local_id();
+#define PREFETCH_GROUP(gg)                                                                                         \
+  _Pragma("unroll") for (int b = 0; b < NB; ++b) __builtin_IB_lsc_prefetch_global_uint(                            \
+      Wb + ((size_t)((nb + 16u * (uint)b) / 16u) * G + (gg)) * TILE8_U32 + pf_off, 0, LSC_LDCC_L1C_L3C);
+#else
   const uint pf_off = 16u * min(get_sub_group_local_id(), 8u);
 #define PREFETCH_GROUP(gg)                                                                                         \
   _Pragma("unroll") for (int b = 0; b < NB; ++b) __builtin_IB_lsc_prefetch_global_uint(                            \
       Wb + ((size_t)((nb + 16u * (uint)b) / 16u) * G + (gg)) * TILE_U32 + pf_off, 0, LSC_LDCC_L1C_L3C);
+#endif
   for (uint d = 1; d < PF_W && d < G; ++d) { PREFETCH_GROUP(d) }
 #endif
 #if A_IDX
@@ -477,7 +517,7 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
 #else
   LOAD_GROUP(0u, wq, sc)
   for (uint g = 0; g < G; ++g) {
-    uint wn[NB][8];
+    uint wn[NB][WPG];
     float sn_[NB];
     if (g + 1 < G) { LOAD_GROUP(g + 1, wn, sn_) }
 #endif
@@ -538,6 +578,9 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
 #elif WFMT != 0
           const __global uint* tile = Wb + ((size_t)(nb / 16 + (uint)b) * G + g) * TILE_U32;
           const int8 bv = fp_half(tile, fp_lane, 32u * h + 16u * ks);
+#elif EXP_BITS == 8
+          const int8 bv = i8_half(wq[b][8 * h + 4 * ks], wq[b][8 * h + 4 * ks + 1], wq[b][8 * h + 4 * ks + 2],
+                                  wq[b][8 * h + 4 * ks + 3], sc[b]);
 #else
           const int8 bv = q4_half(wq[b][4 * h + 2 * ks], wq[b][4 * h + 2 * ks + 1], sc[b]);
 #endif
@@ -554,7 +597,7 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
 #pragma unroll
     for (int b = 0; b < NB; ++b) {
 #pragma unroll
-      for (int j = 0; j < 8; ++j) wq[b][j] = wn[b][j];
+      for (int j = 0; j < WPG; ++j) wq[b][j] = wn[b][j];
       sc[b] = sn_[b];
     }
 #endif
@@ -607,7 +650,7 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
 #undef PF_SILU
 #elif defined(OUT_BF16_LANES)
   // Inkling's prompt pass: per-lane stores with each sum rounded once to bf16 (the hardware's round to nearest even).
-  // The 2D block-write epilogue below ran these shapes ~14 % slower than per-lane fp32 stores.
+  // At these shapes the 2D block-write epilogue below is slower.
   __global ushort* restrict Y = out + (size_t)mb * N;
   const uint lane = get_sub_group_local_id();
 #define PF_BF16_ROW(r)                                                                 \

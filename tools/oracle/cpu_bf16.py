@@ -7,17 +7,16 @@ should take two hours took more than eight.
 
 torch's CPU bf16 GEMM accumulates in fp32 and rounds the result once to bf16. So does `fp32 GEMM of the bf16 values,
 rounded once to bf16`: the products of two bf16 values are exact in fp32, so the two differ only in the summation
-order of the fp32 accumulation (an ulp of bf16 in a few elements; the verification is in the commit message).
+order of the fp32 accumulation (an ulp of bf16 in a few elements).
 
     with cpu_bf16.exact_bf16_gemm():     # or cpu_bf16.install(True) once, in main()
         ...                              # F.linear / torch.matmul / @ / bmm / addmm / grouped_mm on bf16 CPU tensors
 
 NOT bitwise torch's emulated GEMM: the summation order differs, and on a random synthetic model one ulp at layer 0 flips
-routes and tokens within a few steps (Kolibri synth, 4 sets: tokens differ at step 0 / 1 / 5 / 12). Ruling
-2026-11-03: the shim is for NEW references judged against f32. Existing goldens (made with torch's own bf16 GEMM) stay as
-they are - they are reproducible with --no-exact-bf16-gemm. Check (teacher-forced on the stored ids, vs the f32 judge,
-median cosine distance of the logits rows, shim / torch-bf16): 0.915, 0.974, 0.904, 1.145 (means 0.91, 0.98, 0.96, 1.07) -
-the shim is as close to f32 as torch's bf16 within noise.
+routes and tokens within a few steps (Kolibri synth, 4 sets: tokens differ at step 0 / 1 / 5 / 12). The shim is for
+references judged against f32; --no-exact-bf16-gemm takes torch's own bf16 GEMM, which the goldens made with it need.
+Against the f32 judge the shim is as close as torch's bf16 (teacher-forced, the median cosine distance of the logits
+rows, shim / torch-bf16: 0.904 to 1.145).
 
 Only bf16 CPU tensors are touched: float32 runs (the judges), every other dtype and every non-CPU tensor go to torch's
 own functions unchanged. The tools expose it as --exact-bf16-gemm / --no-exact-bf16-gemm (default on)."""

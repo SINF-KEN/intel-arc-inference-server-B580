@@ -36,7 +36,7 @@ set_tests_properties(dflash_load_packed_test PROPERTIES LABELS "checkpoint;dflas
 set(_dspine_hf "urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound")
 set(B70_DSPINE_PACKED_SNAPSHOT "${_dspine_hf}" CACHE STRING
   "The AutoRound int4 DSpine drafter the packed checkpoint tests load")
-# a cached local path that is gone (an earlier configure stored the local export below, since removed) goes back to the
+# a cached local path that is gone (stored by an earlier configure) goes back to the
 # HF id, so the tests do not skip on a stale path
 if(IS_ABSOLUTE "${B70_DSPINE_PACKED_SNAPSHOT}" AND NOT EXISTS "${B70_DSPINE_PACKED_SNAPSHOT}/config.json")
   set(B70_DSPINE_PACKED_SNAPSHOT "${_dspine_hf}" CACHE STRING
@@ -117,7 +117,7 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
       add_dependencies(dflash_head_kernels_test kernel_${_k})
     endif()
   endforeach()
-  # the rerank in today's n-major order, test-only twins - its output must be the production build's
+  # the rerank in the n-major order, test-only twins - its output must be the production build's
   foreach(CC 64 80)
     add_ocloc_kernel(df_rerank_R7_K5120_U248077_C${CC}_Q4_NM SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/dflash/df_rerank.cl
                      DEFINES K=5120 USED=248077 C=${CC} N=248320 GEMV_KMAJOR=0)
@@ -143,12 +143,19 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   foreach(_m 8 16 32 64)
     foreach(_h Q16KV2 Q32KV8 Q16KV4)
       foreach(_k df_attn_M${_m}_${_h}_D128_R2048_W2048_P64_dpas_g256_SEQS df_attn_M${_m}_${_h}_D128_R2048_W2048_P64_dpas_g256_SEQS8
+                 df_attn_M${_m}_${_h}_D128_R2048_W2048_P64_dpas_SEQS16
                  df_attn_M${_m}_${_h}_D128_R2048_W2048_P64_H1_B4_C_SEQS df_attn_M${_m}_${_h}_D128_R2048_W2048_P64_H1_B4_SEQS)
         if(TARGET kernel_${_k})
           add_dependencies(dflash_head_kernels_test kernel_${_k})
         endif()
       endforeach()
     endforeach()
+  endforeach()
+  # its selector walk over sixteen Controls against the eight-Control one
+  foreach(_k df_select_M64_K16_Q16_RK256_V248320_SEQS16 df_select_M32_K16_Q16_RK256_V248320_SEQS8)
+    if(TARGET kernel_${_k})
+      add_dependencies(dflash_head_kernels_test kernel_${_k})
+    endif()
   endforeach()
   add_test(NAME dflash_head_kernels_test COMMAND dflash_head_kernels_test)
   set_tests_properties(dflash_head_kernels_test PROPERTIES LABELS dflash TIMEOUT 900)
@@ -159,6 +166,9 @@ endif()
 # table against the twin, the launch formulas. Host only.
 b70_unit_test(dflash_rows_test runtime/dflash_rows_test.cc b70_dflash_plan)
 set_tests_properties(dflash_rows_test PROPERTIES LABELS dflash)
+# the draft pass of several requests (runtime/draft_pass.h) and every model's table of lists. Host only.
+b70_unit_test(draft_pass_test runtime/draft_pass_test.cc b70_dflash_plan b70_inkling2_plan b70_muse_model)
+set_tests_properties(draft_pass_test PROPERTIES LABELS dflash)
 add_executable(dflash_plan_test runtime/dflash_plan_test.cc)
 target_include_directories(dflash_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(dflash_plan_test PRIVATE b70_dflash_plan b70_dflash_loader)
@@ -224,10 +234,7 @@ set_tests_properties(tree_schedule_test PROPERTIES LABELS dflash)
 # a draft tree from DSpine's pairwise table, its list description and the acceptance along it (host only)
 b70_unit_test(draft_tree_test runtime/draft_tree_test.cc)
 set_tests_properties(draft_tree_test PROPERTIES LABELS dflash)
-add_executable(dflash_engine_host_test runtime/dflash_engine_host_test.cc)
-target_include_directories(dflash_engine_host_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(dflash_engine_host_test PRIVATE b70_plan b70_server PkgConfig::ZE)
-add_test(NAME dflash_engine_host_test COMMAND dflash_engine_host_test)
+b70_unit_test(dflash_engine_host_test runtime/dflash_engine_host_test.cc b70_plan b70_server PkgConfig::ZE)
 set_tests_properties(dflash_engine_host_test PROPERTIES LABELS dflash)
 add_test(NAME dflash_engine_accept_oracle_test COMMAND python3
   ${CMAKE_SOURCE_DIR}/tools/oracle/test_dflash_engine_accept.py)
@@ -280,7 +287,24 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
     ${B70_DSPINE_PACKED_SNAPSHOT} --prompts images kv8 l0-int8)
   set_tests_properties(verify_rows_bitwise_dspine_images_int8_test PROPERTIES LABELS "checkpoint;dflash;vision"
     SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
-  # tp --deterministic: a verified row is bitwise the plain step's (a pair without a proposer) at every list width -
+  # several requests on one card's KV page pool: slot 0's own lists and the row lists across 2, 4 and 8 slots (2..8,
+  # 16 and 32 rows) against slot 0's plain steps - the DFlash 2 drafter, DSpine and the MTP head
+  foreach(_vs dflash2 dspine mtp)
+    if(_vs STREQUAL "dflash2")
+      set(_vs_snap ${B70_DFLASH_PACKED_SNAPSHOT})
+    elseif(_vs STREQUAL "dspine")
+      set(_vs_snap ${B70_DSPINE_PACKED_SNAPSHOT})
+    else()
+      set(_vs_snap mtp)
+    endif()
+    foreach(_vn 2 4 8)
+      add_test(NAME verify_rows_bitwise_${_vs}_seqs${_vn}_test COMMAND verify_rows_bitwise_test ${B70_TEST_SNAPSHOT}
+        ${_vs_snap} --seqs ${_vn} --prompts code,long4k)
+      set_tests_properties(verify_rows_bitwise_${_vs}_seqs${_vn}_test PROPERTIES LABELS "checkpoint;dflash;pool"
+        SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
+    endforeach()
+  endforeach()
+  # tp: a verified row is bitwise the plain step's (a pair without a proposer) at every list width -
   # one sequence's 1..8 and 16 (DSpine's block; tp serves DSpine to one sequence only), a slot's own lists and the row
   # lists across slots at 2..8, 16 and 32 - with the DFlash 2 drafter, DSpine and the MTP head (its 32-row lists over
   # eight requests)
@@ -293,13 +317,15 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
     b70_target_kernel_dir(tp_verify_rows_bitwise_test)
     add_dependencies(tp_verify_rows_bitwise_test ${TP_TARGETS} ${B70_PREFILL_KERNELS} ${DFLASH_TARGETS})
     add_test(NAME tp_verify_rows_bitwise_dflash2_test COMMAND tp_verify_rows_bitwise_test ${B70_TEST_SNAPSHOT}
-      ${B70_DFLASH_PACKED_SNAPSHOT} --deterministic --seqs 4)
+      ${B70_DFLASH_PACKED_SNAPSHOT} --seqs 8)
     add_test(NAME tp_verify_rows_bitwise_dspine_test COMMAND tp_verify_rows_bitwise_test ${B70_TEST_SNAPSHOT}
-      ${B70_DSPINE_PACKED_SNAPSHOT} --deterministic)
+      ${B70_DSPINE_PACKED_SNAPSHOT})
+    add_test(NAME tp_verify_rows_bitwise_dspine_seqs8_test COMMAND tp_verify_rows_bitwise_test ${B70_TEST_SNAPSHOT}
+      ${B70_DSPINE_PACKED_SNAPSHOT} --seqs 8)
     add_test(NAME tp_verify_rows_bitwise_mtp_test COMMAND tp_verify_rows_bitwise_test ${B70_TEST_SNAPSHOT} mtp
-      --deterministic --seqs 8)
+      --seqs 8)
     set_tests_properties(tp_verify_rows_bitwise_dflash2_test tp_verify_rows_bitwise_dspine_test
-      tp_verify_rows_bitwise_mtp_test PROPERTIES LABELS "checkpoint;tp;dflash" SKIP_RETURN_CODE 77
+      tp_verify_rows_bitwise_dspine_seqs8_test tp_verify_rows_bitwise_mtp_test PROPERTIES LABELS "checkpoint;tp;dflash" SKIP_RETURN_CODE 77
       WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
   endif()
   # the drafter beside sequence slots - a session per slot, bitwise the one-slot engine, isolated.
@@ -317,6 +343,29 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   add_test(NAME dflash_pool_pages_test COMMAND dflash_pool_test ${B70_TEST_SNAPSHOT} ${B70_DFLASH_SNAPSHOT} --pool)
   set_tests_properties(dflash_pool_pages_test PROPERTIES LABELS "checkpoint;dflash;pool" SKIP_RETURN_CODE 77
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
+  add_test(NAME dflash_pool_pause_test COMMAND dflash_pool_test ${B70_TEST_SNAPSHOT} ${B70_DFLASH_SNAPSHOT} --pause)
+  set_tests_properties(dflash_pool_pause_test PROPERTIES LABELS "checkpoint;dflash;pool" SKIP_RETURN_CODE 77
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 900)
+  # the next round's draft submitted behind the running row step
+  add_test(NAME dflash_pool_behind8_test COMMAND dflash_pool_test ${B70_TEST_SNAPSHOT} ${B70_DFLASH_PACKED_SNAPSHOT}
+    --behind 8)
+  set_tests_properties(dflash_pool_behind8_test PROPERTIES LABELS "checkpoint;dflash;pool" SKIP_RETURN_CODE 77
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
+  # the served row step over 2, 4 and 8 requests (one batched draft, the row verify, deferred projections): each
+  # request's ids bitwise its slot's own session - the packed DFlash 2 drafter and DSpine
+  foreach(_ps dflash2 dspine)
+    if(_ps STREQUAL "dflash2")
+      set(_ps_snap ${B70_DFLASH_PACKED_SNAPSHOT})
+    else()
+      set(_ps_snap ${B70_DSPINE_PACKED_SNAPSHOT})
+    endif()
+    foreach(_pn 2 4 8)
+      add_test(NAME dflash_pool_${_ps}_seqs${_pn}_test COMMAND dflash_pool_test ${B70_TEST_SNAPSHOT} ${_ps_snap}
+        --seqs ${_pn})
+      set_tests_properties(dflash_pool_${_ps}_seqs${_pn}_test PROPERTIES LABELS "checkpoint;dflash;pool"
+        SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
+    endforeach()
+  endforeach()
   # prefill_runs_test (above) beside the drafter: each run's taps and ring on its own slot.
   if(TARGET prefill_runs_test)
     add_dependencies(prefill_runs_test ${DFLASH_TARGETS} ${_v19b_reused} ${B70_DFLASH_VERIFY_KERNELS})
@@ -393,7 +442,7 @@ endif()
 # ==== DFlash in the decode loop ==== (end) ====
 # ==== DFlash in the server ==== (begin) ====
 # Host: the drafter's ring across a prefix-cache
-# restore through PrefixSession, the store keyed by the drafter. On the card: the same.
+# restore through the scheduler and PrefixSlots, the store keyed by the drafter. On the card: the same.
 b70_unit_test(dflash_prefix_test server/dflash_prefix_test.cc b70_server)
 set_tests_properties(dflash_prefix_test PROPERTIES LABELS dflash)
 # speculative decoding under the batching scheduler (one drafter ring per slot) against the mock batched
@@ -408,7 +457,7 @@ b70_unit_test(engine_adapter_test server/engine_adapter_test.cc b70_server b70_p
 set_tests_properties(engine_adapter_test PROPERTIES TIMEOUT 300)
 b70_unit_test(engine_adapter_dflash_test server/engine_adapter_dflash_test.cc b70_server b70_plan)
 set_tests_properties(engine_adapter_dflash_test PROPERTIES LABELS dflash)
-# The same on the card, through PrefixSession over EngineAdapter (--spec dflash): the ring after a restore bitwise the
+# The same on the card, through the scheduler over EngineAdapter (--spec dflash): the ring after a restore bitwise the
 # uninterrupted session's (and a cold run's after a block-end restore with a long tail), the continuation's ids and
 # per-iteration acceptance identical; a cold-ring control printed. SKIP 77 without either checkpoint.
 if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP AND B70_TOKENIZER_ENABLED)

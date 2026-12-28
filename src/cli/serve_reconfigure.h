@@ -55,6 +55,8 @@ inline void copy_spec(server::Options& to, const server::Options& from) {
   to.lookup_history = from.lookup_history;
   to.lookup_adaptive = from.lookup_adaptive;
   to.spec_dflash_lookup = from.spec_dflash_lookup;
+  to.spec_dflash_first_match = from.spec_dflash_first_match;
+  to.spec_dflash_deal = from.spec_dflash_deal;
   to.spec_mtp_lookup = from.spec_mtp_lookup;
   to.mtp_auto = from.mtp_auto;
   to.mtp_adaptive = from.mtp_adaptive;

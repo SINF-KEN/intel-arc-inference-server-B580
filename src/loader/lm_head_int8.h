@@ -1,7 +1,7 @@
 #pragma once
 // the int8 `lm_head`, made at load from the checkpoint's bf16 tensor.
 //
-// **The quantisation** is the one its accuracy verdict was measured on:
+// **The quantisation**:
 // symmetric, one fp32 scale per row,
 // `s = max|W_row| / 127` (in fp32), `q = rne(W / s)` clamped to [-127, 127]. The
 // hidden is not quantised (W8A16); the kernel accumulates `q x` in fp32 and
@@ -22,19 +22,19 @@
 namespace loader {
 
 // Which `lm_head` the loader builds. `Checkpoint` is the tensor as shipped (bf16 on
-// the gate checkpoint, int4 g64 on a `--quant_lm_head` one) - exactly the engine
-// before the int8 head. `Int8` quantises a bf16 head at load; it refuses a checkpoint whose
+// most exports, int4 g64 on a `--quant_lm_head` one). `Int8` quantises a bf16 head at load; it refuses a checkpoint
+// whose
 // head is already packed.
 enum class LmHeadForm { Checkpoint, Int8 };
 
-// The CLI spelling: "bf16" (the checkpoint's head; the name the flag has always
+// The CLI spelling: "bf16" (the checkpoint's head; the name the flag has
 // meant on the gate checkpoint) or "int8". False on anything else.
 bool parse_lm_head_form(const std::string& s, LmHeadForm& out);
 const char* lm_head_form_name(LmHeadForm f);
 
 // an int8 output head's tiles in k-major order, so at each 16-k step the launch's sub-groups read
-// neighbouring 256 B rather than each walking its own K x 16 slab (int8 head 579 -> 591 GB/s on Qwen3.8, one card,
-// M = 1). The same tiles, the same arithmetic in the same order: every output is bitwise the n-major order's.
+// neighbouring 256 B rather than each walking its own K x 16 slab. The same tiles, the same arithmetic in the same
+// order: every output is bitwise the n-major order's.
 // **The one switch for the whole layout:** the loader writes the heads by int8_tiled_index, and
 // src/kernels/CMakeLists.txt reads the two lines below (keep their spelling) to build every reader of a tensor of a
 // head width with GEMV_KMAJOR=1 - gemv_i8w, gemm_sm_i8w (the verify rows) and df_rerank. A head is an int8 tensor

@@ -1,7 +1,5 @@
 // prefill_split_test - a prompt prefilled in ONE Engine::prefill call against the same
 // prompt prefilled in TWO calls split at an offset, and against M = 1 decode (ingest).
-// Written for the fix-prefill-continuation investigation (2026-09-28); the finding it
-// encodes is in docs/08-decode-vs-prefill.md ("How prefill got here").
 //
 // Per comparison, on one loaded model: the last-row logits cosine (the prefill's head),
 // every FA layer's K and V cache row [0, N) (row cosine, min of K and V -- the cache row p
@@ -28,14 +26,14 @@
 // The same bars hold against M = 1 decode (a different chain: recurrent GDN, fp32 q).
 //
 // **The f32 judge.** With B70_SPLIT_REFS=<f32 dump>,<bf16 dump> (the f32
-// reference's logits, KV and GDN state of ids[0, N), in f32 and in bf16; no tool in the tree writes them today) every
+// reference's logits, KV and GDN state of ids[0, N), in f32 and in bf16; no tool in the tree writes them) every
 // engine run - the one
-// call, each split, decode - is held to "no further from f32 than the bf16 reference". Round 2 of the
-// 2026-10-31 rulings: by the near-miss gates' rule (forced_judge.h), not five strict metrics against one bf16 sample
+// call, each split, decode - is held to "no further from f32 than the bf16 reference"
+// by the near-miss gates' rule (forced_judge.h)
 // - the last-row logits and the all-(layer, row) median, each a cosine distance to f32 at most kCosSlack (2) times
 // the bf16 reference's; fa0-3's worst row, p01 and GDN layer 0's state are one row's (or one state's) numbers,
-// printed with their ratios, not gated (the GDN L0 state's 1.6x is the fp32-intermediates question parked on branch
-// g0-fix-gdn-fp32). The fixed bars below then do not gate (they are printed); the multiples of 64 stay bitwise.
+// printed with their ratios, not gated. The fixed bars below then do not gate (they are printed); the multiples of 64
+// stay bitwise.
 // l0-int8 on a MoE model: the judge's verdicts are DIAGNOSTIC - printed, not gated.
 //
 // usage: prefill_split_test <snapshot> <ids> [backend l0|l0-int8] [N] [splits,..] [decode 0|1]
@@ -175,8 +173,7 @@ void print(const char* what, const Result& r) {
               r.state_worst_layer);
 }
 
-// The gated bars (header). Calibrated on long32k[0, 2600), both backends, 2026-09-28:
-// see docs/08-decode-vs-prefill.md ("How prefill got here") for the measured values they sit under.
+// The gated bars (header), for long32k[0, 2600) on both backends; main() has the values they sit under.
 struct Bars {
   double logits, shallow, median, p01, gdn0;
 };
@@ -335,15 +332,13 @@ int main(int argc, char** argv) {
               runtime::prefill_backend_name(backend),
               runtime::prefill::attn_mode_name(runtime::prefill::attn_mode()), N);
 
-  // Measured worst over splits 1..2049 (and, second, decode), long32k[0, 2600):
+  // The worst over splits 1..2049 (and, second, decode), long32k[0, 2600):
   //   l0       logits 0.999882 / 0.999911, fa0-3 0.999764 / 0.999810, median 0.99994 /
   //            0.99993, p01 0.99579 / 0.99552, GDN L0 state 0.9999974 / 0.9999923
   //   l0-int8  logits 0.999513 / 0.999443, fa0-3 0.998538 / 0.997932, median 0.99961 /
-  //            0.99953, p01 0.97736 / 0.97998, GDN L0 state 0.9999831 / 0.9999763 (every linear int8,
-  //            on the int8 context and scores; 0.9999972 when only the MLP was int8)
-  // Each bar sits a few times the measured distance below it; a lost conv seed at the
-  // split (the fault injected when this test was written) fails the GDN L0 and fa0-3 bars
-  // by orders of magnitude (docs/08-decode-vs-prefill.md ("How prefill got here")).
+  //            0.99953, p01 0.97736 / 0.97998, GDN L0 state 0.9999831 / 0.9999763.
+  // Each bar sits a few times that distance below it; a lost conv seed at the
+  // split fails the GDN L0 and fa0-3 bars by orders of magnitude.
   Bars split_bars = int8 ? Bars{0.998, 0.996, 0.999, 0.95, 0.99995}
                          : Bars{0.9995, 0.999, 0.9998, 0.99, 0.99999};
   Bars decode_bars = int8 ? Bars{0.998, 0.995, 0.999, 0.95, 0.9999}

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace l0 {
 struct GpuInfo {
@@ -18,4 +19,7 @@ struct GpuInfo {
   uint32_t guc_version = 0;                // GuC submission interface the xe driver reports, major << 16 | minor << 8 |
                                            // patch; 0 when it could not be read
 };
+constexpr bool is_d270(uint32_t device_id) { return device_id >= 0x674C && device_id <= 0x6756; }
+// Whether a card gives right results on kernels built for ocloc device `target`: a D270 only on its own build.
+constexpr bool runs_build(uint32_t device_id, std::string_view target) { return !is_d270(device_id) || target == "cri"; }
 }  // namespace l0

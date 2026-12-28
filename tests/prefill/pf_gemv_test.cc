@@ -40,7 +40,7 @@ using pf_harness::upload;
 // this test's numbers sit on their scale. (pf_harness has its own
 // `random_bf16`; it is deliberately NOT pulled in here, because two identically
 // named generators in one translation unit is exactly the ambiguity that makes
-// a reader guess which bar a number was measured against.)
+// a reader guess which bar a number belongs to.)
 
 constexpr uint32_t kK = 5120;   // a||b's K (kHidden)
 constexpr uint32_t kN = 128;    // a||b, zero-padded from 96

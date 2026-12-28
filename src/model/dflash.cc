@@ -107,12 +107,18 @@ namespace {
 DFlashDesc vllm_desc_from_config(const Value& c, const std::string& architecture) {
   DFlashDesc d;
   d.architecture = architecture;
-  // The AutoRound int4 export (auto-round / gptq) is the loader's to hold (loader::DFlashCheckpoint, QuantConfig).
+  // Accepted quantised drafters: AutoRound/GPTQ int4 (DFlashCheckpoint) or Muse's fractional_q4 g256.
   if (const Value* qc = opt(c, "quantization_config")) {
     const Value* m = qc->is_object() ? opt(*qc, "quant_method") : nullptr;
-    if (!m || !m->is_string() || (m->str() != "auto-round" && m->str() != "gptq"))
+    if (!m || !m->is_string() ||
+        (m->str() != "auto-round" && m->str() != "gptq" && m->str() != "fractional_q4"))
       refuse("quantization_config: a quantised drafter is one of our formats only as an AutoRound int4 export "
-             "(quant_method auto-round or gptq) - else load the bf16 drafter (it is quantised to int8 at load)");
+             "(quant_method auto-round or gptq) or fractional_q4 - else load the bf16 drafter (it is quantised to "
+             "int8 at load)");
+    if (m->str() == "fractional_q4") {
+      if (u32(*qc, "bits") != 4 || u32(*qc, "group_size") != 256)
+        refuse("quantization_config: fractional_q4 drafter requires bits=4 and group_size=256");
+    }
   }
   // dc = eagle_config, overlaid by dflash_config (config_from_dict).
   Value::Object dco;
@@ -265,9 +271,8 @@ DFlashDesc dspark_desc_from_config(const Value& c) {
   dc["mask_token_id"] = Value::make_num(u32(c, "mask_token_id"));
   const Value* aux = opt(c, "aux_hidden_state_layer_ids");
   if (!aux || !aux->is_array() || aux->arr().empty()) refuse("aux_hidden_state_layer_ids missing");
-  // TODO(card): update_dspark's `aux - 1` (the input of target layer `aux` = the output of layer aux - 1) assumes the
-  // aleph-alpha plugin captures Kolibri's aux states as vLLM's own models do; a low acceptance on the first run (well under
-  // the card's ~3 tokens a verify) points here first.
+  // update_dspark's `aux - 1`: the input of target layer `aux` is the output of layer aux - 1. It assumes the
+  // aleph-alpha plugin captures Kolibri's aux states as vLLM's own models do.
   Value::Array taps;
   for (const Value& v : aux->arr()) {
     if (!v.is_number() || v.num() < 1 || v.num() != double(uint32_t(v.num())))
@@ -493,6 +498,38 @@ void check_inkling_dflash2(const DFlashDesc& d) {
   if (d.eps != 1e-6f) bad("rms_norm_eps is not 1e-6 (the kernels bake it)");
   if (d.vocab != 201024) bad("vocab_size " + std::to_string(d.vocab) + " is not Inkling's 201024 embedding rows");
   if (d.mask_id >= 200058) bad("mask_token_id " + std::to_string(d.mask_id) + " is not a live token (below 200058)");
+}
+
+void check_muse_dflash2(const DFlashDesc& d) {
+  auto bad = [](const std::string& what) {
+    throw std::runtime_error("Muse Glimmer 1.5 DFlash 2 drafter: " + what +
+                             " - the drafter's kernels are built for meta-models/Muse-Glimmer-1.5-30B-INT4-assistant");
+  };
+  if (d.form != DFlashForm::Vllm || !d.v2()) bad("architectures[0] is " + d.architecture + ", not DFlash2DraftModel");
+  if (d.layers != 5) bad("num_hidden_layers " + std::to_string(d.layers) + " is not 5");
+  if (d.hidden != 6656) bad("hidden_size " + std::to_string(d.hidden) + " is not Muse's 6656");
+  if (d.q_heads != 32 || d.kv_heads != 8 || d.head_dim != 128)
+    bad("heads " + std::to_string(d.q_heads) + " / " + std::to_string(d.kv_heads) + " x " +
+        std::to_string(d.head_dim) + " are not 32 / 8 x 128");
+  if (d.inter != 19968) bad("intermediate_size " + std::to_string(d.inter) + " is not 19968");
+  if (d.taps != kMuseDflashTaps)
+    bad("target_layer_ids are not 1, 13, 25, 37, 49 (the engine's five tap slots over Muse's 52 layers)");
+  if (d.num_target_layers && d.num_target_layers != 52)
+    bad("num_target_layers " + std::to_string(d.num_target_layers) + " is not Muse's 52 layers");
+  if (d.block != 16) bad("block_size " + std::to_string(d.block) + " is not 16");
+  for (uint32_t l = 0; l < d.layers; ++l) {
+    if (d.window[l] != 2048)
+      bad("layer " + std::to_string(l) + "'s sliding_window " + std::to_string(d.window[l]) + " is not 2048");
+    if (d.causal[l]) bad("layer " + std::to_string(l) + " is causal");
+  }
+  if (d.conv_group != 16 || d.conv_taps != 2) bad("the convolutions are not 16-wide groups of 2 taps");
+  if (d.sel_rank != 256 || d.sel_top_k != 16) bad("the selector is not rank 256, top 16");
+  if (d.in_scale != 1.0f || d.out_mult != 1.0f || d.softcap != 0.0f)
+    bad("input_embedding_scale and output_multiplier must be 1 with no softcapping");
+  if (d.eps != 1e-5f) bad("rms_norm_eps is not 1e-5 (the kernels bake it)");
+  if (d.theta != 500000.0) bad("rope_theta is not 500000");
+  if (d.vocab != 202048) bad("vocab_size " + std::to_string(d.vocab) + " is not Muse's 202048");
+  if (d.mask_id != 201818) bad("mask_token_id " + std::to_string(d.mask_id) + " is not 201818");
 }
 
 void check_qwen38_dspine(const DFlashDesc& d) {

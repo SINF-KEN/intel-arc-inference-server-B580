@@ -1,7 +1,12 @@
-# GuC firmware for two cards
+# GuC firmware
 
-Running one model over two B70s (`--parallel tp`) needs the cards' GuC firmware at version 70.83.0 or newer.
-One card runs on any version.
+This page covers the graphics firmware the cards need, how to check its version and how to update it.
+
+| card | GuC firmware | file in `/lib/firmware/xe/` | Linux kernel |
+|---|---|---|---|
+| Arc Pro B70, B65 and B60, one card | any version | `bmg_guc_70.bin` | with the `xe` driver |
+| Arc Pro B70, B65 and B60, one model over two cards (`--parallel tp`) | 70.83.0 or newer | `bmg_guc_70.bin` | 7.4 or newer |
+| Intel D270 | 70.86.0, or 70.83.0 at least | `cri_guc_70.bin` | 7.5 or newer |
 
 ## What the GuC is
 
@@ -9,26 +14,21 @@ The GuC (graphics micro-controller) is a small processor on the card with its ow
 does not hand work to the card's engines itself: it sends messages to the GuC, which schedules the work, handles
 priorities and resets engines that hang.
 
-The firmware is not part of the kernel. The kernel loads it at boot from `/lib/firmware/xe/bmg_guc_70.bin.zst`,
-which comes from the distribution's `linux-firmware` package. A new kernel therefore still runs whatever GuC the
-distribution shipped: Ubuntu 26.04 ships 70.58.0 (its `linux-firmware` snapshot is from March 2026), while Intel
-released 70.60, 70.65, 70.72.1 and 70.83.0 (November 2026) since.
+The kernel loads the firmware at boot from `/lib/firmware/xe/bmg_guc_70.bin.zst`, which comes from the distribution's
+`linux-firmware` package. It is separate from the kernel: a new kernel runs the GuC version the distribution ships.
 
-## What goes wrong with an older GuC
+## Symptoms of an older version on two cards
 
-With GuC 70.58.0 a two-card prompt pass hangs a card now and then. Measured on kernel 7.4-rc6: Qwen3.8-Flash-Next
-`tp` hung in 4 of 5 loads at its first 8192-row prompt chunk, Inkling 2 Mini `tp` at 4k in 1 of 2. The GuC stops
-reading the driver's messages, a copy job the driver queued never starts, and after 5 s the kernel resets the card.
-The kernel log shows:
+The kernel log shows a job timeout and a reset:
 
 ```
 xe 0000:05:00.0: [drm] Tile0: GT0: Check job timeout: seqno=..., guc_id=0, not started
 xe 0000:05:00.0: [drm] Tile0: GT0: reset queued from guc_exec_queue_timedout_job [xe]
 ```
 
-and the engine stops with `ZE_RESULT_ERROR_DEVICE_LOST` (or a `zeCommandListHostSynchronize` error `0x70000001`).
-
-With GuC 70.83.0 the same runs were clean: Flash-Next `tp` 10 of 10 loads, Inkling `tp` 10 of 10.
+and the engine stops with `FATAL: ZE_RESULT_ERROR_DEVICE_LOST in ...: the driver reset card 1 (PCI 0000:05:00.0)`. The
+server ends every request with that error first, then exits with code 1, within 10 s. Update the firmware, then start it
+again; if a card is not found, reboot the machine.
 
 ## Check the version
 
@@ -37,7 +37,9 @@ sudo journalctl -k -b | grep "GuC firmware"
 ```
 
 prints a line per card and engine group, for example
-`Using GuC firmware from xe/bmg_guc_70.bin version 70.83.0`.
+`Using GuC firmware from xe/bmg_guc_70.bin version 70.83.0`
+
+`b70-serve` checks the version at startup and prints a warning for a card below it.
 
 ## Update it
 
@@ -54,9 +56,11 @@ sudo reboot
 ```
 
 After the reboot, check the version again. On distributions without `update-initramfs` (Fedora, Arch), rebuild the
-initramfs with `sudo dracut -f` or `sudo mkinitcpio -P`.
+initramfs with `sudo dracut -f` or `sudo mkinitcpio -P`
 
 A distribution `linux-firmware` update writes its own file over this one: check the version after such an update.
+For a D270 the steps are the same with `cri_guc_70.bin` in place of `bmg_guc_70.bin`.
+
 To go back, copy `~/bmg_guc_70.bin.zst.old` to `/lib/firmware/xe/bmg_guc_70.bin.zst`, rebuild the initramfs and
 reboot.
 

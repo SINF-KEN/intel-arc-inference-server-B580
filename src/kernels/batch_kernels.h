@@ -47,8 +47,8 @@ inline std::string gdn_step_rows_wide_variant(unsigned gdn_layers = 48, unsigned
   return "gdn_step_rows_defer_M8_W32" + (gdn_layers == 48 ? std::string() : "_G" + std::to_string(gdn_layers)) +
          gdn_suffix(gdn_k, gdn_v);
 }
-// their gdn_rows_prep launch: the same command line without GDN_COLS and its 256-register file, which cost the prep
-// kernel 0.32 -> 0.52 ms a step at 16 rows on a tp card (probe_tp_rows_step)
+// their gdn_rows_prep launch: the same command line without GDN_COLS and its 256-register file, which would slow the
+// prep kernel
 inline std::string gdn_rows_prep_variant(unsigned gdn_layers = 48, unsigned gdn_k = kRefGdnKHeads,
                                          unsigned gdn_v = kRefGdnVHeads) {
   return gdn_step_rows_wide_variant(gdn_layers, gdn_k, gdn_v) + "_PREP";

@@ -44,7 +44,7 @@ def _skip(msg):
 # --------------------------------------------------------------------------------------------
 # synthetic drafters
 
-QWEN38_DFLASH2 = {  # z-lab/Qwen3.8-27B-DFlash2 config.json (2026-10-05), trimmed to what is read
+QWEN38_DFLASH2 = {  # z-lab/Qwen3.8-27B-DFlash2 config.json, trimmed to what is read
     "architectures": ["DFlash2DraftModel"], "attention_bias": False, "is_causal": False,
     "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2,
                       "mask_token_id": 248070, "selector_rank": 256, "selector_top_k": 16,

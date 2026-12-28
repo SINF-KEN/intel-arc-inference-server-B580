@@ -10,7 +10,7 @@ namespace chat {
 class Template {
  public:
   explicit Template(const std::string& snapshot_dir);
-  // b70-serve --chat-template FILE: the template's source from `template_file` instead of the
+  // the template's source from `template_file` instead of the
   // snapshot's chat_template.jinja / tokenizer_config.json string; BOS / EOS still from the snapshot's
   // tokenizer_config.json.
   Template(const std::string& snapshot_dir, const std::string& template_file);

@@ -1,5 +1,5 @@
-// spec_judge_test - tests/server/spec_judge.h's grading without and with an f32 judge (the
-// the 2026-11-04 rule: a divergence whose context has no f32 reference AWAITS it - the test SKIPs (77), it
+// spec_judge_test - tests/server/spec_judge.h's grading without and with an f32 judge
+// (a divergence whose context has no f32 reference AWAITS it - the test SKIPs (77), it
 // does not FAIL; a judged divergence and every other check still fail). Host only: the judges are written here.
 #include <cmath>
 #include <cstdint>
@@ -201,7 +201,7 @@ int main() {
     // (e) bf16-unstable but no plain row: the strict bar
     sv = run("unstable, no plain row", spec_judge::PlainRow{});
     CHECK(!sv.pass && sv.beyond[0].unstable && !sv.beyond[0].have_plain);
-    // one-sided (item 30 (4)): only a move TOWARD the speculative pick counts.
+    // one-sided: only a move TOWARD the speculative pick counts.
     // (e2) plain more confident in the f32 top than f32 (gap 25): |plain - f32| = 13 would have allowed the flip;
     //      f32 - plain = -13 allows the bar alone - FAIL
     sv = run("unstable, plain more confident than f32", plain_gap(25));
@@ -259,7 +259,7 @@ int main() {
     unsetenv("B70_FORCED_BF16");
   }
 
-  // 4. the end of turn (item 30 (3)): each stream graded up to and including its first end-of-turn
+  // 4. the end of turn: each stream graded up to and including its first end-of-turn
   //    id, read from the snapshot's generation_config.json; the rows after it are printed, not graded.
   {
     std::ofstream(dir + "/config.json") << "{}\n";
@@ -315,7 +315,7 @@ int main() {
     golden::end_of_turn_ids().clear();
   }
 
-  // 5. the gates' accept lists (golden_common.h AcceptList; item 30 (4)): `prompt:step` accepts
+  // 5. the gates' accept lists (golden_common.h AcceptList): `prompt:step` accepts
   //    any id at that row, `prompt:step=id` that id only.
   {
     char a0[] = "gate", a1[] = "--accept=cjk:15=99737,prose:18", a2[] = "x";

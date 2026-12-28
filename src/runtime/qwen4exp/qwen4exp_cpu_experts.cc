@@ -100,7 +100,7 @@ CpuExperts::CpuExperts(const std::vector<l0::Context*>& ctxs, const loader::Q4Lo
       isa_ = avx2_forced_ ? cpu::Isa::Avx2 : cpu::best_isa();
       if (!pool_) pool_ = std::make_shared<cpu::Pool>(cores_, cpu::pick_cpus(100));
       if (pool_of) {   // another request's route on the same CPU pool and link: its startup costs, not a second
-                       // timing (one taken beside the others' work read 199 against 112-125 us an expert)
+                       // timing beside the others' work
         cpu_us_ = pool_of->startup_cpu_us_;
       } else {
         const Card* c = nullptr;
@@ -294,9 +294,8 @@ bool CpuExperts::route() {
       }
       dec[size_t(M) * (max_n_ + 1) + n] = mode_ == Mode::All ? n : best;
     }
-    // Which row counts hand off at all is the startup measurement's: a drift's observed cost (b70-decode at one row:
-    // 106 -> 236-380 us an expert against PCIe's 232) turned one row off and a two-card plain step went 15.2 -> 22.2 ms
-    // (2026-12-03), while lists kept on ran 15.2 under the same observation. A drift re-splits the misses (dec) only.
+    // Which row counts hand off at all is the startup measurement's, never a drift's: the observed cost of a shared CPU
+    // says nothing about a row count that is off. A drift re-splits the misses (dec) only.
     on_[M] = mode_ == Mode::All || (mode_ == Mode::Adaptive && startup_cpu_us_[M] + h < p);
   }
   return was != on_;
@@ -330,8 +329,7 @@ void CpuExperts::decide(bool log) {
                  hi == kRows ? "" : ", read over PCIe above", costs.c_str());
   if (lo && isa_ == cpu::Isa::Avx512)
     std::fprintf(stderr,
-                 "experts: warning: host-RAM experts use the AVX-512 kernel, which has not yet been tested; if output "
-                 "looks wrong (garbage, wrong tokens), please report it and set B70_CPU_EXPERTS_AVX2=1 to use the AVX2 "
+                 "experts: host-RAM experts use the AVX-512 kernel (experimental); B70_CPU_EXPERTS_AVX2=1 selects the AVX2 "
                  "kernel\n");
 }
 

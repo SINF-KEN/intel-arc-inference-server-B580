@@ -214,7 +214,7 @@ def report(name, reqs, kind):
 
 
 # table (derived): ms a step at the edit / copy set's 8k / 32k / 64k / 99k keys. 16 / 32 / 64 rows
-# from the plan; 1 row (plain) interpolated from the measured 30.83 ms at 4,096, 34.92 at 32,768 and 49.78 at 150,000.
+# estimated; 1 row (plain) interpolated from the measured 30.83 ms at 4,096, 34.92 at 32,768 and 49.78 at 150,000.
 PRICE_TABLE = {'keys': [8192, 32768, 65536, 99000], '1': [31.4, 34.9, 39.1, 43.3],
                '16': [46, 59, 74, 92], '32': [70, 93, 123, 156], '64': [97, 144, 203, 270], 'replay': 0.086}
 VERIFY = (1.000, 1.040, 1.070, 1.100)   # b70-serve's mtp auto table: a verify of M = 1..4 rows, plain steps
@@ -486,7 +486,7 @@ def price_report(table, d):
 
 
 FN_TABLE = {'keys': [4096, 31400], 'clamp': True, '1': [20.88, 22.05], '16': [91.4, 75.0], '32': [148.8, 117.3],
-            '64': [263.6, 202.0], 'replay': 0.086}   # Flash-Next on `pp`: the 16 / 32-row verifies measured at 4k / 31k
+            '64': [263.6, 202.0], 'replay': 0.086}   # Flash-Next: the 16 / 32-row verifies measured at 4k / 31k
 # (the 64-row verify extends the 16 -> 32 slope, the replay is Qwen3.8's: derived); the plain step by rows, VERIFY_FN
 # the 2 / 3 / 4-row verifies in plain steps (2-row measured 1.06 / 0.93, 4-row 1.20 / 1.33, 3-row between: derived)
 VERIFY_FN = (1.000, 1.000, 1.130, 1.265)

@@ -1,10 +1,9 @@
 #!/bin/bash
-# tools/toolcall/a4_ref.sh - the A4 tool-call set and its CPU reference run for a MoE model
-# (Kolibri-1;
-# Qwen3.8-Flash-Next) - and for Qwen3.8 itself - from the repo (or worktree) root.
+# tools/toolcall/a4_ref.sh - the A4 tool-call set and its CPU reference run for a model (Kolibri-1,
+# Qwen3.8-Flash-Next, Inkling 2 Mini, Qwen3.8), from the repo (or worktree) root.
 #
-#   tools/toolcall/a4_ref.sh qwen set|ref|status    Qwen3.8's own A4 reference (the one r11.a4 / r75.gates score
-#                                                   against, A4_REF_DIR; the earlier one was lost): `set` copies
+#   tools/toolcall/a4_ref.sh qwen set|ref|status    Qwen3.8's own A4 reference
+#                                                   (A4_REF_DIR): `set` copies
 #                                                   the committed set tests/golden/toolcall (Qwen3.8's 36, the
 #                                                   set the engine runs) to $OUT/set; `ref` runs
 #                                                   oracle_generate.py --model qwen on the bf16 original
@@ -58,23 +57,22 @@
 #           AutoRound export (urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ: its int4 linears
 #           dequantised, the PLE table from <snapshot>/ple-int8/ or <snapshot>-ple-int8/ when present - the engine's format),
 #           384 new ids, in the oracle image's transformers 5.24. Q4_LAYERS=N truncates as the engine's --layers N (a test run;
-#           the A4 reference is the whole model). Prepared for the engine's A4 run on the
-#           whole model waits for it (validation row 34's r34.a4_ref makes the reference).
+#           the A4 reference is the whole model).
 #           Score with `score.py` (Qwen XML; 0 parse failures of the reference).
 # Then on the GPU machine: tools/toolcall/engine_generate.sh with the same set and N_NEW, and
-# tools/toolcall/score.py <dir> bf16 <engine runs> (validation rows 16 / 25).
+# tools/toolcall/score.py <dir> bf16 <engine runs>.
 #
 # Where it runs:
-#   the Mac  one container (image agnes-ref-img:latest - torch 2.14.1+cpu, transformers 5.15, g++ /
-#            ninja for stream.py's C++ dequant) capped at MEM (28g), like every Mac oracle run;
+#   macOS    one container (image agnes-ref-img:latest - torch 2.14.1+cpu, transformers 5.15, g++ /
+#            ninja for stream.py's C++ dequant) capped at MEM (28g);
 #            `ref` is DETACHED (docker run -d, name a4-ref-<model>): poll with `status`. Refuses
-#            while another container of that image runs (the Mac holds one 28 GB oracle at a
+#            while another container of that image runs (one 28 GB oracle at a
 #            time) unless FORCE=1. The checkpoint must be complete in the HF cache:
 #              uvx --from huggingface_hub hf download <repo>
 #   Linux    tools/oracle/run_in_container.sh (ORACLE_IMAGE); qwen4exp on the host's PYTHON (transformers 5.26, the
 #            image has 5.24) under the same cap; in the foreground (run it detached
-#            yourself): r16.a4_ref.
-# Batched (BATCH, default auto; BATCH=1 is the old one-scenario-at-a-time run): oracle_generate.py
+#            yourself).
+# Batched (BATCH, default auto; BATCH=1 runs one scenario at a time): oracle_generate.py
 # --batch runs up to BATCH scenarios through each layer together (layer-major), each layer's
 # weights dequantised once per pass for all of them, a finished scenario's slot refilled at once;
 # every sequence's arithmetic stays its own (no op sees two sequences), so the ids are bitwise the
@@ -88,7 +86,7 @@
 # NAME the container (a4-ref-<model>).
 #
 # Time: `set` minutes. `ref`:
-# Qwen3.8 (qwen, ESTIMATED from the test machine's fp32 rate and memory bandwidth, not measured): a prompt pass
+# Qwen3.8 (qwen, estimated for a 44-thread AVX2 CPU): a prompt pass
 # (960-2990 ids, mean ~1900) ~2-4 min, a decode step ~5-8 s (10 of 64 layers re-read, every bf16
 # weight upcast to fp32 per call), up to 384 steps a scenario - ~10-16 h the set, one scenario at a
 # time (the dense path does not batch).
@@ -111,7 +109,7 @@ case "$m" in
   *) sed -n '2,/^set -eu/p' "$0" | sed '$d' >&2; exit 2 ;;
 esac
 case "$step" in set | ref | status) ;; *) sed -n '2,/^set -eu/p' "$0" | sed '$d' >&2; exit 2 ;; esac
-if [ "$m" = qwen ] && [ "$step" = set ]; then   # Qwen3.8's own committed set: the one r11.a4's engine run reads
+if [ "$m" = qwen ] && [ "$step" = set ]; then   # Qwen3.8's own committed set, which the engine run reads
   OUT=${OUT:-${B70_DATA:?set B70_DATA, the data root}/oracle-out/$set_dir}
   mkdir -p "$OUT/set"
   cp tests/golden/toolcall/* "$OUT/set/"
@@ -275,7 +273,7 @@ if [ $mac = 0 ]; then   # Linux: the reference image, foreground
   exit "$rc"
 fi
 
-# The Mac: agnes-ref-img, capped, one oracle container at a time; OUT mounted as on Linux.
+# macOS: agnes-ref-img, capped, one oracle container at a time; OUT mounted as on Linux.
 mkdir -p "$OUT/set"
 IMAGE=${IMAGE:-agnes-ref-img:latest}
 MEM=${MEM:-28g}
@@ -300,7 +298,7 @@ if [ "$step" = set ]; then
     "$S" "$OUT/set" ${kw[@]+"${kw[@]}"}
   exit $?
 fi
-if [ "${FOREGROUND:-0}" = 1 ]; then   # attached: the caller holds the Mac's lock for the whole run
+if [ "${FOREGROUND:-0}" = 1 ]; then   # attached: the caller holds the machine's lock for the whole run
   "${run[@]}" --rm "$IMAGE" sh -c "$pre$cmd_ref $S $OUT/set $OUT --new-tokens $new >> $OUT/ref.log 2>&1 && echo done > $OUT/$done_file"
   exit $?
 fi

@@ -6,10 +6,10 @@
 // the slot's live GDN state - each hashed.
 //
 //   A   the session on slot 0 of an engine of several sequences (B1's): the reference. A one-slot engine binds the
-//       measured attention table, a pool its one form at every M (runtime/verify_attn.h, pool_attn), so they round
+//       own attention table, a pool its one form at every M (runtime/verify_attn.h, pool_attn), so they round
 //       apart by design.
 //   B1  a slot alone is A: in another engine of 4 sequences up to 16384 sharing a KV page pool of 20
-//       pages, the session in every slot gives A's record bitwise (slot 0 binds today's 8-state lists over
+//       pages, the session in every slot gives A's record bitwise (slot 0 binds the 8-state lists over
 //       its pages, a further slot its 4-state lists - the same kernels and arithmetic over its own state, session
 //       and KV).
 //   B2  isolation: slots 1 and 2 run the session in turn (one iteration each, alternating) - both give A's record,
@@ -36,7 +36,7 @@
 //       through the 8-row batched list alone (ids, candidates, head logits, scores), and at mixed K (3 3 1 1: 16 rows,
 //       3 1 5 2: 32, blocks packed into 8-row blocks) every block bitwise the same; (b) against each slot's own draft
 //       (KS 4): equal drafts, the candidates' score differences printed (the batched part's KS 1 sums against the lone
-//       KS 4: up to 0.11 measured, the 8-row list's own - (a) holds the 32-row pass to it); (c) the 32-row step
+//       KS 4: the 8-row list's own - (a) holds the 32-row pass to it); (c) the 32-row step
 //       (verify_rows 4 x K 7, the greedy commits, ONE rows projection at 32 rows) - each slot's ring rows against the
 //       same verify done alone, worst cosine >= 0.999 (B6's); (d) the batched session of the four slots, kIters
 //       iterations, against A's ids - the first difference printed (B7's).
@@ -44,7 +44,18 @@
 //       slots x K 3 and 4 slots x K 1 (and, with B8's pass, 4 slots x K 7), interleaved, medians of 15 rounds; the
 //       batched one in the lone draft's plain steps (0.217 at 4k, BENCHMARKS "the final form").
 //
-// usage: dflash_pool_test <target snapshot> <drafter> [--pool]   (cwd = the source tree; --pool: pool_main below)
+//   `--seqs N` (2..8): N sequences up to kCap sharing N x 8 pages - slot 0's own session (kSeqsIters iterations at K =
+//       3) is the reference; then every slot holds the prompt, slot q first runs q iterations on its own lists (the
+//       slots at different positions), then kSeqsIters steps of the served row step over all N: ONE batched draft
+//       (DFlashDrafter::draft_rows - past four requests its two groups and the pass over both; DSpine each request on
+//       its own list), verify_rows of every slot's block (K 7, or as many as the step's 32 rows give each), the greedy
+//       commits with their projection deferred to the next step; each slot's ids must be the reference's, bitwise.
+//
+//   `--pause`: a request paused in its answer and resumed through cli::SlotsEngine (pause_check.h).
+//   `--behind N` (1..8, the packed drafter): the next round's draft submitted behind the running row step
+//       (tests/runtime/behind_rounds.h) over N sequences, at the deepest K the step's rows give each and at K 1.
+//
+// usage: dflash_pool_test <target snapshot> <drafter> [--pool | --pause | --seqs N | --behind N]   (cwd = the source tree)
 // SKIP (77) when either checkpoint is missing.
 #include <algorithm>
 #include <array>
@@ -69,9 +80,11 @@
 #include "loader/dflash_repack.h"
 #include "loader/loader.h"
 #include "loader/snapshot.h"
+#include "runtime/behind_rounds.h"
 #include "runtime/control.h"
 #include "runtime/dflash/dflash_drafter.h"
 #include "runtime/engine.h"
+#include "runtime/pause_check.h"
 
 namespace {
 constexpr uint32_t kK = 3, kPrompt = 1998, kIters = 24;
@@ -607,6 +620,92 @@ bool b8(Rig& r, const std::vector<uint32_t>& prompt, const Record& ref) {
   return a && b && c;
 }
 
+// `--seqs N` (header)
+int seqs_main(l0::Context& ctx, const std::string& snap, const std::string& dsnap, const std::vector<uint32_t>& prompt,
+              uint32_t n) {
+  constexpr uint32_t kSeqsIters = 48;
+  if (n < 2 || n > runtime::SlotDims::kMaxSeqs)
+    throw std::runtime_error("--seqs 2.." + std::to_string(runtime::SlotDims::kMaxSeqs));
+  Rig r(ctx, snap, dsnap, std::vector<uint32_t>(n, kCap), n * runtime::kv_pages(kCap));
+  std::printf("%u sequences: %s\n", n, r.e->memory_line().c_str());
+  std::vector<uint32_t> ref;
+  {
+    start(r, 0, prompt);
+    for (uint32_t i = 0; i < kSeqsIters; ++i) iterate(r, ref);
+    r.e->flush_projection();
+  }
+  std::vector<std::vector<uint32_t>> ids(n);
+  for (uint32_t q = 0; q < n; ++q) {
+    start(r, q, prompt);
+    for (uint32_t i = 0; i < q; ++i) iterate(r, ids[q]);
+  }
+  // the step's rows shared: a slot's block of up to 8 (an int8 drafter's 8-row lists leave 8 slots none: plain rows)
+  const uint32_t most = std::min(7u, r.e->max_rows() / n - 1);
+  for (uint32_t it = 0; it < kSeqsIters; ++it) {
+    std::vector<runtime::TapDrafter::DraftRun> runs;
+    std::vector<runtime::Engine::Run> vr;
+    for (uint32_t q = 0; q < n; ++q) {
+      r.e->select(q);
+      const uint32_t k = std::min(most, r.e->max_verify_k());
+      if (k > 0) runs.push_back({q, k, 0.0f, 0});
+      vr.push_back({q, k});
+      ids[q].push_back(r.e->control()->cur_token[0]);
+    }
+    if (!runs.empty()) r.d->draft_rows(*r.e, runs);
+    std::vector<std::vector<uint32_t>> drafts;
+    for (uint32_t q = 0; q < n; ++q) {
+      const runtime::dflash::DFlashDraftOut& o = r.d->readback(q);
+      drafts.emplace_back();
+      for (uint32_t t = 0; t < vr[q].k; ++t) drafts.back().push_back(o.id(t));
+    }
+    r.e->verify_rows(vr);
+    const uint32_t* rid = r.e->rows_ids();
+    uint32_t r0 = 0;
+    for (uint32_t q = 0; q < n; ++q) {
+      const uint32_t k = vr[q].k;
+      uint32_t j = 0;
+      while (j < k && drafts[q][j] == rid[r0 + j]) ++j;
+      for (uint32_t t = 0; t < j; ++t) ids[q].push_back(drafts[q][t]);
+      r.e->select(q);
+      r.e->commit(j, rid[r0 + j], /*defer_projection=*/true);
+      r0 += k + 1;
+    }
+  }
+  r.e->flush_projection();
+  bool ok = true;
+  for (uint32_t q = 0; q < n; ++q) {
+    const size_t m = std::min(ids[q].size(), ref.size());
+    size_t same = 0;
+    while (same < m && ids[q][same] == ref[same]) ++same;
+    std::printf("seqs %u slot %u: %zu ids, the first %zu of %zu equal the reference's%s\n", n, q, ids[q].size(), same, m,
+                same == m ? " (all)" : " - PARTS");
+    ok &= same == m;
+  }
+  std::printf("seqs %u: %s\n", n, ok ? "PASS" : "FAIL");
+  return ok ? 0 : 1;
+}
+
+int behind_main(l0::Context& ctx, const std::string& snap, const std::string& dsnap, const std::vector<uint32_t>& prompt,
+                uint32_t n) {
+  Rig r(ctx, snap, dsnap, std::vector<uint32_t>(n, kCap), n == 1 ? 0 : n * runtime::kv_pages(kCap));
+  const std::vector<std::vector<uint32_t>> mixes = {std::vector<uint32_t>(n, std::min(7u, r.e->max_rows() / n - 1)),
+                                                    std::vector<uint32_t>(n, 1)};
+  using Runs = std::vector<runtime::TapDrafter::DraftRun>;
+  int bad = runtime::behind_rounds(
+      *r.e, n, mixes, r.d->ring_bytes(), model::Qwen35::kVocab, r.e->model().desc->vocab_used,
+      [&](uint32_t q) { r.e->prefill(std::vector<uint32_t>(prompt.begin() + 100 * q, prompt.begin() + 100 * q + 700)); },
+      [&](const Runs& d) { r.d->draft_rows(*r.e, d); }, [&](const Runs& d) { return r.e->draft_behind(d); },
+      [&](uint32_t q) -> const runtime::dflash::DFlashDraftOut& { return r.d->readback(q); });
+  if (n <= 2 && r.e->takes_trees(16))
+    bad += runtime::behind_trees(
+        *r.e, n, prompt, 700, model::Qwen35::kVocab,
+        [&](uint32_t q) { r.e->prefill(std::vector<uint32_t>(prompt.begin(), prompt.begin() + 700 + q)); },
+        [&](const Runs& d) { r.d->draft_rows(*r.e, d); }, [&](const Runs& d) { return r.e->draft_behind(d); },
+        [&](uint32_t q) -> const runtime::dflash::DFlashDraftOut& { return r.d->readback(q); });
+  std::printf("behind %u: %s\n", n, bad ? "FAIL" : "PASS");
+  return bad ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
   std::string snap, dsnap;
   try {
@@ -622,6 +721,16 @@ int main(int argc, char** argv) {
   l0::Context ctx(0);
   if (argc > 3 && std::string(argv[3]) == "--pool")
     return pool_main(ctx, snap, dsnap, prompt, std::vector<uint32_t>(all.begin(), all.begin() + 5000));
+  if (argc > 3 && std::string(argv[3]) == "--pause") {
+    Rig r(ctx, snap, dsnap, std::vector<uint32_t>(kSeqs, kCap), kPoolPages);
+    cli::SlotsEngine se(*r.e, r.e->model().desc->vocab_used, 7, false, false, runtime::Engine::kMaxRows, true);
+    const bool ok = pause_check::run(se, prompt, std::vector<uint32_t>(all.begin(), all.begin() + 700), 7);
+    std::printf("dflash_pool_test --pause: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+  }
+  if (argc > 4 && std::string(argv[3]) == "--seqs") return seqs_main(ctx, snap, dsnap, prompt, uint32_t(std::stoul(argv[4])));
+  if (argc > 4 && std::string(argv[3]) == "--behind")
+    return behind_main(ctx, snap, dsnap, prompt, uint32_t(std::stoul(argv[4])));
   bool ok = true;
 
   Record ref;
@@ -704,6 +813,20 @@ int main(int argc, char** argv) {
                 back ? "brought the ring back bitwise" : "DIFFERS", r.slot_hash(2) == s2 ? "unchanged" : "MOVED",
                 b4 ? "ok" : "WRONG");
     ok &= b4;
+    // the same snapshot with its copies beside slot 2's next iteration (Engine::snap_beside): the same bytes
+    l0::Mem st2(ctx, l0::MemKind::Host, st.size()), kv2(ctx, l0::MemKind::Host, kv.size());
+    r.e->select(1);
+    r.e->snap_beside(true);
+    r.e->save_state(st2.ptr());
+    r.e->save_kv(0, pos, kv2.ptr());
+    r.e->snap_beside(false);
+    r.e->select(2);
+    iterate(r, scratch);
+    r.e->snap_beside_wait();
+    const bool beside = std::memcmp(st.ptr(), st2.ptr(), r.e->state_bytes()) == 0 &&
+                        std::memcmp(kv.ptr(), kv2.ptr(), r.e->kv_bytes(pos)) == 0;
+    std::printf("B4 slot 1's snapshot beside slot 2's iteration: %s\n", beside ? "the same bytes" : "DIFFERS");
+    ok &= beside;
   }
 
   // --- B5 / B6: the batched draft and a row step, against each slot alone from the same state ------------------

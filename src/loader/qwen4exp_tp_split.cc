@@ -27,28 +27,30 @@ void range(std::vector<uint32_t>& out, uint32_t base, uint32_t width, uint32_t r
 
 size_t tile_at(uint32_t K8, uint32_t n, uint32_t k) { return ((size_t(n / 16) * K8 + k / 8) * 8 + k % 8) * 16 + n % 16; }
 
-// int4 layout 0 by columns / by K rows.
+// int4 layout 0 by columns / by K rows (the int8 export's layout 4 alike: a word 4 k instead of 8).
+uint32_t k_per_word(const model::GemvShape& s) { return s.layout == 4 ? 4u : 8u; }
 Q4HostWeight l0_cols(const Q4HostWeight& w, const std::vector<uint32_t>& cols, const model::GemvShape& card) {
-  const uint32_t K = w.shape.K, N = w.shape.N, n = uint32_t(cols.size());
-  require(card.K == K && card.N == n, "a column cut's shape");
+  const uint32_t K = w.shape.K, N = w.shape.N, n = uint32_t(cols.size()), kw = k_per_word(w.shape);
+  require(card.K == K && card.N == n && card.layout == w.shape.layout, "a column cut's shape");
   Q4HostWeight o;
   o.shape = card;
   o.kind = WeightKind::Int4;
-  o.words.resize(size_t(K / 8) * n);
+  o.words.resize(size_t(K / kw) * n);
   o.scales.resize(size_t(K / 64) * n);
-  for (uint32_t r = 0; r < K / 8; ++r)
+  for (uint32_t r = 0; r < K / kw; ++r)
     for (uint32_t j = 0; j < n; ++j) o.words[size_t(r) * n + j] = w.words[size_t(r) * N + cols[j]];
   for (uint32_t r = 0; r < K / 64; ++r)
     for (uint32_t j = 0; j < n; ++j) o.scales[size_t(r) * n + j] = w.scales[size_t(r) * N + cols[j]];
   return o;
 }
 Q4HostWeight l0_krows(const Q4HostWeight& w, uint32_t k0, uint32_t k, const model::GemvShape& card) {
-  const uint32_t N = w.shape.N;
-  require(card.K == k && card.N == N && k0 % 64 == 0 && k % 64 == 0, "a K cut's shape");
+  const uint32_t N = w.shape.N, kw = k_per_word(w.shape);
+  require(card.K == k && card.N == N && k0 % 64 == 0 && k % 64 == 0 && card.layout == w.shape.layout,
+          "a K cut's shape");
   Q4HostWeight o;
   o.shape = card;
   o.kind = WeightKind::Int4;
-  o.words.assign(w.words.begin() + size_t(k0 / 8) * N, w.words.begin() + size_t((k0 + k) / 8) * N);
+  o.words.assign(w.words.begin() + size_t(k0 / kw) * N, w.words.begin() + size_t((k0 + k) / kw) * N);
   o.scales.assign(w.scales.begin() + size_t(k0 / 64) * N, w.scales.begin() + size_t((k0 + k) / 64) * N);
   return o;
 }
@@ -66,7 +68,7 @@ Q4HostWeight cut(const Q4HostWeight& w, const model::GemvShape& card, const std:
 }
 
 // One expert's (or the shared expert's) gate||up and down halves, layout-1 blocks of `tile_u32`-word tiles (int4's
-// 136, an int3 layer's routed experts' 104).
+// 136, an int3 layer's routed experts' 104, the int8 export's 264).
 void l1_halves(const uint32_t* gu, const uint32_t* dn, const Qwen4ExpDesc& one, uint32_t I, uint32_t rank,
                uint32_t* gu_out, uint32_t* dn_out, uint32_t tile_u32 = kQ4TileU32) {
   const uint32_t H = one.hidden, nt = 2 * I / 16 / model::kQ4TpCards, ng = I / 64 / model::kQ4TpCards;
@@ -90,9 +92,11 @@ std::vector<uint32_t> q4_tp_columns(const Qwen4ExpDesc& one, Q4LinearId id, uint
       range(out, 2 * kq + v, v, rank);
       break;
     }
-    case Q4LinearId::GdnAb:   // the real columns: a (v-heads) | b (v-heads)
-      range(out, 0, one.gdn_v_heads, rank);
-      range(out, one.gdn_v_heads, one.gdn_v_heads, rank);
+    case Q4LinearId::GdnAb:   // the real columns, a (v-heads) | b (v-heads): card 0's a and b, then card 1's
+      for (uint32_t r = 0; r < model::kQ4TpCards; ++r) {
+        range(out, 0, one.gdn_v_heads, r);
+        range(out, one.gdn_v_heads, one.gdn_v_heads, r);
+      }
       break;
     case Q4LinearId::QsaQkvg:   // q||gate per q-head (512 each) | k | v (kv-heads x 256)
       range(out, 0, 2 * one.q_n(), rank);
@@ -197,7 +201,7 @@ Q4HostLayer q4_tp_layer(const Qwen4ExpDesc& one, uint32_t layer, const Q4HostLay
   // The routed experts: each block's halves at the card's block offsets.
   const size_t gu1 = q4_gate_up_block_bytes(one, layer) / 4, dn1 = q4_down_block_bytes(one, layer) / 4;
   const size_t guc = q4_gate_up_block_bytes(card, layer) / 4, dnc = q4_down_block_bytes(card, layer) / 4;
-  const uint32_t tile_u32 = one.forms.int3(layer) ? kQ4Tile3U32 : kQ4TileU32;
+  const uint32_t tile_u32 = one.forms.int8() ? kQ4Tile8U32 : one.forms.int3(layer) ? kQ4Tile3U32 : kQ4TileU32;
   require(full.gate_up.size() == gu1 * one.experts && full.down.size() == dn1 * one.experts,
           "the one-card layer holds every expert's blocks");
   o.gate_up.resize(guc * one.experts);
@@ -206,13 +210,14 @@ Q4HostLayer q4_tp_layer(const Qwen4ExpDesc& one, uint32_t layer, const Q4HostLay
     l1_halves(&full.gate_up[e * gu1], &full.down[e * dn1], one, one.moe_inter, rank, &o.gate_up[e * guc],
               &o.down[e * dnc], tile_u32);
   });
-  // The shared expert: the experts' cuts (int4 layout-1 blocks).
+  // The shared expert: the experts' cuts (int4 layout-1 blocks, the int8 export's 264-u32 ones).
   const size_t sg1 = q4_shared_gate_up_bytes(one), sgc = q4_shared_gate_up_bytes(card);
   o.shared.assign(sgc + q4_shared_down_bytes(card), 0);
   o.shared_gate_up = sgc;
   l1_halves(reinterpret_cast<const uint32_t*>(full.shared.data()),
             reinterpret_cast<const uint32_t*>(full.shared.data() + sg1), one, one.shared_inter, rank,
-            reinterpret_cast<uint32_t*>(o.shared.data()), reinterpret_cast<uint32_t*>(o.shared.data() + sgc));
+            reinterpret_cast<uint32_t*>(o.shared.data()), reinterpret_cast<uint32_t*>(o.shared.data() + sgc),
+            one.forms.int8() ? kQ4Tile8U32 : kQ4TileU32);
   const Q4LayerBytes want = q4_layer_bytes(card, layer), got = o.bytes();
   require(got.total() == want.total() && got.experts() == want.experts() && got.shared() == want.shared(),
           "layer " + std::to_string(layer) + "'s card bytes are not q4_layer_bytes(q4_tp_card)'s");

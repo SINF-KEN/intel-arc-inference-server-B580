@@ -1,4 +1,4 @@
-// review: tp.cl's crossing on the two cards against prep_res_fold - no checkpoint.
+// tp.cl's crossing on the two cards against prep_res_fold - no checkpoint.
 //
 //   slices  one-card partials P [4][1][5120] (fp32, random) and a residual row; card r holds slices 2 r, 2 r + 1. Each
 //           card's list: the residual restored, tp_send (its two slices into the other card's landing), tp_res_fold.

@@ -50,7 +50,7 @@ class SafetensorsSet {
   explicit SafetensorsSet(const std::string& snapshot_dir);
   // `single_file_ok` also opens a directory with no index and one `model.safetensors` (every published
   // DFlash drafter ships that way): its header is the manifest. Without it - every target loader - a missing index
-  // is the error it always was.
+  // is an error.
   SafetensorsSet(const std::string& snapshot_dir, bool single_file_ok);
   // A file every tensor of which the index maps to names `skip` holds for is never opened (it may be missing): its
   // tensors are left out of tensors(). Tensors `skip` holds for in other files stay in.
@@ -63,14 +63,14 @@ class SafetensorsSet {
   std::vector<FileRange> ranges(const std::vector<const TensorInfo*>& ts) const;
   // Reads `r` into the page cache - `readers` threads, 8 MiB preads - and returns the bytes read. A loader that walks
   // the checkpoint tensor by tensor then faults on cached pages instead of waiting on the disk a page fault at a time
-  // (MADV_SEQUENTIAL's readahead alone read a Flash-Next checkpoint at ~0.3 GB/s from a disk that reads 1.1 GB/s).
+  // (MADV_SEQUENTIAL's readahead alone does not reach the disk's rate).
   size_t read_ahead(const std::vector<FileRange>& r, unsigned readers) const;
   // Copies tensor `t`'s bytes to `dst` straight from the disk (O_DIRECT, 8 MiB aligned reads through a bounce buffer
   // a reader; buffered preads where the file system refuses O_DIRECT) on `readers` threads: no page cache is filled
   // and no copy of the mapping faulted in a page at a time.
   void read_into(const TensorInfo& t, void* dst, unsigned readers) const;
   // Reads `r` straight from the disk into the mapping: each range's whole pages are replaced by anonymous memory that
-  // O_DIRECT reads fill (`readers` threads, 8 MiB reads: 1.4-1.5 GB/s from the box's disk against 0.9-1.1 for buffered
+  // O_DIRECT reads fill (`readers` threads, 8 MiB reads: faster than buffered
   // preads), its partial end pages go through the page cache. The mapping shows the file's
   // bytes either way; a range's whole pages read as zeros only until this returns, so nothing may read them meanwhile.
   // Where the file system refuses O_DIRECT, read_ahead's buffered reads. Returns the bytes read.
@@ -101,9 +101,8 @@ class SafetensorsSet {
 
 // The checkpoint read one layer ahead of the repack: layer l + 1's tensors (`prefix` + "layers.<l>.") are read from
 // the disk into the mapping (SafetensorsSet::read_mapped, kReaders O_DIRECT readers) while layer l is repacked, and
-// layer l - 1's memory is given back to the file once layer l's read is in. Before it Flash-Next's repack read the
-// mappings a page fault at a time (0.3 GB/s), then through the page cache with buffered preads (0.5-0.9 GB/s beside
-// the PLE table's reads). Nothing may read layer l's tensors before before(l) returns.
+// layer l - 1's memory is given back to the file once layer l's read is in: neither the repack's page faults nor
+// buffered preads keep up with the disk. Nothing may read layer l's tensors before before(l) returns.
 class LayerReadAhead {
  public:
   static constexpr unsigned kReaders = 4;

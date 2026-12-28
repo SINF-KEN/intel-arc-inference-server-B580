@@ -374,18 +374,18 @@ AudioEncoder::Encoded AudioEncoder::encode(std::span<const uint16_t> features, u
   }
   tap(*x_);
 
-  // the projector: LayerNorm into y, linear_1 + GELU into p1, linear_2 + bias over p1
+  // the projector: LayerNorm into y, linear_1 + GELU into p1, linear_2 + bias into the clip's own buffer
+  Encoded out;
+  out.n = n;
+  out.rows = std::make_shared<const l0::Mem>(ctx_, l0::MemKind::Device, size_t(n) * OUT * 2);
   stage("proj");
   go(ka::ln_variant(), "vis_ln", n, 1, 1,
      {PtrArg(x_->ptr()), PtrArg(ln_w_->ptr()), PtrArg(ln_b_->ptr()), PtrArg(y_->ptr())});
   linear(*proj1_, y_->ptr(), n, part_->ptr());
   epi(kv::Epi::GeluErf, *part_, OUT, *proj_bias_[0], p1_->ptr(), OUT, n);
   linear(*proj2_, p1_->ptr(), n, part_->ptr());
-  epi(kv::Epi::Bias, *part_, OUT, *proj_bias_[1], p1_->ptr(), OUT, n);
+  epi(kv::Epi::Bias, *part_, OUT, *proj_bias_[1], out.rows->ptr(), OUT, n);
   cx_.wait();
-  Encoded out;
-  out.rows.resize(size_t(n) * OUT);
-  l0::CmdList::immediate(ctx_).copy(out.rows.data(), p1_->ptr(), out.rows.size() * 2);
   out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   const auto metrics = cx_.take_launch_metrics();
   for (size_t i = 0, st = 0; i < metrics.each.size(); ++i) {

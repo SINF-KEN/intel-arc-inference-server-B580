@@ -278,13 +278,13 @@ inline std::vector<loader::Q4PleHistory> ple_ids_chunk(const uint32_t* ids, uint
 // q4_pf_ple_gate for one row: q4ref::ple_block's chain up to the gated value and its conv norm. H [10240] (read
 // only), kv [12800] the key||value GEMM's fp32 row; gated / gn [10240] out.
 inline q4ref::PleTrace ple_gate_row(const uint16_t* H, const float* kv, const float* wk, const float* wq, const float* wc,
-                                    uint16_t* gated, uint16_t* gn) {
-  const uint32_t HN = q4ref::kHcN, D = q4ref::kHidden;
+                                    uint16_t* gated, uint16_t* gn, const q4ref::Shape& z = q4ref::Shape{}) {
+  const uint32_t HN = z.hc_n(), D = z.hidden;
   q4ref::PleTrace t;
   std::vector<uint16_t> key(HN), keyn(HN), qn(HN);
   for (uint32_t c = 0; c < HN; ++c) key[c] = rne(kv[c]);
-  q4ref::grouped_norm(key.data(), wk, keyn.data());
-  q4ref::grouped_norm(H, wq, qn.data());
+  q4ref::grouped_norm(key.data(), wk, keyn.data(), D);
+  q4ref::grouped_norm(H, wq, qn.data(), D);
   const uint16_t eps_b = rne(1e-6f);
   for (uint32_t s = 0; s < q4ref::kHc; ++s) {
     std::vector<float> red(256, 0.0f);
@@ -295,7 +295,7 @@ inline q4ref::PleTrace ple_gate_row(const uint16_t* H, const float* kv, const fl
     }
     for (uint32_t stride = 128; stride > 0; stride >>= 1)
       for (uint32_t i = 0; i < stride; ++i) red[i] += red[i + stride];
-    const float sb = rf(rf(red[0]) / q4ref::kSqrtHidden);
+    const float sb = rf(rf(red[0]) / z.sqrt_hidden());
     const float a = std::fabs(sb);
     const float c = a < f32(eps_b) ? f32(eps_b) : a;
     const float r = rf(std::sqrt(c));
@@ -306,14 +306,14 @@ inline q4ref::PleTrace ple_gate_row(const uint16_t* H, const float* kv, const fl
     t.sg[s] = sg;
     for (uint32_t k = 0; k < D; ++k) gated[s * D + k] = rne(sg * rf(kv[HN + k]));
   }
-  q4ref::grouped_norm(gated, wc, gn);
+  q4ref::grouped_norm(gated, wc, gn, D);
   return t;
 }
 // q4_pf_ple_conv for one row: hist[3] the normed gated rows of p - 9, p - 6, p - 3 (null: before position 0), gn
 // the row's own; H += rne(gated + rne(silu(rne(sum_t w[c][t] x_t)))) (one fma chain, t ascending).
 inline void ple_conv_row(uint16_t* H, const uint16_t* gated, const uint16_t* gn, const uint16_t* const hist[3],
-                         const float* taps) {
-  for (uint32_t c = 0; c < q4ref::kHcN; ++c) {
+                         const float* taps, const q4ref::Shape& z = q4ref::Shape{}) {
+  for (uint32_t c = 0; c < z.hc_n(); ++c) {
     const float xs[4] = {hist[0] ? f32(hist[0][c]) : 0.0f, hist[1] ? f32(hist[1][c]) : 0.0f,
                          hist[2] ? f32(hist[2][c]) : 0.0f, f32(gn[c])};
     float acc = 0.0f;
@@ -327,12 +327,13 @@ inline void ple_conv_row(uint16_t* H, const uint16_t* gated, const uint16_t* gn,
 // the conv ring's slot (p - 3k) % 16), then the rings - the last min(16, C) rows' gn and ids. H [C][10240] in / out,
 // kv [C][12800], ring [16][10240], id_ring [16].
 inline void ple_chunk(uint16_t* H, const float* kv, const uint32_t* ids, uint32_t pos, uint32_t C, const float* wk,
-                      const float* wq, const float* wc, const float* taps, uint16_t* ring, uint32_t* id_ring) {
-  const uint32_t HN = q4ref::kHcN, R = q4ref::kPleRing;
+                      const float* wq, const float* wc, const float* taps, uint16_t* ring, uint32_t* id_ring,
+                      const q4ref::Shape& z = q4ref::Shape{}) {
+  const uint32_t HN = z.hc_n(), R = q4ref::kPleRing;
   std::vector<uint16_t> gated(size_t(C) * HN), gn(size_t(C) * HN);
   for (uint32_t m = 0; m < C; ++m)
-    ple_gate_row(H + size_t(m) * HN, kv + size_t(m) * (HN + q4ref::kHidden), wk, wq, wc, gated.data() + size_t(m) * HN,
-                 gn.data() + size_t(m) * HN);
+    ple_gate_row(H + size_t(m) * HN, kv + size_t(m) * (HN + z.hidden), wk, wq, wc, gated.data() + size_t(m) * HN,
+                 gn.data() + size_t(m) * HN, z);
   for (uint32_t m = 0; m < C; ++m) {
     const uint32_t p = pos + m;
     const uint16_t* hist[3];
@@ -342,7 +343,7 @@ inline void ple_chunk(uint16_t* H, const float* kv, const uint32_t* ids, uint32_
       else if (p - back >= pos) hist[t] = gn.data() + size_t(p - back - pos) * HN;
       else hist[t] = ring + size_t((p - back) % R) * HN;
     }
-    ple_conv_row(H + size_t(m) * HN, gated.data() + size_t(m) * HN, gn.data() + size_t(m) * HN, hist, taps);
+    ple_conv_row(H + size_t(m) * HN, gated.data() + size_t(m) * HN, gn.data() + size_t(m) * HN, hist, taps, z);
   }
   for (uint32_t m = C > R ? C - R : 0; m < C; ++m) {
     std::copy(gn.begin() + size_t(m) * HN, gn.begin() + size_t(m + 1) * HN, ring + size_t((pos + m) % R) * HN);

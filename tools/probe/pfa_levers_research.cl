@@ -1,19 +1,18 @@
-// pfa_levers_research - the lever arms of docs/12-kernels.md ("How the prefill kernels got here").
+// pfa_levers_research - prefill flash attention with switchable parts.
 // PROBE-ONLY and NOT BUILT: no CMake target, no runtime binding. Same entry (`pfa`),
 // arguments, layouts and launch as tools/probe/probe_flash_attn.cl, so it runs through
 // the unchanged probe_flash_attn harness: copy it over probe_flash_attn.cl and list the
 // arms ("KT RPW HPW QREG") in tools/probe/CMakeLists.txt's PFA foreach and in `kArms`.
-// QREG here is a LEVER BITMASK, not "Q held in registers" (Q is always re-read per tile):
+// QREG here is a BITMASK, not "Q held in registers" (Q is always re-read per tile):
 //   bit0 DM   per-element causal mask only on tiles that cross the diagonal / depth
 //   bit1 E2   native_exp2 with ATTN_SCALE*log2(e) folded (IGC emits one math.exp; `exp`
 //             emits two plus a range-split sequence, which is what spills 77 GRF)
-//   bit2 LR   FA-4 conditional O rescale (only when some row max grew by > 8, log2 units)
+//   bit2 LR   conditional O rescale (only when some row max grew by > 8, log2 units)
 //   bit3 CVT  hardware float->bf16 RNE (intel_convert_bfloat16_as_ushort)
 //   bit4 RV   reverse row-block order (heaviest causal work dispatched first)
 //   bit5 DS   deferred row sums (per-lane partials, one reduction after the loop)
 //   bit6 KL   K via transpose_32b_32r8x1c; its register layout is NOT the one assumed
-//             below -- measured cos 0.15..0.24, FAIL. Kept only as that record.
-// Measured winner: KT=64 RPW=8 HPW=6 QREG=2 (exp2 + 6-sub-group work-groups).
+//             below: the output is wrong (cos 0.15..0.24).
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #ifndef QREG

@@ -1,6 +1,4 @@
 // dflash_verify_kv8_test - the DFlash verify at M = 2..8 on the int8 KV cache against the plain M = 1 path
-// (2026-11-13: dflash_gpu_kv8_test t1_define-rotation K = 7 picked id 248068 at generated id 200 where the plain
-// int8 row and the int8-simulating f32 judge pick 248046 by 34.6 bf16 ulps).
 //
 // The engine (int8 head, int8 drafter, --kv-cache int8) runs the plain greedy loop (verify(0) + commit) and the
 // DFlash greedy loop (draft(K) -> verify(K) -> the longest agreeing prefix -> commit) from the same prefill, with the
@@ -11,8 +9,8 @@
 //      the M = 2..8 int8 writer (attn_prep_M<M>_KV8), v2's int8 pair at M rows, the multi-row GDN step and the
 //      commit; a difference prints the K and the first differing byte of the save_kv() image.
 //   A  (recorded) the production rule, v2 with gemm_sm, DPAS with gemv, DPAS with gemm_sm at K = 3..7: the first
-//      difference against the plain stream and the plain row's margin there - the two approximations the 2026-11-03 decision
-//      covers (judged by the f32 judge in dflash_gpu_kv8_test, not here).
+//      difference against the plain stream and the plain row's margin there (judged by the f32 judge in
+//      dflash_gpu_kv8_test, not here).
 // Prompts: tests/golden/toolcall/t1_define-rotation.ids (960 ids, 256 generated) and tests/golden/prompts/long32k.ids
 // cut to 32000 (64 generated).
 //

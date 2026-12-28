@@ -1,12 +1,18 @@
 #include "server/structured_output.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <map>
+#include <print>
 #include <set>
+#include <tuple>
+
+#include "server/toolcall.h"
 
 namespace server {
 namespace {
 
+using json = nlohmann::json;
 using ojson = nlohmann::ordered_json;
 using grammar::ByteSet;
 using grammar::Elem;
@@ -16,6 +22,21 @@ constexpr uint32_t kInf = UINT32_MAX;
 // The longest bounded repetition built out (minLength, maxItems, ...): a larger bound in a strict schema is refused, in
 // one that is not strict it is read as no bound.
 constexpr uint32_t kMaxBound = 10000;
+// A strict tool's raw text parameter (Qwen XML) with a length limit takes a rule for every character and every byte
+// of the text that closes it, shared by a tool's parameters of the same limits: limits up to this many characters are
+// enforced, while the grammar is below kRawRules.
+constexpr uint32_t kRawBound = 1024;
+constexpr size_t kRawRules = 100000;
+// A schema from a client is bounded, strict or not. Schemas inside schemas, a "$ref"'s target inside the schema that
+// names it, are read this deep on the call stack.
+constexpr uint32_t kMaxDepth = 512;
+// The size of the grammar: its rules (a string or array with an upper bound costs one a character or item, strings of
+// the same bounds share theirs) and the elements of their alternatives (a string's lower bound costs one a character).
+constexpr size_t kMaxRules = 250000;
+constexpr size_t kMaxElements = 2000000;
+// The values, branches or members a schema may let the answer choose from at one place: each is an open stack of the
+// matcher, which keeps no state of more than kMaxStacks (the room left is for what may stand beside the value).
+constexpr size_t kMaxChoices = grammar::Matcher::kMaxStacks - 1024;
 
 // Keywords that constrain a value which the grammar does not enforce.
 const std::set<std::string> kUnsupported = {
@@ -47,6 +68,9 @@ class Compiler {
   uint32_t literal_alts(const std::vector<std::string>& texts);
   // Bytes up to and including `stop` (which they never hold before it).
   uint32_t until(const std::string& stop);
+  // The same, the text before `stop` being `min`..`max` characters (max kInf: no upper bound); kNoRule where that would
+  // take the grammar past kRawRules.
+  uint32_t until_bounded(const std::string& stop, uint32_t min, uint32_t max);
   [[noreturn]] void refuse(const std::string& at, const std::string& what) const {
     throw SchemaError(where_ + (at.empty() ? "" : at) + ": " + what);
   }
@@ -72,6 +96,11 @@ class Compiler {
   }
 
  private:
+  uint32_t build(const ojson& s, const std::string& at);   // value() inside its limits
+  void choices(size_t n, const std::string& at, const char* what) const {
+    if (n > kMaxChoices)
+      refuse(at, std::string("\"") + what + "\" holds more than " + std::to_string(kMaxChoices) + " entries");
+  }
   uint32_t string_rule(uint32_t min, uint32_t max);
   uint32_t chr();
   uint32_t number();
@@ -86,9 +115,12 @@ class Compiler {
   const ojson& root_;
   bool strict_;
   std::string where_;
-  uint32_t ws_ = Grammar::kNoRule, chr_ = Grammar::kNoRule, string_ = Grammar::kNoRule, number_ = Grammar::kNoRule,
+  uint32_t depth_ = 0;   // the schemas value() is inside of
+  uint32_t ws_ = Grammar::kNoRule, chr_ = Grammar::kNoRule, number_ = Grammar::kNoRule,
            integer_ = Grammar::kNoRule, any_ = Grammar::kNoRule, any_object_ = Grammar::kNoRule;
   std::map<std::string, uint32_t> refs_;
+  std::map<std::pair<uint32_t, uint32_t>, uint32_t> strings_;   // by (minLength, maxLength)
+  std::map<std::tuple<std::string, uint32_t, uint32_t>, uint32_t> raw_;   // until_bounded's, by its arguments
   std::map<uint32_t, uint32_t> ws_n_;
 };
 
@@ -167,10 +199,10 @@ uint32_t Compiler::chr() {
 }
 
 uint32_t Compiler::string_rule(uint32_t min, uint32_t max) {
-  if (min == 0 && max == kInf && string_ != Grammar::kNoRule) return string_;
+  if (const auto it = strings_.find({min, max}); it != strings_.end()) return it->second;
   const uint32_t chars = repeat({Grammar::ref(chr())}, min, max, {});
   const uint32_t r = g_.seq({g_.byte('"'), Grammar::ref(chars), g_.byte('"')});
-  if (min == 0 && max == kInf) string_ = r;
+  strings_[{min, max}] = r;
   return r;
 }
 
@@ -238,6 +270,67 @@ uint32_t Compiler::until(const std::string& stop) {
   return rules[0];
 }
 
+uint32_t Compiler::until_bounded(const std::string& stop, uint32_t min, uint32_t max) {
+  if (const auto it = raw_.find({stop, min, max}); it != raw_.end()) return it->second;
+  // until()'s KMP over `stop`, with the characters counted: rule (i, k) is `i` characters read (past `top` they are
+  // no longer counted), the last `k` of them the stop's first k bytes - text only if the stop does not follow, so the
+  // text so far is i - k characters and, once the stop is whole, i - m. A character is one UTF-8 character.
+  const size_t m = stop.size();
+  std::vector<size_t> fail(m + 1, 0);
+  for (size_t i = 1, k = 0; i < m; ++i) {
+    while (k > 0 && stop[i] != stop[k]) k = fail[k];
+    if (stop[i] == stop[k]) ++k;
+    fail[i + 1] = k;
+  }
+  const auto delta = [&](size_t k, char c) {
+    while (k > 0 && (k == m || stop[k] != c)) k = fail[k];
+    return stop[k] == c ? k + 1 : 0;
+  };
+  const uint32_t top = (max == kInf ? min : max) + static_cast<uint32_t>(m);
+  if (g_.rules() + (m + 1) * (size_t(top) + 1) > kRawRules) return Grammar::kNoRule;
+  std::map<std::pair<uint32_t, size_t>, uint32_t> rules;
+  std::vector<std::pair<uint32_t, size_t>> todo;
+  const auto rule = [&](uint32_t i, size_t k) {
+    const auto [it, fresh] = rules.try_emplace({i, k}, 0);
+    if (fresh) {
+      it->second = g_.add_rule();
+      todo.emplace_back(i, k);
+    }
+    return it->second;
+  };
+  const uint32_t first = rule(0, 0);
+  const Elem cont = g_.bytes(range(0x80, 0xBF));
+  while (!todo.empty()) {
+    const auto [i, k] = todo.back();
+    todo.pop_back();
+    const uint32_t r = rules.at({i, k});
+    const uint32_t read = std::min(i + 1, top);
+    const auto fits = [&](size_t pending) { return max == kInf || read - pending <= max; };   // the text so far
+    // (a state that can neither end - its text is short of `min` - nor take its pending bytes as text - they would
+    // pass `max` - is not opened)
+    const auto open = [&](size_t pending) {
+      return fits(pending) && (read - pending >= min || max == kInf || read <= max);
+    };
+    // the ASCII bytes by the stop's state each leads to
+    std::map<size_t, ByteSet> by_next;
+    for (int b = 0; b < 0x80; ++b) by_next[delta(k, static_cast<char>(b))].set(static_cast<size_t>(b));
+    for (const auto& [next, set] : by_next) {
+      if (next == m) {
+        if (read >= m + min && fits(m)) g_.alt(r, {g_.bytes(set)});
+      } else if (open(next)) {
+        g_.alt(r, {g_.bytes(set), Grammar::ref(rule(read, next))});
+      }
+    }
+    if (!open(0)) continue;
+    const Elem on = Grammar::ref(rule(read, 0));
+    g_.alt(r, {g_.bytes(range(0xC2, 0xDF)), cont, on});
+    g_.alt(r, {g_.bytes(range(0xE0, 0xEF)), cont, cont, on});
+    g_.alt(r, {g_.bytes(range(0xF0, 0xF4)), cont, cont, cont, on});
+  }
+  raw_[{stop, min, max}] = first;
+  return first;
+}
+
 uint32_t Compiler::any_value() {
   if (any_ != Grammar::kNoRule) return any_;
   any_ = g_.add_rule();
@@ -282,6 +375,21 @@ uint32_t Compiler::ref(const std::string& r, const std::string& at) {
 }
 
 uint32_t Compiler::value(const ojson& s, const std::string& at) {
+  struct Inside {
+    explicit Inside(uint32_t& d) : depth(d) { ++depth; }
+    ~Inside() { --depth; }
+    uint32_t& depth;
+  } inside(depth_);
+  if (depth_ > kMaxDepth) refuse(at, "the schema nests more than " + std::to_string(kMaxDepth) + " schemas deep");
+  const uint32_t rule = build(s, at);
+  if (g_.rules() > kMaxRules || g_.elements() > kMaxElements)
+    refuse(at, "the schema is too large: its grammar has more than " + std::to_string(kMaxRules) + " rules or " +
+               std::to_string(kMaxElements) + " elements (a bounded string or array takes one for each character or "
+               "item of its bounds)");
+  return rule;
+}
+
+uint32_t Compiler::build(const ojson& s, const std::string& at) {
   if (s.is_boolean()) {
     if (!s.get<bool>()) {
       if (strict_) refuse(at, "the schema false allows no value");
@@ -293,6 +401,7 @@ uint32_t Compiler::value(const ojson& s, const std::string& at) {
     if (kUnsupported.contains(key)) {
       unsupported(at, key);
       if (key == "oneOf" && v.is_array()) {   // not strict: read as anyOf
+        choices(v.size(), at, "oneOf");
         const uint32_t r = g_.add_rule();
         for (size_t i = 0; i < v.size(); ++i) g_.alt(r, {Grammar::ref(value(v[i], at + "/oneOf/" + std::to_string(i)))});
         return r;
@@ -305,12 +414,14 @@ uint32_t Compiler::value(const ojson& s, const std::string& at) {
   if (const auto it = s.find("const"); it != s.end()) return literal_alts({it->dump()});
   if (const auto it = s.find("enum"); it != s.end()) {
     if (!it->is_array() || it->empty()) refuse(at, "\"enum\" must be a non-empty array");
+    choices(it->size(), at, "enum");
     std::vector<std::string> texts;
     for (const ojson& v : *it) texts.push_back(v.dump());
     return literal_alts(texts);
   }
   if (const auto it = s.find("anyOf"); it != s.end()) {
     if (!it->is_array() || it->empty()) refuse(at, "\"anyOf\" must be a non-empty array");
+    choices(it->size(), at, "anyOf");
     const uint32_t r = g_.add_rule();
     for (size_t i = 0; i < it->size(); ++i)
       g_.alt(r, {Grammar::ref(value((*it)[i], at + "/anyOf/" + std::to_string(i)))});
@@ -375,6 +486,7 @@ uint32_t Compiler::object(const ojson& s, const std::string& at) {
   std::vector<Member> members;
   if (const auto it = s.find("properties"); it != s.end()) {
     if (!it->is_object()) refuse(at, "\"properties\" must be an object");
+    choices(it->size(), at, "properties");
     for (const auto& [key, sub] : it->items())
       members.push_back({key, value(sub, at + "/properties/" + key), required.contains(key)});
   }
@@ -452,43 +564,23 @@ uint32_t Compiler::array(const ojson& s, const std::string& at) {
   }
   if (item == Grammar::kNoRule && min > prefix.size()) refuse(at, "\"minItems\" is more than the items allowed");
   const std::vector<Elem> sep = {Grammar::ref(ws()), g_.byte(','), Grammar::ref(ws())};
-  // tail(j): elements j.. (1-based), element j after a separator when j > 1
+  // body: elements j.. (1-based), element j after a separator when j > 1, built from the last one back
   const uint32_t p = static_cast<uint32_t>(prefix.size());
-  std::map<uint32_t, uint32_t> built;
-  uint32_t loop = Grammar::kNoRule;   // the unbounded tail past the prefix and min: (sep item)*
-  const auto tail = [&](auto&& self, uint32_t j) -> uint32_t {
-    if (j > max || (j > p && item == Grammar::kNoRule)) return g_.seq({});
-    if (j > p && j > min && max == kInf && j > 1) {
-      if (loop == Grammar::kNoRule) loop = opt_chain({sep[0], sep[1], sep[2], Grammar::ref(item)}, kInf);
-      return loop;
-    }
-    if (const auto it = built.find(j); it != built.end()) return it->second;
+  const uint32_t last = item == Grammar::kNoRule ? std::min(max, p) : max == kInf ? std::max({p, min, 1u}) : max;
+  // past the last: nothing, or without an upper bound (sep item)*
+  uint32_t body = item != Grammar::kNoRule && max == kInf
+                      ? opt_chain({sep[0], sep[1], sep[2], Grammar::ref(item)}, kInf)
+                      : g_.seq({});
+  for (uint32_t j = last; j > 0; --j) {
     std::vector<Elem> e;
     if (j > 1) e = sep;
     e.push_back(Grammar::ref(j <= p ? prefix[j - 1] : item));
-    e.push_back(Grammar::ref(self(self, j + 1)));
-    const uint32_t r = g_.add_rule();
-    g_.alt(r, e);
-    if (j > min) g_.alt(r, {});
-    built[j] = r;
-    return r;
-  };
-  const uint32_t body = tail(tail, 1);
-  return g_.seq({g_.byte('['), Grammar::ref(ws()), Grammar::ref(body), Grammar::ref(ws()), g_.byte(']')});
-}
-
-// A schema's type is a plain string (string, or string | null): Qwen XML writes such a parameter as raw text.
-bool string_typed(const ojson& s) {
-  if (!s.is_object() || !s.contains("type")) return false;
-  const ojson& t = s.at("type");
-  if (t.is_string()) return t == "string";
-  if (!t.is_array() || t.empty()) return false;
-  bool has = false;
-  for (const ojson& x : t) {
-    if (x == "string") has = true;
-    else if (x != "null") return false;
+    e.push_back(Grammar::ref(body));
+    body = g_.add_rule();
+    g_.alt(body, e);
+    if (j > min) g_.alt(body, {});
   }
-  return has;
+  return g_.seq({g_.byte('['), Grammar::ref(ws()), Grammar::ref(body), Grammar::ref(ws()), g_.byte(']')});
 }
 
 const ojson* tool_function(const ojson& tool) {
@@ -503,36 +595,84 @@ const ojson& tool_parameters(const ojson& fn) {
   return fn.contains("parameters") ? fn.at("parameters") : kEmpty;
 }
 
-// Qwen XML: one strict tool's parameters, each `<parameter=KEY>\nVALUE\n</parameter>\n` in the schema's order.
-uint32_t qwen_params(Compiler& c, Grammar& g, const ojson& params, const std::string& at) {
+// How a call writes a parameter: the texts around its name, and the one that closes its value.
+struct ParamSyntax {
+  std::string open, named, close;
+  bool escaped = false;   // the name's & < > " ' as entities
+};
+const ParamSyntax kQwenParam = {"<parameter=", ">\n", "\n</parameter>"};
+const ParamSyntax kMuseParam = {"<atem:parameter name=\"", "\">", "</atem:parameter>", true};
+
+std::string attribute(const std::string& name) {
+  std::string out;
+  for (const char ch : name) {
+    switch (ch) {
+      case '&': out += "&amp;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '"': out += "&quot;"; break;
+      case '\'': out += "&#39;"; break;
+      default: out += ch;
+    }
+  }
+  return out;
+}
+
+// One strict tool's parameters, each written as `syntax` has it and a newline, in the schema's order. With `tool` (its
+// name) the log names each parameter with a length limit that is not enforced.
+uint32_t call_params(Compiler& c, Grammar& g, const ojson& params, const std::string& at, const ParamSyntax& syntax,
+                     const std::string& tool = "") {
   if (!params.is_object()) c.refuse(at, "a tool's parameters must be an object schema");
   std::set<std::string> required;
   if (const auto it = params.find("required"); it != params.end() && it->is_array())
     for (const ojson& k : *it)
       if (k.is_string()) required.insert(k.get<std::string>());
   std::vector<Elem> seq;
+  const json root = params;   // where a parameter's "$ref" points
   if (const auto it = params.find("properties"); it != params.end() && it->is_object()) {
     for (const auto& [key, sub] : it->items()) {
       const std::string where = at + "/properties/" + key;
-      std::vector<Elem> p = g.lit("<parameter=" + key + ">\n");
-      if (string_typed(sub)) {
-        // raw text up to the close: an enum or const of strings as its raw texts
+      std::vector<Elem> p = g.lit(syntax.open + (syntax.escaped ? attribute(key) : key) + syntax.named);
+      // A parameter the call parser reads as text (server::convert_value: its schema allows a string and at most
+      // null, by "type", "enum", "const", "anyOf", "$ref" ...) is written as raw text; any other as a JSON literal,
+      // which the parser reads as JSON.
+      if (const auto form = text_form(json(sub), root)) {
+        // raw text up to the close: the values the schema lists as their raw texts (a null as `null`), else any text
+        // of the string's minLength to maxLength characters, or `null` where the schema allows null
+        const std::string& stop = syntax.close;
         std::vector<std::string> raw;
-        for (const char* k : {"enum", "const"})
-          if (sub.contains(k)) {
-            const ojson& v = sub.at(k);
-            for (const ojson& x : v.is_array() ? v : ojson::array({v}))
-              if (x.is_string()) raw.push_back(x.get<std::string>() + "\n</parameter>");
-          }
-        for (const char* k : {"minLength", "maxLength"})
-          if (sub.contains(k)) c.unsupported(where, k);
+        if (form->listed)
+          for (const std::string& text : *form->listed) raw.push_back(text + stop);
         for (const auto& [k, v] : sub.items())
           if (kUnsupported.contains(k)) c.unsupported(where, k);
-        p.push_back(Grammar::ref(raw.empty() ? c.until("\n</parameter>") : c.literal_alts(raw)));
+        uint32_t text;
+        if (!raw.empty()) {
+          text = c.literal_alts(raw);
+        } else {
+          // A limit of more than kRawBound characters, and one the grammar has no room left for, is not enforced.
+          uint32_t min = form->min_chars > kRawBound ? 0 : form->min_chars;
+          const uint32_t max = form->max_chars > kRawBound ? kInf : form->max_chars;
+          if (min > max) c.refuse(where, "\"minLength\" is more than \"maxLength\"");
+          const bool limited = min != 0 || max != kInf;
+          text = limited ? c.until_bounded(stop, min, max) : Grammar::kNoRule;
+          if (!tool.empty() && (min != form->min_chars || max != form->max_chars || (limited && text == Grammar::kNoRule)))
+            std::print(stderr, "structured output: a length limit of tool {}'s parameter {} is not enforced (limits of up "
+                               "to {} characters are, while the request's grammar is below {} rules)\n",
+                       tool, key, kRawBound, kRawRules);
+          if (text == Grammar::kNoRule) {
+            text = c.until(stop);
+          } else if (form->null) {
+            const uint32_t either = g.add_rule();
+            g.alt(either, {Grammar::ref(text)});
+            g.alt(either, g.lit("null" + stop));
+            text = either;
+          }
+        }
+        p.push_back(Grammar::ref(text));
         p.push_back(g.byte('\n'));
       } else {
         p.push_back(Grammar::ref(c.value(sub, where)));
-        const std::vector<Elem> close = g.lit("\n</parameter>\n");
+        const std::vector<Elem> close = g.lit(syntax.close + "\n");
         p.insert(p.end(), close.begin(), close.end());
       }
       const uint32_t r = g.add_rule();
@@ -544,12 +684,27 @@ uint32_t qwen_params(Compiler& c, Grammar& g, const ojson& params, const std::st
   return g.seq(seq);
 }
 
+// `g` laid out; a grammar nothing can follow to its end, and one that may begin in more ways than the matcher keeps, is
+// the schema's fault (SchemaError naming `where`).
+void finish(const std::shared_ptr<Grammar>& g, const std::string& where, size_t most = kMaxChoices) {
+  try {
+    g->finish();
+  } catch (const grammar::GrammarError& e) {
+    throw SchemaError(where + " allows no value that can be written: " + e.what() +
+                      " (a schema that refers to itself needs a way out that does not)");
+  }
+  const grammar::Matcher m(g);
+  if (m.start() == grammar::Matcher::kDead || m.stacks(m.start()) > most)
+    throw SchemaError(where + " may begin in more than " + std::to_string(most) + " ways");
+}
+
 }  // namespace
 
 void check_schema(const ojson& schema, bool strict, const std::string& where) {
-  Grammar g;
-  Compiler c(g, schema, strict, where);
-  g.set_root(c.value(schema, ""));
+  const auto g = std::make_shared<Grammar>();
+  Compiler c(*g, schema, strict, where);
+  g->set_root(c.value(schema, ""));
+  finish(g, where);
 }
 
 void read_response_format(const ojson& rf, StructuredOutput& out) {
@@ -591,12 +746,171 @@ void read_strict_tools(const ojson& tools, StructuredOutput& out) {
     const ojson& params = tool_parameters(*fn);
     // the arguments as both call syntaxes write them: a JSON object, and Qwen XML's parameters
     check_schema(params, true, where);
-    Grammar g;
-    Compiler c(g, params, true, where);
-    g.set_root(qwen_params(c, g, params, ""));
+    const auto g = std::make_shared<Grammar>();
+    Compiler c(*g, params, true, where);
+    g->set_root(call_params(c, *g, params, "", kQwenParam));
+    finish(g, where);
     out.strict_tools.push_back(fn->at("name").get<std::string>());
   }
 }
+
+namespace {
+// A call written as JSON: {"name": NAME, `args_key`: ARGS}, the arguments held to the tool's schema where it is strict.
+std::vector<Elem> json_call(Compiler& c, Grammar& g, const ojson& fn, const std::string& args_key, bool strict) {
+  const std::string name = fn.at("name").get<std::string>();
+  const Elem ws = Grammar::ref(c.ws());
+  std::vector<Elem> e = {g.byte('{'), ws};
+  const auto put = [&](const std::string& text) {
+    const std::vector<Elem> l = g.lit(text);
+    e.insert(e.end(), l.begin(), l.end());
+    e.push_back(ws);
+  };
+  put("\"name\"");
+  put(":");
+  put(ojson(name).dump());
+  put(",");
+  put("\"" + args_key + "\"");
+  put(":");
+  Compiler tc(g, tool_parameters(fn), true, "tools." + name + ".parameters");
+  e.push_back(Grammar::ref(strict ? tc.value(tool_parameters(fn), "") : c.any_value()));
+  e.push_back(ws);
+  e.push_back(g.byte('}'));
+  return e;
+}
+
+// A reply of messages (CallSyntax::MuseMessages, InklingBlocks), from where the prompt ended. `first` is a message
+// before any call, `later` one after a call; both begin behind the marker (Muse: and the role) that opens a message.
+uint32_t message_reply(Compiler& c, Grammar& g, const OutputSpec& spec) {
+  const OutputMarkers& mk = spec.markers;
+  const bool muse = spec.calls == CallSyntax::MuseMessages, json = spec.out.json;
+  const bool must = spec.calls_allowed && spec.call_required;
+  std::vector<uint32_t> stop = mk.eos;
+  for (const auto& m : {mk.start, mk.end, mk.message, mk.invoke})
+    if (m) stop.push_back(*m);
+  const Elem eos = g.marker(mk.eos), end = g.marker({*mk.end}), free = g.free(stop);
+  const uint32_t first = g.add_rule(), later = g.add_rule();
+  // the next message after one that ended (Muse: the end marker is this rule's, an <|eot|> may stand in its place)
+  const auto next = [&](uint32_t message) {
+    std::vector<Elem> e;
+    if (muse) e.push_back(end);
+    e.push_back(g.marker({*mk.start}));
+    if (muse)
+      for (const Elem x : g.lit("assistant")) e.push_back(x);
+    e.push_back(Grammar::ref(message));
+    return g.seq(e);
+  };
+  const uint32_t to_first = next(first), to_later = next(later);
+  // what follows a message that is neither the JSON answer nor a call: the reply may end there unless it owes one
+  const uint32_t open_end = g.add_rule(), after_call = g.add_rule();
+  g.alt(open_end, {Grammar::ref(to_first)});
+  if (!json && !must) g.alt(open_end, {eos});
+  g.alt(after_call, {Grammar::ref(to_later)});
+  g.alt(after_call, {eos});
+  if (muse) g.alt(after_call, {end, eos});
+
+  enum class Kind { Reasoning, Commentary, Answer };
+  const auto opened = [&](Kind kind) {
+    if (!muse) return std::vector<Elem>{g.marker({kind == Kind::Reasoning ? *mk.thinking : *mk.text})};
+    std::vector<Elem> e = g.lit(kind == Kind::Reasoning ? " to=self" : kind == Kind::Answer ? " to=user" : " to=commentary");
+    e.push_back(g.marker({*mk.message}));
+    return e;
+  };
+  const auto message = [&](std::vector<Elem> head, uint32_t after) {
+    head.push_back(free);
+    if (!muse) head.push_back(end);
+    head.push_back(Grammar::ref(after));
+    return head;
+  };
+  for (const auto& [rule, after] : {std::pair{first, open_end}, std::pair{later, after_call}}) {
+    g.alt(rule, message(opened(Kind::Reasoning), after));
+    if (json) continue;
+    if (muse) g.alt(rule, message(opened(Kind::Commentary), after));
+    if (rule == later || !must) g.alt(rule, message(opened(Kind::Answer), after));
+  }
+  const uint32_t root = g.add_rule();
+  if (json) {
+    const Elem lead = Grammar::ref(c.ws_bounded(8));
+    std::vector<Elem> e = {lead, Grammar::ref(spec.out.schema.is_null() ? c.any_object() : c.value(spec.out.schema, "")),
+                           lead};
+    if (!muse) e.push_back(end);
+    e.push_back(eos);
+    const uint32_t answer = g.seq(e);
+    std::vector<Elem> head = opened(Kind::Answer);
+    head.push_back(Grammar::ref(answer));
+    g.alt(first, head);
+    if (spec.in_answer) g.alt(root, {Grammar::ref(answer)});
+  } else if (spec.in_answer) {
+    g.alt(root, message({}, open_end));
+  }
+
+  if (spec.calls_allowed && spec.tools.is_array()) {
+    const uint32_t call = g.add_rule();   // a call behind what opens its message, up to the message's end
+    std::vector<std::string> begun;       // the texts a message may begin with
+    if (muse) begun = {" to=self", " to=commentary"};
+    const auto name_of = [](const ojson& fn) { return fn.at("name").get<std::string>(); };
+    const auto add = [&](const std::string& to, const ojson* strict) {
+      begun.push_back((muse ? " to=" : "") + to);
+      std::vector<Elem> e = g.lit(begun.back());
+      e.push_back(g.marker({muse ? *mk.message : *mk.invoke}));
+      if (!strict) {
+        e.push_back(free);
+      } else if (muse) {
+        const auto put = [&](const std::string& text) {
+          for (const Elem x : g.lit(text)) e.push_back(x);
+        };
+        Compiler tc(g, tool_parameters(*strict), true, "tools." + to + ".parameters");
+        put("<atem:function_calls>\n<atem:invoke name=\"" + attribute(to) + "\">\n");
+        e.push_back(Grammar::ref(call_params(tc, g, tool_parameters(*strict), "", kMuseParam, to)));
+        put("</atem:invoke>\n</atem:function_calls>");
+        e.push_back(Grammar::ref(c.ws_bounded(4)));
+      } else {
+        const Elem ws = Grammar::ref(c.ws_bounded(4));
+        e.push_back(ws);
+        for (const Elem x : json_call(c, g, *strict, "args", true)) e.push_back(x);
+        e.push_back(ws);
+      }
+      if (!muse) e.push_back(end);
+      g.alt(call, e);
+    };
+    for (const ojson& t : spec.tools) {
+      const ojson* fn = tool_function(t);
+      if (!fn) continue;
+      if (muse && t.contains("type") && t.at("type") == "namespace") {   // its members are the recipients
+        if (t.contains("tools") && t.at("tools").is_array())
+          for (const ojson& inner : t.at("tools"))
+            if (const ojson* member = tool_function(inner)) add(name_of(*fn) + "." + name_of(*member), nullptr);
+        continue;
+      }
+      const bool strict = std::ranges::find(spec.out.strict_tools, name_of(*fn)) != spec.out.strict_tools.end();
+      add(name_of(*fn), strict ? fn : nullptr);
+    }
+    g.alt(first, {Grammar::ref(call), Grammar::ref(after_call)});
+    g.alt(later, {Grammar::ref(call), Grammar::ref(after_call)});
+    if (must) {   // the server closes a message the model has begun as an empty one before it writes the call
+      const uint32_t empty = g.add_rule();
+      g.alt(empty, muse ? std::vector<Elem>{Grammar::ref(to_first)} : std::vector<Elem>{end, Grammar::ref(to_first)});
+      if (muse) g.alt(empty, {g.marker({*mk.message}), Grammar::ref(to_first)});
+      for (const std::string& text : begun) {
+        uint32_t rest = empty;
+        for (size_t i = text.size(); i-- > 0;) {
+          const uint32_t from = g.add_rule();
+          g.alt(from, {g.byte(static_cast<unsigned char>(text[i])), Grammar::ref(rest)});
+          if (i != 0) g.alt(from, {Grammar::ref(empty)});
+          rest = from;
+        }
+        g.alt(first, {Grammar::ref(rest)});
+      }
+    }
+    if (spec.in_answer) {   // the answer's message closed empty, or (Inkling) the call written into it
+      if (muse) g.alt(root, {Grammar::ref(to_first)});
+      else g.alt(root, {end, Grammar::ref(to_first)});
+      if (!muse) g.alt(root, {Grammar::ref(call), Grammar::ref(after_call)});
+    }
+  }
+  if (!spec.in_answer) g.alt(root, {Grammar::ref(muse ? first : to_first)});
+  return root;
+}
+}  // namespace
 
 std::string output_grammar_key(const OutputSpec& s) {
   ojson k = {{"json", s.out.json},
@@ -605,11 +919,15 @@ std::string output_grammar_key(const OutputSpec& s) {
              {"strict_tools", s.out.strict_tools},
              {"calls", static_cast<int>(s.calls)},
              {"calls_allowed", s.calls_allowed},
+             {"call_required", s.call_required},
              {"starts_thinking", s.starts_thinking},
              {"opens_thinking", s.opens_thinking},
+             {"in_answer", s.in_answer},
              {"eos", s.markers.eos}};
   for (const auto& [name, m] : {std::pair{"think_open", s.markers.think_open}, {"think_close", s.markers.think_close},
-                                {"call_open", s.markers.call_open}, {"call_close", s.markers.call_close}})
+                                {"call_open", s.markers.call_open}, {"call_close", s.markers.call_close},
+                                {"start", s.markers.start}, {"end", s.markers.end}, {"message", s.markers.message},
+                                {"thinking", s.markers.thinking}, {"text", s.markers.text}, {"invoke", s.markers.invoke}})
     k[name] = m ? ojson(*m) : ojson(nullptr);
   // the strict tools' names and schemas (the rest of the tools only by name)
   ojson tools = ojson::array();
@@ -630,6 +948,11 @@ std::shared_ptr<const grammar::Grammar> output_grammar(const OutputSpec& spec) {
   const ojson& root_schema = spec.out.json && !spec.out.schema.is_null() ? spec.out.schema : kNull;
   Compiler c(*g, root_schema, spec.out.strict, "response_format.json_schema.schema");
   const OutputMarkers& mk = spec.markers;
+  if (spec.calls == CallSyntax::MuseMessages || spec.calls == CallSyntax::InklingBlocks) {
+    g->set_root(message_reply(c, *g, spec));
+    finish(g, "the request's schemas", grammar::Matcher::kMaxStacks);
+    return g;
+  }
   const uint32_t lead = c.ws_bounded(8);
 
   // one call after its open marker
@@ -657,7 +980,7 @@ std::shared_ptr<const grammar::Grammar> output_grammar(const OutputSpec& spec) {
         std::vector<Elem> e = g->lit(name + ">");
         if (strict(*fn)) {
           e.push_back(g->byte('\n'));
-          e.push_back(Grammar::ref(qwen_params(tc, *g, tool_parameters(*fn), "")));
+          e.push_back(Grammar::ref(call_params(tc, *g, tool_parameters(*fn), "", kQwenParam, name)));
           const std::vector<Elem> end = g->lit("</function>");
           e.insert(e.end(), end.begin(), end.end());
           e.push_back(Grammar::ref(tail_ws));
@@ -671,29 +994,12 @@ std::shared_ptr<const grammar::Grammar> output_grammar(const OutputSpec& spec) {
       e.push_back(Grammar::ref(names));
       g->alt(call, e);
     } else {   // hermes JSON: {"name": NAME, "arguments": ARGS}
-      const uint32_t names = g->add_rule();
-      const uint32_t ws = c.ws();
-      for (const ojson* fn : fns) {
-        const std::string name = fn->at("name").get<std::string>();
-        Compiler tc(*g, tool_parameters(*fn), true, "tools." + name + ".parameters");
-        std::vector<Elem> e = g->lit(ojson(name).dump());
-        e.push_back(Grammar::ref(ws));
-        e.push_back(g->byte(','));
-        e.push_back(Grammar::ref(ws));
-        const std::vector<Elem> args = g->lit("\"arguments\"");
-        e.insert(e.end(), args.begin(), args.end());
-        e.push_back(Grammar::ref(ws));
-        e.push_back(g->byte(':'));
-        e.push_back(Grammar::ref(ws));
-        e.push_back(Grammar::ref(strict(*fn) ? tc.value(tool_parameters(*fn), "") : c.any_value()));
-        g->alt(names, e);
-      }
-      std::vector<Elem> e = {Grammar::ref(lead), g->byte('{'), Grammar::ref(ws)};
-      const std::vector<Elem> nm = g->lit("\"name\"");
-      e.insert(e.end(), nm.begin(), nm.end());
-      for (const Elem x : {Grammar::ref(ws), g->byte(':'), Grammar::ref(ws), Grammar::ref(names), Grammar::ref(ws),
-                           g->byte('}'), Grammar::ref(c.ws_bounded(4)), close})
-        e.push_back(x);
+      std::vector<Elem> e = {Grammar::ref(lead)};
+      const uint32_t body = g->add_rule();
+      for (const ojson* fn : fns) g->alt(body, json_call(c, *g, *fn, "arguments", strict(*fn)));
+      e.push_back(Grammar::ref(body));
+      e.push_back(Grammar::ref(c.ws_bounded(4)));
+      e.push_back(close);
       g->alt(call, e);
     }
   }
@@ -718,22 +1024,30 @@ std::shared_ptr<const grammar::Grammar> output_grammar(const OutputSpec& spec) {
     g->alt(answer, {g->free({})});
   }
 
+  if (calls && spec.call_required && !spec.out.json) {
+    // the text before the required call neither ends the reply nor opens a reasoning
+    std::vector<uint32_t> stop = mk.eos;
+    stop.push_back(*mk.call_open);
+    if (mk.think_open) stop.push_back(*mk.think_open);
+    answer = g->seq({g->free(stop), g->marker({*mk.call_open}), Grammar::ref(call), Grammar::ref(answer)});
+  }
+
   std::vector<Elem> root;
+  // with a JSON answer or a required call the reasoning may not end the reply
+  std::vector<uint32_t> stop = spec.out.json || spec.call_required ? mk.eos : std::vector<uint32_t>{};
+  if (mk.think_close) stop.push_back(*mk.think_close);
   if (spec.starts_thinking && mk.think_close) {
-    // with a JSON answer the reasoning may not end the reply
-    std::vector<uint32_t> stop = spec.out.json ? mk.eos : std::vector<uint32_t>{};
-    stop.push_back(*mk.think_close);
     root = {g->free(stop), g->marker({*mk.think_close})};
   } else if (spec.opens_thinking && mk.think_open && mk.think_close) {
     const uint32_t think = g->add_rule();
     g->alt(think, {});
-    g->alt(think, {Grammar::ref(lead), g->marker({*mk.think_open}), g->free({*mk.think_close}),
+    g->alt(think, {Grammar::ref(lead), g->marker({*mk.think_open}), g->free(stop),
                    g->marker({*mk.think_close})});
     root = {Grammar::ref(think)};
   }
   root.push_back(Grammar::ref(answer));
   g->set_root(g->seq(root));
-  g->finish();
+  finish(g, "the request's schemas", grammar::Matcher::kMaxStacks);
   return g;
 }
 

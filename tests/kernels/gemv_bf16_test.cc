@@ -1,13 +1,12 @@
 // gemv_bf16 correctness vs the CPU reference: the padded a||b projection
 // (N = 128) and lm_head (N = 248320, 2.5 GB of weights) - plus, for the a||b
-// shape, the retiled variant the runtime binds since the retiling
+// shape, the split-K variant the runtime binds
 // (COLS_PER_WG 16, KSPLIT 16), over the SAME host inputs as the `{64, 1}`
 // build. The split gives each column's K to KSPLIT subgroups and merges them in
 // a fixed SLM tree, so the two builds are NOT byte-equal and must not be
 // asserted to be: the bars here are the reference tolerance for each, and the
 // same tolerance between them. Element-exact tokens are the golden gate's job -
-// and note the `ksplit == 1` branch below, which still demands the bytes if the
-// shipped tiling ever goes back to an unsplit one.
+// and the `ksplit == 1` branch below demands the bytes where the bound tiling is an unsplit one.
 #include <algorithm>
 #include <cstdio>
 #include <cstring>

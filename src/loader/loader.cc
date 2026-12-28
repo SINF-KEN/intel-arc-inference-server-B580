@@ -77,10 +77,10 @@ using model::Qwen35;
 
 // `W` - the read-per-token bytes with a bf16 lm_head - is the model
 // descriptor's `doc_w`: Qwen3.8's is docs/03-models.md's byte
-// accounting (measured 2026-08-24): 12.163 qweight + 0.760 scales + 0.052 bf16
+// accounting: 12.163 qweight + 0.760 scales + 0.052 bf16
 // smalls + 2.543 lm_head = 15.519 GB.
 
-// doc-03's `W` was measured over a checkpoint with a **bf16** `lm_head`. A
+// docs/03-models.md's `W` is that of a checkpoint with a **bf16** `lm_head`. A
 // checkpoint that packs it reads 0.675 GB there instead of
 // 2.543, and that difference goes on the EXPECTED side of the cross-check as
 // an itemised term - never into a widened tolerance, which is the same rule
@@ -271,8 +271,7 @@ const char* id_name(model::LinearId id) {
 // With a bf16 `lm_head` the largest int4 linear is `gate‖up` (2176 n-tiles x
 // 80 k-groups x 136 u32 = 94.7 MB) and the bf16 tile buffer must hold
 // `lm_head`'s 2.54 GB. With an int4 `lm_head` the two swap places: the int4
-// buffer has to hold 15520 x 80 x 136 u32 = **675.4 MB** - 7.1x `gate‖up`, the
-// largest int4 tensor this repack has ever seen - and the bf16 tile buffer
+// buffer has to hold 15520 x 80 x 136 u32 = **675.4 MB** - 7.1x `gate‖up` - and the bf16 tile buffer
 // only ever holds `a‖b` at [128][5120], 1.3 MB. Sizing both for the maximum
 // would cost 2.5 GB of host RSS for nothing.
 //
@@ -645,7 +644,7 @@ std::unique_ptr<MtpHead> load_mtp(Uploader& up, const SafetensorsSet& set,
 
 // cos/sin[p][0..1][i] for the 64 rotary dims (partial_rotary_factor 0.25 of
 // head_dim 256), i < 32. Text-mode interleaved mRoPE copies one position id
-// onto every frequency stream, so this is plain RoPE (docs/03 "Layer math").
+// onto every frequency stream, so this is plain RoPE (docs/03-models.md "Layer math").
 std::vector<float> rope_table(uint32_t max_len) {
   const uint32_t half = Qwen35::kRotaryDim / 2;
   std::vector<float> t(size_t(max_len) * 2 * half);
@@ -956,7 +955,7 @@ CheckpointConfig read_checkpoint_config(const std::string& snap) {
   return {one, qc, trained};
 }
 
-// load() and load_tp(): `tp` null is one card, exactly as before.
+// load() and load_tp(): `tp` null is one card.
 LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uint32_t max_len, bool mtp,
                       LmHeadForm lm_form, const TpSlice* tp) {
   const auto t0 = std::chrono::steady_clock::now();
@@ -998,7 +997,7 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
   // The label against the bytes (GPTQ vs compressed-tensors) and compressed-tensors'
   // `actorder` "group" against its shipped g_idx (quant.h).
   check_quant_scan(qc, scan);
-  // Requirement (2026-10-05): one note per load, not per tensor, when the
+  // One note per load, not per tensor, when the
   // checkpoint is compressed-tensors - what is converted, and the recommended format.
   const std::string quant_note = ct_conversion_note(scan);
   if (!quant_note.empty()) std::print(stderr, "loader: {}\n", quant_note.c_str());
@@ -1008,7 +1007,7 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
   // **`lm_head`'s kind is the checkpoint's to choose, and it is chosen by
   // content.** `classify` looks for `lm_head.qweight` and falls back to
   // `lm_head.weight`, exactly as it does for every per-layer linear; the
-  // config's `extra_config`/`dynamic` claims are never consulted (docs/02).
+  // config's `extra_config`/`dynamic` claims are never consulted (docs/02-formats.md).
   // Everything downstream - the staging sizes, the byte buckets, the W
   // cross-check, the shape and layout the capture binds - follows from this
   // one line, so a checkpoint that packs the head and one that does not are
@@ -1214,7 +1213,7 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
   const size_t per_token = r.int4_bytes + r.scale_bytes + r.bf16_linear_bytes + r.pad_bytes +
                            r.lm_head_bytes + small_resident;
   m.report.read_per_token = per_token;
-  // doc-03's W measured a bf16 lm_head. A packed one is an itemised term on the
+  // docs/03-models.md's W has a bf16 lm_head. A packed one is an itemised term on the
   // expected side, exactly like the padding and the fp32 widening - the check
   // stays at 2%, and the two sides move together or the load fails.
   const double lm_adjust =

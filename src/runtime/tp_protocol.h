@@ -1,6 +1,6 @@
 #pragma once
 // the tensor-parallel crossing as host code - the mirror of src/kernels/tp.cl's tp_send / tp_res_fold, line
-// for line (a change to one is a change to both; tools/probe/tp_protocol.h, promoted with the slices form,
+// for line (a change to one is a change to both; tools/probe/tp_protocol.h with the slices form,
 // the per-row counters and the skip-after-failure rule). tests/runtime/tp_protocol_test.cc runs it on two host
 // threads; runtime::TpEngine sizes the landing buffers and reads the state words with it.
 //
@@ -28,6 +28,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "model/model_desc.h"
@@ -45,7 +46,48 @@ enum : uint32_t {
 constexpr uint32_t kSlots = 2, kFlagStride = 16, kTrailerStride = 16, kPageWords = 1024;   // one 64-byte line each
 constexpr uint32_t kMRows = 8;     // tp.cl TP_MROWS: DecodeScratchDims::kM
 constexpr uint32_t kFoldG = 20;    // the fold's work-groups: DecodeScratchDims::kNormGroups
-constexpr uint32_t kDefaultSpinLimit = 1u << 22;
+// How a kernel waits for the other card's part. A round is what a lane loads before it counts one: how long that takes
+// depends on how many lanes poll at once and on the load, so it is measured on the cards for every kernel that waits, at
+// every row count (wait_rounds_test), never computed. Kernels whose rounds take alike share a kind.
+enum class Wait : uint32_t {
+  FlagFew,          // the chunks' flags of one to three rows, a lane a chunk (tp.cl tp_res_fold, tp_sum)
+  FlagRows,         // of four rows and more: each load is an acquire, and these wait for each other
+  FlagTail,         // tp_sum with the next combine and norm, a work-group a row: 16 chunks a row
+  FlagTailWide,     // 20 chunks a row
+  Word,             // every lane its own word (tp.cl tp_mail, Muse's mail_take)
+  Pair,             // every lane two words (q4_moe_finish_mail)
+  Rotation,         // an int3 layer's rotation (q4_rot_h), two words twice, a step's rows or a prompt chunk's
+};
+constexpr Wait flag_wait(uint32_t rows) { return rows <= 3 ? Wait::FlagFew : Wait::FlagRows; }
+constexpr Wait tail_wait(uint32_t chunks) { return chunks <= 16 ? Wait::FlagTail : Wait::FlagTailWide; }
+// Microseconds a round: the slowest kernel and row count of the kind.
+constexpr double round_us(Wait kind) {
+  switch (kind) {
+    case Wait::FlagFew: return 0.25;
+    case Wait::FlagRows: return 1.26;
+    case Wait::FlagTail: return 0.27;
+    case Wait::FlagTailWide: return 0.55;
+    case Wait::Word: return 0.17;
+    case Wait::Pair: return 0.23;
+    case Wait::Rotation: return 0.24;
+  }
+  std::unreachable();
+}
+// The rounds a wait polls before it gives up; `limit` != 0: that many instead (a test's). They last at most 1.5 s: a card's
+// part comes in microseconds, and a driver that finds a card's work waiting for 5 s takes the card for hung and resets it.
+// A flag that comes with a stale trailer starts the count again, twice (tp_wire.h tp_stamp, tp_late), so a flag's wait ends
+// after 4.5 s at the latest. Where only some chunks are missing fewer lanes poll and a round is shorter: of four rows' flags
+// and more such a wait can end after 0.2 s. A card that is late is mostly not lost: short of host memory the driver stops a
+// process's queues on a card while it moves its buffers to swap and back. The failed call's requests are computed again
+// (state_lost).
+constexpr double kWaitUs = 1.5e6, kWaitMostUs = 3e6;
+constexpr double kDriverUs = 5e6;       // the driver's patience
+constexpr uint32_t kFlagCounts = 3;     // the counts of a flag's wait: the flag, its trailer read again, the late trailer
+constexpr bool waits_for_flag(Wait kind) { return kind <= Wait::FlagTailWide; }
+static_assert(kFlagCounts * kWaitUs < kDriverUs);
+constexpr uint32_t spin_rounds(Wait kind, uint32_t limit = 0) {
+  return limit != 0 ? limit : uint32_t(kWaitUs / round_us(kind));
+}
 
 inline size_t round_up(size_t v, size_t a) { return (v + a - 1) / a * a; }
 

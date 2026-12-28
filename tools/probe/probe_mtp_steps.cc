@@ -6,7 +6,7 @@
 // `mode` vattn (max_m 8, int8 head): per M = 2..8 the verify list over the 8-slot
 // MtpBuffers built three times - forced to v2, by the capture's rule and forced to DPAS (runtime::CaptureOptions::
 // force_attn; no environment variable) - timed as interleaved chunks -
-// the in-list check of the verify-attention table (S1) and verify(8)'s attention saving (S2); nothing else runs.
+// the in-list check of the verify-attention table and verify(8)'s attention saving; nothing else runs.
 //
 // `mode` wide16 (max_m 4, int8 head): the engine's built 16-row list in place (and the
 // 32- and 64-row ones, where built) - Engine::verify(k) with k file ids in Control::wide_cur / deep_cur, then commit(0) or
@@ -15,7 +15,7 @@
 //
 // `lm_head`: bf16 (the checkpoint's) or int8; the draft list reads it too.
 //
-// `max_len`: the engine's length - 16384 as before by default;
+// `max_len`: the engine's length (default 16384);
 // the cost table at depth runs e.g. `... 32768 32 3 int8 65536` and `... 120000 32 3 int8 131072`. It must leave room for the drift below (depth + 1024 <= max_len).
 //
 // One engine with the head, `depth` ids of tests/golden/prompts/long32k.ids prefilled

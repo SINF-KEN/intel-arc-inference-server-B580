@@ -80,7 +80,7 @@ inline size_t mtp_norms_bytes(const model::ModelDesc& d) {
   return size_t(kMtpNormCount) * d.hidden * 4;
 }
 // The MTP head's tensor count; its bf16 bytes are ModelDesc::mtp_checkpoint_bytes()
-// (849,398,784 on Qwen3.8, docs/03: 0.849 GB).
+// (849,398,784 on Qwen3.8, docs/03-models.md: 0.849 GB).
 constexpr size_t kMtpTensors = 15;
 
 struct LoadReport {            // printed by load(); asserted by the checkpoint test
@@ -103,13 +103,12 @@ struct LoadReport {            // printed by load(); asserted by the checkpoint 
                                     // all bf16; an int4 linear counts its qweight and scales)
   size_t total() const;             // the eight byte fields above, + ab_prefill_bytes
                                     // and cand_head_bytes below
-  // **`W`, as this load actually measured it** - the bytes a decode step
+  // **`W`, as this load made it resident** - the bytes a decode step
   // streams: everything in total() except `embed_tokens` (gathered one row per
   // token) and the RoPE table (~256 B per token). It is a FIELD rather than a
-  // constant because it is no longer one number: the published checkpoint's
-  // bf16 `lm_head` makes it 15.540 GB and a packed one makes it 13.673 GB
-  // (both measured 2026-08-26). Anything that divides by W - the MBU line the
-  // bench prints, the roofline - has to read it from here, or it reports one
+  // constant because it depends on the checkpoint: a bf16 `lm_head` makes it
+  // 15.540 GB and a packed one 13.673 GB. Anything that divides by W - the MBU
+  // line the bench prints, the roofline - has to read it from here, or it reports one
   // checkpoint's efficiency against another's denominator.
   size_t read_per_token = 0;
   size_t unconsumed = 0;            // checkpoint tensors nothing loaded (must be 0)
@@ -184,7 +183,7 @@ const model::ModelDesc& check_checkpoint(const std::string& snapshot_dir, uint32
 // at that max_len FITS is not the loader's question - runtime/memory_plan.h answers it
 // from the loaded bytes.
 // `mtp`: also load the MTP head into LoadedModel::mtp. Without it the
-// head's tensors are skipped by name, counted, and never read - exactly as before.
+// head's tensors are skipped by name, counted, and never read.
 // `lm_head`: Checkpoint loads the head as shipped; Int8 quantises a bf16
 // head to int8 rows + fp32 row scales on the host (loader/lm_head_int8.h) and throws
 // if the checkpoint's head is not bf16.

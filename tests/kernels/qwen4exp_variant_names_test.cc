@@ -2,13 +2,13 @@
 // names runtime/qwen4exp/qwen4exp_capture.cc forms) for every head form, attention form, PLE scale form and card count, against the ones src/kernels/CMakeLists.txt's block
 // builds (passed as arguments: tests/CMakeLists.txt's B70_Q4EXP_DECODE_KERNELS, `kernel_<name>`; the reused
 // binaries other blocks build - Qwen3.8's gdn_step_M1 / argmax, Kolibri's shared shapes - are in the list
-// too). Host only: a name the capture would ask for that no CMake line builds fails here on the Mac, not at capture
+// too). Host only: a name the capture would ask for that no CMake line builds fails here on the host, not at capture
 // on the GPU machine; and nothing in the list is dead.
 // The shape sets (after `--set <name>`: src/kernels/CMakeLists.txt's B70_Q4_SET_<name>, `kernel_<name>` or
 // `missing_<name>` where no target builds it; after `--gemm-sm` the small-M block's binaries): every name the set's
 // one-card lists bind - decode, verify at M 1..4, the 8-row lists (a MoE set's) and the 16-row list, the draft step, the prompt pass and its head pass at
 // 2048, 4096 and 8192 rows, the int8 walk - is built, and every binary the set lists is bound. The descriptor is the set's
-// config (tools/quantize/qwen4exp/shapes/<name>.config.json). After `--tp-set <name>` (B70_Q4_SET_TP_<name>): every
+// config (tools/testdata/<name>.config.json). After `--tp-set <name>` (B70_Q4_SET_TP_<name>): every
 // name a tensor-parallel card's lists bind - decode, verify at M 1..4 each rank, the prompt pass at 2048, 4096 and 8192 rows,
 // the int8 walk - is the set's, the tp block's or the small-M block's, and every binary the tp block lists is bound.
 // After `--mr` (before the first `--set`): every `_MR` twin src/kernels/CMakeLists.txt builds at Flash-Next's heads
@@ -147,22 +147,24 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
 }
 
 constexpr char kQ4dConfig[] = {
-#embed "../../tools/quantize/qwen4exp/shapes/q4d.config.json" suffix(, 0)
+#embed "../../tools/testdata/q4d.config.json" suffix(, 0)
 };
 constexpr char kQ4mConfig[] = {
-#embed "../../tools/quantize/qwen4exp/shapes/q4m.config.json" suffix(, 0)
+#embed "../../tools/testdata/q4m.config.json" suffix(, 0)
 };
 
-model::Qwen4ExpDesc set_desc(const kq::Q4Shapes& sh) {
+model::Qwen4ExpDesc set_desc(const kq::Q4Shapes& sh, const model::Q4Forms& forms = {}) {
   const std::string name = sh.name;
   CHECK(name == "q4d" || name == "q4m");
-  return model::qwen4exp_desc(common::json::parse(name == "q4d" ? kQ4dConfig : kQ4mConfig), model::Q4Forms{});
+  return model::qwen4exp_desc(common::json::parse(name == "q4d" ? kQ4dConfig : kQ4mConfig), forms);
 }
 
 // Every name a tensor-parallel card's lists bind (bf16 and int8 KV): both ranks, the expert table or not, the CPU's
 // host-RAM half experts, decode and verify at M 1..4, the 16-row list and (q4m) the drafter's 8-row ones, the 32-row one
 // (q4m, Flash-Next),
-// the prompt pass at every chunk width and PLE scale form, the int8 walk.
+// the prompt pass at every chunk width and PLE scale form, the int8 walk. The W8A16 export (forms.int8()): the same lists
+// in its names (x8_variant: the experts' _X8, the linears at layout 4) and the MTP head's int8-expert MoE at its draft
+// rows; no CPU route (its experts stay on the cards).
 std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d);
 std::set<std::string> tp_bound(const model::Qwen4ExpDesc& d) {
   std::set<std::string> b = tp_bound_kv(d);
@@ -181,7 +183,12 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
       for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M)
         add(kq::kv8_variants(kq::tp_decode_variants(d, rank, table, M, true), d.kv8));
     }
-  for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::tp_moe_mail_variant(true, M, M > 1 || kq::moe_union_one_row(sh), true, sh));
+  const bool x8 = d.forms.int8();
+  if (x8)   // the head's MoE on its card (draft_variants, draft_rows_variants), the main model's form
+    for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::x8_variant(kq::moe_variant(M, true, false, false, false, sh)));
+  else
+    for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M)
+      b.insert(kq::tp_moe_mail_variant(true, M, M > 1 || kq::moe_union_one_row(sh), true, sh));
   if (!d.dense()) {   // the 16-row list a card (B70_VERIFY_M8), q4m's 8-row ones, the CPU route's MoE beside
     std::vector<unsigned> rows{kq::kWideRows};
     if (kq::is_set(sh, kq::kQwen4Moe))
@@ -190,19 +197,23 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
       for (unsigned M : rows) {
         for (bool table : {false, true})
           add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, M, sh), d.kv8));
-        b.insert(kq::tp_wide_moe_variant(M, true, true, sh));
+        if (!x8) b.insert(kq::tp_wide_moe_variant(M, true, true, sh));
         b.insert(kq::hc_combine_norm_variant(M, kq::HcSrc::Slices, 1, true, sh));   // the replicated rows' fold
       }
     for (unsigned M : {kq::kMtpVerifyRows, kq::kDfRows})   // the drafter's list over several requests' runs
       for (unsigned n : {2u, 3u}) b.insert(kq::tp_gdn_defer_runs_variant(M, n, sh));
-    if (kq::is_set(sh, kq::kQwen4Moe) || kq::is_set(sh, kq::kFlashNext)) {   // the 32-row list over five to eight
-      for (unsigned rank : {0u, 1u})                                            // requests (q4m's, Flash-Next's)
-        for (bool table : {false, true})
-          add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, kq::kTpRows, sh), d.kv8));
-      b.insert(kq::tp_rows_moe_variant(kq::kTpRows, true, sh, true));
-      b.insert(kq::route_variant(kq::kTpRows, sh, true));
-      add(kq::tp_rows_variants(sh));
-    }
+    // the 32-row list over five to eight requests and the 64-row one over nine to sixteen (q4m's, Flash-Next's)
+    if (kq::is_set(sh, kq::kQwen4Moe) || kq::is_set(sh, kq::kFlashNext))
+      for (unsigned M : {kq::kTpRows, kq::kTpRows64}) {
+        for (unsigned rank : {0u, 1u})
+          for (bool table : {false, true})
+            add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, M, sh), d.kv8));
+        if (M == kq::kTpRows && !d.forms.int8()) {
+          b.insert(kq::tp_rows_moe_variant(M, true, sh, true));
+          b.insert(kq::route_variant(M, sh, true));
+        }
+        add(kq::tp_rows_variants(sh, M));
+      }
   }
   for (bool ple_bf16 : {false, true})
     for (unsigned C : {kq::kPfC, kq::kPfCWide, 8192u, kq::kPfCMax}) add(kq::kv8_variants(kq::tp_prefill_variants(d, ple_bf16, C), d.kv8));
@@ -217,6 +228,16 @@ int check_tp_set(const kq::Q4Shapes& sh, const std::set<std::string>& listed, co
   int bad = check_twins(std::string(sh.name) + " tp", off, on, kq::shapes(with_tower(d)).mrope);
   std::set<std::string> bound = off;
   bound.insert(on.begin(), on.end());
+  if (&sh == &kq::kQwen4Moe) {   // and the W8A16 export's (tp only)
+    model::Q4Forms f8;
+    f8.bits = 8;
+    const model::Qwen4ExpDesc d8 = set_desc(sh, f8);
+    CHECK(d8.linear(model::Q4LinearId::GdnQkvz).shape.layout == 4);
+    for (const std::string& v : tp_bound(d8)) {
+      bound.insert(v);
+      CHECK_EQ(kq::x8_variant(v), v);   // the capture's check passes the lists' _X8 names through x8_variant again
+    }
+  }
   for (const std::string& v : bound)
     if (!listed.count(v) && !set_listed.count(v) && !gemm_sm.count(v)) {
       std::fprintf(stderr, "the %s tensor-parallel lists bind %s, which neither B70_Q4_SET_TP_%s nor B70_Q4_SET_%s lists\n",

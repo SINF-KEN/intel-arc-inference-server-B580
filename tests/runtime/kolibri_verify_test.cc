@@ -1,4 +1,4 @@
-// Kolibri DSpark on the card (NOT YET RUN - waits for the first card run): KolibriEngine's verify lists against its
+// Kolibri DSpark on the card: KolibriEngine's verify lists against its
 // plain decode list, on a synthetic checkpoint. No drafter: the drafts are the
 // plain run's own ids (every one accepted) or, every other iteration, with the last one wrong (a partial commit).
 //
@@ -19,6 +19,7 @@
 #include "check.h"
 #include "kolibri_rig.h"
 #include "runtime/kolibri/kolibri_sizes.h"
+#include "runtime/memory_plan.h"
 #include "server/spec_accept.h"
 
 namespace {
@@ -57,7 +58,7 @@ int main(int argc, char** argv) {
     }
   }
   const model::Kolibri1Desc pre = loader::kolibri1_checkpoint_desc(snapdir);
-  if (!rk::fits_one_card(pre, o.int8_head, size_t(32530000000ull), size_t(1.5e9), true)) {
+  if (!rk::fits_one_card(pre, o.int8_head, size_t(32530000000ull), size_t(runtime::kDefaultReserveGb * 1e9), true)) {
     std::printf("SKIP: %s (%u layers) does not fit one card\n", snapdir.c_str(), pre.layers);
     return 77;
   }
