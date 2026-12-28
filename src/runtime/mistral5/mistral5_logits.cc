@@ -106,6 +106,7 @@ double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draf
                "copy_funnel_ids");
     trace_copy(h_funnel_vals_usm_.ptr(), d_funnel_vals_.ptr(), size_t(rows) * kStage1Top * sizeof(float),
                "copy_funnel_vals");
+    model_.host_experts.drain_promotions(*cpu_pool_);
     {
       common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "sync",
                                           "funnel_gpu_sync");

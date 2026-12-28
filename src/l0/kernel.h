@@ -33,6 +33,7 @@ class Kernel {
   // read faults (xe: "Fault response: Unsuccessful -EIO", DEVICE_LOST). probe_offload's po_page_check
   // and Qwen3.8-Flash-Next's PLE gather / check (q4_ple.cl) read the PLE table this way.
   void indirect_host() { ZE_CHECK(zeKernelSetIndirectAccess(k_, ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST)); }
+  void prefer_large_cache() { (void)zeKernelSetCacheConfig(k_, ZE_CACHE_CONFIG_FLAG_LARGE_DATA); }
   ze_kernel_handle_t handle() const { return k_; }
 
  private:

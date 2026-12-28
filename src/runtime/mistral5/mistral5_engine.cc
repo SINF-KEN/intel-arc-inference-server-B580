@@ -115,6 +115,8 @@ void Mistral5Engine::load_kernels() {
   k_wide_read_->group_size(256);
   k_wide_write_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_wide_write_f32"));
   k_wide_write_->group_size(256);
+  k_wide_write_read_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_wide_write_read_norm"));
+  k_wide_write_read_->group_size(256);
   k_shortcut_gate_down_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_shortcut_gate_down"));
   k_shortcut_gate_down_->group_size(256);
   k_shortcut_up_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_shortcut_up"));
@@ -148,15 +150,19 @@ void Mistral5Engine::load_kernels() {
   k_vram_union_->group_size(256);
   k_exp_w1_ = std::make_unique<l0::Kernel>(mod_moe_->kernel("m5_mxfp4_expert_w1_union"));
   k_exp_w1_->group_size(64);
+  k_exp_w1_->prefer_large_cache();
   k_exp_w2_ = std::make_unique<l0::Kernel>(mod_moe_->kernel("m5_mxfp4_expert_w2_union"));
   k_exp_w2_->group_size(64);
+  k_exp_w2_->prefer_large_cache();
   k_exp_w2_combine_ = std::make_unique<l0::Kernel>(mod_moe_->kernel("m5_mxfp4_expert_w2_combine"));
   k_exp_w2_combine_->group_size(64);
 
   k_linear_ = std::make_unique<l0::Kernel>(mod_lin_->kernel("m5_linear"));
   k_linear_->group_size(64);
+  k_linear_->prefer_large_cache();
   k_dpas_ = std::make_unique<l0::Kernel>(mod_lin_->kernel("m5_dpas"));
   k_dpas_->group_size(64);
+  k_dpas_->prefer_large_cache();
   k_mtp_input_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_mtp_input"));
   k_mtp_input_->group_size(256);
   k_gemv_bf16_ = std::make_unique<l0::Kernel>(mod_lin_->kernel("m5_gemv_bf16"));
@@ -180,6 +186,7 @@ void Mistral5Engine::load_kernels() {
       mod_funnel_q2_[m] = std::make_unique<l0::Module>(ctx_, kernels::path("m5_funnel_q2_M" + std::to_string(m + 1)));
       k_funnel_q2_[m] = std::make_unique<l0::Kernel>(mod_funnel_q2_[m]->kernel("gemv_q2_funnel"));
       k_funnel_q2_[m]->group_size(64);
+      k_funnel_q2_[m]->prefer_large_cache();
     }
   }
 }
@@ -308,7 +315,7 @@ void Mistral5Engine::reset() {
 }
 
 void Mistral5Engine::linear(const loader::M5Linear& lin, const void* x, void* out, uint32_t rows, bool split,
-                            const char* label) {
+                            const char* label, float clamp_scale) {
   const bool i4 = lin.kind == model::M5DenseWeights::Int4;
   // Wide INT4 projections (gdp_wqkv_gate N=18432, lm_head) saturate all Xe-cores without a 4-way
   // K-split barrier and cut x-vector reloads 4x. Depends only on N so M=1/M=4/M=32 match bitwise.
@@ -322,7 +329,12 @@ void Mistral5Engine::linear(const loader::M5Linear& lin, const void* x, void* ou
   k.arg(5, lin.N);
   k.arg(6, rows);
   k.arg(7, uint32_t(i4));
-  if (!dpas_) k.arg(8, uint32_t(split));
+  if (!dpas_) {
+    k.arg(8, uint32_t(split));
+    k.arg(9, clamp_scale);
+  } else {
+    k.arg(8, clamp_scale);
+  }
   trace_launch(k, lin.N / (!dpas_ && split ? 16 : 64), cdiv(rows, dpas_ ? 8 : 4), 1, "linear", label, rows);
 }
 
@@ -584,18 +596,26 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
   auto emit_mixer_and_shared = [&] {
     read_norm(bw.attn_conn.read_logit, bw.attn_norm_w, d_h_attn_.ptr(), rows, "attn_read_norm");
     run_mixer(bw, pos, rows);
-    wide_write(bw.attn_conn, d_mixer_out_f32_, false, rows, "attn_wide_write");
-    if (bw.spec.ffn == model::M5FfnKind::None) return;
+    if (bw.spec.ffn == model::M5FfnKind::None) {
+      wide_write(bw.attn_conn, d_mixer_out_f32_, false, rows, "attn_wide_write");
+      return;
+    }
 
-    read_norm(ff.read_logit, bw.ffn_norm_w, d_h_ffn_.ptr(), rows, "ffn_read_norm");
+    k_wide_write_read_->arg_ptr(0, d_streams_.ptr());
+    k_wide_write_read_->arg_ptr(1, d_mixer_out_f32_.ptr());
+    k_wide_write_read_->arg_ptr(2, bw.attn_conn.write_logit.ptr());
+    k_wide_write_read_->arg_ptr(3, bw.attn_conn.ret_logit.ptr());
+    k_wide_write_read_->arg_ptr(4, ff.read_logit.ptr());
+    k_wide_write_read_->arg_ptr(5, bw.ffn_norm_w.ptr());
+    k_wide_write_read_->arg_ptr(6, d_h_ffn_.ptr());
+    k_wide_write_read_->arg(7, d.dim);
+    k_wide_write_read_->arg(8, d.max_forget);
+    k_wide_write_read_->arg(9, d.norm_eps);
+    trace_launch(*k_wide_write_read_, 1, rows, 1, "wide_res", "attn_write_ffn_read_norm", rows);
+
     const auto& w1 = moe ? m.shared_w1 : bw.dense.w1;
     const auto& w2 = moe ? m.shared_w2 : bw.dense.w2;
-    linear(w1, d_h_ffn_.ptr(), d_ffn_h_f32_.ptr(), rows, true, moe ? "shared_w1" : "dense_w1");
-    k_clamped_relu2_->arg_ptr(0, d_ffn_h_f32_.ptr());
-    k_clamped_relu2_->arg_ptr(1, d_ffn_h_bf16_.ptr());
-    k_clamped_relu2_->arg(2, rows * w1.N);
-    k_clamped_relu2_->arg(3, d.clamp_scale);
-    trace_launch(*k_clamped_relu2_, cdiv(rows * w1.N, 256), 1, 1, "wide_res", "m5_clamped_relu2", rows);
+    linear(w1, d_h_ffn_.ptr(), d_ffn_h_bf16_.ptr(), rows, true, moe ? "shared_w1_relu2" : "dense_w1_relu2", d.clamp_scale);
     linear(w2, d_ffn_h_bf16_.ptr(), d_ffn_out_f32_.ptr(), rows, true, moe ? "shared_w2" : "dense_w2");
   };
 

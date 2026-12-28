@@ -123,7 +123,7 @@ B70_FUNNEL_AVX512 void dot_i8_4rows_avx512(const int8_t* w0, const int8_t* w1, c
     a3[m] = _mm512_setzero_ps();
   }
   for (uint32_t k = 0; k < K; k += 16) {
-    if (k + 256 < K) {
+    if ((k & 63u) == 0 && k + 256 < K) {
       _mm_prefetch(reinterpret_cast<const char*>(w0 + k + 256), _MM_HINT_T0);
       _mm_prefetch(reinterpret_cast<const char*>(w1 + k + 256), _MM_HINT_T0);
       _mm_prefetch(reinterpret_cast<const char*>(w2 + k + 256), _MM_HINT_T0);

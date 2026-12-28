@@ -1502,7 +1502,8 @@ void swizzle_mxfp4_matrix_sg16(const uint8_t* q_src, const uint8_t* s_src, uint8
   for (uint32_t nt = 0; nt < ntiles; ++nt) {
     const uint32_t n0 = nt << 4;
     for (uint32_t b = 0; b < kblocks; ++b) {
-      uint8_t* sd = s_dst + (size_t(nt) * kblocks + b) * 16;
+      const size_t tidx = (kblocks == 24) ? ((size_t(b >> 2) * ntiles + nt) * 4 + (b & 3u)) : (size_t(nt) * kblocks + b);
+      uint8_t* sd = s_dst + tidx * 16;
       for (uint32_t lane = 0; lane < 16; ++lane)
         sd[lane] = s_src[size_t(n0 + lane) * kblocks + b];
 
@@ -1511,7 +1512,7 @@ void swizzle_mxfp4_matrix_sg16(const uint8_t* q_src, const uint8_t* s_src, uint8
       for (uint32_t lane = 0; lane < 16; ++lane)
         in[lane] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q_src + size_t(n0 + lane) * q_stride + (size_t(b) << 4)));
       transpose_16x16_u8(in, out);
-      uint8_t* qd = q_dst + (size_t(nt) * kblocks + b) * 256;
+      uint8_t* qd = q_dst + tidx * 256;
 #pragma GCC unroll 16
       for (uint32_t j = 0; j < 16; ++j)
         _mm_storeu_si128(reinterpret_cast<__m128i*>(qd + j * 16), out[j]);

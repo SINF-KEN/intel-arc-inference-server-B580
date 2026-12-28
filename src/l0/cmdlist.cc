@@ -25,10 +25,18 @@ CmdList CmdList::immediate_async(Context& ctx, uint32_t ordinal) {
   qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
   qd.ordinal = ordinal;
   qd.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+#ifdef ZE_COMMAND_QUEUE_FLAG_COPY_OFFLOAD_HINT
+  if (ordinal == 0) qd.flags |= ZE_COMMAND_QUEUE_FLAG_COPY_OFFLOAD_HINT;
+#endif
   qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
   qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
   ze_command_list_handle_t l = nullptr;
-  ZE_CHECK(zeCommandListCreateImmediate(ctx.handle(), ctx.device(), &qd, &l));
+  ze_result_t r = zeCommandListCreateImmediate(ctx.handle(), ctx.device(), &qd, &l);
+  if (r != ZE_RESULT_SUCCESS && (qd.flags != ZE_COMMAND_QUEUE_FLAG_IN_ORDER)) {
+    qd.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+    r = zeCommandListCreateImmediate(ctx.handle(), ctx.device(), &qd, &l);
+  }
+  ZE_CHECK(r);
   return CmdList(l, true);
 }
 

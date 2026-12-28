@@ -201,21 +201,13 @@ __kernel void m5_mxfp4_expert_w1_union(__global const ushort* restrict x_lat,
   __global const ushort* xr3 = x_lat + (size_t)(rs3 >> 4) * M5_LATENT;
 
   __global const uchar* base = vram_pool + (size_t)vslot * M5_EXP_BYTES;
-  __global const uchar* q_tile = base + (size_t)nt * 24 * 256;
-  __global const uchar* s_tile = base + M5_W1_Q_BYTES + (size_t)nt * 24 * 16;
+  __global const uchar* s_base = base + M5_W1_Q_BYTES;
+  const uint w1_nt_stride = M5_INTER >> 4;
+#define M5_W1_TIDX(B) ((((B) >> 2) * w1_nt_stride + nt) * 4u + ((B) & 3u))
 
   float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-  const uchar16 w1_sc_lo = intel_sub_group_block_read_uc16(s_tile);
-  const uchar8 w1_sc_hi = intel_sub_group_block_read_uc8(s_tile + 256u);
-  const uchar w1_scs[24] = {
-    w1_sc_lo.s0, w1_sc_lo.s1, w1_sc_lo.s2, w1_sc_lo.s3,
-    w1_sc_lo.s4, w1_sc_lo.s5, w1_sc_lo.s6, w1_sc_lo.s7,
-    w1_sc_lo.s8, w1_sc_lo.s9, w1_sc_lo.sa, w1_sc_lo.sb,
-    w1_sc_lo.sc, w1_sc_lo.sd, w1_sc_lo.se, w1_sc_lo.sf,
-    w1_sc_hi.s0, w1_sc_hi.s1, w1_sc_hi.s2, w1_sc_hi.s3,
-    w1_sc_hi.s4, w1_sc_hi.s5, w1_sc_hi.s6, w1_sc_hi.s7
-  };
-  uchar16 q_cur = intel_sub_group_block_read_uc16(q_tile);
+  uchar16 q_cur = intel_sub_group_block_read_uc16(base + (size_t)M5_W1_TIDX(0u) * 256u);
+  uchar sc_cur = s_base[(size_t)M5_W1_TIDX(0u) * 16u + lane];
 
 #define M5_W1_LOAD_X(R)                                                                 \
   const ushort2 x##R = vload2(b * 16 + lane, xr##R);                                    \
@@ -232,9 +224,11 @@ __kernel void m5_mxfp4_expert_w1_union(__global const ushort* restrict x_lat,
 #define M5_W1_LOOP(LOAD_X, DECL_BLK, BODY, ACC_S)                                       \
   for (uint b = 0; b < 24; ++b) {                                                       \
     const uchar16 q = q_cur;                                                            \
-    const float sc = ue8m0_f32(w1_scs[b]);                                              \
+    const float sc = ue8m0_f32(sc_cur);                                                 \
     if (b + 1 < 24) {                                                                   \
-      q_cur = intel_sub_group_block_read_uc16(q_tile + (size_t)(b + 1) * 256);          \
+      const size_t ntidx = (size_t)M5_W1_TIDX(b + 1);                                   \
+      q_cur = intel_sub_group_block_read_uc16(base + ntidx * 256u);                     \
+      sc_cur = s_base[ntidx * 16u + lane];                                              \
     }                                                                                   \
     LOAD_X                                                                              \
     DECL_BLK                                                                            \
@@ -275,6 +269,7 @@ __kernel void m5_mxfp4_expert_w1_union(__global const ushort* restrict x_lat,
 #undef M5_W1_STEP
 #undef M5_W1_ACC
 #undef M5_W1_LOAD_X
+#undef M5_W1_TIDX
 
 #define M5_STORE_ACT(SUM, RS)                                                                     \
   do {                                                                                            \
@@ -343,14 +338,6 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
   __global const ushort* h2p = h_buf + idx2 * M5_INTER;
   __global const ushort* h3p = h_buf + idx3 * M5_INTER;
 
-  const uchar16 sc_lo = intel_sub_group_block_read_uc16(s_tile + (size_t)b_start * 16u);
-  const uchar16 sc_hi = intel_sub_group_block_read_uc16(s_tile + (size_t)(b_start + 16u) * 16u);
-  const uchar sc_arr[32] = {
-    sc_lo.s0, sc_lo.s1, sc_lo.s2, sc_lo.s3, sc_lo.s4, sc_lo.s5, sc_lo.s6, sc_lo.s7,
-    sc_lo.s8, sc_lo.s9, sc_lo.sa, sc_lo.sb, sc_lo.sc, sc_lo.sd, sc_lo.se, sc_lo.sf,
-    sc_hi.s0, sc_hi.s1, sc_hi.s2, sc_hi.s3, sc_hi.s4, sc_hi.s5, sc_hi.s6, sc_hi.s7,
-    sc_hi.s8, sc_hi.s9, sc_hi.sa, sc_hi.sb, sc_hi.sc, sc_hi.sd, sc_hi.se, sc_hi.sf,
-  };
   float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
 
 #define M5_W2_LOAD_RAW(R) const uint hp##R = h##R##u[b * 16u + lane];
@@ -376,7 +363,7 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
       if (mask == 0u) continue;                                                         \
       UNPACK_H                                                                          \
       __global const uchar* qb = q_tile + (size_t)b * 256;                              \
-      const float sc = ue8m0_f32(sc_arr[b - b_start]);                                  \
+      const float sc = ue8m0_f32(s_tile[(size_t)b * 16u + lane]);                     \
       DECL_BLK                                                                          \
       if (popcount(mask) >= 4u) {                                                       \
         const uchar16 qv = intel_sub_group_block_read_uc16(qb);                         \
