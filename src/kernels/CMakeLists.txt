@@ -7160,6 +7160,24 @@ if(B70_Q4EXP)
     add_q4_shape_set_pool(q4m 16 2 "" 8 1 1 1 1 640)   # the M-RoPE twins' (a start with a vision tower binds them)
   endif()
 endif()
+# Qwen4-35B-A3B: mirror the packed-cache readers and writers, including
+# paged and multi-request variants. The gate and indexer use no K/V codes.
+if(B70_Q4EXP AND B70_KV8 AND "q4m" IN_LIST B70_Q4_SHAPES)
+  get_property(_names GLOBAL PROPERTY B70_KERNEL_NAMES)
+  foreach(_v IN LISTS _names)
+    if(_v MATCHES "^(attn_prep_M[0-9]+_Q(16KV2|8KV1).*_KV8|q4_qsa_attn_M[0-9]+_T32_Q(16KV2|8KV1)_KV8_DP|pf_(attn_prep|flash_attn)_kv8_Q(16KV2|8KV1)|q4_pf_sparse_attn_Q(16KV2|8KV1)_KV8)")
+      get_property(_args GLOBAL PROPERTY B70_OCLOC_ARGS_${_v})
+      cmake_parse_arguments(K "" "SOURCE" "DEFINES;DEPENDS;OPTIONS;INTERNAL_OPTIONS" ${_args})
+      # The paged dense flash needs extra registers for page addressing and
+      # nibble expansion. Halve its tile to avoid spilling on B580.
+      if(_v MATCHES "^pf_flash_attn_kv8_.*_PG")
+        list(TRANSFORM K_DEFINES REPLACE "^KT=64$" "KT=32")
+      endif()
+      add_ocloc_kernel(${_v}_INT4 SOURCE ${K_SOURCE} DEFINES ${K_DEFINES} KV4=1
+                       DEPENDS ${K_DEPENDS} OPTIONS ${K_OPTIONS} INTERNAL_OPTIONS ${K_INTERNAL_OPTIONS})
+    endif()
+  endforeach()
+endif()
 # ==== The qwen4_exp shape sets on the KV page pool ==== (end) ====
 
 b70_variant(kolibri_prefill NAME pf_gemm_T0 BUILD_IF B70_KOLIBRI)

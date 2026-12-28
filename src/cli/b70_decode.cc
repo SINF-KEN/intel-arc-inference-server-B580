@@ -206,7 +206,7 @@ struct Flags {
                   "comma-separated lists, one output a prompt.")]]
   std::string dump_taps;
   [[=Section("\nnumber formats:\n"),
-    =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
+    =Help("bf16|int8|int4", "KV cache format (int4 for Qwen4-35B-A3B only).", "bf16")]]
   std::string kv_cache;   // empty: runtime::default_kv_cache()
   [[=Help("int8|int4", "Mistral 5 non-expert dense weights form (int8 default; int4 leaves more VRAM for hot experts).", "int8")]]
   std::string dense_weights;
@@ -1426,6 +1426,9 @@ int run(int argc, char** argv) {
     return 0;
   }
   cli::refuse_dropped_model(path);
+  const bool kv4 = f.kv_cache == "int4";
+  if (kv4 && cli::qwen4exp::model_name(path) != "Qwen4-35B-A3B")
+    throw std::runtime_error("--kv-cache int4 requires Qwen4-35B-A3B");
   // The compiled device binaries: the compiled-in directory (the Docker image, a build tree) or, in an extracted
   // release tarball, the one beside this executable - resolved once here, so a missing one fails at startup.
   (void)kernels::kernel_dir();
@@ -1554,7 +1557,8 @@ int run(int argc, char** argv) {
   cli::dflash::Args dflash;
   dflash.model = f.draft_model.value;
   dflash.have_model = f.draft_model.given;
-  runtime::KvCache kv_cache = f.kv_cache.empty() ? runtime::default_kv_cache() : cli::parse_kv_cache_arg(f.kv_cache);
+  runtime::KvCache kv_cache = kv4 ? runtime::KvCache::Int4
+                               : f.kv_cache.empty() ? runtime::default_kv_cache() : cli::parse_kv_cache_arg(f.kv_cache);
   cli::PipelineArgs pipe{.mode = f.parallel};
   const bool have_layers = f.layers.given;
   const bool layers_auto = have_layers && f.layers.value == "auto";   // Qwen3.8-Flash-Next's planner N
@@ -1697,7 +1701,8 @@ int run(int argc, char** argv) {
     qa.pp_backend_given = have_pp_backend;
     qa.pp_backend = pp_backend;
     qa.mtp = spec_arg == "mtp";     // b70-decode decodes it plain: --spec auto (b70-serve's MTP) stays plain here
-    qa.kv8 = kv_cache == runtime::KvCache::Int8;
+    qa.kv4 = kv4;
+    qa.kv8 = kv4 || kv_cache == runtime::KvCache::Int8;
     qa.profile = profile;
     qa.seqs = f.max_num_seqs.value;
     return cli::qwen4exp::run_decode<StdoutToStderr>(qa);

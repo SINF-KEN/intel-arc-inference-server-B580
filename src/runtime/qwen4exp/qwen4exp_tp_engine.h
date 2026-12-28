@@ -394,7 +394,7 @@ class Qwen4ExpTpEngine {
   // on load.
   size_t state_bytes() const;
   size_t kv_bytes(uint32_t n_pos) const;
-  KvCache kv_cache() const { return model_.desc.kv8 ? KvCache::Int8 : KvCache::Bf16; }
+  KvCache kv_cache() const { return model_.desc.kv4 ? KvCache::Int4 : model_.desc.kv8 ? KvCache::Int8 : KvCache::Bf16; }
   void save_state(void* host);
   void load_state(const void* host, uint32_t pos)
     pre(pos <= max_len_);

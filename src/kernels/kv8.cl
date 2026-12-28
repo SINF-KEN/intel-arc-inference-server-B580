@@ -190,6 +190,7 @@
 inline float sigmoid_f32(float x) { return 1.0f / (1.0f + exp(-x)); }
 
 #include "kv8_scheme.h"
+#include "kv4.h"
 
 #if KV8_PREP || KV8_DEC || KV8_GATE
 // The 256-point FWHT across a 256-work-item work-group of 8 sub-groups of 32, work-item i
@@ -332,11 +333,17 @@ inline float qkv_sum(__global const float* restrict p, uint m, size_t col) {
 // caller's next FWHT may be reused at once.
 inline void kv8_store(float y, uint i, __local float* red, __global char* restrict row,
                       __global ushort* restrict scale) {
-  const ushort s16 = kv8_f16_rne(kv8_amax(y, i, red) / 127.0f);
+  const ushort s16 = kv8_f16_rne(kv8_amax(y, i, red) / KV_MAX);
   const float sf = kv8_f16f(s16);
+#if KV4
+  const uint code = kv4_code(y, sf);
+  const uint other = intel_sub_group_shuffle_xor(code, 1u);
+  if (!(i & 1)) row[i / 2] = as_char((uchar)(code | (other << 4)));
+#else
   float r = sf == 0.0f ? 0.0f : rint(y / sf);
   r = fmin(fmax(r, -127.0f), 127.0f);
   row[i] = (char)(int)r;
+#endif
   if (i == 0) *scale = s16;
   barrier(CLK_LOCAL_MEM_FENCE);   // everyone has read red[0]
 }
@@ -416,8 +423,17 @@ inline void sg_codes(const float* y, float sf, __global char* restrict row) {
   intel_sub_group_block_write_uc16((__global uchar*)row, vload16(0, c));
 }
 inline void sg_store(const float* y, uint l, __global char* restrict row, __global ushort* restrict scale) {
-  const ushort s16 = kv8_f16_rne(sg_amax(y) / 127.0f);
+  const ushort s16 = kv8_f16_rne(sg_amax(y) / KV_MAX);
+#if KV4
+#pragma unroll
+  for (uint j = 0; j < SGJ; ++j) {
+    const uint code = kv4_code(y[j], kv8_f16f(s16));
+    const uint other = intel_sub_group_shuffle_xor(code, 1u);
+    if (!(l & 1)) row[8 * j + l / 2] = as_char((uchar)(code | (other << 4)));
+  }
+#else
   sg_codes(y, kv8_f16f(s16), row);
+#endif
   if (l == 0) *scale = s16;
 }
 
@@ -530,13 +546,13 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 #pragma unroll
     for (uint j = 0; j < SGJ; ++j) o[j] = bf16f(rne_bf16(o[j]));
     sg_rotate(o, l);
-    sg_store(o, l, kv_k + row * HD, k_scale + row);
+    sg_store(o, l, kv_k + row * KV_BYTES(HD), k_scale + row);
     float v[SGJ];
     sg_in(qkv_partials + (size_t)m * QKV_N + V_OFF + (size_t)h * HD, v);
 #pragma unroll
     for (uint j = 0; j < SGJ; ++j) v[j] = bf16f(rne_bf16(v[j]));
     sg_rotate(v, l);
-    sg_store(v, l, kv_v + row * HD, v_scale + row);
+    sg_store(v, l, kv_v + row * KV_BYTES(HD), v_scale + row);
   }
 }
 #else  // PREP_SG
@@ -663,10 +679,10 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
     const size_t row = (size_t)(kvb + pm) * KV_HEADS + h;
 #endif
     const float yk = kv8_rotate(bf16f(rne_bf16(outv)), i, xch);
-    kv8_store(yk, i, red, kv_k + row * HD, k_scale + row);
+    kv8_store(yk, i, red, kv_k + row * KV_BYTES(HD), k_scale + row);
     const float vb = bf16f(rne_bf16(qkv_sum(qkv_partials, m, V_OFF + (size_t)h * HD + i)));
     const float yv = kv8_rotate(vb, i, xch);
-    kv8_store(yv, i, red, kv_v + row * HD, v_scale + row);
+    kv8_store(yv, i, red, kv_v + row * KV_BYTES(HD), v_scale + row);
   }
 }
 #endif  // PREP_SG
@@ -1862,8 +1878,8 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
     const uint pgs = t0 / KV_PAGED * KV_PAGED;
     const size_t ppr = (size_t)pages[t0 / KV_PAGED] * KV_PAGED;
 #if !KV8_RAW
-    __global const KV8_VALUE* const Kp = Kc + ppr * KV8F_KVU * HD;
-    __global const KV8_VALUE* const Vp = Vc + ppr * KV8F_KVU * HD;
+    __global const KV8_VALUE* const Kp = Kc + ppr * KV8F_KVU * KV_BYTES(HD);
+    __global const KV8_VALUE* const Vp = Vc + ppr * KV8F_KVU * KV_BYTES(HD);
     const int ph = (int)min(depth - pgs, (uint)KV_PAGED);   // the page's rows the surfaces may read
 #endif
 #endif
@@ -1969,7 +1985,16 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
 #pragma unroll
       for (uint b = 0; b < NKA; ++b) {
         uint k4[8], kb[16];
-#ifndef KV_PAGED
+#if KV4
+        const uint key = t0 + 16u * b + l;
+#ifdef KV_PAGED
+        const size_t physical = ppr + (key - pgs);
+#else
+        const size_t physical = key;
+#endif
+        const size_t off = (physical * KV8F_KVU + j) * HD + 16u * kk;
+        vstore8(key < depth ? kv4_load32(Kc + off / 2) : (uint8)0, 0, k4);
+#elif !defined(KV_PAGED)
         intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
             (__global void*)Kc, KV8F_KV * HD, (int)depth, KV8F_KV * HD,
             (int2)((int)((j * HD + 16u * kk) / 4u), (int)(t0 + 16u * b)), k4);
@@ -2075,7 +2100,25 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
 #pragma unroll
         for (uint c = 0; c < 2u; ++c) {
           uint v4[8];
-#ifndef KV_PAGED
+#if KV4
+          // VNNI order: lane = dimension, each word holds four consecutive keys.
+#pragma unroll
+          for (uint z = 0; z < 8; ++z) {
+            uint word = 0;
+#pragma unroll
+            for (uint u = 0; u < 4; ++u) {
+              const uint key = t0 + 16u * b + 4u * z + u;
+#ifdef KV_PAGED
+              const size_t physical = ppr + (key - pgs);
+#else
+              const size_t physical = key;
+#endif
+              const size_t off = (physical * KV8F_KVU + j) * HD + 16u * (dd + c) + l;
+              if (key < depth) word |= (uint)as_uchar(kv4_at(Vc, off)) << (8u * u);
+            }
+            v4[z] = word;
+          }
+#elif !defined(KV_PAGED)
           intel_sub_group_2d_block_read_transform_8b_32r16x1c(
               (__global void*)Vc, KV8F_KV * HD, (int)depth, KV8F_KV * HD,
               (int2)((int)(j * HD + 16u * (dd + c)), (int)(t0 + 16u * b)), v4);

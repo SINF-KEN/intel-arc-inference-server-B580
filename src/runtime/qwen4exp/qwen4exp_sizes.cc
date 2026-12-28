@@ -77,7 +77,9 @@ size_t kv_bytes_per_pos(const model::Qwen4ExpDesc& d) {
   return size_t(d.qsa_before(d.layers)) *
          (size_t(2) * (kv_row_bytes(d) + kv_scale_row_bytes(d)) + idx_key_slot_bytes(d) / d.idx_compress);
 }
-size_t kv_row_bytes(const model::Qwen4ExpDesc& d) { return size_t(d.kv_n()) * (d.kv8 ? 1 : 2); }
+size_t kv_row_bytes(const model::Qwen4ExpDesc& d) {
+  return d.kv4 ? d.kv_n() / 2 : size_t(d.kv_n()) * (d.kv8 ? 1 : 2);
+}
 size_t kv_scale_row_bytes(const model::Qwen4ExpDesc& d) { return d.kv8 ? size_t(d.kv_heads) * 2 : 0; }
 size_t idx_key_slot_bytes(const model::Qwen4ExpDesc& d) {
   return size_t(d.idx_dim) / 2 + 4 * (d.idx_dim / 64);   // the packed key: nibbles, then a group's fp32 scale a 64

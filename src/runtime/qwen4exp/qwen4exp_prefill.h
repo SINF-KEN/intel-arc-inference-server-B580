@@ -29,8 +29,7 @@
 // Qwen3.8-Flash-Next's prefill - one chunk of at most kPfC positions (or kPfCWide, the
 // scratch's rows; past kPfC the int4 slabs dequantise in the block-store form and the slab GEMMs run N-fastest,
 // both bit-identical to the plain pair, so a 4096-row chunk is two 2048-row chunks bitwise) through every layer on the
-// Level Zero list (Kolibri's chunked-prefill arrangement, runtime/kolibri/kolibri_prefill.h), no host
-// wait inside it. The walk, per chunk (qwen4exp_sizes.h counts it):
+// Level Zero list. Short prompts with CPU expert offload synchronize at each routed layer. The walk, per chunk (qwen4exp_sizes.h counts it):
 //
 //   the embedding  pf_embed_gather (the chunk's ids; layer 0's combine _E repeats the rows into the 4 streams)
 //   a gated res.   q4_hc_combine_norm (M = C: folds what is pending - _E / _S1 / _Y / _X) · the down||inject slab from
@@ -67,6 +66,8 @@ namespace runtime::prefill {
 class Int8State;
 }
 namespace runtime::qwen4exp {
+
+class HostPrefill;
 
 // Every allocation runtime::qwen4exp::prefill_sizes names, exactly those (allocated by the first prefill: a
 // decode-only engine holds none). One per device, at `rows` chunk rows (kPfC or kPfCWide: Q4LoadedModel::pf_rows).
@@ -568,7 +569,7 @@ void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefi
                    const l0::Mem* injected, const Qwen4ExpMtpPrefill* mtp, const Control* ctl,
                    const uint32_t* ids, const Q4PfRing* ring = nullptr, const Q4PfTaps* taps = nullptr,
                    Q4PleRows ple_stage = {}, uint32_t rows = 0, const Q4PfMedia* media = nullptr,
-                   uint32_t yield_every = 0, const std::function<void()>& on_yield = {});
+                   uint32_t yield_every = 0, const std::function<void()>& on_yield = {}, HostPrefill* host = nullptr);
 
 // One request's piece of a pass (prefill_pass): C rows at its position pos, rows [row0, row0 + C) of the pass.
 struct Q4PfRun {
@@ -598,7 +599,8 @@ void prefill_pass(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefil
                   const loader::Q4DevicePart& part, const Control* ctl, std::span<const Q4PfRun> runs,
                   const Q4PfRing* ring = nullptr, uint32_t rows = 0,
                   const std::function<void(uint32_t h, uint32_t l, bool ple)>& before = {},
-                  uint32_t yield_every = 0, const std::function<void()>& on_yield = {});
+                  uint32_t yield_every = 0, const std::function<void()>& on_yield = {},
+                  HostPrefill* host = nullptr);
 
 // B70_MOE_COUNTS=<file>: the MoE blocks' expert row counts this call's walks recorded (card 0's, one card's), appended
 // to <file>; call once the call's lists have drained. Nothing without the variable.

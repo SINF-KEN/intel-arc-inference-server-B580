@@ -22,7 +22,7 @@ b70_target_kernel_dir(b70_qwen4exp_runtime)
 # Qwen3.8-Flash-Next's prefill (the chunk walk, gdn_chunk_q4, its scratch, and Qwen4ExpEngine::prefill's
 # definitions) - its own archive. It runs the prefill path's Level Zero half (runtime::prefill::Context,
 # KernelCache, gemm_l0, gdn.cc's scan selector).
-add_library(b70_qwen4exp_prefill STATIC qwen4exp_prefill.cc qwen4exp_prefill_gdn.cc qwen4exp_prefill_engine.cc
+add_library(b70_qwen4exp_prefill STATIC qwen4exp_prefill.cc qwen4exp_host_prefill.cc qwen4exp_prefill_gdn.cc qwen4exp_prefill_engine.cc
             qwen4exp_tp_prefill.cc)
 target_include_directories(b70_qwen4exp_prefill PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_qwen4exp_prefill PUBLIC b70_qwen4exp_runtime b70_prefill_host)

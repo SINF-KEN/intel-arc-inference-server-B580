@@ -35,7 +35,7 @@ using EngSnap = gs::Snapshot<EngineSnap>;
 // (position, kv head). `B70_KV_CACHE=bf16|int8` sets the default (read at each call,
 // so a test can set it between engines; unset or empty is bf16; anything else throws), which is how the gate tests run the same binaries
 // over the int8 cache; the CLIs pass their flag explicitly.
-enum class KvCache { Bf16, Int8 };
+enum class KvCache { Bf16, Int8, Int4 };
 inline constexpr KvCache kDefaultKvCache = KvCache::Bf16;   // until gates pass
 KvCache default_kv_cache();
 KvCache parse_kv_cache(const char* v);   // "bf16" | "int8"; throws std::runtime_error

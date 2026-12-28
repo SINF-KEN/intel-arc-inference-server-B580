@@ -102,7 +102,7 @@ KvCache parse_kv_cache(const char* v) {
                            ": expected bf16 or int8");
 }
 
-const char* kv_cache_name(KvCache kv) { return kv == KvCache::Int8 ? "int8" : "bf16"; }
+const char* kv_cache_name(KvCache kv) { return kv == KvCache::Int4 ? "int4" : kv == KvCache::Int8 ? "int8" : "bf16"; }
 
 KvLayer KvLayout::layer(void* k_base, void* v_base, uint32_t l) const {
   auto at = [](void* base, size_t off) {

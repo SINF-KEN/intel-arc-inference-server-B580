@@ -2,6 +2,8 @@
 
 This page covers Qwen4 expert placement, transfer costs and throughput on a 12 GiB B580.
 
+See [INT4 KV cache on the B580](qwen4-kv4.md) for the optional packed cache and matched Qwen4 runs against xe-serve.
+
 ## Current measurements
 
 Measured on `4c40eea5` (`bmg-g21`, GCC 16.2.1, CPU AVX-512 host-expert offload + fused Q4 dispatch +

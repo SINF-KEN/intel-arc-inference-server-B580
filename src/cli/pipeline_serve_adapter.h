@@ -836,7 +836,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   }
   size_t state_bytes() override { return eng.state_bytes(); }
   size_t kv_bytes(uint32_t n) override { return eng.kv_bytes(n); }
-  uint64_t kv_form() override { return eng.kv_cache() == runtime::KvCache::Int8 ? 1 : 0; }
+  uint64_t kv_form() override { return static_cast<uint64_t>(eng.kv_cache()); }
   uint64_t drafter_key() override {   // 0 without a drafter
     if constexpr (kTap) return eng.drafter_key();
     return 0;

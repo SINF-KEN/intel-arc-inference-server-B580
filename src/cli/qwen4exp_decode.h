@@ -27,9 +27,7 @@
 //   --prefill-backend l0|l0-int8  l0 (the default); l0-int8 (opt-in): the four int4 dense linears on the rotated
 //                      int8 walk (Qwen4ExpDesc::pf_int8), the experts and the rest as l0
 // A prefilling run plans the prefill scratch into --layers auto, --max-len auto and the fit.
-// Refused before the device, each by name: --spec mtp
-// (b70-decode runs plain; the head - is b70-serve's and qwen4exp_mtp_test's), --kv-cache int8 (
-// bf16 first; kv8.cl hard-codes 24 q / 4 kv heads) and --profile (times it with --bench).
+//   --kv-cache bf16|int8|int4  int4 uses the rotated cache path with packed K and V on Qwen4-35B-A3B.
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -137,7 +135,8 @@ struct DecodeArgs {
   uint32_t pp_chunk = 0;
   runtime::PrefillBackend pp_backend = runtime::PrefillBackend::L0;
   // What else was asked for, for the refusals.
-  bool mtp = false, kv8 = false, profile = false;
+  bool mtp = false, kv8 = false, kv4 = false, profile = false;
+  const char* kv_name() const { return kv4 ? "int4" : kv8 ? "int8" : "bf16"; }
   // b70-serve's --spec mtp / --spec loads the MTP head - the planner (settle) then carries its weights, its
   // buffers and the verify rows (runtime::qwen4exp::plan(..., mtp)). b70-decode never sets it.
   bool load_mtp = false;
@@ -223,10 +222,10 @@ inline void check_args(const DecodeArgs& a) {
     throw std::runtime_error("--parallel tp splits the int8 lm_head by vocabulary between the cards: add --lm-head int8");
 }
 
-inline model::Qwen4ExpDesc checkpoint_desc(const std::string& snapshot, bool kv8, bool pf_int8) {
+inline model::Qwen4ExpDesc checkpoint_desc(const std::string& snapshot, bool kv8, bool pf_int8, bool kv4 = false) {
   const std::string dir = loader::resolve_snapshot(snapshot);
   (void)loader::check_qwen4exp_checkpoint_config(loader::read_json(dir + "config.json"));
-  return loader::qwen4exp_checkpoint_desc(dir, 0, kv8, pf_int8);
+  return loader::qwen4exp_checkpoint_desc(dir, 0, kv8, pf_int8, kv4);
 }
 
 inline void check_checkpoint_args(const DecodeArgs& a, const model::Qwen4ExpDesc& d) {
@@ -396,7 +395,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
             "the n-gram table ({:.3f} GB) + experts {:.3f} GB + the prefix cache {:.3f} GB do not fit MemAvailable {:.3f} GB "
             "less {} GiB, and --n-gram-location ssd cannot read the table from {} ({}, a rotational disk): copy the model to "
             "an SSD, or free host memory", ple_ram / 1e9, mirror / 1e9, a.prefix_bytes / 1e9, avail / 1e9,
-            loader::q4_host_margin_bytes() >> 30, ple_host->dir, dev));
+            loader::q4_host_margin_bytes(avail) >> 30, ple_host->dir, dev));
       } else {
         s.ple_ssd = true;
         ple = ple_ssd;
@@ -410,7 +409,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
                "MemAvailable {:.3f} GB, {} GiB kept{}\n", (ple + mirror + embed + a.prefix_bytes) / 1e9, ple / 1e9,
                s.ple_ssd ? ": its scales and the row cache, the rows on the drive" : "", mirror / 1e9, note,
                embed ? std::format(" + the embedding {:.3f}", embed / 1e9) : std::string(), a.prefix_bytes / 1e9,
-               avail / 1e9, loader::q4_host_margin_bytes() >> 30, why);
+               avail / 1e9, loader::q4_host_margin_bytes(avail) >> 30, why);
   };
   // The startup chart: one VRAM block per card from the plan, then the host memory pinned (zero parts left out).
   const auto bars = [&](const std::vector<rq::DevicePlan>& pl, size_t experts) {
@@ -864,7 +863,7 @@ inline int dump_taps(runtime::qwen4exp::Qwen4ExpEngine& eng, const DecodeArgs& a
       }
     }
     dump.snapshot = a.path;
-    dump.kv = a.kv8 ? "int8" : "bf16";
+    dump.kv = a.kv_name();
     dump.write(outs[s]);
     std::print(stderr, "{} tap dump {}: {:d} prompt ids (taps from {:d}), {:d} generated, {:.0f} s\n",
                model_name(a.path), outs[s], np, dump.tap_from, a.n,
@@ -881,7 +880,7 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full, bool gat
 template <class Redirect>
 int run_decode(DecodeArgs a) {
   check_args(a);   // before any tensor is read
-  const model::Qwen4ExpDesc full = checkpoint_desc(a.path, a.kv8, a.pf_int8());
+  const model::Qwen4ExpDesc full = checkpoint_desc(a.path, a.kv8, a.pf_int8(), a.kv4);
   check_checkpoint_args(a, full);
   bool gated = false;
   const bool flash_next = is_flash_next(a.path);
@@ -948,7 +947,7 @@ int run_decode(DecodeArgs a) {
     Redirect redirect;
     return loader::load_qwen4exp(ctx, a.path, s.max_len, s.placement, a.lm_head,
                                  s.desc.layers == full.layers ? 0 : s.desc.layers, false, s.tier ? &*s.tier : nullptr,
-                                 nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(), a.weights_cache);
+                                 nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(), a.weights_cache, nullptr, a.kv4);
   }();
   model.mixer_slab_bytes = s.mixer_slab_bytes;
   model.hc_slab_bytes = s.hc_slab_bytes;
@@ -1132,7 +1131,7 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full, bool gat
     Redirect redirect;
     return loader::load_qwen4exp(ctx, a.path, s.max_len, s.placement, a.lm_head,
                                  s.desc.layers == full.layers ? 0 : s.desc.layers, false, s.tier ? &*s.tier : nullptr,
-                                 s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(), a.weights_cache);
+                                 s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(), a.weights_cache, nullptr, a.kv4);
   }();
   model.mixer_slab_bytes = s.mixer_slab_bytes;
   model.hc_slab_bytes = s.hc_slab_bytes;

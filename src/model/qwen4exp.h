@@ -162,6 +162,7 @@ struct Qwen4ExpDesc {
   // Not the checkpoint's: the QSA layers' KV form, chosen at load (`--kv-cache int8`): false = bf16
   // rows; true = kv8_scheme.h's rotated int8 codes with one fp16 scale a position and kv head (the MTP head's too).
   bool kv8 = false;
+  bool kv4 = false;   // Qwen4 MoE: pack the rotated cache into signed nibbles (requires kv8 scales).
   // Not the checkpoint's either: the requests whose state each device holds (`--max-num-seqs`; runtime::qwen4exp::plan
   // counts each one's state, scratch and hand-off; above 1 their KV is one page pool a device, runtime::qwen4exp's
   // pool_sizes) and the pool's pages (0: one request's context, shared - runtime::qwen4exp::pool_pages).

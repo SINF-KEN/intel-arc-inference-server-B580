@@ -120,6 +120,7 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
 #define KV8_N HD
 #include "kv8_scheme.h"
+#include "kv4.h"
 #define KV_T char
 #define KV8_SCALE_ARGS , __global const ushort* restrict k_scale, __global const ushort* restrict v_scale
 #else
@@ -489,9 +490,14 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
       for (uint s4 = 0; s4 < WAVE_P / 4; ++s4) {
         uint word = 0;
         for (uint b = 0; b < 4; ++b)
+#if KV4
+          word |= (uint)as_uchar(kv4_at(kv_v, ((size_t)prow[w * WAVE_P + 4 * s4 + b] * KV_HEADS + j) * HD +
+                                              SG * sgid + lane)) << (8 * b);
+#else
           word |= (uint)intel_sub_group_block_read_uc(
                       (__global const uchar*)(kv_v + ((size_t)prow[w * WAVE_P + 4 * s4 + b] * KV_HEADS + j) * HD) +
                       SG * sgid) << (8 * b);
+#endif
         vc[w][s4] = word;
       }
 #else
@@ -514,7 +520,7 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
   for (uint w = sgid; w < nwaves; w += NSG) {   // uniform within the sub-group
     const uint pl = prow[w * WAVE_P + lane];
 #if KV8
-    const __global char* restrict kr = kv_k + ((size_t)pl * KV_HEADS + j) * HD;
+    const __global char* restrict kr = kv_k + ((size_t)pl * KV_HEADS + j) * KV_BYTES(HD);
 #else
     const __global uint* restrict kr = (const __global uint*)(kv_k + ((size_t)pl * KV_HEADS + j) * HD);
 #endif
@@ -525,7 +531,11 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
     __attribute__((opencl_unroll_hint(4)))
     for (uint t = 0; t < HD / 16; ++t) {
 #if KV8
+#if KV4
+      const char16 kc16 = as_char16(kv4_load16(kr + t * 8));
+#else
       const char16 kc16 = vload16(t, kr);
+#endif
       const int8 b = as_int8((uint8)(kv8_pair(kc16.s0, kc16.s1), kv8_pair(kc16.s2, kc16.s3), kv8_pair(kc16.s4, kc16.s5),
                                      kv8_pair(kc16.s6, kc16.s7), kv8_pair(kc16.s8, kc16.s9), kv8_pair(kc16.sa, kc16.sb),
                                      kv8_pair(kc16.sc, kc16.sd), kv8_pair(kc16.se, kc16.sf)));

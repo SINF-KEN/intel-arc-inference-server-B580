@@ -302,7 +302,7 @@ struct Flags {
                "for the tower on card 0 alone, not on another card of this server.")]]
   Arg<uint32_t> vision_device;
   [[=Section("\n  Number formats:\n"),
-    =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
+    =Help("bf16|int8|int4", "KV cache format (int4 for Qwen4-35B-A3B only).", "bf16")]]
   std::string kv_cache;   // empty: runtime::default_kv_cache()
   [[=Help("",
           "the prompt pass: bf16, or int8, which is faster and less exact: 62 to 76 % faster\n"
@@ -1277,7 +1277,7 @@ void q4_dflash_lookup(server::Options& options, uint32_t window, uint32_t k) {
 struct Qwen4ExpFiles {
   Qwen4ExpFiles(const std::string& snapshot, const cli::qwen4exp::DecodeArgs& a)
       : eos(eos_ids(snapshot)), model_type(loader::model_type_of(loader::read_json(snapshot + "config.json"))),
-        full(cli::qwen4exp::checkpoint_desc(snapshot, a.kv8, a.pf_int8())),
+        full(cli::qwen4exp::checkpoint_desc(snapshot, a.kv8, a.pf_int8(), a.kv4)),
         tokenizer(snapshot + "tokenizer.json"),
         chat_template(server::ChatFormat::for_model_type(model_type).kind == server::ChatFormat::Kind::Qwen4
                           ? std::unique_ptr<server::TemplateIface>(std::make_unique<NoTemplate>())
@@ -1476,7 +1476,7 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
       return loader::load_qwen4exp(pc, a.snapshot_dir, s.max_len, s.placement, da.lm_head,
                                    s.desc.layers == full.layers ? 0 : s.desc.layers, a.loads_head(),
                                    s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8,
-                                   s.ple_ssd, da.pf_int8(), da.weights_cache, g ? &engines[0]->model() : nullptr);
+                                   s.ple_ssd, da.pf_int8(), da.weights_cache, g ? &engines[0]->model() : nullptr, da.kv4);
     }();
     model.mixer_slab_bytes = s.mixer_slab_bytes;
     model.hc_slab_bytes = s.hc_slab_bytes;
@@ -1590,7 +1590,7 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
              options.chat_format.name(), "replica-tp", per, q4_pool_text(e0), runtime::kKvPage,
              da.pf_int8() ? "l0-int8" : "l0", e0.model().pf_rows,
              a.dflash.on ? "dflash " + std::to_string(draft_k) + " (a drafter a pair)" : "mtp " + std::to_string(a.mtp_k),
-             loader::lm_head_form_name(da.lm_head), da.kv8 ? "int8" : "bf16");
+             loader::lm_head_form_name(da.lm_head), da.kv_name());
   return listen_until_stopped(server, options);
 }
 
@@ -1660,7 +1660,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     return loader::load_qwen4exp(ctx, a.snapshot_dir, s.max_len, s.placement, da.lm_head,
                                  s.desc.layers == full.layers ? 0 : s.desc.layers, a.loads_head(),
                                  s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8,
-                                 s.ple_ssd, da.pf_int8(), da.weights_cache);
+                                 s.ple_ssd, da.pf_int8(), da.weights_cache, nullptr, da.kv4);
   }();
   model.mixer_slab_bytes = s.mixer_slab_bytes;
   model.hc_slab_bytes = s.hc_slab_bytes;
@@ -1741,7 +1741,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
                                        ", its layers on card 0, its head on card 1)"
                                  : std::string(""),
                    loader::lm_head_form_name(da.lm_head),
-                   da.kv8 ? "int8" : "bf16", engine.state_bytes(), engine.kv_bytes(4) / 4);
+                   da.kv_name(), engine.state_bytes(), engine.kv_bytes(4) / 4);
         return listen_until_stopped(server, options);
       }
       std::print(stderr, ", {} ({} chat format), --parallel tp: {:d} requests in flight on {} of {:d} "
@@ -1751,7 +1751,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
                  runtime::kKvPage, da.pf_int8() ? "l0-int8" : "l0", engine.model().pf_rows,
                  std::min(a.dflash.max_k, engine.max_draft()), engine.rows_max_k(2), engine.rows_max_k(3),
                  engine.narrow_built() ? ", at K <= 1 on the narrow lists (1 or 2 rows a request)" : "",
-                 loader::lm_head_form_name(da.lm_head), da.kv8 ? "int8" : "bf16");
+                 loader::lm_head_form_name(da.lm_head), da.kv_name());
       return listen_until_stopped(server, options);
     }
     // several requests on both cards' KV page pools: an adapter a request, its own thread
@@ -1799,7 +1799,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
                da.pf_int8() ? "l0-int8" : "l0", engine.model().pf_rows,
                a.dflash.on ? "dflash " + std::to_string(engine.max_draft()) + " (a drafter session a request)"
                            : "mtp " + std::to_string(a.mtp_k),
-               loader::lm_head_form_name(da.lm_head), da.kv8 ? "int8" : "bf16");
+               loader::lm_head_form_name(da.lm_head), da.kv_name());
     return listen_until_stopped(server, options);
   }
   if (model.desc.layers < model.checkpoint_layers)
@@ -1824,7 +1824,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       return loader::load_qwen4exp(ctx1, a.snapshot_dir, s.max_len, s.placement, da.lm_head,
                                    s.desc.layers == full.layers ? 0 : s.desc.layers, a.loads_head(),
                                    s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8,
-                                   s.ple_ssd, da.pf_int8(), da.weights_cache);
+                                   s.ple_ssd, da.pf_int8(), da.weights_cache, nullptr, da.kv4);
     }();
     model1.mixer_slab_bytes = s.mixer_slab_bytes;
     model1.hc_slab_bytes = s.hc_slab_bytes;
@@ -1924,7 +1924,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
                                  (per > 1 ? ", a session a request)" : ")")
                            : "mtp " + std::to_string(a.mtp_k),
                loader::lm_head_form_name(da.lm_head),
-               da.kv8 ? "int8" : "bf16");
+               da.kv_name());
     return listen_until_stopped(server, options);
   }
   engine.build_rows();
@@ -1975,7 +1975,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
                  engine.mtp()  ? " (the head: reuse selection)"
                  : a.dflash.on ? std::string(" (the DFlash 2 drafter, ") + loader::draft_format_name(da.df_format) + ")"
                                : std::string(""),
-                 loader::lm_head_form_name(da.lm_head), da.kv8 ? "int8" : "bf16", engine.state_bytes(),
+                 loader::lm_head_form_name(da.lm_head), da.kv_name(), engine.state_bytes(),
                  engine.mtp() ? ", the head's" : a.dflash.on ? ", the drafter's ring" : "",
                  engine.kv_bytes(4) / 4);
       return listen_until_stopped(server, options);
@@ -1992,7 +1992,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
                                                         : "") +
                                  ")"
                            : "mtp " + std::to_string(a.mtp_k),
-               loader::lm_head_form_name(da.lm_head), da.kv8 ? "int8" : "bf16");
+               loader::lm_head_form_name(da.lm_head), da.kv_name());
     return listen_until_stopped(server, options);
   }
   // several requests in flight: an adapter a request, its calls on its own thread
@@ -2045,7 +2045,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
              da.pf_int8() ? "l0-int8" : "l0", engine.model().pf_rows,
              a.dflash.on ? "dflash " + std::to_string(a.dflash.max_k) + " (a drafter session a request)"
                          : "mtp " + std::to_string(a.mtp_k),
-             loader::lm_head_form_name(da.lm_head), da.kv8 ? "int8" : "bf16");
+             loader::lm_head_form_name(da.lm_head), da.kv_name());
   return listen_until_stopped(server, options);
 }
 
@@ -2405,6 +2405,9 @@ int run(int argc, char** argv) {
     return 0;
   }
   cli::refuse_dropped_model(path);
+  const bool kv4 = f.kv_cache == "int4";
+  if (kv4 && cli::qwen4exp::model_name(path) != "Qwen4-35B-A3B")
+    throw std::runtime_error("--kv-cache int4 requires Qwen4-35B-A3B");
   const size_t m5_ram_budget = cli::mistral5::ram_budget_bytes(f.ram_gb.value);
   if (f.ram_gb.given && !cli::mistral5::is_mistral5(path))
     throw std::invalid_argument("--ram-gb requires a Mistral 5 checkpoint");
@@ -2481,7 +2484,8 @@ int run(int argc, char** argv) {
   const uint32_t pp_asked = cli::prefill_chunk_asked(f.prefill_chunk);
   options.prefill_chunk = pp_asked;
   cli::MaxLenArg max_len_arg = cli::parse_max_len(f.max_len);
-  runtime::KvCache kv_cache = f.kv_cache.empty() ? runtime::default_kv_cache() : cli::parse_kv_cache_arg(f.kv_cache);
+  runtime::KvCache kv_cache = kv4 ? runtime::KvCache::Int4
+                               : f.kv_cache.empty() ? runtime::default_kv_cache() : cli::parse_kv_cache_arg(f.kv_cache);
   // The engine decides these - the device memory the plan
   // leaves free (runtime::kDefaultReserveGb), the int8 lm_head (every served model), the request
   // queue (server::Options::queue_depth, unless --max-queued-requests sets it) and the served name (cli::served_name,
@@ -2763,7 +2767,7 @@ int run(int argc, char** argv) {
     const uint32_t cache_gb = prefix_auto ? 1u : prefix_cache_gb;
     opt.prefix_bytes = size_t(cache_gb) << 30;
     if (auto_mtp && !model::plan_mistral5(desc, max_len, ctx.memory_bytes(), 1500ULL << 20,
-                                           m5_ram_budget ? m5_ram_budget : cli::host_memory().available, dw, opt).fits)
+                                           m5_ram_budget ? m5_ram_budget : loader::detect_safe_host_ram_budget(), dw, opt).fits)
       opt.drafts = 0;
     options.mtp_auto = false;
     options.prefix_split_last = f.prefix_split_last;
@@ -2784,7 +2788,11 @@ int run(int argc, char** argv) {
     options.sampling_defaults = defaults;
     options.chat_format = server::ChatFormat::mistral5();
     options.queue_depth = 16;
-    options.parallel_desc = "1 card + CPU AVX-512 hybrid";
+    const cpu::Isa m5_isa = cpu::selected_isa();
+    options.parallel_desc = cpu::mxfp4_bf16(m5_isa)
+                                ? "1 card + CPU AVX-512 BF16 hybrid"
+                                : (m5_isa == cpu::Isa::Avx512 ? "1 card + CPU AVX-512 hybrid"
+                                                              : "1 card + CPU AVX2 hybrid");
     cli::ReplicaEngine requests({{&engine_adapter, engine_adapter.block()}}, options.prefix_cache_bytes != 0, true);
     server::Server server({tokenizer, chat_template, engine_adapter}, options, &requests);
     std::print(stderr, "b70-serve: {} on http://{}:{:d}, max_len {:d}, eos [2], Mistral 5 ({}, dense={})\n",
@@ -2961,7 +2969,8 @@ int run(int argc, char** argv) {
     q4a.layers_auto = q4_layers_auto;
     q4a.pipe = pipe;
     q4a.lm_head = lm_head;
-    q4a.kv8 = kv_cache == runtime::KvCache::Int8;
+    q4a.kv4 = kv4;
+    q4a.kv8 = kv4 || kv_cache == runtime::KvCache::Int8;
     q4a.pp_backend_given = have_pp_backend;
     q4a.pp_backend = pp_backend;
     cli::qwen4exp::check_args(q4a);
@@ -3189,7 +3198,8 @@ int run(int argc, char** argv) {
     qa.pp_backend_given = have_pp_backend;
     qa.pp_backend = pp_backend;
     qa.pp_chunk = pp_asked;
-    qa.kv8 = kv_cache == runtime::KvCache::Int8;
+    qa.kv4 = kv4;
+    qa.kv8 = kv4 || kv_cache == runtime::KvCache::Int8;
     qs.mtp_k = mtp_k;       // the deepest K; the server picks each iteration's (options.mtp_adaptive)
     qs.dflash = dflash;     // --spec dflash: the drafter in place of the head
     qa.load_mtp = qs.loads_head();
