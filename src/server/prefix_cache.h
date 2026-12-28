@@ -205,6 +205,8 @@ class PrefixCache {
   bool ease();
   // A test's memory in place of the machine's, looked at on every call.
   void set_host_memory(std::function<common::HostMemory()> look) { look_ = std::move(look); }
+  // Free host memory floor below which ease() gives regions back (default: common::kHostLow).
+  void set_host_low(uint64_t low) { pressure_.set_low(low); }
   bool set_aside(uint32_t end, Aside* aside)
     pre(aside != nullptr && aside->state == nullptr && aside->kv.empty());
   void free_aside(Aside* aside);

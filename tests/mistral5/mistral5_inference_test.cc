@@ -114,6 +114,37 @@ int main(int argc, char** argv) {
   check(std::memcmp(logits.data(), restored.data(), logit_bytes) == 0,
         "speculative suffix changed target logits");
 
+  // Verify external lookup drafts (step_verify: full accept + partial reject) followed by step_many
+  // match plain decode bitwise and leave draft KV/hidden state identical.
+  {
+    eng.reset();
+    eng.load_state(state.ptr(), ids.size());
+    eng.load_kv(0, ids.size(), kv.ptr());
+    eng.load_head(head.ptr());
+    std::vector<uint32_t> vburst;
+    // 1. Exact 3-draft match via step_verify
+    std::array<uint32_t, 3> exact3{plain[1], plain[2], plain[3]};
+    auto p1 = eng.step_verify(eng.pending(), exact3);
+    check(p1.size() == 4 && eng.drafted() == 3, "step_verify full accept mismatch");
+    vburst.insert(vburst.end(), p1.begin(), p1.end());
+    // 2. Partial accept (1 match, 2nd draft wrong) via step_verify
+    std::array<uint32_t, 3> partial{plain[5], (plain[6] + 1u) % eng.vocab(), plain[7]};
+    auto p2 = eng.step_verify(eng.pending(), partial);
+    check(p2.size() == 2 && eng.drafted() == 3, "step_verify partial reject mismatch");
+    vburst.insert(vburst.end(), p2.begin(), p2.end());
+    // 3. Seamless transition back to MTP step_many for the rest
+    while (vburst.size() < count) {
+      const uint32_t limit = std::min<size_t>(3, count - vburst.size() - 1);
+      auto part = eng.step_many(limit);
+      vburst.insert(vburst.end(), part.begin(), part.end());
+    }
+    check(vburst == plain && eng.pos() == ids.size() + count, "step_verify sequence or pos mismatch");
+    eng.read_logits_into(restored.data());
+    check(std::memcmp(logits.data(), restored.data(), logit_bytes) == 0,
+          "step_verify changed target logits");
+    std::print(stderr, "PASS step_verify bitwise match (full accept + partial reject -> step_many)\n");
+  }
+
   // Each prompt backend supplies its own single-row reference. Compare
   // the full vocabulary at every boundary of the same token sequence.
   constexpr std::array widths{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u};

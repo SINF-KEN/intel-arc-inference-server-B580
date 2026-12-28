@@ -99,6 +99,8 @@ struct Options {
   // The host prefix cache budget (0 disables snapshots) and its pinned allocator.
   size_t prefix_cache_bytes = 0;
   HostAlloc* prefix_alloc = nullptr;
+  // Minimum free host RAM before PrefixCache::ease() returns regions (default: common::kHostLow).
+  uint64_t prefix_low_bytes = common::kHostLow;
   // The disk tier behind the prefix cache (prefix_disk.h): every entry also goes to a directory and survives eviction
   // from RAM and a restart. Off (an empty dir) by default; needs prefix_cache_bytes != 0.
   DiskConfig prefix_disk;

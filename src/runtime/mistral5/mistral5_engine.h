@@ -72,6 +72,8 @@ class Mistral5Engine {
   using Sample = std::function<uint32_t(std::span<const uint32_t>)>;
   std::vector<uint32_t> step_many(uint32_t k) { return step_many(k, pending_, {}); }
   std::vector<uint32_t> step_many(uint32_t k, uint32_t anchor, const Sample& sample, bool fixed_k = false);
+  // Verify externally proposed drafts (e.g. prompt lookup) without running MTP draft passes.
+  std::vector<uint32_t> step_verify(uint32_t anchor, std::span<const uint32_t> drafts, const Sample& sample = {});
   void truncate_to(uint32_t pos);
   // Step one token id and return greedy argmax next token id.
   uint32_t step(uint32_t token_id);
@@ -137,6 +139,8 @@ class Mistral5Engine {
   double logits(const void* hidden, uint32_t rows, bool check_draft = false, bool is_draft = false,
                 bool prefetch_sample = false);
   void forward(std::span<const uint32_t> ids, bool prompt, bool head, bool prefetch_sample = false);
+  std::vector<uint32_t> verify_burst(std::vector<uint32_t>& ids, const Sample& sample, double step_t0,
+                                     uint64_t nvme0, uint64_t vram0, uint64_t host0);
   void transfer_state(void* host, bool load);
   void transfer_kv(uint32_t begin, uint32_t end, void* host, bool load);
 

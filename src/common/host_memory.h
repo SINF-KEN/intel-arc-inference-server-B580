@@ -125,14 +125,18 @@ inline HostSwap host_swap(const std::string& proc = "/proc") {
 // Whether memory is short, look by look: less than kHostLow is free, or less than kHostKept while the machine swaps.
 class HostPressure {
  public:
+  explicit HostPressure(uint64_t low = kHostLow) : low_(low) {}
+  void set_low(uint64_t low) { low_ = low; }
+  uint64_t low() const { return low_; }
   bool look(const HostMemory& m, const HostSwap& s) {
     const bool swaps = seen_ && s.moved > last_ + (uint64_t(16) << 20);
     last_ = s.moved;
     seen_ = true;
-    return m.known && (m.available < kHostLow || (swaps && m.available < kHostKept));
+    return m.known && (m.available < low_ || (swaps && m.available < kHostKept));
   }
 
  private:
+  uint64_t low_ = kHostLow;
   uint64_t last_ = 0;
   bool seen_ = false;
 };

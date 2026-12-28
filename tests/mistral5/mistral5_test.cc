@@ -67,6 +67,8 @@ void test_params_and_plan() {
           check(plain.fits && spec.fits, "Mistral 5 chunk or verify scratch exceeds budget");
           check(plain.vram_experts_total == spec.vram_experts_total, "MTP moved target experts");
           check(spec.vram_lm_head == (quant ? 427819008u : 806354944u), "output projection budget");
+          check(spec.vram_draft_experts == model::mistral5_draft_vram_slots(true, opt.dynamic_vram),
+                "MTP draft VRAM slot reservation mismatch");
           check(spec.vram_fixed + spec.vram_experts <= spec.vram_budget, "VRAM overcommit");
           check(spec.ram_experts + spec.ram_draft + opt.prefix_bytes <= (24ULL << 30), "RAM overcommit");
         }

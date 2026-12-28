@@ -57,7 +57,7 @@ bool mistral5_dynamic_vram_enabled(bool opt_default) {
 
 uint32_t mistral5_draft_vram_slots(bool has_drafts, bool dynamic_vram) {
   if (!has_drafts || !dynamic_vram) return 0;
-  constexpr uint32_t kDefaultDraftSlots = 0;
+  constexpr uint32_t kDefaultDraftSlots = 32;
   if (const char* env = std::getenv("B70_M5_DRAFT_VRAM_SLOTS"); env && *env) {
     char* end = nullptr;
     const unsigned long long n = std::strtoull(env, &end, 10);

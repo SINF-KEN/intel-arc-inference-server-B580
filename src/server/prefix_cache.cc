@@ -327,7 +327,10 @@ bool PrefixCache::ease() {
   const bool low = pressure_.look(m, look_ ? common::HostSwap{} : common::host_swap());
   next_look_ = now + (low ? std::chrono::milliseconds(100) : std::chrono::seconds(1));
   if (!low) {
-    if (alloc_.held_bytes() < asked_ && m.available >= common::kHostKept + common::kHostLow && alloc_.take_back()) {
+    const uint64_t take_back_at = pressure_.low() < common::kHostLow
+                                      ? pressure_.low() + (uint64_t(2) << 30)
+                                      : common::kHostKept + common::kHostLow;
+    if (alloc_.held_bytes() < asked_ && m.available >= take_back_at && alloc_.take_back()) {
       budget_ = std::min(asked_, alloc_.held_bytes());
       std::print(stderr, "prefix cache: {:.1f} GiB of host memory are free again, the cache is back to {:.2f} GB\n",
                  double(m.available) / double(uint64_t(1) << 30), budget_ / 1e9);
