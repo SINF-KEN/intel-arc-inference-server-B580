@@ -527,7 +527,7 @@ void Server::start_scheduler(bool restart) {
     if (opts_.prefix_alloc == nullptr) throw std::invalid_argument("Server: a prefix cache budget needs an allocator");
     impl_->slot_cache = over_disk(disk_of(opts_), restart, impl_->disk_off, [&](const DiskConfig* disk) {
       return std::make_unique<PrefixSlots>(b, opts_.prefix_cache_bytes, *opts_.prefix_alloc, disk,
-                                           opts_.recompute_answers);
+                                           opts_.recompute_answers, opts_.prefix_low_bytes);
     });
   }
   impl_->sched = std::make_unique<Scheduler>(b, so, impl_->slot_cache.get());

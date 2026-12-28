@@ -396,7 +396,7 @@ class PrefixSlots : public SlotCacheIface {
   // `recompute_answers`: a hit never resumes from state decode wrote (a slot's session, a request end,
   // a page another slot's answer wrote), so the prompt pass computes an earlier answer's ids again.
   PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAlloc& alloc, const DiskConfig* disk = nullptr,
-              bool recompute_answers = false);
+              bool recompute_answers = false, uint64_t host_low = common::kHostLow);
   ~PrefixSlots() override;
   uint32_t match(uint32_t slot, const std::vector<uint32_t>& prompt) override;
   uint32_t begin(uint32_t slot, const std::vector<uint32_t>& prompt, const Sampling* whole = nullptr,

@@ -40,7 +40,7 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 // ---- PrefixSlots: prefix cache per slot ---------------------------------------------------------
 
 PrefixSlots::PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAlloc& alloc, const DiskConfig* disk,
-                         bool recompute_answers)
+                         bool recompute_answers, uint64_t host_low)
     : engine_(engine),
       alloc_(alloc),
       recompute_(recompute_answers),
@@ -50,6 +50,7 @@ PrefixSlots::PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAllo
              engine.block(), alloc, /*hash=*/{}, store_root(engine.kv_form(), engine.drafter_key()),
              engine.head_bytes(), engine.restore_grid()),
       slots_(engine.slots()) {
+  cache_.set_host_low(host_low);
   cache_.prompt_pass_only(recompute_);
   if (disk != nullptr) cache_.enable_disk(*disk);
 }

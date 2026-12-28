@@ -1061,7 +1061,31 @@ void test_ease_old_snapshots() {
   std::printf("ease: an earlier snapshot does not hold its region OK\n");
 }
 
+// Custom low-memory floor (Mistral 5 with explicit --ram-gb leaving ~3 GiB free):
+// stays resident at 3 GiB free, eases below 1.5 GiB, and reclaims once 3.5 GiB+ is free.
+void test_ease_custom_low() {
+  constexpr uint64_t kGiB = uint64_t(1) << 30;
+  RegionAlloc m(2);
+  PrefixCache c(2 * RegionAlloc::kRegion, kState, kKv, kB, m);
+  c.set_host_low(uint64_t(1536) << 20);
+  uint64_t free_mib = 3072;
+  c.set_host_memory([&] { return common::HostMemory{32 * kGiB, free_mib << 20, true}; });
+  const Ids a = seq(109, 900);
+  store(c, a, 109, true);
+  c.release();
+  CHECK(!c.ease());
+  CHECK_EQ(c.budget(), 2 * RegionAlloc::kRegion);
+  free_mib = 1024;
+  CHECK(!c.ease());
+  CHECK_EQ(c.budget(), RegionAlloc::kRegion);
+  free_mib = 3584;
+  CHECK(!c.ease());
+  CHECK_EQ(c.budget(), 2 * RegionAlloc::kRegion);
+  std::printf("ease: custom host_low floor holds at 3 GiB, eases at 1 GiB, recovers at 3.5 GiB OK\n");
+}
+
 int main() {
+  test_ease_custom_low();
   test_used();
   test_old_snapshots();
   test_shared_snapshots();

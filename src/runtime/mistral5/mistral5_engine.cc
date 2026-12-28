@@ -1371,6 +1371,29 @@ std::vector<uint32_t> Mistral5Engine::step_many(uint32_t k, uint32_t anchor, con
     // Below 0.8 only 19 of 146 subsequent drafts survived.
     if (!fixed_k && share < 0.8) break;
   }
+  return verify_burst(ids, sample, step_t0, nvme0, vram0, host0);
+}
+
+std::vector<uint32_t> Mistral5Engine::step_verify(uint32_t anchor, std::span<const uint32_t> drafts,
+                                                  const Sample& sample) {
+  if (pos_ == max_len_) throw std::runtime_error("Mistral5Engine: sequence exceeded max_len");
+  common::chrome_trace::ScopedSpan sv_sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "step",
+                                         "m5_step_verify");
+  const double step_t0 = common::chrome_trace::enabled() ? common::chrome_trace::now_us() : 0.0;
+  const uint64_t nvme0 = model_.host_experts.nvme_misses();
+  const uint64_t vram0 = vram_hits_, host0 = host_evals_;
+  const uint32_t limit = std::min<uint32_t>({uint32_t(drafts.size()), max_drafts(), max_len_ - pos_ - 1});
+  std::vector<uint32_t> ids;
+  ids.reserve(1 + limit);
+  ids.push_back(anchor);
+  ids.insert(ids.end(), drafts.begin(), drafts.begin() + limit);
+  return verify_burst(ids, sample, step_t0, nvme0, vram0, host0);
+}
+
+std::vector<uint32_t> Mistral5Engine::verify_burst(std::vector<uint32_t>& ids, const Sample& sample, double step_t0,
+                                                   uint64_t nvme0, uint64_t vram0, uint64_t host0) {
+  const auto& d = model_.desc;
+  const auto& draft = model_.draft;
   last_drafts_ = uint32_t(ids.size()) - 1;
   verify_start_ = pos_;
   forward(ids, false, true, bool(sample));

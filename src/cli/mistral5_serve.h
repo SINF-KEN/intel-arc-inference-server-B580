@@ -141,6 +141,11 @@ struct Mistral5EngineAdapter : server::EngineIface {
 
   uint32_t mtp_k() override { return eng.max_drafts(); }
   uint32_t drafted(uint32_t) override { return drafted_; }
+  bool mtp_lookup() override { return eng.max_drafts() > 0 && !fixed_k_; }
+  uint32_t lookup_cap(const server::Sampling& s) override {
+    if (s.grammar || eng.pos() + 1 >= eng.max_len()) return 0;
+    return std::min(eng.max_drafts(), eng.max_len() - eng.pos() - 1);
+  }
   std::vector<uint32_t> step_many(const server::Sampling& s, uint32_t k) override {
     settle_first(s);
     drafted_ = 0;
@@ -152,6 +157,24 @@ struct Mistral5EngineAdapter : server::EngineIface {
         return sample_current(s, {key_, start + uint32_t(tail.size()) - 1}, tail);
       };
     auto ids = eng.step_many(k, pending_, sample, fixed_k_);
+    drafted_ = eng.drafted();
+    pending_ = eng.pending();
+    return ids;
+  }
+  std::vector<uint32_t> step_drafts_or_chosen(const server::Sampling& s, uint32_t k, const Proposer& propose,
+                                              const DraftChoice&) override {
+    settle_first(s);
+    drafted_ = 0;
+    if (!k || s.grammar) return {step(s)};
+    const std::vector<uint32_t> d = propose(pending_);
+    if (d.empty()) return step_many(s, k);
+    const uint32_t start = eng.pos();
+    runtime::mistral5::Mistral5Engine::Sample sample;
+    if (!s.greedy || s.penalised() || s.banning() || vocab_used_ != eng.vocab())
+      sample = [&](std::span<const uint32_t> tail) {
+        return sample_current(s, {key_, start + uint32_t(tail.size()) - 1}, tail);
+      };
+    auto ids = eng.step_verify(pending_, d, sample);
     drafted_ = eng.drafted();
     pending_ = eng.pending();
     return ids;

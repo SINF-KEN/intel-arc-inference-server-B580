@@ -2770,6 +2770,11 @@ int run(int argc, char** argv) {
                                            m5_ram_budget ? m5_ram_budget : cli::host_memory().available, dw, opt).fits)
       opt.drafts = 0;
     options.mtp_auto = false;
+    options.spec_mtp_lookup = (opt.drafts > 0 && !f.spec_fixed_k);
+    // Mistral 5's RAM planner explicitly subtracts opt.prefix_bytes from the expert RAM budget,
+    // so steady-state free RAM on a 32 GB host with --ram-gb 26.5 is ~3 GiB (below kHostLow=4 GiB).
+    // Keep swap protection active while lowering the non-swapping floor to 1.5 GiB so the cache stays alive.
+    if (cache_gb > 0) options.prefix_low_bytes = uint64_t(1536) << 20;
     options.prefix_split_last = f.prefix_split_last;
     options.prefix_disk.model += std::format(" mistral5:{}:{}:{}:{}:{}:{}", model::m5_dense_weights_name(dw),
                                              opt.int4_head, opt.funnel_head, opt.int8_gate, opt.cpu_threads, opt.drafts);
