@@ -25,13 +25,14 @@ CPU expert measurements and Qwen3 GPU checkpoints across the fork.
 
 ### Qwen4-35B-A3B
 
-W4A16-g64 with DFlash 2, `--kv-cache int8`, `--prefill-backend l0-int8`, 16k KV pool, 4 slots, median of five paired
-runs (measured on 1.5.3 before incremental expert publishing; see [docs/qwen4-b580.md](docs/qwen4-b580.md)):
+W4A16-g64 with DFlash 2, `--kv-cache int8`, `--prefill-backend l0-int8`, 16k KV pool, 4 slots, median of three
+alternating paired runs after one warm-up on `4c40eea5` with CPU AVX-512 host-expert offload
+([docs/qwen4-b580.md](docs/qwen4-b580.md#current-measurements)):
 
 | Setup | 1 request (t/s) | 4 requests total (t/s) | First token, 1 req (ms) |
 |---|---:|---:|---:|
-| Base placement | 69.2 (trie) | 80.9 (4x Lean) | 346 (46 tok) |
-| **Combined profile + frequency lending** | **98.9** (trie) | **82.1** (4x Lean) | **339** (46 tok) |
+| Base placement | 144.7 (trie) | 130.0 (4x Lean) | 442 (46 tok) |
+| **Combined profile + frequency lending** | **189.3** (trie) | **152.1** (4x Lean) | **400** (46 tok) |
 
 ### Mistral 5 Nano
 
@@ -45,30 +46,30 @@ Consolidated MXFP4 checkpoint, 8,192 context, `--prefill-backend l0-int8`, `--m5
 | **27.5 GB** (`--ram-gb 27.5`) | **49.8** (128 tok) | **46.5** (128 tok) |
 
 With confidence-guided speculative decoding (`--spec mtp --spec-max 3`), INT4 dense weights, `bf16` KV and router,
-and 8,192 positions ([docs/benchmarks.md](docs/benchmarks.md#mistral-5-nano-on-arc-b580)):
+and 8,192 positions on `4c40eea5` ([docs/benchmarks.md](docs/benchmarks.md#mistral-5-nano-on-arc-b580)):
 
 | Setup | Automatic / 24.85 GB (t/s) | 27.5 GB (`--ram-gb 27.5`) (t/s) |
 |---|---:|---:|
-| CLI code (`l0`, INT8 head) | 64.5 (192 steps) | **71.6** (192 steps) |
-| CLI prose (`l0-int8`, INT8 head) | 56.7 (192 steps) | **60.8** (192 steps) |
-| CLI code (`l0`, `--m5-funnel-head`) | 72.5 (192 steps) | **80.7** (192 steps) |
-| `b70-serve` HTTP (sampled, 1 GiB prefix) | 47.3 (193 tok) | **51.0** (193 tok) |
+| CLI code (`l0`, INT8 head) | 76.4 (192 steps) | **85.4** (192 steps) |
+| CLI prose (`l0-int8`, INT8 head) | 64.1 (192 steps) | **69.5** (192 steps) |
+| CLI code (`l0`, `--m5-funnel-head`) | 79.8 (192 steps) | **89.2** (192 steps) |
+| `b70-serve` HTTP (sampled, 1 GiB prefix) | 55.1 (193 tok) | **61.1** (193 tok) |
 
 On a 2,037-token prompt crossing the 2,048-position sparse-attention boundary at 24.85 GB (`l0`), prompt ingestion ran
 at **170.3 t/s** and decode at **55.2 t/s** ([docs/benchmarks.md](docs/benchmarks.md#long-prompt-and-worker-scheduling)).
 
 ### Qwen3-8B (Goedel Prover V2 8B)
 
-W4A16-g64 with INT4 head, `bf16` KV, 12,288 positions per slot
+W4A16-g64 with INT4 head, `bf16` KV, 12,288 positions per slot on `4c40eea5`
 ([docs/benchmarks.md](docs/benchmarks.md#qwen3-8b-on-arc-b580)):
 
 | Metric | 1 slot | 2 slots |
 |---|---:|---:|
-| Decode, LRU code, 128 tok (t/s) | **88.1** | 86.9 |
-| First token, cold 5.8k review (ms) | 2,104 | 2,110 |
-| First token, cached retry (ms) | **14.4** (5,814 reused) | **16.3** (5,814 reused) |
-| First token, return after title interruption (ms) | **16.9** (7,181 reused) | **18.0** (7,181 reused) |
-| Peak host RSS at startup (MiB) | 724 | 723 |
+| Decode, LRU code, 128 tok (t/s) | **91.7** | 90.7 |
+| First token, cold 8.4k review (ms) | 3,056 | 2,934 |
+| First token, cached retry (ms) | **15.7** (8,448 reused) | **15.9** (8,448 reused) |
+| First token, return after title interruption (ms) | **20.9** (10,656 reused) | **20.7** (10,656 reused) |
+| Peak host RSS at startup (MiB) | 725 | 725 |
 
 ---
 
