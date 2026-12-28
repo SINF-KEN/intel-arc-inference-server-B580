@@ -243,6 +243,11 @@ std::vector<uint32_t> Qwen3Engine::step_slots(const std::vector<uint32_t>& activ
   const uint32_t n = uint32_t(active_slots.size());
   if (n == 0 || n != tokens.size() || n > slots_)
     throw std::invalid_argument("Qwen3Engine::step_slots: invalid active_slots/tokens size");
+  if (slots_ == 1) {
+    if (active_slots[0] != 0) throw std::out_of_range("Qwen3Engine::step_slots: slot out of range");
+    set_token(tokens[0]);
+    return {replay_one()};
+  }
   const uint32_t bucket = batch_bucket(n);
   auto it = batch_steps_.find(bucket);
   if (it == batch_steps_.end())

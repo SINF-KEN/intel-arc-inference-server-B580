@@ -379,6 +379,30 @@ Qwen4-35B-A3B uses a pinned caller, and Qwen3.8-Flash-Next uses a different expe
 and Goedel-8B are dense. The trace analyzer also handles Qwen worker and single-card or tensor-parallel
 GPU tracks. These runs establish no speedup for those models.
 
+### Combined GPU/CPU/NVMe exact decode (`4c40eea5`)
+
+Measured on the same 12 GiB Arc B580 and Ryzen 5 7600 (28 GiB available RAM, 0 swap) comparing `bccc21f4`
+(v1.15.0 merge) against `4c40eea5` (FP16-subnormal E2M1 decode + UE8M0 scale block-read preloads, fused
+2-row Step-A shortcut with `us8` block reads, 10-barrier GDP, lazy caller pinning + lock-free per-row
+countdown reduction at 8 threads, `IORING_REGISTER_FILES` + QD 128 + `<=512 KiB` chunked cold reads,
+zero-cost background promotion during `lm_head`, and deferred draft KV updates). All 193 greedy output IDs
+and text matched byte for byte (`cmp -s`) against `bccc21f4`.
+
+| Setup | 24.85 GB / Auto (tok/s) | 27.5 GB (tok/s) | Prefill 27.5 GB (tok/s) | ms/token (27.5 GB) |
+|---|---:|---:|---:|---:|
+| CLI code (`l0`, INT8 head, 192 steps) | 76.40 | 85.39 (mean of 2: 85.34 / 85.43) | 208.7 | 11.71 |
+| CLI prose (`l0-int8`, INT8 head, 192 steps) | 64.06 | 69.46 (mean of 2: 69.43 / 69.49) | 131.6 | 14.40 |
+| CLI code (`l0`, `--m5-funnel-head`, 192 steps) | 79.80 | 89.16 | 209.8 | 11.22 |
+| `b70-serve` HTTP (sampled, 1 GiB prefix, 193 tok) | 55.13 (first tok 673.4 ms) | 61.09 (first tok 518.7 ms) | — | 16.37 |
+
+Against `bccc21f4` on interleaved 2× runs at 27.5 GB, code (`l0`) rose from `81.66` (`81.33` / `81.99`) to
+`85.39 tok/s` (`+4.56%`) and prose (`l0-int8`) rose from `66.86` (`66.62` / `67.09`) to `69.46 tok/s`
+(`+3.90%`). In paired 46-verified-token Perfetto hardware traces on code (`l0`), window wall fell from
+`515.48` to `492.25 ms` (`-4.5%`, `11.21 → 10.70 ms/tok`), GPU compute fell from `347.83` to `324.81 ms`
+(`-6.6%`: `m5_mxfp4_expert_w1` `-18.9%`, `m5_mxfp4_expert_w2` `-20.6%`, fused Step-A `-17.6%`,
+`m5_gdp_step` `-15.8%`, `gdp_w_decay_beta` `-22.1%`), `nvme_wait_async` fell `36.10 → 33.02 ms` (`-8.5%`),
+and `gap_other` fell `29.99 → 25.56 ms` (`-14.8%`).
+
 ### Mistral 5 routing and expert reads
 
 On the Arc B580 and Ryzen 5 7600, both builds used a 27.5 GB host budget, INT4 dense weights,
@@ -510,6 +534,20 @@ The read buffer change applies to all loaders using `read_mapped`, and the AOT o
 model. Qwen3-8B uses the same prompt walk for every head and slot count. It has no int8 KV, int8 prefill or
 two-card path. Its rewind relies on full attention with no recurrent or sliding state. Other engines retain their
 own snapshot boundaries and scheduling. The top-k and direct int4 kernels are shared with other model families.
+
+### Current B580 checkpoint (`4c40eea5`)
+
+Re-measured on `4c40eea5` (`bmg-g21`, Goedel Prover V2 8B W4G64, INT4 head, `bf16` KV, 12,288 positions/slot)
+using `tools/bench/qwen3_prefix.py` (standard and `--interrupted`) after `src/server/openai.cc` grew to
+8,449 prompt tokens (`openai.cc` + `openai.h` = 10,657 tokens):
+
+| Metric | 1 slot | 2 slots |
+|---|---:|---:|
+| Decode, LRU code, 128 tok (tok/s) | 91.67 | 90.66 |
+| First token, cold 8,449-token review (ms) | 3,055.8 | 2,934.3 |
+| First token, cached retry (8,448 reused, ms) | 15.66 | 15.91 |
+| First token, return after title interruption (10,656 reused, ms) | 20.87 | 20.65 |
+| Peak host RSS `VmHWM` / post-serving `VmRSS` (MiB) | 724.9 / 193.1 | 725.0 / 193.1 |
 
 ### Reproduce the comparison
 

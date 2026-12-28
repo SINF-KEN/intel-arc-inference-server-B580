@@ -1,6 +1,30 @@
 # Qwen4-35B-A3B on one Arc B580
 
-This page covers Qwen4 expert placement, transfer costs and throughput on a 12 GiB B580. The measurements used version 1.5.3. Since 1.8.0 the engine publishes expert copies incrementally and uses a different default INT4 unpacking path. Rerun the comparison for current rates.
+This page covers Qwen4 expert placement, transfer costs and throughput on a 12 GiB B580.
+
+## Current measurements
+
+Measured on `4c40eea5` (`bmg-g21`, GCC 16.2.1, CPU AVX-512 host-expert offload + fused Q4 dispatch +
+draft-verification overlap) on the same Arc B580 (`2,850 MHz`, 0 throttling, ~11,154 MiB VRAM) and Ryzen 5 7600
+using the same `b70-serve` flags (`--parallel 1 --max-num-seqs 4 --kv-cache int8 --max-len 16384 --prefill-backend l0-int8 --prefix-cache-gb 0 --spec dflash`),
+trie prompt (256 tok), and 4-request Lean batch (`batch.json`, 4×512 tok). One discarded warm-up per arm
+followed by three alternating measured pairs (`base` vs `combined` with `B70_Q4_LEND=frequency` and
+`B70_Q4_PROFILE_PATH=recent.safetensors`):
+
+| Workload and arm | Median tok/s | Min | Max | Median first token (ms) |
+|---|---:|---:|---:|---:|
+| Trie, base | 144.69 | 143.91 | 164.86 | 441.9 |
+| Trie, combined | **189.33** | 179.04 | 210.46 | **399.7** |
+| Four (4× Lean), base | 129.95 | 128.34 | 134.91 | 3,502.6 |
+| Four (4× Lean), combined | **152.10** | 144.34 | 154.17 | **3,490.7** |
+
+Note: because host-resident experts now execute on AVX-512 while VRAM-resident experts execute on GPU DPAS,
+asynchronous refill timing can change per-step placement and introduce FP32 rounding differences on long
+512-token batches compared to the historical GPU-only 1.5.3 baseline below.
+
+## Historical 1.5.3 paired study
+
+The detailed placement analysis below used version 1.5.3 before incremental expert publishing and CPU AVX-512 host-expert offload.
 
 The strongest reproducible result was **98.89 tok/s for one request** with the recent distinct-expert profile and frequency-ranked spare slots. That is 25.99 tok/s (35.7%) above the historical 72.9 tok/s and 42.9% above the same-session median of 69.19. Use the combination for similar single-request code workloads. Keep the existing default for general serving. Four-request throughput did not show a reliable gain.
 
