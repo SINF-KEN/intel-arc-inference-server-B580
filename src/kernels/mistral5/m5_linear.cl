@@ -1,5 +1,6 @@
 // Mistral 5 tiled W8A16 / W4A16 projections, BF16 linears and greedy selection.
 #pragma OPENCL FP_CONTRACT OFF
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
@@ -26,6 +27,11 @@ inline uint i8_tile(uint nt, uint g, uint K, uint N) {
   return ((N >= 4096 || (N >= 3072 && K >= 1536)) && K % 64 == 0)
              ? ((g / 4) * (N / 16) + nt) * 4 + g % 4
              : nt * (K / 16) + g;
+}
+
+// Match upload_linear_int4: 512B-aligned tiles in K-major 2 KiB runs for wide projections (N >= 3072, ng % 4 == 0).
+inline uint i4_tile(uint nt, uint g, uint ng, uint N) {
+  return (N >= 3072u && (ng & 3u) == 0u) ? (((g >> 2) * (N >> 4) + nt) * 4u + (g & 3u)) : (nt * ng + g);
 }
 
 inline ushort m5_clamped_relu2_val(float xv, float clamp_scale) {
@@ -60,16 +66,18 @@ __kernel void m5_linear(__global const uchar* w, __global const float* scales,
   float4 acc = 0.0f;
 #define M5_I4_LOOP(SUM_DECL, LOAD_V, FMA_V, ACC_UPDATE)                                 \
   if (first < end) {                                                                    \
-    __global const uint* blk = (__global const uint*)w + (nt * groups + first) * 136;   \
-    uint8 q8_cur = intel_sub_group_block_read8(blk);                                    \
-    float sc_cur = vload_half(lane, (__global const half*)(blk + 128));                 \
+    __global const uint* w_u32 = (__global const uint*)w;                               \
+    __global const ushort* sc_u16 = (__global const ushort*)scales;                     \
+    const size_t tidx0 = (size_t)i4_tile(nt, first, groups, N);                         \
+    uint8 q8_cur = intel_sub_group_block_read8(w_u32 + tidx0 * 128u);                   \
+    float sc_cur = (float)as_half(intel_sub_group_block_read_us(sc_u16 + tidx0 * 16u)); \
     for (uint g = first; g < end; ++g) {                                                \
       const uint8 q8 = q8_cur;                                                          \
       const float sc = sc_cur;                                                          \
       if (g + 1 < end) {                                                                \
-        __global const uint* nblk = (__global const uint*)w + (nt * groups + g + 1) * 136; \
-        q8_cur = intel_sub_group_block_read8(nblk);                                     \
-        sc_cur = vload_half(lane, (__global const half*)(nblk + 128));                  \
+        const size_t ntidx = (size_t)i4_tile(nt, g + 1u, groups, N);                    \
+        q8_cur = intel_sub_group_block_read8(w_u32 + ntidx * 128u);                     \
+        sc_cur = (float)as_half(intel_sub_group_block_read_us(sc_u16 + ntidx * 16u));   \
       }                                                                                 \
       const uint qs[8] = {q8.s0, q8.s1, q8.s2, q8.s3, q8.s4, q8.s5, q8.s6, q8.s7};      \
       SUM_DECL                                                                          \
@@ -212,11 +220,12 @@ __kernel void m5_dpas(__global const uchar* w, __global const float* scales,
   const uint n = nt * 16 + lane;
   const uint row = get_group_id(1) * 8;
   float8 acc = 0.0f;
-  for (uint g = 0; g < K / 64; ++g) {
-    __global const uint* blk = (__global const uint*)w + (nt * (K / 64) + g) * 136;
+  const uint ng = K / 64u;
+  for (uint g = 0; g < ng; ++g) {
+    const size_t tidx = int4_w ? (size_t)i4_tile(nt, g, ng, N) : 0u;
     uint qs[8];
     if (int4_w) {
-      const uint8 q8 = intel_sub_group_block_read8(blk);
+      const uint8 q8 = intel_sub_group_block_read8((__global const uint*)w + tidx * 128u);
       qs[0] = q8.s0; qs[1] = q8.s1; qs[2] = q8.s2; qs[3] = q8.s3;
       qs[4] = q8.s4; qs[5] = q8.s5; qs[6] = q8.s6; qs[7] = q8.s7;
     }
@@ -247,7 +256,7 @@ __kernel void m5_dpas(__global const uchar* w, __global const float* scales,
       }
       sum = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, sum);
     }
-    const float sc = int4_w ? vload_half(lane, (__global const half*)(blk + 128)) : 1.0f;
+    const float sc = int4_w ? (float)as_half(intel_sub_group_block_read_us((__global const ushort*)scales + tidx * 16u)) : 1.0f;
     acc = fma(sum, (float8)sc, acc);
   }
   if (!int4_w) acc *= scales[n];

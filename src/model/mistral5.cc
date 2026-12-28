@@ -1,6 +1,7 @@
 #include "model/mistral5.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace model {
@@ -34,6 +35,16 @@ size_t linear_bytes(uint32_t K, uint32_t N, M5DenseWeights w) {
 
 const char* m5_dense_weights_name(M5DenseWeights w) {
   return w == M5DenseWeights::Int4 ? "int4" : "int8";
+}
+
+size_t mistral5_vram_reserve() {
+  constexpr size_t kDefaultMiB = 384;
+  if (const char* env = std::getenv("B70_M5_VRAM_RESERVE_MIB"); env && *env) {
+    char* end = nullptr;
+    const unsigned long long mib = std::strtoull(env, &end, 10);
+    if (end != env && *end == '\0' && mib >= 128 && mib <= 4096) return size_t(mib) << 20;
+  }
+  return kDefaultMiB << 20;
 }
 
 Mistral5Desc parse_mistral5_params(const common::json::Value& params, uint32_t blocks_limit) {

@@ -69,7 +69,7 @@ inline int run_plan(const std::string& path, MaxLenArg max_len_arg, model::M5Den
   if (!ram_budget) ram_budget = total_ram > (6500ULL << 20) ? (total_ram - (6500ULL << 20)) : (4ULL << 30);
 
   const model::Mistral5Plan p =
-      model::plan_mistral5(d, max_len, vram_total, 1500ULL << 20, ram_budget, dense_w, opt);
+      model::plan_mistral5(d, max_len, vram_total, model::mistral5_vram_reserve(), ram_budget, dense_w, opt);
   std::print("mistral5 plan: {} blocks ({} GDP, {} DSA, {} MoE, {} dense), dense={}, max_len={}\n"
              "  fits:      {}\n"
              "  VRAM:      fixed {:.2f} GB (lm_head {:.2f}, dense {:.2f}, small {:.2f}, kv/state {:.2f}, scratch {:.2f})\n"

@@ -548,17 +548,20 @@ void test_mxfp4_gpu(l0::Context& ctx) {
 }
 
 void test_int4(l0::Context& ctx, bool split) {
-  const uint32_t K = 256, N = split ? 256 : 1024;
+  const uint32_t K = 256, N = split ? 256 : 3072;
   constexpr uint32_t M = 16;
   const uint32_t ng = K / 64, nt = N / 16;
+  const bool kmajor = (N >= 3072) && ((ng & 3u) == 0u);
   std::mt19937 rng(37);
-  std::vector<uint32_t> packed(size_t(nt) * ng * 136, 0);
+  std::vector<uint32_t> packed(size_t(nt) * ng * 128, 0);
+  std::vector<uint16_t> scales(size_t(nt) * ng * 16, 0);
   std::vector<uint16_t> x(M * K);
   for (auto& v : x) v = common::f32_to_bf16(float(int(rng() % 31) - 15) * 0.25f);
   for (uint32_t t = 0; t < nt; ++t) {
     for (uint32_t g = 0; g < ng; ++g) {
-      uint32_t* blk = packed.data() + (size_t(t) * ng + g) * 136;
-      auto* sc = reinterpret_cast<uint16_t*>(blk + 128);
+      const size_t tidx = kmajor ? ((size_t(g >> 2) * nt + t) * 4u + (g & 3u)) : (size_t(t) * ng + g);
+      uint32_t* blk = packed.data() + tidx * 128;
+      uint16_t* sc = scales.data() + tidx * 16;
       for (uint32_t lane = 0; lane < 16; ++lane) {
         sc[lane] = 0x3C00u;  // 1.0 in fp16
         for (uint32_t w8 = 0; w8 < 8; ++w8) blk[w8 * 16 + lane] = rng();
@@ -567,14 +570,16 @@ void test_int4(l0::Context& ctx, bool split) {
   }
   l0::Module mod(ctx, kernels::path("m5_linear"));
   auto cl = l0::CmdList::immediate(ctx);
-  l0::Mem dw(ctx, l0::MemKind::Device, packed.size() * 4), dx(ctx, l0::MemKind::Device, M * K * 2);
+  l0::Mem dw(ctx, l0::MemKind::Device, packed.size() * 4), ds(ctx, l0::MemKind::Device, scales.size() * 2);
+  l0::Mem dx(ctx, l0::MemKind::Device, M * K * 2);
   l0::Mem dy(ctx, l0::MemKind::Device, M * N * 4);
   cl.copy(dw.ptr(), packed.data(), packed.size() * 4);
+  cl.copy(ds.ptr(), scales.data(), scales.size() * 2);
   cl.copy(dx.ptr(), x.data(), M * K * 2);
   auto kernel = mod.kernel("m5_linear");
   kernel.group_size(64);
   kernel.arg_ptr(0, dw.ptr());
-  kernel.arg_ptr(1, dw.ptr());
+  kernel.arg_ptr(1, ds.ptr());
   kernel.arg_ptr(3, dy.ptr());
   kernel.arg(4, K);
   kernel.arg(5, N);
@@ -611,20 +616,23 @@ void test_shortcut_fused(l0::Context& ctx) {
   for (auto& v : w_gate) v = common::f32_to_bf16(dist(rng));
   auto make_i4 = [&](uint32_t kdim, uint32_t ndim) {
     const uint32_t nt = ndim / 16, ng = kdim / 64;
-    std::vector<uint32_t> p(size_t(nt) * ng * 136, 0);
+    const bool kmajor = (ndim >= 3072) && ((ng & 3u) == 0u);
+    std::vector<uint32_t> p(size_t(nt) * ng * 128, 0);
+    std::vector<uint16_t> s(size_t(nt) * ng * 16, 0);
     for (uint32_t t = 0; t < nt; ++t)
       for (uint32_t g = 0; g < ng; ++g) {
-        uint32_t* blk = p.data() + (size_t(t) * ng + g) * 136;
-        auto* sc = reinterpret_cast<uint16_t*>(blk + 128);
+        const size_t tidx = kmajor ? ((size_t(g >> 2) * nt + t) * 4u + (g & 3u)) : (size_t(t) * ng + g);
+        uint32_t* blk = p.data() + tidx * 128;
+        uint16_t* sc = s.data() + tidx * 16;
         for (uint32_t l = 0; l < 16; ++l) {
           sc[l] = 0x3800u;  // 0.5 in fp16
           for (uint32_t w8 = 0; w8 < 8; ++w8) blk[w8 * 16 + l] = rng();
         }
       }
-    return p;
+    return std::pair{std::move(p), std::move(s)};
   };
-  auto w_down = make_i4(D, LAT);
-  auto w_up = make_i4(LAT, D);
+  auto [w_down, s_down] = make_i4(D, LAT);
+  auto [w_up, s_up] = make_i4(LAT, D);
   float read_l[3] = {0.1f, -0.2f, 0.3f}, write_l[3] = {0.2f, 0.0f, -0.1f}, ret_l[3] = {1.0f, 0.5f, -0.5f};
   std::vector<float> gpu_y(R * LAT), cpu_y(R * LAT), sh_out(R * D);
   for (auto& v : gpu_y) v = dist(rng);
@@ -638,7 +646,8 @@ void test_shortcut_fused(l0::Context& ctx) {
   l0::Mem d_rd(ctx, l0::MemKind::Device, 12), d_wr(ctx, l0::MemKind::Device, 12), d_rt(ctx, l0::MemKind::Device, 12);
   l0::Mem d_nd(ctx, l0::MemKind::Device, D * 2), d_nl(ctx, l0::MemKind::Device, LAT * 2);
   l0::Mem d_wg(ctx, l0::MemKind::Device, w_gate.size() * 2), d_wd(ctx, l0::MemKind::Device, w_down.size() * 4);
-  l0::Mem d_wu(ctx, l0::MemKind::Device, w_up.size() * 4);
+  l0::Mem d_sd(ctx, l0::MemKind::Device, s_down.size() * 2);
+  l0::Mem d_wu(ctx, l0::MemKind::Device, w_up.size() * 4), d_su(ctx, l0::MemKind::Device, s_up.size() * 2);
   l0::Mem d_h(ctx, l0::MemKind::Device, R * D * 2), d_hn(ctx, l0::MemKind::Device, R * LAT * 2);
   l0::Mem d_log(ctx, l0::MemKind::Device, R * E * 4), d_log_ref(ctx, l0::MemKind::Device, R * E * 4);
   l0::Mem d_lat(ctx, l0::MemKind::Device, R * LAT * 4), d_lat_ref(ctx, l0::MemKind::Device, R * LAT * 4);
@@ -655,7 +664,9 @@ void test_shortcut_fused(l0::Context& ctx) {
   cl.copy(d_nl.ptr(), norm_l.data(), LAT * 2);
   cl.copy(d_wg.ptr(), w_gate.data(), w_gate.size() * 2);
   cl.copy(d_wd.ptr(), w_down.data(), w_down.size() * 4);
+  cl.copy(d_sd.ptr(), s_down.data(), s_down.size() * 2);
   cl.copy(d_wu.ptr(), w_up.data(), w_up.size() * 4);
+  cl.copy(d_su.ptr(), s_up.data(), s_up.size() * 2);
   cl.copy(d_gy.ptr(), gpu_y.data(), gpu_y.size() * 4);
   cl.copy(d_cy.ptr(), cpu_y.data(), cpu_y.size() * 4);
   cl.copy(d_sh.ptr(), sh_out.data(), sh_out.size() * 4);
@@ -675,7 +686,7 @@ void test_shortcut_fused(l0::Context& ctx) {
 
   auto kl = mod_lin.kernel("m5_linear");
   kl.group_size(64);
-  kl.arg_ptr(0, d_wd.ptr()); kl.arg_ptr(1, d_wd.ptr()); kl.arg_ptr(2, d_h.ptr()); kl.arg_ptr(3, d_lat_ref.ptr());
+  kl.arg_ptr(0, d_wd.ptr()); kl.arg_ptr(1, d_sd.ptr()); kl.arg_ptr(2, d_h.ptr()); kl.arg_ptr(3, d_lat_ref.ptr());
   kl.arg(4, D); kl.arg(5, LAT); kl.arg(6, R); kl.arg(7, 1u); kl.arg(8, 1u); kl.arg(9, 0.0f);
   cl.launch(kl, LAT / 16, (R + 3) / 4);
 
@@ -684,14 +695,14 @@ void test_shortcut_fused(l0::Context& ctx) {
   kf.arg_ptr(0, d_lat_ref.ptr()); kf.arg_ptr(1, d_lat16_ref.ptr()); kf.arg(2, R * LAT);
   cl.launch(kf, (R * LAT + 255) / 256);
 
-  // Fused m5_shortcut_gate_down (2 rows/WG)
+  // Fused m5_shortcut_gate_down (4 rows/WG, WG=256)
   auto kgd = mod_w.kernel("m5_shortcut_gate_down");
   kgd.group_size(256);
   kgd.arg_ptr(0, d_st.ptr()); kgd.arg_ptr(1, d_rd.ptr()); kgd.arg_ptr(2, d_nd.ptr());
   kgd.arg_ptr(3, d_wg.ptr()); kgd.arg_ptr(4, d_rd.ptr()); kgd.arg_ptr(5, d_wd.ptr());
-  kgd.arg_ptr(6, d_rd.ptr()); kgd.arg_ptr(7, d_log.ptr()); kgd.arg_ptr(8, d_lat.ptr());
+  kgd.arg_ptr(6, d_sd.ptr()); kgd.arg_ptr(7, d_log.ptr()); kgd.arg_ptr(8, d_lat.ptr());
   kgd.arg_ptr(9, d_lat16.ptr()); kgd.arg(10, 1e-5f); kgd.arg(11, R); kgd.arg(12, 16u); kgd.arg(13, 4u);
-  cl.launch(kgd, 32 + 12, (R + 1) / 2);
+  cl.launch(kgd, 32 + 12, (R + 3) / 4);
 
   std::vector<float> ref_log(R * E), out_log(R * E), ref_lat(R * LAT), out_lat(R * LAT);
   std::vector<uint16_t> ref_lat16(R * LAT), out_lat16(R * LAT);
@@ -712,7 +723,7 @@ void test_shortcut_fused(l0::Context& ctx) {
   kna.arg_ptr(3, d_nl.ptr()); kna.arg_ptr(4, d_hn.ptr()); kna.arg(5, LAT); kna.arg(6, 1e-5f);
   cl.launch(kna, 1, R);
 
-  kl.arg_ptr(0, d_wu.ptr()); kl.arg_ptr(1, d_wu.ptr()); kl.arg_ptr(2, d_hn.ptr()); kl.arg_ptr(3, d_up_ref.ptr());
+  kl.arg_ptr(0, d_wu.ptr()); kl.arg_ptr(1, d_su.ptr()); kl.arg_ptr(2, d_hn.ptr()); kl.arg_ptr(3, d_up_ref.ptr());
   kl.arg(4, LAT); kl.arg(5, D); kl.arg(6, R); kl.arg(7, 1u); kl.arg(8, 1u); kl.arg(9, 0.0f);
   cl.launch(kl, D / 16, (R + 3) / 4);
 
@@ -726,7 +737,7 @@ void test_shortcut_fused(l0::Context& ctx) {
   auto kup = mod_w.kernel("m5_shortcut_up");
   kup.group_size(256);
   kup.arg_ptr(0, d_st.ptr()); kup.arg_ptr(1, d_nl.ptr()); kup.arg_ptr(2, d_wu.ptr());
-  kup.arg_ptr(3, d_rd.ptr()); kup.arg_ptr(4, d_gy.ptr()); kup.arg_ptr(5, d_cy.ptr());
+  kup.arg_ptr(3, d_su.ptr()); kup.arg_ptr(4, d_gy.ptr()); kup.arg_ptr(5, d_cy.ptr());
   kup.arg_ptr(6, d_sh.ptr()); kup.arg_ptr(7, d_wr.ptr()); kup.arg_ptr(8, d_rt.ptr());
   kup.arg(9, 1e-5f); kup.arg(10, 0.5f); kup.arg(11, R); kup.arg(12, 1u); kup.arg(13, 4u);
   cl.launch(kup, 48, (R + 3) / 4);

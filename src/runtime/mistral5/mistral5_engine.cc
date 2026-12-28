@@ -329,7 +329,7 @@ void Mistral5Engine::linear(const loader::M5Linear& lin, const void* x, void* ou
   split = (i4 && lin.N <= 8192) || (!i4 && split && lin.N <= 12288);
   auto& k = dpas_ ? *k_dpas_ : *k_linear_;
   k.arg_ptr(0, lin.weight.ptr());
-  k.arg_ptr(1, i4 ? lin.weight.ptr() : lin.scales.ptr());
+  k.arg_ptr(1, lin.scales.ptr());
   k.arg_ptr(2, x);
   k.arg_ptr(3, out);
   k.arg(4, lin.K);
@@ -568,9 +568,9 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
     k.arg_ptr(1, read.ptr());
     k.arg_ptr(2, m.shortcut_norm_w.ptr());
     k.arg_ptr(3, (bf16 ? m.gate.weight : m.gate_i8.weight).ptr());
-    k.arg_ptr(4, gate_bits == 8u ? m.gate_i8.scales.ptr() : read.ptr());
+    k.arg_ptr(4, bf16 ? read.ptr() : m.gate_i8.scales.ptr());
     k.arg_ptr(5, m.down_proj.weight.ptr());
-    k.arg_ptr(6, down_bits == 8u ? m.down_proj.scales.ptr() : read.ptr());
+    k.arg_ptr(6, m.down_proj.scales.ptr());
     k.arg_ptr(7, d_route_logits_.ptr());
     k.arg_ptr(8, latent);
     k.arg_ptr(9, d_latent_bf16_.ptr());
@@ -578,7 +578,7 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
     k.arg(11, rows);
     k.arg(12, gate_bits);
     k.arg(13, down_bits);
-    trace_launch(k, gate_groups + down_groups, cdiv(rows, 2), 1, "moe", "m5_shortcut_gate_down", rows);
+    trace_launch(k, gate_groups + down_groups, cdiv(rows, 4), 1, "moe", "m5_shortcut_gate_down", rows);
   };
   auto shortcut_up = [&] {
     auto& k = *k_shortcut_up_;
@@ -586,7 +586,7 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
     k.arg_ptr(0, d_streams_.ptr());
     k.arg_ptr(1, m.latent_norm_w.ptr());
     k.arg_ptr(2, m.up_proj.weight.ptr());
-    k.arg_ptr(3, bits == 8u ? m.up_proj.scales.ptr() : read.ptr());
+    k.arg_ptr(3, m.up_proj.scales.ptr());
     k.arg_ptr(4, d_gpu_y_f32_.ptr());
     k.arg_ptr(5, d_cpu_y_f32_.ptr());
     k.arg_ptr(6, d_ffn_out_f32_.ptr());
