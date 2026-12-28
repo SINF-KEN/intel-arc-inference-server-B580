@@ -34,7 +34,7 @@ Int4Matrix pack_int4(const uint8_t* codes, const uint16_t* scales, uint32_t K, u
 }
 
 // ---- pool -------------------------------------------------------------------------------------------------------
-Pool::Pool(unsigned threads, std::vector<int> cpus, bool pin_caller) : n_(threads ? threads : 1) {
+Pool::Pool(unsigned threads, std::vector<int> cpus, bool pin_caller, bool lazy_pin_caller) : n_(threads ? threads : 1) {
   auto pin_to = [](int cpu) {
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -43,9 +43,13 @@ Pool::Pool(unsigned threads, std::vector<int> cpus, bool pin_caller) : n_(thread
   };
   const bool pin = cpus.size() >= n_;
   if (pin && pin_caller) pin_to(cpus[0]);
+  else if (pin && lazy_pin_caller) {
+    caller_cpu_ = cpus[0];
+    caller_pinned_.store(false, std::memory_order_relaxed);
+  }
   // A roaming caller can spin at a barrier on the same logical CPU as
   // the worker it needs. Give job 0 its own core when the caller must stay free.
-  const unsigned first = pin && !pin_caller && n_ > 1 ? 0 : 1;
+  const unsigned first = pin && !pin_caller && !lazy_pin_caller && n_ > 1 ? 0 : 1;
   for (unsigned t = first; t < n_; ++t) workers_.emplace_back([this, t, pin, cpu = pin ? cpus[t] : 0, pin_to] {
     if (pin) pin_to(cpu);
     worker(t);
@@ -83,6 +87,14 @@ void Pool::worker(unsigned tid) {
   }
 }
 void Pool::run(void (*fn)(void*, unsigned, unsigned), void* ctx) {
+  if (__builtin_expect(!caller_pinned_.load(std::memory_order_relaxed), 0)) {
+    if (!caller_pinned_.exchange(true, std::memory_order_acq_rel) && caller_cpu_ >= 0) {
+      cpu_set_t set;
+      CPU_ZERO(&set);
+      CPU_SET(caller_cpu_, &set);
+      pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+    }
+  }
   if (n_ == 1) return fn(ctx, 0, 1);
   fn_ = fn;
   ctx_ = ctx;
@@ -97,7 +109,7 @@ void Pool::run(void (*fn)(void*, unsigned, unsigned), void* ctx) {
   fn(ctx, 0, n_);
   unsigned spins = 0;
   while (done_.load(std::memory_order_acquire) != n_ - 1) {
-    if (++spins < 4000) _mm_pause();
+    if (++spins < 1000) _mm_pause();
     else std::this_thread::yield();
   }
 }

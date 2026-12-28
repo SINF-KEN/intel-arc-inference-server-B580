@@ -100,10 +100,12 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
   const uint sgid = lid >> 4;   // 0..15 (k band)
   const uint lane = lid & 15;   // 0..15 (v lane)
 
-  __local float sm_k[GDP_DK];
-  __local float sm_v[GDP_DV];
-  __local float sm_red[16][GDP_DV];
-  __local float sm_norm[16];
+  __local float sm_k[GDP_MH][GDP_DK];
+  __local float sm_q[GDP_DK];
+  __local float sm_v[GDP_MH][GDP_DV];
+  __local float sm_red[2][16][GDP_DV];
+  __local float sm_norm[4][16];
+  __local float sm_y[GDP_DV];
 
   const size_t slot_elems = (size_t)GDP_H * GDP_DK * GDP_DV;
   // Load 8 x 4 state tile for head h from src_slot: state[src_slot][h][k][v]
@@ -120,12 +122,54 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
     S[kk][3] = row[lane + 48];
   }
 
+  const float neg_exp_a = -exp(A_log[h]);
+  const float dt_b = dt_bias[h];
+  const float ow_lid = (lid < GDP_DV) ? bf16f(o_norm_w[h * GDP_DV + lid]) : 0.0f;
+  const uint k_base_h = GDP_Q_DIM + h * GDP_MH * GDP_DK;
+  const uint v_base_h = GDP_Q_DIM + GDP_K_DIM + h * GDP_MH * GDP_DV;
+  const uint beta_base_h = GDP_H + h * GDP_MH;
+
   for (uint r = 0; r < rows; ++r) {
+    // Preload all 3 k vectors, q vector, and all 3 v vectors for row r in one upfront barrier,
+    // computing all four L2-norm partial sums with identical subgroup reduction order.
+    if (lid < GDP_DK) {
+      const float k0 = bf16f(qkv[k_base_h + lid]);
+      const float k1 = bf16f(qkv[k_base_h + GDP_DK + lid]);
+      const float k2 = bf16f(qkv[k_base_h + 2 * GDP_DK + lid]);
+      const float qv = bf16f(qkv[h * GDP_DK + lid]);
+      sm_k[0][lid] = k0;
+      sm_k[1][lid] = k1;
+      sm_k[2][lid] = k2;
+      sm_q[lid] = qv;
+      const float s0 = sub_group_reduce_add(k0 * k0);
+      const float s1 = sub_group_reduce_add(k1 * k1);
+      const float s2 = sub_group_reduce_add(k2 * k2);
+      const float sq = sub_group_reduce_add(qv * qv);
+      if (lane == 0) {
+        sm_norm[0][sgid] = s0;
+        sm_norm[1][sgid] = s1;
+        sm_norm[2][sgid] = s2;
+        sm_norm[3][sgid] = sq;
+      }
+    } else {
+      const uint vl = lid - GDP_DK;
+      if (vl < GDP_DV) {
+        sm_v[0][vl] = bf16f(qkv[v_base_h + vl]);
+        sm_v[1][vl] = bf16f(qkv[v_base_h + GDP_DV + vl]);
+        sm_v[2][vl] = bf16f(qkv[v_base_h + 2 * GDP_DV + vl]);
+      }
+      if (lane == 0) {
+        sm_norm[0][sgid] = 0.0f;
+        sm_norm[1][sgid] = 0.0f;
+        sm_norm[2][sgid] = 0.0f;
+        sm_norm[3][sgid] = 0.0f;
+      }
+    }
+
     // Compute log-decay g = -exp(A_log[h]) * softplus(decay[h] + dt_bias[h])
-    const float x_dec = bf16f(rne_bf16(decay_beta[h])) + dt_bias[h];
+    const float x_dec = bf16f(rne_bf16(decay_beta[h])) + dt_b;
     const float sp = (x_dec <= 20.0f) ? log(1.0f + exp(x_dec)) : x_dec;
-    const float g = -exp(A_log[h]) * sp;
-    const float alpha = exp(g);
+    const float alpha = exp(neg_exp_a * sp);
 
     // Decay state once before the 3 Householder steps (steps 1 and 2 have log-decay = 0)
   #pragma unroll
@@ -136,30 +180,21 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
       S[kk][3] *= alpha;
     }
 
-    // 3 sequential Householder delta-rule updates: m = 0, 1, 2
-    const uint k_base_h = GDP_Q_DIM + h * GDP_MH * GDP_DK;
-    const uint v_base_h = GDP_Q_DIM + GDP_K_DIM + h * GDP_MH * GDP_DV;
-    const uint beta_base_h = GDP_H + h * GDP_MH;
+    barrier(CLK_LOCAL_MEM_FENCE);
 
+    const float inv_kn0 = rsqrt(sub_group_reduce_add(sm_norm[0][lane]) + 1e-6f);
+    const float inv_kn1 = rsqrt(sub_group_reduce_add(sm_norm[1][lane]) + 1e-6f);
+    const float inv_kn2 = rsqrt(sub_group_reduce_add(sm_norm[2][lane]) + 1e-6f);
+    const float inv_qn = rsqrt(sub_group_reduce_add(sm_norm[3][lane]) + 1e-6f) * 0.08838834764831845f;
+    const float inv_kns[3] = {inv_kn0, inv_kn1, inv_kn2};
+
+    // 3 sequential Householder delta-rule updates: m = 0, 1, 2 (double-buffered sm_red eliminates end-of-m barrier)
     for (uint m = 0; m < GDP_MH; ++m) {
-      // Load k[h, m, 0..127] and L2-normalize (eps=1e-6)
-      float kv_val = 0.0f;
-      if (lid < GDP_DK) {
-        kv_val = bf16f(qkv[k_base_h + m * GDP_DK + lid]);
-        sm_k[lid] = kv_val;
-      }
-      if (lid < GDP_DV) {
-        sm_v[lid] = bf16f(qkv[v_base_h + m * GDP_DV + lid]);
-      }
-      float k_ss = (lid < GDP_DK) ? (kv_val * kv_val) : 0.0f;
-      k_ss = sub_group_reduce_add(k_ss);
-      if (lane == 0) sm_norm[sgid] = k_ss;
-      barrier(CLK_LOCAL_MEM_FENCE);
-      const float inv_kn = rsqrt(sub_group_reduce_add(sm_norm[lane]) + 1e-6f);
-
+      const uint rb = m & 1u;
+      const float inv_kn = inv_kns[m];
       float kf[8];
   #pragma unroll
-      for (uint kk = 0; kk < 8; ++kk) kf[kk] = sm_k[sgid * 8 + kk] * inv_kn;
+      for (uint kk = 0; kk < 8; ++kk) kf[kk] = sm_k[m][sgid * 8 + kk] * inv_kn;
 
       // kv[v] = sum_k S[k][v] * kf[k]
       float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
@@ -171,10 +206,10 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
         acc2 = fma(S[kk][2], k_val, acc2);
         acc3 = fma(S[kk][3], k_val, acc3);
       }
-      sm_red[sgid][lane] = acc0;
-      sm_red[sgid][lane + 16] = acc1;
-      sm_red[sgid][lane + 32] = acc2;
-      sm_red[sgid][lane + 48] = acc3;
+      sm_red[rb][sgid][lane] = acc0;
+      sm_red[rb][sgid][lane + 16] = acc1;
+      sm_red[rb][sgid][lane + 32] = acc2;
+      sm_red[rb][sgid][lane + 48] = acc3;
       barrier(CLK_LOCAL_MEM_FENCE);
 
       // Exact pairwise reduction across the 16 k-bands in registers (1 barrier instead of 4).
@@ -183,12 +218,12 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
         const uint v0 = sgid * 4;
   #pragma unroll
         for (uint c = 0; c < 4; ++c) {
-          float rv = sm_red[lane][v0 + c];
+          float rv = sm_red[rb][lane][v0 + c];
           rv += intel_sub_group_shuffle_xor(rv, 8);
           rv += intel_sub_group_shuffle_xor(rv, 4);
           rv += intel_sub_group_shuffle_xor(rv, 2);
           rv += intel_sub_group_shuffle_xor(rv, 1);
-          if (lane == 0) sm_red[0][v0 + c] = rv;
+          if (lane == 0) sm_red[rb][0][v0 + c] = rv;
         }
       }
       barrier(CLK_LOCAL_MEM_FENCE);
@@ -197,10 +232,10 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
       const float beta_logit = bf16f(rne_bf16(decay_beta[beta_base_h + m]));
       const float beta = 1.0f / (1.0f + exp(-beta_logit));
 
-      const float d0 = beta * (sm_v[lane] - sm_red[0][lane]);
-      const float d1 = beta * (sm_v[lane + 16] - sm_red[0][lane + 16]);
-      const float d2 = beta * (sm_v[lane + 32] - sm_red[0][lane + 32]);
-      const float d3 = beta * (sm_v[lane + 48] - sm_red[0][lane + 48]);
+      const float d0 = beta * (sm_v[m][lane] - sm_red[rb][0][lane]);
+      const float d1 = beta * (sm_v[m][lane + 16] - sm_red[rb][0][lane + 16]);
+      const float d2 = beta * (sm_v[m][lane + 32] - sm_red[rb][0][lane + 32]);
+      const float d3 = beta * (sm_v[m][lane + 48] - sm_red[rb][0][lane + 48]);
 
   #pragma unroll
       for (uint kk = 0; kk < 8; ++kk) {
@@ -210,7 +245,6 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
         S[kk][2] = fma(k_val, d2, S[kk][2]);
         S[kk][3] = fma(k_val, d3, S[kk][3]);
       }
-      barrier(CLK_LOCAL_MEM_FENCE);
     }
 
     // Store updated FP32 state back to global memory
@@ -228,44 +262,32 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
       }
     }
 
-    // Load q[h, 0..127], L2-normalize (eps=1e-6), scale by 1/sqrt(128)
-    float qv_val = 0.0f;
-    if (lid < GDP_DK) {
-      qv_val = bf16f(qkv[h * GDP_DK + lid]);
-      sm_k[lid] = qv_val;
-    }
-    float q_ss = (lid < GDP_DK) ? (qv_val * qv_val) : 0.0f;
-    q_ss = sub_group_reduce_add(q_ss);
-    if (lane == 0) sm_norm[sgid] = q_ss;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    const float inv_qn = rsqrt(sub_group_reduce_add(sm_norm[lane]) + 1e-6f) * 0.08838834764831845f;
-
-    // o[v] = sum_k S[k][v] * q_scaled[k]
+    // o[v] = sum_k S[k][v] * q_scaled[k] (uses sm_red[1], disjoint from m=2's sm_red[0])
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
   #pragma unroll
     for (uint kk = 0; kk < 8; ++kk) {
-      const float q_val = sm_k[sgid * 8 + kk] * inv_qn;
+      const float q_val = sm_q[sgid * 8 + kk] * inv_qn;
       o0 = fma(S[kk][0], q_val, o0);
       o1 = fma(S[kk][1], q_val, o1);
       o2 = fma(S[kk][2], q_val, o2);
       o3 = fma(S[kk][3], q_val, o3);
     }
-    sm_red[sgid][lane] = o0;
-    sm_red[sgid][lane + 16] = o1;
-    sm_red[sgid][lane + 32] = o2;
-    sm_red[sgid][lane + 48] = o3;
+    sm_red[1][sgid][lane] = o0;
+    sm_red[1][sgid][lane + 16] = o1;
+    sm_red[1][sgid][lane + 32] = o2;
+    sm_red[1][sgid][lane + 48] = o3;
     barrier(CLK_LOCAL_MEM_FENCE);
 
     {
       const uint v0 = sgid * 4;
   #pragma unroll
       for (uint c = 0; c < 4; ++c) {
-        float rv = sm_red[lane][v0 + c];
+        float rv = sm_red[1][lane][v0 + c];
         rv += intel_sub_group_shuffle_xor(rv, 8);
         rv += intel_sub_group_shuffle_xor(rv, 4);
         rv += intel_sub_group_shuffle_xor(rv, 2);
         rv += intel_sub_group_shuffle_xor(rv, 1);
-        if (lane == 0) sm_red[0][v0 + c] = rv;
+        if (lane == 0) sm_red[1][0][v0 + c] = rv;
       }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -275,22 +297,22 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
     //   out[h*64 + v] = bf16(y[v] * rsqrt(mean(y^2) + eps) * o_norm_w[h*64 + v])
     if (lid < GDP_DV) {
       const uint g_off = h * GDP_DV + lid;
-      const float o_val = sm_red[0][lid];
+      const float o_val = sm_red[1][0][lid];
       const float gate_val = bf16f(rne_bf16(qkvg_in[GDP_CONV_DIM + g_off]));
       const float y = o_val * silu_f32(gate_val);
-      sm_v[lid] = y;
+      sm_y[lid] = y;
       float y_ss = sub_group_reduce_add(y * y);
-      if (lane == 0) sm_norm[sgid] = y_ss;
+      if (lane == 0) sm_norm[0][sgid] = y_ss;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     if (lid < GDP_DV) {
-      const float tot_ss = sm_norm[0] + sm_norm[1] + sm_norm[2] + sm_norm[3];
+      const float tot_ss = sm_norm[0][0] + sm_norm[0][1] + sm_norm[0][2] + sm_norm[0][3];
       const float inv_rms = rsqrt(tot_ss * (1.0f / 64.0f) + eps);
       const uint g_off = h * GDP_DV + lid;
-      out[g_off] = rne_bf16(sm_v[lid] * inv_rms * bf16f(o_norm_w[g_off]));
+      out[g_off] = rne_bf16(sm_y[lid] * inv_rms * ow_lid);
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    if (r + 1 < rows) barrier(CLK_LOCAL_MEM_FENCE);
     qkv += GDP_CONV_DIM;
     qkvg_in += GDP_CONV_DIM + GDP_H * GDP_DV;
     decay_beta += GDP_H * (GDP_MH + 1);

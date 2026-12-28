@@ -554,6 +554,146 @@ void test_int4(l0::Context& ctx, bool split) {
   std::print("PASS INT4 projections bitwise M=1..8,16 (K={}, N={}, split={})\n", K, N, int(split));
 }
 
+void test_shortcut_fused(l0::Context& ctx) {
+  // Verify m5_shortcut_gate_down (BF16 gate + INT4 down_proj + fused latent_bf16) and m5_shortcut_up
+  // match separate m5_wide_read_norm + m5_gemv_bf16 + m5_linear + m5_rmsnorm_f32_add + m5_wide_write_f32 bitwise.
+  constexpr uint32_t R = 4, D = 3072, E = 512, LAT = 768;
+  std::mt19937 rng(911);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::vector<uint16_t> streams(R * 3 * D), norm_d(D), norm_l(LAT), w_gate(E * D);
+  for (auto& v : streams) v = common::f32_to_bf16(dist(rng));
+  for (auto& v : norm_d) v = common::f32_to_bf16(1.0f + 0.2f * dist(rng));
+  for (auto& v : norm_l) v = common::f32_to_bf16(1.0f + 0.2f * dist(rng));
+  for (auto& v : w_gate) v = common::f32_to_bf16(dist(rng));
+  auto make_i4 = [&](uint32_t kdim, uint32_t ndim) {
+    const uint32_t nt = ndim / 16, ng = kdim / 64;
+    std::vector<uint32_t> p(size_t(nt) * ng * 136, 0);
+    for (uint32_t t = 0; t < nt; ++t)
+      for (uint32_t g = 0; g < ng; ++g) {
+        uint32_t* blk = p.data() + (size_t(t) * ng + g) * 136;
+        auto* sc = reinterpret_cast<uint16_t*>(blk + 128);
+        for (uint32_t l = 0; l < 16; ++l) {
+          sc[l] = 0x3800u;  // 0.5 in fp16
+          for (uint32_t w8 = 0; w8 < 8; ++w8) blk[w8 * 16 + l] = rng();
+        }
+      }
+    return p;
+  };
+  auto w_down = make_i4(D, LAT);
+  auto w_up = make_i4(LAT, D);
+  float read_l[3] = {0.1f, -0.2f, 0.3f}, write_l[3] = {0.2f, 0.0f, -0.1f}, ret_l[3] = {1.0f, 0.5f, -0.5f};
+  std::vector<float> gpu_y(R * LAT), cpu_y(R * LAT), sh_out(R * D);
+  for (auto& v : gpu_y) v = dist(rng);
+  for (auto& v : cpu_y) v = dist(rng);
+  for (auto& v : sh_out) v = dist(rng);
+
+  l0::Module mod_w(ctx, kernels::path("m5_wide_res"));
+  l0::Module mod_lin(ctx, kernels::path("m5_linear"));
+  auto cl = l0::CmdList::immediate(ctx);
+  l0::Mem d_st(ctx, l0::MemKind::Device, streams.size() * 2), d_st_ref(ctx, l0::MemKind::Device, streams.size() * 2);
+  l0::Mem d_rd(ctx, l0::MemKind::Device, 12), d_wr(ctx, l0::MemKind::Device, 12), d_rt(ctx, l0::MemKind::Device, 12);
+  l0::Mem d_nd(ctx, l0::MemKind::Device, D * 2), d_nl(ctx, l0::MemKind::Device, LAT * 2);
+  l0::Mem d_wg(ctx, l0::MemKind::Device, w_gate.size() * 2), d_wd(ctx, l0::MemKind::Device, w_down.size() * 4);
+  l0::Mem d_wu(ctx, l0::MemKind::Device, w_up.size() * 4);
+  l0::Mem d_h(ctx, l0::MemKind::Device, R * D * 2), d_hn(ctx, l0::MemKind::Device, R * LAT * 2);
+  l0::Mem d_log(ctx, l0::MemKind::Device, R * E * 4), d_log_ref(ctx, l0::MemKind::Device, R * E * 4);
+  l0::Mem d_lat(ctx, l0::MemKind::Device, R * LAT * 4), d_lat_ref(ctx, l0::MemKind::Device, R * LAT * 4);
+  l0::Mem d_lat16(ctx, l0::MemKind::Device, R * LAT * 2), d_lat16_ref(ctx, l0::MemKind::Device, R * LAT * 2);
+  l0::Mem d_up_ref(ctx, l0::MemKind::Device, R * D * 4);
+  l0::Mem d_gy(ctx, l0::MemKind::Device, gpu_y.size() * 4), d_cy(ctx, l0::MemKind::Device, cpu_y.size() * 4);
+  l0::Mem d_sh(ctx, l0::MemKind::Device, sh_out.size() * 4);
+  cl.copy(d_st.ptr(), streams.data(), streams.size() * 2);
+  cl.copy(d_st_ref.ptr(), streams.data(), streams.size() * 2);
+  cl.copy(d_rd.ptr(), read_l, 12);
+  cl.copy(d_wr.ptr(), write_l, 12);
+  cl.copy(d_rt.ptr(), ret_l, 12);
+  cl.copy(d_nd.ptr(), norm_d.data(), D * 2);
+  cl.copy(d_nl.ptr(), norm_l.data(), LAT * 2);
+  cl.copy(d_wg.ptr(), w_gate.data(), w_gate.size() * 2);
+  cl.copy(d_wd.ptr(), w_down.data(), w_down.size() * 4);
+  cl.copy(d_wu.ptr(), w_up.data(), w_up.size() * 4);
+  cl.copy(d_gy.ptr(), gpu_y.data(), gpu_y.size() * 4);
+  cl.copy(d_cy.ptr(), cpu_y.data(), cpu_y.size() * 4);
+  cl.copy(d_sh.ptr(), sh_out.data(), sh_out.size() * 4);
+
+  // Reference path: m5_wide_read_norm -> m5_gemv_bf16 + m5_linear(split=1) + m5_f32_to_bf16
+  auto krn = mod_w.kernel("m5_wide_read_norm");
+  krn.group_size(256);
+  krn.arg_ptr(0, d_st.ptr()); krn.arg_ptr(1, d_rd.ptr()); krn.arg_ptr(2, d_nd.ptr());
+  krn.arg_ptr(3, d_h.ptr()); krn.arg(4, D); krn.arg(5, 1e-5f);
+  cl.launch(krn, 1, R);
+
+  auto kg = mod_lin.kernel("m5_gemv_bf16");
+  kg.group_size(64);
+  kg.arg_ptr(0, d_wg.ptr()); kg.arg_ptr(1, d_h.ptr()); kg.arg_ptr(2, d_log_ref.ptr());
+  kg.arg(3, D); kg.arg(4, E);
+  cl.launch(kg, E / 4, R);
+
+  auto kl = mod_lin.kernel("m5_linear");
+  kl.group_size(64);
+  kl.arg_ptr(0, d_wd.ptr()); kl.arg_ptr(1, d_wd.ptr()); kl.arg_ptr(2, d_h.ptr()); kl.arg_ptr(3, d_lat_ref.ptr());
+  kl.arg(4, D); kl.arg(5, LAT); kl.arg(6, R); kl.arg(7, 1u); kl.arg(8, 1u);
+  cl.launch(kl, LAT / 16, (R + 3) / 4);
+
+  auto kf = mod_w.kernel("m5_f32_to_bf16");
+  kf.group_size(256);
+  kf.arg_ptr(0, d_lat_ref.ptr()); kf.arg_ptr(1, d_lat16_ref.ptr()); kf.arg(2, R * LAT);
+  cl.launch(kf, (R * LAT + 255) / 256);
+
+  // Fused m5_shortcut_gate_down (2 rows/WG)
+  auto kgd = mod_w.kernel("m5_shortcut_gate_down");
+  kgd.group_size(256);
+  kgd.arg_ptr(0, d_st.ptr()); kgd.arg_ptr(1, d_rd.ptr()); kgd.arg_ptr(2, d_nd.ptr());
+  kgd.arg_ptr(3, d_wg.ptr()); kgd.arg_ptr(4, d_rd.ptr()); kgd.arg_ptr(5, d_wd.ptr());
+  kgd.arg_ptr(6, d_rd.ptr()); kgd.arg_ptr(7, d_log.ptr()); kgd.arg_ptr(8, d_lat.ptr());
+  kgd.arg_ptr(9, d_lat16.ptr()); kgd.arg(10, 1e-5f); kgd.arg(11, R); kgd.arg(12, 16u); kgd.arg(13, 4u);
+  cl.launch(kgd, 32 + 12, (R + 1) / 2);
+
+  std::vector<float> ref_log(R * E), out_log(R * E), ref_lat(R * LAT), out_lat(R * LAT);
+  std::vector<uint16_t> ref_lat16(R * LAT), out_lat16(R * LAT);
+  cl.copy(ref_log.data(), d_log_ref.ptr(), R * E * 4);
+  cl.copy(out_log.data(), d_log.ptr(), R * E * 4);
+  cl.copy(ref_lat.data(), d_lat_ref.ptr(), R * LAT * 4);
+  cl.copy(out_lat.data(), d_lat.ptr(), R * LAT * 4);
+  cl.copy(ref_lat16.data(), d_lat16_ref.ptr(), R * LAT * 2);
+  cl.copy(out_lat16.data(), d_lat16.ptr(), R * LAT * 2);
+  check(std::memcmp(out_log.data(), ref_log.data(), R * E * 4) == 0, "m5_shortcut_gate_down logits mismatch vs ref");
+  check(std::memcmp(out_lat.data(), ref_lat.data(), R * LAT * 4) == 0, "m5_shortcut_gate_down latent mismatch vs ref");
+  check(std::memcmp(out_lat16.data(), ref_lat16.data(), R * LAT * 2) == 0, "m5_shortcut_gate_down latent_bf16 mismatch");
+
+  // Reference up path: m5_rmsnorm_f32_add -> m5_linear(split=1) -> m5_wide_write_f32
+  auto kna = mod_w.kernel("m5_rmsnorm_f32_add");
+  kna.group_size(256);
+  kna.arg_ptr(0, d_gy.ptr()); kna.arg_ptr(1, d_cy.ptr()); kna.arg(2, 1u);
+  kna.arg_ptr(3, d_nl.ptr()); kna.arg_ptr(4, d_hn.ptr()); kna.arg(5, LAT); kna.arg(6, 1e-5f);
+  cl.launch(kna, 1, R);
+
+  kl.arg_ptr(0, d_wu.ptr()); kl.arg_ptr(1, d_wu.ptr()); kl.arg_ptr(2, d_hn.ptr()); kl.arg_ptr(3, d_up_ref.ptr());
+  kl.arg(4, LAT); kl.arg(5, D); kl.arg(6, R); kl.arg(7, 1u); kl.arg(8, 1u);
+  cl.launch(kl, D / 16, (R + 3) / 4);
+
+  auto kw = mod_w.kernel("m5_wide_write_f32");
+  kw.group_size(256);
+  kw.arg_ptr(0, d_st_ref.ptr()); kw.arg_ptr(1, d_up_ref.ptr()); kw.arg_ptr(2, d_sh.ptr());
+  kw.arg(3, 1u); kw.arg_ptr(4, d_wr.ptr()); kw.arg_ptr(5, d_rt.ptr()); kw.arg(6, D); kw.arg(7, 0.5f);
+  cl.launch(kw, D / 256, R);
+
+  // Fused m5_shortcut_up (4 rows/WG)
+  auto kup = mod_w.kernel("m5_shortcut_up");
+  kup.group_size(256);
+  kup.arg_ptr(0, d_st.ptr()); kup.arg_ptr(1, d_nl.ptr()); kup.arg_ptr(2, d_wu.ptr());
+  kup.arg_ptr(3, d_rd.ptr()); kup.arg_ptr(4, d_gy.ptr()); kup.arg_ptr(5, d_cy.ptr());
+  kup.arg_ptr(6, d_sh.ptr()); kup.arg_ptr(7, d_wr.ptr()); kup.arg_ptr(8, d_rt.ptr());
+  kup.arg(9, 1e-5f); kup.arg(10, 0.5f); kup.arg(11, R); kup.arg(12, 1u); kup.arg(13, 4u);
+  cl.launch(kup, 48, (R + 3) / 4);
+
+  std::vector<uint16_t> ref_st(R * 3 * D), out_st(R * 3 * D);
+  cl.copy(ref_st.data(), d_st_ref.ptr(), ref_st.size() * 2);
+  cl.copy(out_st.data(), d_st.ptr(), out_st.size() * 2);
+  check(std::memcmp(out_st.data(), ref_st.data(), out_st.size() * 2) == 0, "m5_shortcut_up streams mismatch vs ref");
+  std::print("PASS test_shortcut_fused (gate+down+bf16 and up bitwise vs separate reference, R={})\n", R);
+}
+
 }  // namespace
 
 int main() {
@@ -566,5 +706,6 @@ int main() {
   test_mxfp4_gpu(ctx);
   test_int4(ctx, false);
   test_int4(ctx, true);
+  test_shortcut_fused(ctx);
   return 0;
 }

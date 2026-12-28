@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <mutex>
 
 #include "common/bf16.h"
@@ -533,12 +534,20 @@ void fused_expert_band_bf16(const Mxfp4ExpertView& ex, uint32_t b0, uint32_t b1,
     for (uint32_t m = 0; m < MR; ++m) pair_mask[m] = 0;
     uint32_t even_mask = 0u, odd_mask = 0u;
 
+    if constexpr (Transposed) {
+      // Prefetch W2 scale row for block b (768 bytes = 12 cache lines) ahead of sparse_w2.
+      const uint8_t* ws = ex.w2_s + size_t(b) * latent;
+      for (uint32_t off = 0; off < latent; off += 64)
+        _mm_prefetch(reinterpret_cast<const char*>(ws + off), _MM_HINT_T0);
+    }
     for (uint32_t t = 0; t < 32; t += 4) {
-      const uint32_t next = std::min(r0 + t + 4, inter - 4);
+      const uint32_t next = std::min(r0 + t + 8, inter - 4);
       float o[MR][4];
       const auto* q = ex.w1_q + size_t(r0 + t) * w1_q_stride;
       const auto* s = ex.w1_s + size_t(r0 + t) * w1_s_stride;
       const auto* pf = ex.w1_q + size_t(next) * w1_q_stride;
+      _mm_prefetch(reinterpret_cast<const char*>(ex.w1_s + size_t(next) * w1_s_stride), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(ex.w1_s + size_t(next) * w1_s_stride + 64), _MM_HINT_T0);
       if (Transposed && ex.w1_paired) dot4_bf16_multi<MR, true>(q, s, pf, xs, latent, o);
       else dot4_bf16_multi<MR, false>(q, s, pf, xs, latent, o);
       const uint32_t p0 = t >> 1;
@@ -944,12 +953,14 @@ void reduce_y_avx512(float* dst, const float* parts, uint32_t workers, uint32_t 
   }
 }
 
+enum class ReduceMode : uint8_t { Serial, ParallelBarrier, InlineCountdown };
+
 // Unified async worker scheduler shared by AVX-512 BF16 and AVX-512 FP32 / AVX2 paths:
 // overlaps optional parallel promotion and RAM-hit evaluation with in-flight NVMe DMA,
 // incrementally dispatches cold-miss work as CQEs arrive, and optionally reduces in parallel.
 template <class RunHit, class RunMiss, class MissReady, class ReduceRow>
 double run_async_pipelined(size_t n_hits, size_t n_misses, uint32_t ready, uint32_t total_views,
-                           uint32_t n_rows, bool parallel_reduce,
+                           uint32_t n_rows, ReduceMode reduce_mode,
                            std::function_ref<void(unsigned, unsigned)>* promote_cb,
                            std::function_ref<uint32_t(uint32_t*, uint32_t)>* wait_some_cb,
                            std::function_ref<void()> wait_io_cb, Pool& pool,
@@ -959,15 +970,33 @@ double run_async_pipelined(size_t n_hits, size_t n_misses, uint32_t ready, uint3
   const bool has_misses = ready < total_views;
   const uint32_t n_cold = has_misses ? (total_views - ready) : 0u;
   const bool incremental = wait_some_cb != nullptr && n_cold > 1 && workers > 1 && n_misses > 0;
-  const bool do_par_reduce = parallel_reduce && n_rows > 1 && workers > 1;
+  const bool do_par_reduce = reduce_mode == ReduceMode::ParallelBarrier && n_rows > 1 && workers > 1;
 
   std::atomic<uint32_t> next_hit{0}, next_miss{0}, next_reduce{0};
   std::atomic<unsigned> bar_arr{0}, bar_gen{0};
   std::atomic<bool> io_claimed{false}, io_done{!has_misses}, failed{false};
-  std::vector<std::atomic<uint8_t>> cold_ready(incremental ? n_cold : 0);
-  for (auto& f : cold_ready) f.store(0, std::memory_order_relaxed);
-  std::vector<std::atomic<uint8_t>> miss_claimed(incremental ? n_misses : 0);
-  for (auto& f : miss_claimed) f.store(0, std::memory_order_relaxed);
+  constexpr uint32_t kStackCold = 64;
+  constexpr size_t kStackMiss = 512;
+  std::atomic<uint8_t> cold_ready_stack[kStackCold];
+  std::unique_ptr<std::atomic<uint8_t>[]> cold_ready_heap;
+  std::atomic<uint8_t>* cold_ready_ptr = cold_ready_stack;
+  if (incremental) {
+    if (n_cold > kStackCold) {
+      cold_ready_heap = std::make_unique<std::atomic<uint8_t>[]>(n_cold);
+      cold_ready_ptr = cold_ready_heap.get();
+    }
+    for (uint32_t i = 0; i < n_cold; ++i) cold_ready_ptr[i].store(0, std::memory_order_relaxed);
+  }
+  std::atomic<uint8_t> miss_claimed_stack[kStackMiss];
+  std::unique_ptr<std::atomic<uint8_t>[]> miss_claimed_heap;
+  std::atomic<uint8_t>* miss_claimed_ptr = miss_claimed_stack;
+  if (incremental) {
+    if (n_misses > kStackMiss) {
+      miss_claimed_heap = std::make_unique<std::atomic<uint8_t>[]>(n_misses);
+      miss_claimed_ptr = miss_claimed_heap.get();
+    }
+    for (size_t i = 0; i < n_misses; ++i) miss_claimed_ptr[i].store(0, std::memory_order_relaxed);
+  }
   std::atomic<uint32_t> miss_remaining{uint32_t(n_misses)};
   std::exception_ptr error;
   std::mutex error_mu;
@@ -1000,12 +1029,12 @@ double run_async_pipelined(size_t n_hits, size_t n_misses, uint32_t ready, uint3
                 if (got == 0) break;
                 for (uint32_t g = 0; g < got; ++g) {
                   if (done_idx[g] >= ready && done_idx[g] < total_views) {
-                    cold_ready[done_idx[g] - ready].store(1, std::memory_order_release);
+                    cold_ready_ptr[done_idx[g] - ready].store(1, std::memory_order_release);
                   }
                 }
               }
               wait_io_cb();
-              for (auto& f : cold_ready) f.store(1, std::memory_order_release);
+              for (uint32_t i = 0; i < n_cold; ++i) cold_ready_ptr[i].store(1, std::memory_order_release);
             } catch (...) {
               {
                 std::lock_guard lock(error_mu);
@@ -1020,9 +1049,9 @@ double run_async_pipelined(size_t n_hits, size_t n_misses, uint32_t ready, uint3
         while (miss_remaining.load(std::memory_order_acquire) > 0 && !failed.load(std::memory_order_acquire)) {
           bool did_work = false;
           for (size_t i = 0; i < n_misses; ++i) {
-            if (miss_claimed[i].load(std::memory_order_relaxed)) continue;
-            if (!miss_ready(i, cold_ready, io_done.load(std::memory_order_acquire))) continue;
-            if (!miss_claimed[i].exchange(1, std::memory_order_acq_rel)) {
+            if (miss_claimed_ptr[i].load(std::memory_order_relaxed)) continue;
+            if (!miss_ready(i, cold_ready_ptr, io_done.load(std::memory_order_acquire))) continue;
+            if (!miss_claimed_ptr[i].exchange(1, std::memory_order_acq_rel)) {
               common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
               run_miss(i);
               miss_remaining.fetch_sub(1, std::memory_order_release);
@@ -1071,7 +1100,7 @@ double run_async_pipelined(size_t n_hits, size_t n_misses, uint32_t ready, uint3
   const auto worker = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_async)*>(p))(t); };
   pool.run(worker, &run_async);
   if (error) std::rethrow_exception(error);
-  if (!do_par_reduce) {
+  if (reduce_mode != ReduceMode::InlineCountdown && !do_par_reduce) {
     for (uint32_t r = 0; r < n_rows; ++r) reduce_row(r);
   }
   return fetch_ms;
@@ -1210,22 +1239,49 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
     }
   };
 
-  return run_async_pipelined(
-      hits.size(), misses.size(), ready, uint32_t(views.size()), uint32_t(rows.size()), true,
+  auto reduce_row = [&](uint32_t r) {
+    if (rows[r].count == 0) {
+      std::memset(rows[r].y, 0, size_t(latent) * sizeof(float));
+    } else {
+      reduce_y_avx512(rows[r].y, y_parts + size_t(slot_base[r]) * nbands * latent,
+                      rows[r].count * nbands, latent);
+    }
+  };
+
+  const bool use_row_countdown = rows.size() > 1 && pool.threads() > 1 && rows.size() <= 32;
+  std::atomic<uint32_t> row_left[32];
+  if (use_row_countdown) {
+    for (uint32_t r = 0; r < rows.size(); ++r) {
+      row_left[r].store(rows[r].count * nbands, std::memory_order_relaxed);
+    }
+  }
+  auto run_band_and_reduce = [&](const BandJob& job) {
+    run_band(job);
+    if (use_row_countdown) {
+      for (uint32_t u = 0; u < job.user_cnt; ++u) {
+        const uint32_t r = users[job.user_off + u].row;
+        if (row_left[r].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          reduce_row(r);
+        }
+      }
+    }
+  };
+
+  const double fetch_ms = run_async_pipelined(
+      hits.size(), misses.size(), ready, uint32_t(views.size()), uint32_t(rows.size()),
+      use_row_countdown ? ReduceMode::InlineCountdown : ReduceMode::ParallelBarrier,
       promote_cb, wait_some_cb, wait_io_cb, pool,
-      [&](size_t i) { run_band(hits[i]); },
-      [&](size_t i) { run_band(misses[i]); },
-      [&](size_t i, const std::vector<std::atomic<uint8_t>>& cold_ready, bool) {
+      [&](size_t i) { run_band_and_reduce(hits[i]); },
+      [&](size_t i) { run_band_and_reduce(misses[i]); },
+      [&](size_t i, const std::atomic<uint8_t>* cold_ready, bool) {
         return cold_ready[misses[i].view_idx - ready].load(std::memory_order_acquire) != 0;
       },
-      [&](uint32_t r) {
-        if (rows[r].count == 0) {
-          std::memset(rows[r].y, 0, size_t(latent) * sizeof(float));
-        } else {
-          reduce_y_avx512(rows[r].y, y_parts + size_t(slot_base[r]) * nbands * latent,
-                          rows[r].count * nbands, latent);
-        }
-      });
+      reduce_row);
+  if (use_row_countdown) {
+    for (uint32_t r = 0; r < rows.size(); ++r)
+      if (rows[r].count == 0) reduce_row(r);
+  }
+  return fetch_ms;
 }
 
 double mxfp4_rows_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp4ExpertView> views,
@@ -1316,11 +1372,11 @@ double mxfp4_rows_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp4Expe
   }
 
   return run_async_pipelined(
-      hits.size(), misses.size(), ready, uint32_t(views.size()), uint32_t(rows.size()), false,
+      hits.size(), misses.size(), ready, uint32_t(views.size()), uint32_t(rows.size()), ReduceMode::Serial,
       promote_cb, wait_some_cb, wait_io_cb, pool,
       [&](size_t i) { fused_w1_sparse_w2(&work[hits[i].row].ctx, hits[i].part, kFusedParts); },
       [&](size_t i) { fused_w1_sparse_w2(&work[misses[i].row].ctx, misses[i].part, kFusedParts); },
-      [&](size_t i, const std::vector<std::atomic<uint8_t>>& cold_ready, bool io_done) {
+      [&](size_t i, const std::atomic<uint8_t>* cold_ready, bool io_done) {
         const auto& j = misses[i];
         if (j.cold_cnt > 4) return io_done;
         for (uint32_t q = 0; q < j.cold_cnt; ++q)

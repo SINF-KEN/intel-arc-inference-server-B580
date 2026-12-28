@@ -257,7 +257,22 @@ __kernel void m5_gemv_bf16(__global const ushort* restrict w,
 
   __global const ushort* row = w + (size_t)n * K;
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-  uint k = lane;
+  uint k0 = 0;
+  if ((((size_t)row | (size_t)x) & 3u) == 0u) {
+    for (; k0 + 128 <= K; k0 += 128) {
+      const ushort8 w8 = intel_sub_group_block_read_us8(row + k0);
+      const ushort8 x8 = intel_sub_group_block_read_us8(x + k0);
+      acc0 = fma(bf16f(w8.s0), bf16f(x8.s0), acc0);
+      acc1 = fma(bf16f(w8.s1), bf16f(x8.s1), acc1);
+      acc2 = fma(bf16f(w8.s2), bf16f(x8.s2), acc2);
+      acc3 = fma(bf16f(w8.s3), bf16f(x8.s3), acc3);
+      acc0 = fma(bf16f(w8.s4), bf16f(x8.s4), acc0);
+      acc1 = fma(bf16f(w8.s5), bf16f(x8.s5), acc1);
+      acc2 = fma(bf16f(w8.s6), bf16f(x8.s6), acc2);
+      acc3 = fma(bf16f(w8.s7), bf16f(x8.s7), acc3);
+    }
+  }
+  uint k = k0 + lane;
   for (; k + 48 < K; k += 64) {
     acc0 = fma(bf16f(row[k]), bf16f(x[k]), acc0);
     acc1 = fma(bf16f(row[k + 16]), bf16f(x[k + 16]), acc1);

@@ -298,9 +298,12 @@ M5HostExpertStore::M5HostExpertStore(M5HostExpertStore&& o) noexcept
       eval_views_(std::move(o.eval_views_)),
       eval_slots_(std::move(o.eval_slots_)),
       eval_reqs_(std::move(o.eval_reqs_)),
-      eval_req_views_(std::move(o.eval_req_views_)),
+      eval_req_cold_idx_(std::move(o.eval_req_cold_idx_)),
+      eval_cold_view_idx_(std::move(o.eval_cold_view_idx_)),
+      eval_cold_chunks_left_(std::move(o.eval_cold_chunks_left_)),
       eval_fallback_(std::move(o.eval_fallback_)),
       eval_promote_(std::move(o.eval_promote_)),
+      bg_promote_(std::move(o.bg_promote_)),
       promote_tmp_(std::move(o.promote_tmp_)),
       ram_hits_(o.ram_hits_),
       nvme_misses_(o.nvme_misses_) {
@@ -356,7 +359,7 @@ void M5HostExpertStore::init(uint32_t moe_layers, uint32_t num_experts, uint32_t
     fds_.push_back(fd);
   }
   if (!shard_paths.empty()) {
-    uring_ = std::make_unique<NvmeUringReader>(shard_paths, 64, true);
+    uring_ = std::make_unique<NvmeUringReader>(shard_paths, 128, true);
   }
 }
 
@@ -498,7 +501,9 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
   eval_views_.clear();
   eval_slots_.clear();
   eval_reqs_.clear();
-  eval_req_views_.clear();
+  eval_req_cold_idx_.clear();
+  eval_cold_view_idx_.clear();
+  eval_cold_chunks_left_.clear();
   eval_fallback_.clear();
   eval_promote_.clear();
 
@@ -526,17 +531,20 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
     }
   }
   // When NVMe misses are in flight, W2 transpose runs overlapped with DMA for free.
-  // On zero-miss layers, defer second-touch transposes (Raw -> RawWarm) so one-off
-  // revisits do not stall the GPU with a synchronous transpose; promote on third touch.
+  // On zero-miss layers, defer Raw -> RawWarm promotions to drain_promotions() during
+  // the idle-CPU GPU lm_head tail (giving PairedW1TransposedW2 with zero MoE stall).
   if (!eval_promote_.empty()) {
-    const bool has_io = !eval_cold_.empty();
+    const bool sync_promote = !eval_cold_.empty();
     size_t keep = 0;
     for (size_t pi = 0; pi < eval_promote_.size(); ++pi) {
       const auto& p = eval_promote_[pi];
-      if (has_io || layout_[p.slot] == Layout::RawWarm) {
+      if (sync_promote) {
         eval_promote_[keep++] = p;
       } else {
-        layout_[p.slot] = Layout::RawWarm;
+        if (layout_[p.slot] == Layout::Raw) {
+          layout_[p.slot] = Layout::RawWarm;
+          if (bg_promote_.size() < 64) bg_promote_.emplace_back(p.it->first, p.slot);
+        }
       }
     }
     eval_promote_.resize(keep);
@@ -573,20 +581,33 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
         const uint16_t lead = uint16_t(d.w1_q_off - off_a);
         const uint32_t len_a = uint32_t(align_up_page(size_t(lead) + exp_bytes_));
         slot_lead_[slot] = lead;
-        // Give a lone miss four reads in flight. Multiple experts already provide
-        // parallelism and need one completion per view for incremental dispatch.
+        // Split every cold expert into <=512 KiB aligned chunks (matching NVMe max_sectors_kb)
+        // when the total request count fits in the io_uring submission queue, giving higher
+        // NVMe bandwidth on 2-3+ misses while keeping incremental per-expert dispatch via countdown.
         const uint32_t need = uint32_t(size_t(lead) + exp_bytes_);
-        const uint32_t chunk = eval_cold_.size() == 1 && uring_->uring_active()
-                                   ? uint32_t(align_up_page(len_a / 4)) : len_a;
-        for (uint32_t off = 0; off < len_a; off += chunk) {
-          const uint32_t len = std::min(chunk, len_a - off);
+        const uint32_t target_chunk = (uring_->uring_active() && eval_cold_.size() * 7u <= uring_->queue_capacity())
+                                          ? (512u * 1024u)
+                                          : (uring_->uring_active() && eval_cold_.size() * 4u <= uring_->queue_capacity()
+                                                 ? uint32_t(align_up_page(len_a / 4))
+                                                 : len_a);
+        const uint32_t cold_slot = uint32_t(eval_cold_view_idx_.size());
+        uint16_t nchunks = 0;
+        for (uint32_t off = 0; off < len_a; off += target_chunk) {
+          const uint32_t len = std::min(target_chunk, len_a - off);
           eval_reqs_.push_back({off_a + off, len, slot_raw(slot) + off, d.file_idx, std::min(len, need - off)});
+          eval_req_cold_idx_.push_back(cold_slot);
+          ++nchunks;
         }
+        eval_cold_view_idx_.push_back(view_idx);
+        eval_cold_chunks_left_.push_back(nchunks);
       } else {
         slot_lead_[slot] = 0;
+        const uint32_t cold_slot = uint32_t(eval_cold_view_idx_.size());
         eval_reqs_.push_back({d.w1_q_off, uint32_t(exp_bytes_), slot_raw(slot), d.file_idx, uint32_t(exp_bytes_)});
+        eval_req_cold_idx_.push_back(cold_slot);
+        eval_cold_view_idx_.push_back(view_idx);
+        eval_cold_chunks_left_.push_back(1);
       }
-      eval_req_views_.push_back(view_idx);
     } else {
       slot_lead_[slot] = 0;
       eval_fallback_.push_back(ci);
@@ -649,11 +670,19 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
                              eval_reqs_.size() <= uring_->queue_capacity();
   auto wait_some_io = [&](uint32_t* out_views, uint32_t max_out) -> uint32_t {
     if (!submitted || !uring_ || uring_->inflight() == 0) return 0;
+    uint32_t ready_out = 0;
     uint32_t req_ids[32];
-    const uint32_t cap = std::min<uint32_t>(max_out, 32u);
-    const uint32_t n = uring_->wait_some_async(eval_reqs_.data(), eval_reqs_.size(), req_ids, cap);
-    for (uint32_t i = 0; i < n; ++i) out_views[i] = eval_req_views_[req_ids[i]];
-    return n;
+    while (ready_out == 0 && uring_->inflight() > 0) {
+      const uint32_t n = uring_->wait_some_async(eval_reqs_.data(), eval_reqs_.size(), req_ids, 32u);
+      if (n == 0) break;
+      for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t cs = eval_req_cold_idx_[req_ids[i]];
+        if (eval_cold_chunks_left_[cs] > 0 && --eval_cold_chunks_left_[cs] == 0) {
+          if (ready_out < max_out) out_views[ready_out++] = eval_cold_view_idx_[cs];
+        }
+      }
+    }
+    return ready_out;
   };
   auto wait_io = [&]() {
     if (submitted) {
@@ -668,8 +697,8 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
       if (common::chrome_trace::enabled()) {
         const double io_t1 = common::chrome_trace::now_us();
         char iargs[96];
-        std::snprintf(iargs, sizeof(iargs), "\"layer\":%u,\"experts\":%zu,\"bytes\":%zu", layer, eval_req_views_.size(),
-                      io_bytes);
+        std::snprintf(iargs, sizeof(iargs), "\"layer\":%u,\"experts\":%zu,\"bytes\":%zu", layer,
+                      eval_cold_view_idx_.size(), io_bytes);
         common::chrome_trace::complete(common::chrome_trace::kPidIo, common::chrome_trace::kTidNvme, "nvme",
                                        "io_uring_o_direct_read", io_t0, std::max(0.0, io_t1 - io_t0), iargs);
         if (io_flow_in) {
@@ -705,7 +734,7 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
       submitted = true;
     }
     ms = cpu::mxfp4_rows_async_pipelined(rows, eval_views_, ready, !eval_promote_.empty(), promote_slice,
-                                         can_wait_some && eval_req_views_.size() > 1, wait_some_io, wait_io, latent_, inter_,
+                                         can_wait_some && eval_cold_view_idx_.size() > 1, wait_some_io, wait_io, latent_, inter_,
                                          clamp, scratch, pool, cpu::best_isa());
   } catch (...) {
     if (uring_ && uring_->uring_active() && uring_->inflight() > 0) {
@@ -736,6 +765,74 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
   return ms;
 }
 
+void M5HostExpertStore::drain_promotions(cpu::Pool& pool) {
+  if (bg_promote_.empty()) return;
+  common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "cpu_moe",
+                                      "bg_promote_in_lm_head");
+  constexpr size_t kMaxPerDrain = 3;
+  std::vector<PromoteItem> todo;
+  todo.reserve(std::min(bg_promote_.size(), kMaxPerDrain));
+  size_t consumed = 0;
+  for (; consumed < bg_promote_.size() && todo.size() < kMaxPerDrain; ++consumed) {
+    const auto& [key, slot] = bg_promote_[consumed];
+    auto it = cache_map_.find(key);
+    if (it != cache_map_.end() && it->second->second == slot && layout_[slot] == Layout::RawWarm) {
+      todo.push_back({slot, it->second});
+    }
+  }
+  if (consumed >= bg_promote_.size()) bg_promote_.clear();
+  else bg_promote_.erase(bg_promote_.begin(), bg_promote_.begin() + std::ptrdiff_t(consumed));
+  if (todo.empty()) return;
+
+  const bool pair = cpu::mxfp4_bf16(cpu::best_isa());
+  const size_t w1_off = w1_q_bytes_ + w1_s_bytes_;
+  const size_t w2_bytes = w2_q_bytes_ + w2_s_bytes_;
+  constexpr size_t kChunk = 4;
+  const size_t need = std::min(todo.size(), kChunk) * w2_bytes;
+  if (promote_tmp_.size() < need) promote_tmp_.resize(need);
+
+  for (size_t base = 0; base < todo.size(); base += kChunk) {
+    const size_t cnt = std::min(kChunk, todo.size() - base);
+    std::atomic<unsigned> arr{0}, gen{0};
+    auto sync_bar = [&](unsigned nt) {
+      if (nt > 1) cpu::spin_barrier(arr, gen, nt);
+    };
+    auto job = [&](unsigned tid, unsigned nt) {
+      const size_t c_chunk = (w2_bytes + nt - 1) / nt;
+      const size_t c0 = std::min(w2_bytes, size_t(tid) * c_chunk);
+      const size_t c1 = std::min(w2_bytes, c0 + c_chunk);
+      const uint32_t nblocks = inter_ >> 5;
+      const uint32_t b_chunk = (nblocks + nt - 1) / nt;
+      const uint32_t b0 = std::min(nblocks, tid * b_chunk);
+      const uint32_t b1 = std::min(nblocks, b0 + b_chunk);
+      for (size_t i = 0; i < cnt; ++i) {
+        const uint8_t* src = slot_ptr(todo[base + i].slot) + w1_off;
+        uint8_t* tmp = promote_tmp_.data() + i * w2_bytes;
+        if (c1 > c0) std::memcpy(tmp + c0, src + c0, c1 - c0);
+      }
+      sync_bar(nt);
+      for (size_t i = 0; i < cnt; ++i) {
+        const uint8_t* tmp = promote_tmp_.data() + i * w2_bytes;
+        uint8_t* dst = slot_ptr(todo[base + i].slot) + w1_off;
+        cpu::transpose_w2_mxfp4_slice(tmp, tmp + w2_q_bytes_, dst, dst + w2_q_bytes_, latent_, inter_, b0, b1);
+      }
+      sync_bar(nt);
+      if (pair) {
+        for (size_t i = tid; i < cnt; i += nt) {
+          uint8_t* tmp = promote_tmp_.data() + i * w2_bytes;
+          cpu::pair_w1_mxfp4(slot_ptr(todo[base + i].slot), tmp, latent_, inter_);
+        }
+      }
+    };
+    const auto wfn = [](void* p, unsigned t, unsigned n) { (*static_cast<decltype(job)*>(p))(t, n); };
+    pool.run(wfn, &job);
+    for (size_t i = 0; i < cnt; ++i) {
+      layout_[todo[base + i].slot] = pair ? Layout::PairedW1TransposedW2 : Layout::TransposedW2;
+      lru_.splice(lru_.begin(), probation_, todo[base + i].it);
+    }
+  }
+}
+
 // --- M5EmbedReader ---
 
 M5EmbedReader::~M5EmbedReader() {
@@ -749,6 +846,7 @@ M5EmbedReader::M5EmbedReader(M5EmbedReader&& o) noexcept
       dim_(o.dim_),
       hot_count_(o.hot_count_),
       hot_table_(std::move(o.hot_table_)),
+      cache_arena_(std::move(o.cache_arena_)),
       cache_(std::move(o.cache_)) {
   o.fd_ = -1;
 }
@@ -771,6 +869,8 @@ void M5EmbedReader::init(const std::string& shard_path, uint64_t base_offset, ui
   // low-ID tokens avoid synchronous 120-140 us NVMe reads between decode bursts.
   hot_count_ = std::min<uint32_t>(vocab, 4096u);
   hot_table_.resize(size_t(hot_count_) * dim_);
+  cache_arena_.reserve(4096u * size_t(dim_));
+  cache_.reserve(4096u);
   if (hot_count_ > 0) {
     pread_all(fd_, hot_table_.data(), hot_table_.size() * sizeof(uint16_t), base_off_);
   }
@@ -785,13 +885,16 @@ void M5EmbedReader::read_row(uint32_t token_id, uint16_t* dst_bf16) {
   }
   auto it = cache_.find(token_id);
   if (it != cache_.end()) {
-    std::memcpy(dst_bf16, it->second.data(), row_bytes);
+    std::memcpy(dst_bf16, cache_arena_.data() + size_t(it->second) * dim_, row_bytes);
     return;
   }
-  std::vector<uint16_t> row(dim_);
-  pread_all(fd_, row.data(), row_bytes, base_off_ + uint64_t(token_id) * row_bytes);
-  std::memcpy(dst_bf16, row.data(), row_bytes);
-  if (cache_.size() < 4096) cache_.emplace(token_id, std::move(row));
+  pread_all(fd_, dst_bf16, row_bytes, base_off_ + uint64_t(token_id) * row_bytes);
+  if (cache_.size() < 4096u) {
+    const uint32_t slot = uint32_t(cache_.size());
+    cache_arena_.resize(size_t(slot + 1u) * dim_);
+    std::memcpy(cache_arena_.data() + size_t(slot) * dim_, dst_bf16, row_bytes);
+    cache_.emplace(token_id, slot);
+  }
 }
 
 // --- Main loader ---

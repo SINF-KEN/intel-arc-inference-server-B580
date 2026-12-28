@@ -36,9 +36,11 @@ Mistral5Engine::Mistral5Engine(l0::Context& ctx, loader::Mistral5LoadedModel mod
   const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
   const auto& opt = model_.plan.options;
   if (opt.cpu_threads > hw) throw std::invalid_argument("Mistral 5 CPU thread count exceeds hardware threads");
-  // Default to physical cores with worker threads pinned one-per-core without altering caller thread affinity.
-  const unsigned threads = opt.cpu_threads ? opt.cpu_threads : std::max(1u, cpu::physical_cores());
-  cpu_pool_ = std::make_unique<cpu::Pool>(threads, cpu::pick_cpus(), false);
+  // Default to physical cores + 2 SMT threads (hides vpermw/vdpbf16ps latency and raises DDR5 bandwidth)
+  // with lazy caller pinning so caller runs job 0 directly without altering server thread affinity at construction.
+  const unsigned phys = std::max(1u, cpu::physical_cores());
+  const unsigned threads = opt.cpu_threads ? opt.cpu_threads : std::min(hw, phys + 2u);
+  cpu_pool_ = std::make_unique<cpu::Pool>(threads, cpu::pick_cpus(), false, true);
   cpu_isa_ = cpu::best_isa();
   if (common::chrome_trace::enabled()) {
     gpu_trace_ = std::make_unique<l0::GpuTraceRing>(ctx_, common::chrome_trace::kTidGpuCompute);
@@ -113,8 +115,10 @@ void Mistral5Engine::load_kernels() {
   k_wide_read_->group_size(256);
   k_wide_write_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_wide_write_f32"));
   k_wide_write_->group_size(256);
-  k_shortcut_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_shortcut"));
-  k_shortcut_->group_size(256);
+  k_shortcut_gate_down_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_shortcut_gate_down"));
+  k_shortcut_gate_down_->group_size(256);
+  k_shortcut_up_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_shortcut_up"));
+  k_shortcut_up_->group_size(256);
   k_rmsnorm_add_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_rmsnorm_f32_add"));
   k_rmsnorm_add_->group_size(256);
   k_clamped_relu2_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_clamped_relu2"));
@@ -534,30 +538,47 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
   uint32_t gpu = 0, cpu = 0;
 
   const auto& read = draft ? bw.attn_conn.read_logit : m.shortcut_read_logit;
-  auto shortcut = [&](bool up, uint64_t flow_in = 0) {
-    auto& k = *k_shortcut_;
-    const auto& lin = up ? m.up_proj : m.gate_i8;
-    const bool bf16 = !up && !model_.plan.options.int8_gate;
-    const uint32_t bits = bf16 ? 16 : lin.kind == model::M5DenseWeights::Int4 ? 4 : 8;
+  auto shortcut_gate_down = [&] {
+    auto& k = *k_shortcut_gate_down_;
+    const bool bf16 = !model_.plan.options.int8_gate;
+    const uint32_t gate_bits = bf16 ? 16u : (m.gate_i8.kind == model::M5DenseWeights::Int4 ? 4u : 8u);
+    const uint32_t down_bits = m.down_proj.kind == model::M5DenseWeights::Int4 ? 4u : 8u;
+    const uint32_t gate_groups = bf16 ? d.num_experts / 16u : m.gate_i8.N / 64u;
+    const uint32_t down_groups = m.down_proj.N / 64u;
     k.arg_ptr(0, d_streams_.ptr());
     k.arg_ptr(1, read.ptr());
-    k.arg_ptr(2, (up ? m.latent_norm_w : m.shortcut_norm_w).ptr());
-    k.arg_ptr(3, (bf16 ? m.gate.weight : lin.weight).ptr());
-    k.arg_ptr(4, bits == 8 ? lin.scales.ptr() : read.ptr());
-    k.arg_ptr(5, d_gpu_y_f32_.ptr());
-    k.arg_ptr(6, d_cpu_y_f32_.ptr());
-    k.arg_ptr(7, d_ffn_out_f32_.ptr());
-    k.arg_ptr(8, ff.write_logit.ptr());
-    k.arg_ptr(9, ff.ret_logit.ptr());
-    k.arg_ptr(10, d_h_shortcut_.ptr());
-    k.arg_ptr(11, d_route_logits_.ptr());
-    k.arg(12, d.norm_eps);
-    k.arg(13, d.max_forget);
-    k.arg(14, uint32_t(up));
-    k.arg(15, uint32_t(cpu != 0));
-    k.arg(16, bits);
-    trace_launch(k, bf16 ? d.num_experts / 16 : lin.N / 64, rows, 1, "moe",
-                 up ? "m5_shortcut_up" : "m5_shortcut_gate", rows, flow_in, 0);
+    k.arg_ptr(2, m.shortcut_norm_w.ptr());
+    k.arg_ptr(3, (bf16 ? m.gate.weight : m.gate_i8.weight).ptr());
+    k.arg_ptr(4, gate_bits == 8u ? m.gate_i8.scales.ptr() : read.ptr());
+    k.arg_ptr(5, m.down_proj.weight.ptr());
+    k.arg_ptr(6, down_bits == 8u ? m.down_proj.scales.ptr() : read.ptr());
+    k.arg_ptr(7, d_route_logits_.ptr());
+    k.arg_ptr(8, latent);
+    k.arg_ptr(9, d_latent_bf16_.ptr());
+    k.arg(10, d.norm_eps);
+    k.arg(11, rows);
+    k.arg(12, gate_bits);
+    k.arg(13, down_bits);
+    trace_launch(k, gate_groups + down_groups, cdiv(rows, 2), 1, "moe", "m5_shortcut_gate_down", rows);
+  };
+  auto shortcut_up = [&] {
+    auto& k = *k_shortcut_up_;
+    const uint32_t bits = m.up_proj.kind == model::M5DenseWeights::Int4 ? 4u : 8u;
+    k.arg_ptr(0, d_streams_.ptr());
+    k.arg_ptr(1, m.latent_norm_w.ptr());
+    k.arg_ptr(2, m.up_proj.weight.ptr());
+    k.arg_ptr(3, bits == 8u ? m.up_proj.scales.ptr() : read.ptr());
+    k.arg_ptr(4, d_gpu_y_f32_.ptr());
+    k.arg_ptr(5, d_cpu_y_f32_.ptr());
+    k.arg_ptr(6, d_ffn_out_f32_.ptr());
+    k.arg_ptr(7, ff.write_logit.ptr());
+    k.arg_ptr(8, ff.ret_logit.ptr());
+    k.arg(9, d.norm_eps);
+    k.arg(10, d.max_forget);
+    k.arg(11, rows);
+    k.arg(12, uint32_t(cpu != 0));
+    k.arg(13, bits);
+    trace_launch(k, m.up_proj.N / 64u, cdiv(rows, 4), 1, "moe", "m5_shortcut_up", rows);
   };
 
   auto emit_mixer_and_shared = [&] {
@@ -580,10 +601,12 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
 
   auto emit_vram_experts = [&](bool force_zero) {
     if (!force_zero) {
-      k_f32_to_bf16_->arg_ptr(0, latent);
-      k_f32_to_bf16_->arg_ptr(1, d_latent_bf16_.ptr());
-      k_f32_to_bf16_->arg(2, uint32_t(elements));
-      trace_launch(*k_f32_to_bf16_, cdiv(elements, 256), 1, 1, "moe_vram", "m5_f32_to_bf16", rows);
+      if (dpas_) {
+        k_f32_to_bf16_->arg_ptr(0, latent);
+        k_f32_to_bf16_->arg_ptr(1, d_latent_bf16_.ptr());
+        k_f32_to_bf16_->arg(2, uint32_t(elements));
+        trace_launch(*k_f32_to_bf16_, cdiv(elements, 256), 1, 1, "moe_vram", "m5_f32_to_bf16", rows);
+      }
 
       // Alias y_part [rows * 10 * 768 f32] and union batch metadata inside d_qkvg_f32_, which is
       // dead after run_mixer() finishes (18,432 f32/row > 7,680 f32/row + metadata).
@@ -647,12 +670,14 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
   uint64_t stepA_flow = 0;
   if (moe) {
     // The shortcut sees the residual before attention, also in the draft block.
-    if (!dpas_) shortcut(false);
-    else {
+    if (!dpas_) {
+      shortcut_gate_down();
+    } else {
       read_norm(read, m.shortcut_norm_w, d_h_shortcut_.ptr(), rows, "m5_shortcut_read_norm");
       if (model_.plan.options.int8_gate)
         linear(m.gate_i8, d_h_shortcut_.ptr(), d_route_logits_.ptr(), rows, true, "moe_gate_i8");
       else bf16_linear(m.gate, d_h_shortcut_.ptr(), d_route_logits_.ptr(), rows, "moe_gate_bf16");
+      linear(m.down_proj, d_h_shortcut_.ptr(), latent, rows, true, "moe_down_proj");
     }
     k_route_->arg_ptr(0, d_route_logits_.ptr());
     k_route_->arg_ptr(1, m.router_biases.ptr());
@@ -661,7 +686,6 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
     k_route_->arg(4, d.routed_scale);
     k_route_->arg(5, uint32_t(d.router_bias_score_space));
     trace_launch(*k_route_, 1, rows, 1, "moe", "m5_route", rows);
-    linear(m.down_proj, d_h_shortcut_.ptr(), latent, rows, true, "moe_down_proj");
 
     // In-order submission makes the host-visible stamp follow the entire pack.
     auto* flag = h_stepA_usm_.as<uint32_t>() + h_stepA_usm_.size() / 4 - 1;
@@ -755,7 +779,7 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
   }
 
   if (!dpas_) {
-    shortcut(true, 0);
+    shortcut_up();
     return;
   }
   k_rmsnorm_add_->arg_ptr(0, d_gpu_y_f32_.ptr());
@@ -824,9 +848,11 @@ void Mistral5Engine::forward(std::span<const uint32_t> ids, bool prompt, bool he
   trace_block_ = -1;
   auto* h = d_hidden_.as<uint16_t>();
   if (head || max_drafts()) read_norm(model_.final_read_logit, model_.final_norm_w, h + d.dim, rows, "final_read_norm");
-  if (max_drafts()) {
+  if (max_drafts() && !verifying_) {
     // Rewrite the speculative keys with target hidden rows. Only the next
     // pair depends on the preceding chunk, whose hidden row lives at h[0].
+    // During speculative verification (verifying_), defer this until step_many()
+    // knows `keep` so rejected rows do zero draft_kv work and lm_head starts earlier.
     const uint32_t skip = pos_ == 0;
     if (rows > skip) {
       trace_block_ = 99;
@@ -934,6 +960,22 @@ std::vector<uint32_t> Mistral5Engine::step_many(uint32_t k, uint32_t anchor, con
   }
   drafted_ += last_drafts_;
   accepted_ += keep - 1;
+  if (verifying_) {
+    // Update draft KV cache only for the `keep` accepted rows (skips rejected suffix work)
+    // and advance h[0] = h[keep] asynchronously on imm_ before the next draft step.
+    auto* h = d_hidden_.as<uint16_t>();
+    const uint32_t skip = verify_start_ == 0;
+    if (keep > skip) {
+      trace_block_ = 99;
+      project_draft(d_embed_.as<uint16_t>() + skip * d.dim, h + skip * d.dim, keep - skip);
+      read_norm(draft.attn_conn.read_logit, draft.attn_norm_w, d_h_attn_.ptr(), keep - skip, "draft_kv_read_norm");
+      run_mixer(draft, verify_start_ + skip, keep - skip, true);
+      trace_block_ = -1;
+    }
+    if (keep == ids.size()) {
+      trace_copy(h, h + keep * d.dim, d.dim * 2, "copy_last_hidden");
+    }
+  }
   truncate_to(verify_start_ + keep);
   if (common::chrome_trace::enabled()) {
     const double t1 = common::chrome_trace::now_us();

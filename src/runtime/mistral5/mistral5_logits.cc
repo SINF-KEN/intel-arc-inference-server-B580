@@ -198,6 +198,8 @@ double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draf
     trace_copy(h_stepA_usm_.ptr(), d_arg_vals_.ptr(), kArgmaxGroups * sizeof(float), "copy_draft_scores_d2h");
   if (prefetch_sample)
     trace_copy(h_logits_usm_[0].ptr(), d_logits_f32_.ptr(), size_t(vocab()) * sizeof(float), "copy_logits_d2h");
+  // Overlap deferred W2 transpose + W1 pairing with the 1.8-2.8 ms GPU lm_head tail for free.
+  model_.host_experts.drain_promotions(*cpu_pool_);
   {
     common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "sync",
                                         "tail_lm_head_sync");

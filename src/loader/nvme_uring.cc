@@ -25,6 +25,9 @@ inline int sys_io_uring_setup(unsigned entries, struct io_uring_params* p) {
 inline int sys_io_uring_enter(int fd, unsigned to_submit, unsigned min_complete, unsigned flags) {
   return int(::syscall(__NR_io_uring_enter, fd, to_submit, min_complete, flags, nullptr, 0));
 }
+inline int sys_io_uring_register(int fd, unsigned opcode, const void* arg, unsigned nr_args) {
+  return int(::syscall(__NR_io_uring_register, fd, opcode, arg, nr_args));
+}
 #endif
 
 void pread_at_least(int fd, void* dst, uint32_t len, uint32_t min_bytes, uint64_t off) {
@@ -146,6 +149,9 @@ void NvmeUringReader::init_files(const std::vector<std::string>& paths, uint32_t
   cq_tail_ = reinterpret_cast<uint32_t*>(cb + p.cq_off.tail);
   cq_mask_ = reinterpret_cast<uint32_t*>(cb + p.cq_off.ring_mask);
   cqes_ = cb + p.cq_off.cqes;
+  if (sys_io_uring_register(ring_fd_, IORING_REGISTER_FILES, fds_.data(), unsigned(fds_.size())) == 0) {
+    fixed_files_ = true;
+  }
   uring_active_ = true;
 #else
   (void)queue_depth;
@@ -154,6 +160,9 @@ void NvmeUringReader::init_files(const std::vector<std::string>& paths, uint32_t
 }
 
 NvmeUringReader::~NvmeUringReader() {
+#ifdef __linux__
+  if (ring_fd_ >= 0 && fixed_files_) sys_io_uring_register(ring_fd_, IORING_UNREGISTER_FILES, nullptr, 0);
+#endif
   if (sqes_) ::munmap(sqes_, sqes_sz_);
   if (cq_ring_ && cq_ring_ != sq_ring_) ::munmap(cq_ring_, cq_ring_sz_);
   if (sq_ring_) ::munmap(sq_ring_, sq_ring_sz_);
@@ -190,7 +199,8 @@ void NvmeUringReader::submit_async(const NvmeReadReq* reqs, size_t count) {
     struct io_uring_sqe& sqe = sqe_arr[idx];
     std::memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = IORING_OP_READ;
-    sqe.fd = fds_[r.fd_index];
+    sqe.flags = fixed_files_ ? IOSQE_FIXED_FILE : 0;
+    sqe.fd = fixed_files_ ? int(r.fd_index) : fds_[r.fd_index];
     sqe.off = r.offset;
     sqe.addr = uint64_t(reinterpret_cast<uintptr_t>(r.dst));
     sqe.len = r.length;

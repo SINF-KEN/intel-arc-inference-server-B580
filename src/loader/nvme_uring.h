@@ -71,6 +71,7 @@ class NvmeUringReader {
   std::vector<uint8_t> fd_direct_;
   int ring_fd_ = -1;
   bool uring_active_ = false;
+  bool fixed_files_ = false;
   uint32_t sq_entries_ = 0;
   uint32_t cq_entries_ = 0;
   uint32_t inflight_ = 0;

@@ -158,6 +158,8 @@ class M5HostExpertStore {
   // evaluate all its rows while loading the cold part of the batch asynchronously.
   double evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows, float clamp, std::vector<float>& scratch,
                   cpu::Pool& pool);
+  // Promote deferred warm experts (transpose W2 + pair W1) during GPU-bound windows like lm_head.
+  void drain_promotions(cpu::Pool& pool);
   void reset_stats() { ram_hits_ = nvme_misses_ = 0; }
 
   uint64_t ram_hits() const { return ram_hits_; }
@@ -196,13 +198,16 @@ class M5HostExpertStore {
   std::vector<cpu::Mxfp4ExpertView> eval_views_;
   std::vector<uint32_t> eval_slots_;
   std::vector<NvmeReadReq> eval_reqs_;
-  std::vector<uint32_t> eval_req_views_;
+  std::vector<uint32_t> eval_req_cold_idx_;
+  std::vector<uint32_t> eval_cold_view_idx_;
+  std::vector<uint16_t> eval_cold_chunks_left_;
   std::vector<uint32_t> eval_fallback_;
   struct PromoteItem {
     uint32_t slot = 0;
     std::list<std::pair<uint64_t, uint32_t>>::iterator it;
   };
   std::vector<PromoteItem> eval_promote_;
+  std::vector<std::pair<uint64_t, uint32_t>> bg_promote_;
   std::vector<uint8_t> promote_tmp_;
 
   uint64_t ram_hits_ = 0;
@@ -228,7 +233,8 @@ class M5EmbedReader {
   uint64_t base_off_ = 0;
   uint32_t vocab_ = 0, dim_ = 0, hot_count_ = 0;
   std::vector<uint16_t> hot_table_;
-  std::unordered_map<uint32_t, std::vector<uint16_t>> cache_;
+  std::vector<uint16_t> cache_arena_;
+  std::unordered_map<uint32_t, uint32_t> cache_;
 };
 
 // Two-stage Lloyd-Max 2-bit funnel lm_head: 2-bit weights on GPU (Stage 1),
