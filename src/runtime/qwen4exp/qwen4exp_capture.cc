@@ -1160,7 +1160,7 @@ class Walk {
   void attn_prep(const loader::Q4Layer& L, uint32_t S, const QsaTarget& t, const Runs* r = nullptr) {
     const std::string pv = card() ? kq::tp_attn_prep_variant(M_, sh()) : kq::attn_prep_q4_variant(M_, S, sh());
     const auto bin = [&](const std::string& v) { return pg(t, r ? kq::runs_variant(v, r->count) : v); };
-    l0::Kernel& k = d_.kv8 ? kernel(bin(kq::kv8_variant(pv)), "attn_prep_kv8", kWgAttnPrep)
+    l0::Kernel& k = d_.kv8 ? kernel(bin(kq::kv8_variant(pv)) + (d_.kv4 ? "_INT4" : ""), "attn_prep_kv8", kWgAttnPrep)
                            : kernel(bin(pv), "attn_prep", kWgAttnPrep);
     k.arg_ptr(0, r ? r->ctrl[0] : ctrl_);
     k.arg_ptr(1, b_->partials.ptr());
@@ -1252,7 +1252,7 @@ class Walk {
   void qsa_attend(const QsaTarget& t, const void* listp, const Runs* r = nullptr) {
     const std::string av0 = card() ? kq::tp_qsa_attn_variant(M_, sh()) : kq::qsa_attn_variant(M_, sh());
     const std::string av1 = d_.kv8 ? kq::list_kv8_variant(av0) : av0;
-    const std::string av = pg(t, r ? kq::runs_variant(av1, r->count) : av1);   // q4_qsa_reduce reads no KV
+    const std::string av = pg(t, r ? kq::runs_variant(av1, r->count) : av1) + (d_.kv4 ? "_INT4" : "");   // q4_qsa_reduce reads no KV
     const uint32_t rows = r ? r->rows : M_;
     {
       // q4_qsa_attn(ctrl, attn_q, kv_k, kv_v, list, part[, k_scale, v_scale]), grid (2 kv heads, TGT, M)

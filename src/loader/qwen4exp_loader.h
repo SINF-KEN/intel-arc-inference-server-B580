@@ -115,7 +115,7 @@ bool is_qwen4exp_checkpoint(const std::string& snapshot_dir);
 // The descriptor load_qwen4exp would build, from config.json and the tensor names alone (no device, no tensor
 // read): the CLI's planner needs it before the load (--layers auto, --parallel, --max-len auto).
 model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo, uint32_t layers_limit = 0,
-                                             bool kv8 = false, bool pf_int8 = false);
+                                             bool kv8 = false, bool pf_int8 = false, bool kv4 = false);
 
 // Loads the checkpoint (resolve_snapshot rules) onto `devices` (devices.size() == placement.devices; under tp device
 // 1 a view of device 0's context). Before a byte is allocated: config.json held to model::qwen4exp() at its layer
@@ -156,7 +156,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
                             const runtime::qwen4exp::ExpertTier* tier1 = nullptr,
                             uint32_t pf_rows = runtime::qwen4exp::kPfC, bool kv8 = false, bool ple_ssd = false,
                             bool pf_int8 = false, const std::string& weights_cache = "",
-                            const Q4LoadedModel* host_share = nullptr);
+                            const Q4LoadedModel* host_share = nullptr, bool kv4 = false);
 
 // The routing profile (`B70_Q4_PROFILE_PATH` if set, else `<snapshot>/expert-profile.safetensors` shipped in our
 // model repo, else `<snapshot>-expert-profile.safetensors` beside the checkpoint: offload_curve.py profile's

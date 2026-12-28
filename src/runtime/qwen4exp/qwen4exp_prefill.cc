@@ -1,4 +1,5 @@
 #include "runtime/qwen4exp/qwen4exp_prefill.h"
+#include "runtime/qwen4exp/qwen4exp_host_prefill.h"
 
 #include <algorithm>
 #include <array>
@@ -99,6 +100,8 @@ class Walk {
         wide_(C > kPfC), rsplit_(tp && rsplit),
         r0_(rsplit_ && tp->rank == 1 ? tp_rows_cut(C) : 0),
         mine_(!rsplit_ ? C : tp->rank == 1 ? C - tp_rows_cut(C) : tp_rows_cut(C)), i8_sums_(tp && tp_i8_sums(d_, C)) {}
+
+  HostPrefill* host = nullptr;
 
   void run() {
     begin();
@@ -561,7 +564,9 @@ class Walk {
   // table set as argument `pages_at` - its last - before launch() sets the others (a launch captures them all).
   // `rpos`: the _MR binary's last argument, the chunk's rotary positions (after the page table).
   l0::Kernel& kv_kernel(const std::string& v, const char* entry, uint32_t pages_at, bool rpos = false) {
-    l0::Kernel& k = b().pages ? kc_(kernels::kv_paged(v), entry) : kc_(v, entry);
+    std::string name = b().pages ? kernels::kv_paged(v) : v;
+    if (d_.kv4 && !v.starts_with("q4_qsa_")) name += "_INT4";
+    l0::Kernel& k = kc_(name, entry);
     if (b().pages) k.arg_ptr(pages_at, b().pages);
     if (rpos) k.arg_ptr(pages_at + (b().pages ? 1 : 0), media_->pos3);
     return k;
@@ -1438,8 +1443,8 @@ class Walk {
     attend_sparse(l, 0, C_);
     prefill::profile_wait(cx_, Phase::kAttnFlash);
   }
-  // the attention's q rows (bf16; int8 with their scales in ab: i8s()) and output rows, fp32 [heads][R][256]: the run's
-  // rows of every head
+  // The gate reads O as fp32 [heads][SR_][256]. Use the same stride in attention
+  // so short chunks leave the lent tail untouched.
   void* q16_() const { return run_rows(s_.q16, size_t(c_.q_heads) * d_.head_dim * 2); }
   void* o_() const { return run_rows(s_.o, size_t(d_.head_dim) * 4); }
   // d_.kv8: the int8 rows and their scales - kv8.cl's flash for the dense rows (pf_flash_attn's
@@ -1455,11 +1460,11 @@ class Walk {
     if (d_.kv8)
       launch(kv_kernel(kq::kv8_variant(fv), "pf_flash_attn_kv8", 9), gx, c_.kv_heads, gz,
              {PtrArg(q16_()), PtrArg(b().k_layer(l)), PtrArg(b().k_scale_layer(l)), PtrArg(b().v_layer(l)),
-              PtrArg(b().v_scale_layer(l)), PtrArg(o_()), arg_val(pos_), arg_val(dense_), arg_val(R_)});
+              PtrArg(b().v_scale_layer(l)), PtrArg(o_()), arg_val(pos_), arg_val(dense_), arg_val(SR_)});
     else
       launch(kv_kernel(fv, "pf_flash_attn", 7), gx, c_.kv_heads, gz,
              {PtrArg(q16_()), PtrArg(b().k_layer(l)), PtrArg(b().v_layer(l)), PtrArg(o_()), arg_val(pos_),
-              arg_val(dense_), arg_val(R_)});
+              arg_val(dense_), arg_val(SR_)});
   }
   // The sparse rows of the chunk's rows [lo, hi), each over its own selection row; nothing when they are all dense.
   // q4_pf_sparse_attn(Q, Kc, Vc, lists, O, r0, rows[, Ks, Vs]) - grid (its rows, 2 kv heads), after the flash (whose
@@ -1473,15 +1478,15 @@ class Walk {
     const std::string sv = tp_ ? kq::tp_pf_sparse_attn_variant(sh()) : kq::pf_sparse_attn_variant(sh());
     if (i8s())
       launch(kv_kernel(kq::kv8_variant(sv) + "_I8S", "q4_pf_sparse_attn", 10), hi - lo, c_.kv_heads, 1,
-             {PtrArg(q16_()), PtrArg(kv_k), PtrArg(kv_v), PtrArg(lists), PtrArg(o_()), arg_val(lo), arg_val(R_),
+             {PtrArg(q16_()), PtrArg(kv_k), PtrArg(kv_v), PtrArg(lists), PtrArg(o_()), arg_val(lo), arg_val(SR_),
               PtrArg(b().k_scale_layer(l)), PtrArg(b().v_scale_layer(l)), PtrArg(s_.ab.ptr())});
     else if (d_.kv8)   // the bf16 q (`l0`, or a chunk with dense rows): int8 scores on q quantised in the kernel
       launch(kv_kernel(kq::kv8_variant(sv) + "_I8SQ", "q4_pf_sparse_attn", 9), hi - lo, c_.kv_heads, 1,
-             {PtrArg(q16_()), PtrArg(kv_k), PtrArg(kv_v), PtrArg(lists), PtrArg(o_()), arg_val(lo), arg_val(R_),
+             {PtrArg(q16_()), PtrArg(kv_k), PtrArg(kv_v), PtrArg(lists), PtrArg(o_()), arg_val(lo), arg_val(SR_),
               PtrArg(b().k_scale_layer(l)), PtrArg(b().v_scale_layer(l))});
     else
       launch(kv_kernel(sv, "q4_pf_sparse_attn", 7), hi - lo, c_.kv_heads, 1,
-             {PtrArg(q16_()), PtrArg(kv_k), PtrArg(kv_v), PtrArg(lists), PtrArg(o_()), arg_val(lo), arg_val(R_)});
+             {PtrArg(q16_()), PtrArg(kv_k), PtrArg(kv_v), PtrArg(lists), PtrArg(o_()), arg_val(lo), arg_val(SR_)});
   }
   // the gate over every row of the chunk (the pass), then o_proj (and tp's crossing)
   void attend_out(uint32_t l) {
@@ -1717,6 +1722,10 @@ class Walk {
           qg.indirect_host();
           qd.indirect_host();
         }
+        const bool offload = host && tbl && L.mirror && !tp_ && !ring_ && fh && shb;
+        if (offload)
+          host->split(cx_, L, sig, C_, uint32_t(RT), pf_items_padded(d_, C_), xq, xs,
+                      s_.row_tok.ptr(), s_.items.ptr());
         // pf_moe_i8_gu(items, xq, xs, W, W_sh, h, hq, hs, row_tok, bf16_rows, sig [, xqr, xsr]) - grid (N / its
         // columns, items); x3: every row's h bf16 (bf16_rows 2) for the rotation, then pf_moe_i8_hquant
         if (!up) {
@@ -1756,6 +1765,7 @@ class Walk {
                  {PtrArg(s_.items.ptr()), PtrArg(s_.h.ptr()), PtrArg(nullptr),
                   PtrArg(at(*L.shared, L.shared_down_offset)), PtrArg(tp_ ? static_cast<void*>(tp_->yf) : s_.xg.ptr())});
         }
+        if (offload) host->finish(cx_, s_.xg.as<uint16_t>());
       } else if (aix) {
         launch(*gx, NG / (tp_ ? kq::tp_pf_moe_gu_aix_cols(sh()) : kq::pf_moe_gu_aix_cols(sh())), ib, 1,
                {PtrArg(s_.items.ptr()), PtrArg(x_()), PtrArg(w_gu), PtrArg(L.shared->ptr()), PtrArg(s_.h.ptr()),
@@ -2183,9 +2193,10 @@ void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefi
                    const l0::Mem* injected, const Qwen4ExpMtpPrefill* mtp, const Control* ctl,
                    const uint32_t* ids, const Q4PfRing* ring, const Q4PfTaps* taps, Q4PleRows ple_stage,
                    uint32_t rows, const Q4PfMedia* media, uint32_t yield_every,
-                   const std::function<void()>& on_yield) {
+                   const std::function<void()>& on_yield, HostPrefill* host) {
   Walk w(cx, kc, s, m, part, b, pos, C, injected, mtp, ctl, ids, nullptr, ring, taps, ple_stage, false, rows,
          media);
+  w.host = host;
   if (yield_every && on_yield) w.set_yield(yield_every, on_yield);
   w.run();
 }
@@ -2207,7 +2218,7 @@ void check_runs(std::span<const Q4PfRun> runs) {
 void prefill_pass(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s, const loader::Q4LoadedModel& m,
                   const loader::Q4DevicePart& part, const Control* ctl, std::span<const Q4PfRun> runs, const Q4PfRing* ring,
                   uint32_t rows, const std::function<void(uint32_t h, uint32_t l, bool ple)>& before,
-                  uint32_t yield_every, const std::function<void()>& on_yield) {
+                  uint32_t yield_every, const std::function<void()>& on_yield, HostPrefill* host) {
   require(!runs.empty() && part.first == 0 && part.end == m.desc.layers && !m.placement.tp,
           "a pass is one device's walk over every layer, of at least one run");
   check_runs(runs);
@@ -2215,6 +2226,7 @@ void prefill_pass(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefil
   for (const Q4PfRun& r : runs) total += r.C;
   Walk w(cx, kc, s, m, part, *runs[0].b, runs[0].pos, total, nullptr, runs[0].mtp, ctl, runs[0].ids, nullptr,
          ring, nullptr, runs[0].ple_stage, false, rows, runs[0].media);
+  w.host = host;
   w.set_runs(runs, before);
   if (yield_every && on_yield) w.set_yield(yield_every, on_yield);
   w.run();

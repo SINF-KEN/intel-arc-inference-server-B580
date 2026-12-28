@@ -710,12 +710,13 @@ std::vector<uint32_t> load_q4_profile(const std::string& snapshot_or_repo, const
 }
 
 model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo, uint32_t layers_limit, bool kv8,
-                                             bool pf_int8) {
+                                             bool pf_int8, bool kv4) {
   const Opened o = open(snapshot_or_repo);
   const model::Qwen4ExpDesc pre = model::qwen4exp_desc(o.cfg, model::Q4Forms{});
   const SafetensorsSet set = q4_set(o.snap, pre);   // the headers only: the forms are read from the names
   model::Qwen4ExpDesc d = model::qwen4exp_desc(o.cfg, q4_forms(set, pre));
-  d.kv8 = kv8;
+  d.kv8 = kv8 || kv4;
+  d.kv4 = kv4;
   d.pf_int8 = pf_int8;
   return limited(d, layers_limit);
 }
@@ -724,7 +725,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
                             uint32_t max_len, const model::Q4Placement& placement, LmHeadForm lm_form,
                             uint32_t layers_limit, bool mtp, const runtime::qwen4exp::ExpertTier* tier,
                             const runtime::qwen4exp::ExpertTier* tier1, uint32_t pf_rows, bool kv8, bool ple_ssd,
-                            bool pf_int8, const std::string& weights_cache, const Q4LoadedModel* host_share) {
+                            bool pf_int8, const std::string& weights_cache, const Q4LoadedModel* host_share, bool kv4) {
   const auto t0 = std::chrono::steady_clock::now();
   const Opened o = open(snapshot_or_repo);
   const QuantConfig qc = check_qwen4exp_checkpoint_config(o.cfg);
@@ -733,7 +734,8 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   SafetensorsSet set = q4_set(o.snap, pre);
   const double open_s = since(t0);
   model::Qwen4ExpDesc full = model::qwen4exp_desc(o.cfg, q4_forms(set, pre));
-  full.kv8 = kv8;
+  full.kv8 = kv8 || kv4;
+  full.kv4 = kv4;
   full.pf_int8 = pf_int8;
   if (full.forms.any_int3() && qc.extra_int3 == 0)
     throw std::runtime_error("load_qwen4exp: the checkpoint's routed experts are 3-bit in some layers but its "

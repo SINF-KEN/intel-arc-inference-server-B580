@@ -87,6 +87,14 @@ class CpuExperts {
   bool has(uint32_t card, uint32_t li) const;
   Channel channel(uint32_t card, uint32_t M, uint32_t li) const;
 
+  // The prefill runs between decode steps, using the same workers as other requests.
+  bool prefill_capable() const {
+    return mode_ != Mode::Off && isa_ == cpu::Isa::Avx512 && __builtin_cpu_supports("avx512vnni");
+  }
+  void run_prefill(void (*fn)(void*, unsigned, unsigned), void* data) {
+    const std::lock_guard lock(*pool_mu_);
+    pool_->run(fn, data);
+  }
   bool on(uint32_t M) const { return on_[M]; }
   // Between steps, before lists at M rows run (every card's list at M, each through all its host-RAM layers): re-decide
   // on drift (one line when the route changes), then let the host thread poll M's events (when the CPU-route list runs

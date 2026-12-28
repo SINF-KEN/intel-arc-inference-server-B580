@@ -3120,6 +3120,24 @@ int main(int argc, char** argv) {
       Qwen4ExpDesc q35 = model::qwen4exp_desc(common::json::parse(cfg), ours.forms);
       q35.pf_int8 = true;
       q35.kv8 = true;
+      {
+        auto packed = q35;
+        packed.kv4 = true;
+        CHECK_EQ(rq::kv_row_bytes(packed), 256u);
+        CHECK_EQ(rq::kv_scale_row_bytes(packed), 4u);
+        CHECK_EQ(rq::kv_bytes_per_pos(q35), 10500u);
+        CHECK_EQ(rq::kv_bytes_per_pos(packed), 5380u);
+        const auto placement = Q4Placement::one(packed);
+        const auto slices = rq::pool_page_bytes(packed, placement);
+        CHECK_EQ(slices.size(), 50u);
+        CHECK_EQ(slices[0], 256u * runtime::kKvPage);
+        CHECK_EQ(slices[1], slices[0]);
+        CHECK_EQ(slices[2], 4u * runtime::kKvPage);
+        CHECK_EQ(slices[3], slices[2]);
+        CHECK_EQ(rq::kv_snapshot_bytes(packed, 0, 16384, false), 5380u * 16384);
+        CHECK_EQ(rq::kv_snapshot_bytes(packed, 4, 9, true), 11u * (5 * 520 + 72));
+        CHECK_EQ(rq::state_snapshot_bytes(q35, true), rq::state_snapshot_bytes(packed, true));
+      }
       const Q4Placement one = Q4Placement::one(q35);
       std::array<size_t, model::kQ4TpCards> b580_caps{};
       b580_caps[0] = 12553000000ull;

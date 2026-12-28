@@ -41,12 +41,14 @@
 #include "runtime/prefill_chunks.h"
 #include "runtime/qwen4exp/qwen4exp_engine.h"
 #include "runtime/qwen4exp/qwen4exp_prefill.h"
+#include "runtime/qwen4exp/qwen4exp_host_prefill.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 
 namespace runtime::qwen4exp {
 
 struct Qwen4ExpPrefillState {
   struct Dev {
+    [[=gs::Outside("short prompt CPU expert transfers in host USM")]] std::unique_ptr<HostPrefill> host;
     prefill::Context cx;
     prefill::KernelCache kc;
     Qwen4ExpPrefillScratch s;
@@ -746,11 +748,15 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     }
     if (m == 1) {
       const bool staged = D.ring && pf_ring_staged(chunks[j0].C, 0);   // a short chunk reads its experts in place
+      const bool use_host = n == 1 && !ys && !inj && !pm && seqs() == 1 &&
+                            HostPrefill::enabled(d, q().cpu.get(), ids.size());
+      if (use_host && !D.host)
+        D.host = std::make_unique<HostPrefill>(stage_ctx(), *q().cpu, P.timeout_ns);
       runtime::qwen4exp::prefill_chunk(D.cx, D.kc, D.s, model_, model_.parts[0], stage_buffers(), chunks[j0].pos,
                                        chunks[j0].C, inj ? D.inj[k0].get() : nullptr, head ? &mp[k0] : nullptr,
                                        D.ctl_at(k0), D.ids_at(k0), staged ? &ring : nullptr,
                                        drafter_ ? &ctaps[j0] : nullptr, ple_rows(j0), wrows,
-                                       D.media_at(k0), ys, on_yield);
+                                       D.media_at(k0), ys, on_yield, use_host ? D.host.get() : nullptr);
     } else {
       // the runs' ids back to back in the first chunk's slot; each run its chunk's Controls and PLE rows
       std::array<Q4PfRun, 2> pr{};
@@ -1221,9 +1227,15 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     } catch (...) {   // the pass's own error is the one thrown
     }
   };
+  use(runs[0].slot);
+  const bool use_host = !ys && !rs && snaps.empty() && !D.pos3[0] &&
+                        HostPrefill::enabled(d, q().cpu.get(), total);
+  if (use_host && !D.host)
+    D.host = std::make_unique<HostPrefill>(stage_ctx(), *q().cpu, P.timeout_ns);
   try {
     prefill_pass(D.cx, D.kc, D.s, model_, model_.parts[0], pc, pr, rs ? &ring : nullptr, wrows,
-                 snaps.empty() ? std::function<void(uint32_t, uint32_t, bool)>() : before, ys, on_yield);
+                 snaps.empty() ? std::function<void(uint32_t, uint32_t, bool)>() : before, ys, on_yield,
+                 use_host ? D.host.get() : nullptr);
   } catch (...) {
     broke();
     throw;

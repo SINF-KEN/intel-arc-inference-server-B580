@@ -122,6 +122,7 @@
 #endif
 #if KV8
 #include "kv8_scheme.h"
+#include "kv4.h"
 #define KV_T char
 #if KV8_I8S_QIN
 #define KV8_SCALE_ARGS , __global const ushort* restrict Ks, __global const ushort* restrict Vs
@@ -139,12 +140,20 @@ inline uint2 kv8_bf4(uint w) {
 }
 // 16 codes (one key's dim atom) as the DPAS B operand's 8 bf16 pairs
 inline uint8 kv8_atom(__global const char* p) {
+#if KV4
+  const uint4 w = kv4_load16(p);
+#else
   const uint4 w = vload4(0, (__global const uint*)p);
+#endif
   return (uint8)(kv8_bf4(w.s0), kv8_bf4(w.s1), kv8_bf4(w.s2), kv8_bf4(w.s3));
 }
 // 32 codes (two of a key's dim atoms) as two DPAS B operands' 8 bf16 pairs each
 inline uint16 kv8_atom2(__global const char* p) {
+#if KV4
+  const uint8 w = kv4_load32(p);
+#else
   const uint8 w = vload8(0, (__global const uint*)p);
+#endif
   return (uint16)(kv8_bf4(w.s0), kv8_bf4(w.s1), kv8_bf4(w.s2), kv8_bf4(w.s3), kv8_bf4(w.s4), kv8_bf4(w.s5),
                   kv8_bf4(w.s6), kv8_bf4(w.s7));
 }
@@ -156,11 +165,15 @@ inline uint16 kv8_atom2(__global const char* p) {
 #define Q_T ushort
 #endif
 #if KV8
-#define V_ROW32(p, d) kv8_atom2(Vc + ((size_t)(p) * KV_HEADS + j) * HD + (d))
-#define V_ROW8(p, d) kv8_atom8(Vc + ((size_t)(p) * KV_HEADS + j) * HD + (d))
+#define V_ROW32(p, d) kv8_atom2(Vc + KV_BYTES(((size_t)(p) * KV_HEADS + j) * HD + (d)))
+#define V_ROW8(p, d) kv8_atom8(Vc + KV_BYTES(((size_t)(p) * KV_HEADS + j) * HD + (d)))
 // 8 codes as 4 bf16 pairs
 inline uint4 kv8_atom8(__global const char* p) {
+#if KV4
+  const uint2 w = kv4_expand(*(__global const uint*)p);
+#else
   const uint2 w = vload2(0, (__global const uint*)p);
+#endif
   return (uint4)(kv8_bf4(w.s0), kv8_bf4(w.s1));
 }
 #else
@@ -213,8 +226,13 @@ __kernel void q4_pf_sparse_attn(__global const Q_T* restrict Q, __global const K
 
 #if KV8
   // a key's dims 32 k2 .. 32 k2 + 31 as 16 bf16 pairs from one 32-byte load; its K scale into the scores' lane
-#define K_ATOM2(p, k2) kv8_atom2(Kc + ((size_t)(p) * KV_HEADS + j) * HD + 32u * (k2))
-#define K_ATOM(p, kk) kv8_atom(Kc + ((size_t)(p) * KV_HEADS + j) * HD + 16u * (kk))
+#if KV4
+#define K_CODES(p, kk) kv4_load32(Kc + (((size_t)(p) * KV_HEADS + j) * HD + 32u * (kk)) / 2)
+#else
+#define K_CODES(p, kk) vload8(0, (__global const uint*)(Kc + ((size_t)(p) * KV_HEADS + j) * HD + 32u * (kk)))
+#endif
+#define K_ATOM2(p, k2) kv8_atom2(Kc + KV_BYTES(((size_t)(p) * KV_HEADS + j) * HD + 32u * (k2)))
+#define K_ATOM(p, kk) kv8_atom(Kc + KV_BYTES(((size_t)(p) * KV_HEADS + j) * HD + 16u * (kk)))
 #define K_SCALE(b) sacc[b] *= kv8_f16f(Ks[(size_t)kp[b] * KV_HEADS + j]);
 #else
 #define K_ATOM2(p, k2) vload16(0, (__global const uint*)(Kc + ((size_t)(p) * KV_HEADS + j) * HD + 32u * (k2)))
@@ -312,7 +330,7 @@ __kernel void q4_pf_sparse_attn(__global const Q_T* restrict Q, __global const K
     short8 qa;                                                                               \
     Q8_ATOM(kk, qa)                                                                          \
     _Pragma("unroll") for (uint b = 0; b < NKA; ++b) {                                       \
-      const uint8 kb = vload8(0, (__global const uint*)(Kc + ((size_t)kp[b] * KV_HEADS + j) * HD + 32u * kk)); \
+      const uint8 kb = K_CODES(kp[b], kk); \
       iacc[b] = intel_sub_group_i8_i8_matrix_mad_k32(qa, as_int8(kb), iacc[b]);              \
     }                                                                                        \
   }                                                                                          \
