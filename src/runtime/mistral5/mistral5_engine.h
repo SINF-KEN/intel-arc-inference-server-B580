@@ -189,6 +189,7 @@ class Mistral5Engine {
   l0::Mem d_ffn_out_f32_;      // fp32 [3072]
   l0::Mem d_route_logits_;     // fp32 [512]
   l0::Mem d_stepA_pack_;       // [top_k u32 | top_k f32 | expert_latent f32]
+  l0::Mem d_vram_union_meta_;  // [nb | bvslot | bcnt | brs] (~16 KiB)
   l0::Mem d_latent_bf16_;      // bf16 [768]
   l0::Mem d_exp_h_bf16_;       // bf16 [10][4096]
   l0::Mem d_gpu_y_f32_;        // fp32 [768]

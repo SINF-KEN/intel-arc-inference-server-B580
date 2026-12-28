@@ -52,8 +52,11 @@ __kernel void m5_wide_read_norm(__global const ushort* restrict streams,
   float x_cache[16];
   float local_ss = 0.0f;
   uint idx = 0;
-  for (uint i = lid; i < D; i += 256, ++idx) {
-    float mix = r0 * bf16f(streams[i]) + r1 * bf16f(streams[D + i]) + r2 * bf16f(streams[2 * D + i]);
+  for (uint base = sgid * 16u; base < D; base += 256u, ++idx) {
+    const ushort s0 = intel_sub_group_block_read_us(streams + base);
+    const ushort s1 = intel_sub_group_block_read_us(streams + D + base);
+    const ushort s2 = intel_sub_group_block_read_us(streams + 2u * D + base);
+    float mix = r0 * bf16f(s0) + r1 * bf16f(s1) + r2 * bf16f(s2);
     float x = bf16f(rne_bf16(mix));
     x_cache[idx] = x;
     local_ss += x * x;
@@ -71,9 +74,10 @@ __kernel void m5_wide_read_norm(__global const ushort* restrict streams,
   const float inv_rms = sg_sums[0];
 
   idx = 0;
-  for (uint i = lid; i < D; i += 256, ++idx) {
-    float y = x_cache[idx] * inv_rms * bf16f(norm_w[i]);
-    out[i] = rne_bf16(y);
+  for (uint base = sgid * 16u; base < D; base += 256u, ++idx) {
+    const ushort nw = intel_sub_group_block_read_us(norm_w + base);
+    float y = x_cache[idx] * inv_rms * bf16f(nw);
+    intel_sub_group_block_write_us(out + base, rne_bf16(y));
   }
 }
 
@@ -110,9 +114,9 @@ __kernel void m5_wide_write_f32(__global ushort* restrict streams,
 
 // Fused attn_wide_write + ffn_read_norm: updates all 3 wide residual streams in registers,
 // stores them back, and immediately computes the FFN stream mix + RMSNorm without re-reading
-// streams from global memory. Bitwise identical to m5_wide_write_f32 + m5_wide_read_norm.
+// streams from global memory. Row-independent (bitwise identical across batch sizes M=1..16).
 // Grid: (1, rows, 1), WG: (256, 1, 1).
-__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((intel_reqd_sub_group_size(32)))
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __kernel void m5_wide_write_read_norm(__global ushort* restrict streams,
                                       __global const float* restrict update,
@@ -128,8 +132,8 @@ __kernel void m5_wide_write_read_norm(__global ushort* restrict streams,
   update += get_group_id(1) * D;
   out += get_group_id(1) * D;
   const uint lid = get_local_id(0);
-  const uint sgid = lid >> 4;
-  const uint lane = lid & 15;
+  const uint sgid = lid >> 5;
+  const uint lane = lid & 31;
 
   const float w0 = 2.0f * sigmoid_f32(write_logit[0]);
   const float w1 = 2.0f * sigmoid_f32(write_logit[1]);
@@ -141,37 +145,82 @@ __kernel void m5_wide_write_read_norm(__global ushort* restrict streams,
   const float r1 = bf16f(rne_bf16(sigmoid_f32(read_logit[1])));
   const float r2 = bf16f(rne_bf16(sigmoid_f32(read_logit[2])));
 
-  __local float sg_sums[16];
-  float x_cache[16];
+  __local float sg_sums[8];
+  float4 xc[3];
   float local_ss = 0.0f;
-  uint idx = 0;
-  for (uint i = lid; i < D; i += 256, ++idx) {
-    const float u = bf16f(rne_bf16(update[i]));
-    const ushort s0_b = rne_bf16(bf16f(streams[i]) * ret0 + u * w0);
-    const ushort s1_b = rne_bf16(bf16f(streams[D + i]) * ret1 + u * w1);
-    const ushort s2_b = rne_bf16(bf16f(streams[2 * D + i]) * ret2 + u * w2);
-    streams[i] = s0_b;
-    streams[D + i] = s1_b;
-    streams[2 * D + i] = s2_b;
-    const float mix = r0 * bf16f(s0_b) + r1 * bf16f(s1_b) + r2 * bf16f(s2_b);
-    const float x = bf16f(rne_bf16(mix));
-    x_cache[idx] = x;
-    local_ss += x * x;
+  // D = 3072 = 8 subgroups x 3 chunks x 128 elements (256B bf16 / 512B fp32 hardware block I/O).
+  const uint sg_base = sgid * 384u;
+  if (D == 3072u) {
+#pragma unroll
+    for (uint c = 0; c < 3; ++c) {
+      const uint base = sg_base + c * 128u;
+      const float4 uf = as_float4(intel_sub_group_block_read4((__global const uint*)(update + base)));
+      const ushort4 s0v = intel_sub_group_block_read_us4(streams + base);
+      const ushort4 s1v = intel_sub_group_block_read_us4(streams + D + base);
+      const ushort4 s2v = intel_sub_group_block_read_us4(streams + 2u * D + base);
+      ushort4 o0, o1, o2;
+      float4 xv;
+#define M5_WWRN_LANE(F)                                                                  \
+      {                                                                                  \
+        const float u = bf16f(rne_bf16(uf.F));                                           \
+        const ushort b0 = rne_bf16(bf16f(s0v.F) * ret0 + u * w0);                        \
+        const ushort b1 = rne_bf16(bf16f(s1v.F) * ret1 + u * w1);                        \
+        const ushort b2 = rne_bf16(bf16f(s2v.F) * ret2 + u * w2);                        \
+        o0.F = b0; o1.F = b1; o2.F = b2;                                                 \
+        const float x = bf16f(rne_bf16(r0 * bf16f(b0) + r1 * bf16f(b1) + r2 * bf16f(b2))); \
+        xv.F = x;                                                                        \
+        local_ss += x * x;                                                               \
+      }
+      M5_WWRN_LANE(s0) M5_WWRN_LANE(s1) M5_WWRN_LANE(s2) M5_WWRN_LANE(s3)
+#undef M5_WWRN_LANE
+      intel_sub_group_block_write_us4(streams + base, o0);
+      intel_sub_group_block_write_us4(streams + D + base, o1);
+      intel_sub_group_block_write_us4(streams + 2u * D + base, o2);
+      xc[c] = xv;
+    }
+  } else {
+    for (uint i = lid; i < D; i += 256u) {
+      const float u = bf16f(rne_bf16(update[i]));
+      const ushort b0 = rne_bf16(bf16f(streams[i]) * ret0 + u * w0);
+      const ushort b1 = rne_bf16(bf16f(streams[D + i]) * ret1 + u * w1);
+      const ushort b2 = rne_bf16(bf16f(streams[2u * D + i]) * ret2 + u * w2);
+      streams[i] = b0;
+      streams[D + i] = b1;
+      streams[2u * D + i] = b2;
+      const float x = bf16f(rne_bf16(r0 * bf16f(b0) + r1 * bf16f(b1) + r2 * bf16f(b2)));
+      local_ss += x * x;
+    }
   }
   local_ss = sub_group_reduce_add(local_ss);
   if (lane == 0) sg_sums[sgid] = local_ss;
   barrier(CLK_LOCAL_MEM_FENCE);
 
   if (sgid == 0) {
-    const float total_ss = sub_group_reduce_add(sg_sums[lane]);
+    const float v = (lane < 8u) ? sg_sums[lane] : 0.0f;
+    const float total_ss = sub_group_reduce_add(v);
     if (lane == 0) sg_sums[0] = rsqrt(total_ss / (float)D + eps);
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   const float inv_rms = sg_sums[0];
 
-  idx = 0;
-  for (uint i = lid; i < D; i += 256, ++idx) {
-    out[i] = rne_bf16(x_cache[idx] * inv_rms * bf16f(norm_w[i]));
+  if (D == 3072u) {
+#pragma unroll
+    for (uint c = 0; c < 3; ++c) {
+      const uint base = sg_base + c * 128u;
+      const ushort4 nw = intel_sub_group_block_read_us4(norm_w + base);
+      ushort4 ov;
+      ov.s0 = rne_bf16(xc[c].s0 * inv_rms * bf16f(nw.s0));
+      ov.s1 = rne_bf16(xc[c].s1 * inv_rms * bf16f(nw.s1));
+      ov.s2 = rne_bf16(xc[c].s2 * inv_rms * bf16f(nw.s2));
+      ov.s3 = rne_bf16(xc[c].s3 * inv_rms * bf16f(nw.s3));
+      intel_sub_group_block_write_us4(out + base, ov);
+    }
+  } else {
+    for (uint i = lid; i < D; i += 256u) {
+      const float x = bf16f(rne_bf16(r0 * bf16f(streams[i]) + r1 * bf16f(streams[D + i]) +
+                                     r2 * bf16f(streams[2u * D + i])));
+      out[i] = rne_bf16(x * inv_rms * bf16f(norm_w[i]));
+    }
   }
 }
 

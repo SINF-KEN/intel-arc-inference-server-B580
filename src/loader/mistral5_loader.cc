@@ -1049,6 +1049,10 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
   // (where CPU is already hidden behind GPU) to wide early layers (L0..L5) to reduce exposed
   // max(GPU, CPU) stalls without using any additional VRAM.
   std::vector<uint32_t> layer_vram_count(out.desc.moe_layers, out.plan.vram_experts_per_layer);
+  if (out.desc.moe_layers > 0) {
+    const uint32_t rem_v = out.plan.vram_experts_total - out.plan.vram_experts_per_layer * out.desc.moe_layers;
+    for (uint32_t l = 0; l < rem_v && l < out.desc.moe_layers; ++l) ++layer_vram_count[l];
+  }
   std::vector<int32_t> global_vram_slot;
   std::vector<uint8_t> global_ram_flag;
   if (!profile_counts.empty() && out.desc.moe_layers > 0) {

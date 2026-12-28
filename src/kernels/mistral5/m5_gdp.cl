@@ -92,7 +92,7 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
                           __global const float* restrict A_log,
                           __global const float* restrict dt_bias,
                           __global const ushort* restrict o_norm_w,
-                          __global float* restrict state,
+                          __global ushort* restrict state,
                           __global ushort* restrict out,
                           float eps, uint rows, uint save, uint src_slot, uint n_slots) {
   const uint h = get_group_id(0);
@@ -109,17 +109,17 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
 
   const size_t slot_elems = (size_t)GDP_H * GDP_DK * GDP_DV;
   // Load 8 x 4 state tile for head h from src_slot: state[src_slot][h][k][v]
-  __global float* restrict sh_base = state + (size_t)h * GDP_DK * GDP_DV;
-  __global float* restrict sh = sh_base + (size_t)src_slot * slot_elems;
+  __global ushort* restrict sh_base = state + (size_t)h * GDP_DK * GDP_DV;
+  __global ushort* restrict sh = sh_base + (size_t)src_slot * slot_elems;
   float S[8][4];
 #pragma unroll
   for (uint kk = 0; kk < 8; ++kk) {
     const uint k = sgid * 8 + kk;
-    __global const float* row = sh + k * GDP_DV;
-    S[kk][0] = row[lane];
-    S[kk][1] = row[lane + 16];
-    S[kk][2] = row[lane + 32];
-    S[kk][3] = row[lane + 48];
+    const ushort4 sv = intel_sub_group_block_read_us4(sh + k * GDP_DV);
+    S[kk][0] = bf16f(sv.s0);
+    S[kk][1] = bf16f(sv.s1);
+    S[kk][2] = bf16f(sv.s2);
+    S[kk][3] = bf16f(sv.s3);
   }
 
   const float neg_exp_a = -exp(A_log[h]);
@@ -247,22 +247,7 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
       }
     }
 
-    // Store updated FP32 state back to global memory
-    if (save || r + 1 == rows) {
-      const uint dst_slot = save ? ((src_slot + r + 1) % n_slots) : src_slot;
-      __global float* restrict dst_sh = sh_base + (size_t)dst_slot * slot_elems;
-  #pragma unroll
-      for (uint kk = 0; kk < 8; ++kk) {
-        const uint k = sgid * 8 + kk;
-        __global float* row = dst_sh + k * GDP_DV;
-        row[lane] = S[kk][0];
-        row[lane + 16] = S[kk][1];
-        row[lane + 32] = S[kk][2];
-        row[lane + 48] = S[kk][3];
-      }
-    }
-
-    // o[v] = sum_k S[k][v] * q_scaled[k] (uses sm_red[1], disjoint from m=2's sm_red[0])
+    // o[v] = sum_k S[k][v] * q_scaled[k] in full FP32 before BF16 state store/round.
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
   #pragma unroll
     for (uint kk = 0; kk < 8; ++kk) {
@@ -271,6 +256,22 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
       o1 = fma(S[kk][1], q_val, o1);
       o2 = fma(S[kk][2], q_val, o2);
       o3 = fma(S[kk][3], q_val, o3);
+    }
+
+    // Round S to BF16 every row so serial (rows=1) and batched (rows>1) match bitwise,
+    // and store via 128B coalesced block_write_us4 (2x less state VRAM & bandwidth).
+    const bool do_store = (save || r + 1 == rows);
+    const uint dst_slot = save ? ((src_slot + r + 1) % n_slots) : src_slot;
+    __global ushort* restrict dst_sh = sh_base + (size_t)dst_slot * slot_elems;
+  #pragma unroll
+    for (uint kk = 0; kk < 8; ++kk) {
+      const ushort4 sv = (ushort4)(rne_bf16(S[kk][0]), rne_bf16(S[kk][1]),
+                                   rne_bf16(S[kk][2]), rne_bf16(S[kk][3]));
+      S[kk][0] = bf16f(sv.s0);
+      S[kk][1] = bf16f(sv.s1);
+      S[kk][2] = bf16f(sv.s2);
+      S[kk][3] = bf16f(sv.s3);
+      if (do_store) intel_sub_group_block_write_us4(dst_sh + (sgid * 8 + kk) * GDP_DV, sv);
     }
     sm_red[1][sgid][lane] = o0;
     sm_red[1][sgid][lane + 16] = o1;

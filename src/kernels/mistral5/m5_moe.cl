@@ -55,7 +55,13 @@ __kernel void m5_route(__global const float* restrict logits,
                        __global uint* restrict topk_ids,
                        __global float* restrict topk_w,
                        float routed_scale,
-                       uint score_space) {
+                       uint score_space,
+                       __global const int* restrict slot_map,
+                       __global uint* restrict num_batches,
+                       __global uint* restrict batch_vslot,
+                       __global uint* restrict batch_cnt,
+                       __global uint* restrict batch_rs,
+                       uint emit_union) {
   logits += get_group_id(1) * M5_EXPERTS;
   topk_ids += get_group_id(1) * M5_TOPK;
   topk_w += get_group_id(1) * M5_TOPK;
@@ -102,10 +108,22 @@ __kernel void m5_route(__global const float* restrict logits,
     float w_sum = 0.0f;
     for (uint k = 0; k < M5_TOPK; ++k) w_sum += sm_sig[winners[k]];
     const float inv = (w_sum > 0.0f) ? (routed_scale / w_sum) : 0.0f;
+    uint nb = 0u;
     for (uint k = 0; k < M5_TOPK; ++k) {
-      topk_ids[k] = winners[k];
-      topk_w[k] = sm_sig[winners[k]] * inv;
+      const uint wid = winners[k];
+      topk_ids[k] = wid;
+      topk_w[k] = sm_sig[wid] * inv;
+      if (emit_union) {
+        const int vslot = slot_map[wid];
+        if (vslot >= 0) {
+          batch_vslot[nb] = (uint)vslot;
+          batch_cnt[nb] = 1u;
+          batch_rs[nb * 4u] = k;
+          ++nb;
+        }
+      }
     }
+    if (emit_union) num_batches[0] = nb;
   }
 }
 

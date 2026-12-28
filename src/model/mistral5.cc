@@ -231,11 +231,11 @@ Mistral5Plan plan_mistral5(const Mistral5Desc& d, uint32_t max_len, size_t vram_
   // Persistent state:
   //   DSA KV cache (BF16 K + V: 2 * 256 * 2 = 1024 B/tok/layer)
   //   DSA indexer K cache (BF16 128 * 2 = 256 B/tok/layer)
-  //   GDP recurrent state (FP32: 24 * 64 * 128 * 4 = 786,432 B/layer)
+  //   GDP recurrent state (BF16: 24 * 64 * 128 * 2 = 393,216 B/layer)
   //   GDP conv ring (BF16: 3 * 16896 * 2 = 101,376 B/layer)
   const size_t dsa_kv = size_t(ndsa) * max_len * (size_t(d.dsa_kv_dim()) * 4 + size_t(d.idx_dim) * 2);
   const size_t gdp_state =
-      size_t(d.gdp_layers) * (size_t(d.gdp_v_heads) * d.gdp_v_dim * d.gdp_k_dim * sizeof(float) +
+      size_t(d.gdp_layers) * (size_t(d.gdp_v_heads) * d.gdp_v_dim * d.gdp_k_dim * sizeof(uint16_t) +
                               size_t(d.gdp_conv_k - 1) * d.gdp_conv_dim() * 2);
   p.vram_kv_state = dsa_kv + gdp_state;
 
@@ -272,12 +272,12 @@ Mistral5Plan plan_mistral5(const Mistral5Desc& d, uint32_t max_len, size_t vram_
       if (draft.fits) fixed = draft.vram_fixed;
     }
     const size_t vram_left = p.vram_budget - fixed;
-    const uint32_t max_vram_per_layer = uint32_t(std::min<size_t>(d.num_experts, vram_left / (size_t(d.moe_layers) * exp_bytes)));
-    p.vram_experts_per_layer = max_vram_per_layer;
-    p.vram_experts_total = max_vram_per_layer * d.moe_layers;
+    const uint32_t total_routed = uint32_t(d.total_routed_experts());
+    p.vram_experts_total = uint32_t(std::min<size_t>(total_routed, vram_left / exp_bytes));
+    p.vram_experts_per_layer = p.vram_experts_total / d.moe_layers;
     p.vram_experts = size_t(p.vram_experts_total) * exp_bytes;
 
-    const uint32_t rem_per_layer = d.num_experts - max_vram_per_layer;
+    const uint32_t rem_per_layer = (total_routed - p.vram_experts_total) / d.moe_layers;
     const uint32_t max_ram_per_layer =
         uint32_t(std::min<size_t>(rem_per_layer, p.ram_budget / (size_t(d.moe_layers) * exp_bytes)));
     p.ram_experts_per_layer = max_ram_per_layer;
