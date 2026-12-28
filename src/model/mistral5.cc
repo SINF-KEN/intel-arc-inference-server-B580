@@ -231,7 +231,7 @@ Mistral5Plan plan_mistral5(const Mistral5Desc& d, uint32_t max_len, size_t vram_
   // Persistent state:
   //   DSA KV cache (BF16 K + V: 2 * 256 * 2 = 1024 B/tok/layer)
   //   DSA indexer K cache (BF16 128 * 2 = 256 B/tok/layer)
-  //   GDP recurrent state (FP32: 24 * 64 * 128 * 4 = 786,432 B/layer)
+  //   GDP recurrent state (BF16: 24 * 64 * 128 * 2 = 393,216 B/layer)
   //   GDP conv ring (BF16: 3 * 16896 * 2 = 101,376 B/layer)
   const size_t dsa_kv = size_t(ndsa) * max_len * (size_t(d.dsa_kv_dim()) * 4 + size_t(d.idx_dim) * 2);
   const size_t gdp_state =

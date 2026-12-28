@@ -347,7 +347,40 @@ void test_route(l0::Context& ctx) {
       check(weights[k] == weights[0] && weights[top + k] == 1.0f, "router weights");
     }
   }
-  std::print("PASS router ties in logit and score space\n");
+  // Verify fused M=1 m5_route_union metadata emission (emit_union=1).
+  std::vector<int32_t> smap(experts, -1);
+  smap[expected[1]] = 7;
+  smap[expected[4]] = 2;
+  smap[expected[7]] = 19;
+  smap[expected[9]] = 0;
+  l0::Mem d_smap(ctx, l0::MemKind::Device, smap.size() * sizeof(int32_t));
+  l0::Mem d_nb(ctx, l0::MemKind::Device, 64 * sizeof(uint32_t));
+  l0::Mem d_bvslot(ctx, l0::MemKind::Device, 64 * sizeof(uint32_t));
+  l0::Mem d_bcnt(ctx, l0::MemKind::Device, 64 * sizeof(uint32_t));
+  l0::Mem d_brs(ctx, l0::MemKind::Device, 256 * sizeof(uint32_t));
+  cl.copy(d_smap.ptr(), smap.data(), smap.size() * sizeof(int32_t));
+  route.arg(5, 1u);
+  route.arg_ptr(6, d_smap.ptr());
+  route.arg_ptr(7, d_nb.ptr());
+  route.arg_ptr(8, d_bvslot.ptr());
+  route.arg_ptr(9, d_bcnt.ptr());
+  route.arg_ptr(10, d_brs.ptr());
+  route.arg(11, 1u);
+  cl.launch(route, 1, 1);
+  uint32_t nb = 0, bvslot[top]{}, bcnt[top]{}, brs[top * 4]{};
+  cl.copy(&nb, d_nb.ptr(), sizeof nb);
+  cl.copy(bvslot, d_bvslot.ptr(), sizeof bvslot);
+  cl.copy(bcnt, d_bcnt.ptr(), sizeof bcnt);
+  cl.copy(brs, d_brs.ptr(), sizeof brs);
+  check(nb == 4u, "fused m5_route_union num_batches mismatch");
+  constexpr uint32_t exp_vslot[4] = {7u, 2u, 19u, 0u};
+  constexpr uint32_t exp_rs[4] = {1u, 4u, 7u, 9u};
+  for (uint32_t b_i = 0; b_i < 4u; ++b_i) {
+    check(bvslot[b_i] == exp_vslot[b_i], "fused m5_route_union vslot mismatch");
+    check(bcnt[b_i] == 1u, "fused m5_route_union cnt mismatch");
+    check(brs[b_i * 4u] == exp_rs[b_i], "fused m5_route_union rs mismatch");
+  }
+  std::print("PASS router ties in logit and score space + fused m5_route_union\n");
 }
 
 void test_mxfp4_gpu(l0::Context& ctx) {
