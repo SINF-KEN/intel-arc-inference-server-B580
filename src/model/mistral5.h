@@ -34,6 +34,12 @@ const char* m5_dense_weights_name(M5DenseWeights w);
 // Xe GuC/firmware overhead). Overridable via B70_M5_VRAM_RESERVE_MIB.
 size_t mistral5_vram_reserve();
 
+// Whether online dynamic VRAM hot-expert caching is enabled (overridable via B70_M5_DYNAMIC_VRAM=0|1).
+bool mistral5_dynamic_vram_enabled(bool opt_default);
+
+// Dynamic VRAM expert slot budget for the MTP draft MoE layer (overridable via B70_M5_DRAFT_VRAM_SLOTS).
+uint32_t mistral5_draft_vram_slots(bool has_drafts, bool dynamic_vram);
+
 struct M5BlockSpec {
   uint32_t block_idx = 0;
   uint32_t mixer_sublayer = 0;   // `layers.<mixer_sublayer>.*` holds mixer (and MoE when ffn == Moe)
@@ -139,6 +145,7 @@ struct M5Options {
   uint32_t cpu_threads = 0;
   size_t prefix_bytes = 0;
   bool funnel_head = false;
+  bool dynamic_vram = true;
 };
 
 struct Mistral5Plan {
@@ -161,6 +168,7 @@ struct Mistral5Plan {
   size_t vram_experts = 0;
   uint32_t vram_experts_per_layer = 0;
   uint32_t vram_experts_total = 0;
+  uint32_t vram_draft_experts = 0;
 
   // Host RAM breakdown (bytes)
   size_t ram_budget = 0;

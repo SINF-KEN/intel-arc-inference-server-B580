@@ -296,6 +296,7 @@ M5HostExpertStore::M5HostExpertStore(M5HostExpertStore&& o) noexcept
       disk_(std::move(o.disk_)),
       free_slots_(std::move(o.free_slots_)),
       layout_(std::move(o.layout_)),
+      pin_count_(std::move(o.pin_count_)),
       probation_(std::move(o.probation_)),
       lru_(std::move(o.lru_)),
       cache_map_(std::move(o.cache_map_)),
@@ -340,6 +341,7 @@ void M5HostExpertStore::init(uint32_t moe_layers, uint32_t num_experts, uint32_t
   slot_stride_ = align_up_page(exp_bytes_ + (kPage - 1u));
   ram_slots_ = std::max<uint32_t>(ram_slots, 40u);
   layout_.resize(ram_slots_);
+  pin_count_.assign(ram_slots_, 0);
   slot_lead_.assign(ram_slots_, 0);
   eval_index_.assign(num_experts_, -1);
   promote_tmp_.resize(w2_q_bytes_ + w2_s_bytes_);
@@ -527,7 +529,7 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
       if (layout_[slot] == Layout::Raw || layout_[slot] == Layout::RawWarm) {
         // Keep this hit out of the eviction tail until any deferred transpose commits.
         probation_.splice(probation_.begin(), probation_, it->second);
-        eval_promote_.push_back({slot, it->second});
+        if (pin_count_[slot] == 0) eval_promote_.push_back({slot, it->second});
       } else {
         lru_.splice(lru_.begin(), lru_, it->second);
       }
@@ -569,14 +571,27 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
       free_slots_.pop_back();
     } else {
       // Keep at most a quarter of the slab for one-off reads. Only evict
-      // entries older than this batch from either queue.
+      // entries older than this batch from either queue, and never evict a slot
+      // pinned for an in-flight async VRAM DMA transfer.
       const bool evict_cold = probation_.size() > promoting &&
                               (probation_.size() + eval_slots_.size() >= ram_slots_ / 4 ||
                                lru_.size() == ready - promoting);
-      auto& queue = evict_cold ? probation_ : lru_;
-      slot = queue.back().second;
-      cache_map_.erase(queue.back().first);
-      queue.pop_back();
+      auto pop_unpinned = [&](std::list<std::pair<uint64_t, uint32_t>>& q, uint32_t& out_slot) -> bool {
+        for (auto rit = q.rbegin(); rit != q.rend(); ++rit) {
+          if (pin_count_[rit->second] == 0) {
+            out_slot = rit->second;
+            cache_map_.erase(rit->first);
+            q.erase(std::next(rit).base());
+            return true;
+          }
+        }
+        return false;
+      };
+      auto& first_q = evict_cold ? probation_ : lru_;
+      auto& second_q = evict_cold ? lru_ : probation_;
+      if (!pop_unpinned(first_q, slot) && !pop_unpinned(second_q, slot)) {
+        throw std::runtime_error("M5HostExpertStore: all RAM slots pinned during eviction");
+      }
     }
     layout_[slot] = Layout::Raw;
     const M5DiskExpert& d = disk_[size_t(layer) * num_experts_ + id];
@@ -782,7 +797,8 @@ void M5HostExpertStore::drain_promotions(cpu::Pool& pool) {
   for (; consumed < bg_promote_.size() && todo.size() < kMaxPerDrain; ++consumed) {
     const auto& [key, slot] = bg_promote_[consumed];
     auto it = cache_map_.find(key);
-    if (it != cache_map_.end() && it->second->second == slot && layout_[slot] == Layout::RawWarm) {
+    if (it != cache_map_.end() && it->second->second == slot && layout_[slot] == Layout::RawWarm &&
+        pin_count_[slot] == 0) {
       todo.push_back({slot, it->second});
     }
   }
@@ -837,6 +853,61 @@ void M5HostExpertStore::drain_promotions(cpu::Pool& pool) {
       lru_.splice(lru_.begin(), probation_, todo[base + i].it);
     }
   }
+}
+
+M5HostExpertStore::PinnedExpert M5HostExpertStore::pin_slot(uint32_t moe_layer, uint32_t exp_id) {
+  auto it = cache_map_.find(key_of(moe_layer, exp_id));
+  if (it == cache_map_.end()) return {};
+  const uint32_t slot = it->second->second;
+  if (pin_count_[slot] == 255) return {};
+  ++pin_count_[slot];
+  uint32_t flags = 0;
+  if (layout_[slot] == Layout::PairedW1TransposedW2) flags = 3u;
+  else if (layout_[slot] == Layout::TransposedW2) flags = 2u;
+  return {slot_ptr(slot), slot, flags};
+}
+
+void M5HostExpertStore::unpin_slot(uint32_t slot) {
+  if (slot < pin_count_.size() && pin_count_[slot] > 0) --pin_count_[slot];
+}
+
+uint8_t* M5HostExpertStore::detach_pinned_slot(uint32_t slot, uint32_t moe_layer, uint32_t exp_id) {
+  if (slot >= pin_count_.size() || pin_count_[slot] == 0) return nullptr;
+  const uint64_t k = key_of(moe_layer, exp_id);
+  auto it = cache_map_.find(k);
+  if (pin_count_[slot] != 1 || it == cache_map_.end() || it->second->second != slot) {
+    --pin_count_[slot];
+    return nullptr;
+  }
+  const auto list_it = it->second;
+  cache_map_.erase(it);
+  if (layout_[slot] == Layout::Raw || layout_[slot] == Layout::RawWarm) {
+    probation_.erase(list_it);
+  } else {
+    lru_.erase(list_it);
+  }
+  pin_count_[slot] = 0;
+  slot_lead_[slot] = 0;
+  return slot_raw(slot);
+}
+
+void M5HostExpertStore::attach_detached_slot(uint32_t slot, uint32_t moe_layer, uint32_t exp_id, bool w1_paired) {
+  if (slot >= layout_.size()) return;
+  const uint64_t k = key_of(moe_layer, exp_id);
+  slot_lead_[slot] = 0;
+  if (cache_map_.find(k) != cache_map_.end()) {
+    free_slots_.push_back(slot);
+    return;
+  }
+  layout_[slot] = w1_paired ? Layout::PairedW1TransposedW2 : Layout::TransposedW2;
+  lru_.emplace_front(k, slot);
+  cache_map_[k] = lru_.begin();
+}
+
+void M5HostExpertStore::release_detached_slot(uint32_t slot) {
+  if (slot >= layout_.size()) return;
+  slot_lead_[slot] = 0;
+  free_slots_.push_back(slot);
 }
 
 // --- M5EmbedReader ---
@@ -938,6 +1009,7 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
     std::print(stderr, "mistral5: using RAM preload profile {}\n", path);
   }
 
+  options.dynamic_vram = model::mistral5_dynamic_vram_enabled(options.dynamic_vram);
   const size_t reserve = model::mistral5_vram_reserve();
   out.plan = model::plan_mistral5(out.desc, max_len, ctx.memory_bytes(), reserve, host_ram_budget, dense_weights, options);
   if (out.plan.ram_draft + out.plan.ram_funnel_head + options.prefix_bytes > host_ram_budget)
@@ -963,9 +1035,10 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
              out.plan.ram_experts / 1e9, out.plan.nvme_experts_total);
 
   const char* head_name = options.funnel_head ? "funnel-q2" : (options.int4_head ? "int4" : "int8");
-  std::print(stderr, "  prompt chunk {}, backend {}, output {}, gate {}, MTP {} ({} MiB RAM)\n",
+  std::print(stderr, "  prompt chunk {}, backend {}, output {}, gate {}, MTP {} ({} MiB RAM, {} VRAM slots), vram_cache={}\n",
              options.chunk, options.dpas ? "l0-int8" : "l0", head_name,
-             options.int8_gate ? "int8" : "bf16", options.drafts, out.plan.ram_draft >> 20);
+             options.int8_gate ? "int8" : "bf16", options.drafts, out.plan.ram_draft >> 20,
+             out.plan.vram_draft_experts, options.dynamic_vram ? "dynamic" : "static");
   l0::CmdList cl = l0::CmdList::immediate(ctx);
 
   const auto skip_fn = [&](const std::string& name) {
@@ -1241,18 +1314,23 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
       upload_linear(ctx, cl, sw2.data(), sh_inter, out.desc.dim, dense_weights, bw.moe.shared_w2);
 
       // Populate Tier 1 (VRAM) + Tier 2 (Host RAM) + Tier 3 (NVMe disk offsets)
-      const uint32_t n_vram = draft ? 0 : layer_vram_count[spec.moe_idx];
+      const uint32_t n_vram = draft ? out.plan.vram_draft_experts : layer_vram_count[spec.moe_idx];
       const uint32_t n_ram = draft ? out.desc.num_experts : out.plan.ram_experts_per_layer;
+      bw.moe.vram_slots = n_vram;
       bw.moe.host_vram_slot_map.assign(out.desc.num_experts, -1);
       if (n_vram > 0) {
         l0::Mem vp(ctx, l0::MemKind::Device, size_t(n_vram) * exp_bytes, 256);
         bw.moe.vram_pool.swap(vp);
       }
 
-      // Rank experts by frequency profile if available (hottest -> VRAM, next -> global Host RAM, coldest -> NVMe)
+      // Rank experts by frequency profile if available (hottest -> VRAM, next -> global Host RAM, coldest -> NVMe).
+      // Draft layer starts with empty dynamic VRAM slots (all 512 resident in draft_experts RAM) and
+      // populates VRAM on demand from the active workload's hot draft experts.
       std::vector<int32_t> vram_slot_of(out.desc.num_experts, -1);
       std::vector<uint8_t> preload_ram_flag(out.desc.num_experts, 0);
-      if (!draft && !global_vram_slot.empty()) {
+      if (draft) {
+        preload_ram_flag.assign(out.desc.num_experts, 1);
+      } else if (!global_vram_slot.empty()) {
         const size_t base_g = size_t(spec.moe_idx) * out.desc.num_experts;
         for (uint32_t e = 0; e < out.desc.num_experts; ++e) {
           vram_slot_of[e] = global_vram_slot[base_g + e];

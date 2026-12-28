@@ -47,6 +47,25 @@ size_t mistral5_vram_reserve() {
   return kDefaultMiB << 20;
 }
 
+bool mistral5_dynamic_vram_enabled(bool opt_default) {
+  if (const char* env = std::getenv("B70_M5_DYNAMIC_VRAM"); env && *env) {
+    if (env[0] == '0' && env[1] == '\0') return false;
+    if (env[0] == '1' && env[1] == '\0') return true;
+  }
+  return opt_default;
+}
+
+uint32_t mistral5_draft_vram_slots(bool has_drafts, bool dynamic_vram) {
+  if (!has_drafts || !dynamic_vram) return 0;
+  constexpr uint32_t kDefaultDraftSlots = 0;
+  if (const char* env = std::getenv("B70_M5_DRAFT_VRAM_SLOTS"); env && *env) {
+    char* end = nullptr;
+    const unsigned long long n = std::strtoull(env, &end, 10);
+    if (end != env && *end == '\0' && n <= 512) return uint32_t(n);
+  }
+  return kDefaultDraftSlots;
+}
+
 Mistral5Desc parse_mistral5_params(const common::json::Value& params, uint32_t blocks_limit) {
   if (!params.is_object()) throw std::runtime_error("params.json is not an object");
   Mistral5Desc d;
@@ -187,7 +206,8 @@ Mistral5Plan plan_mistral5(const Mistral5Desc& d, uint32_t max_len, size_t vram_
   p.ram_draft = options.drafts ? d.num_experts * d.mxfp4_expert_bytes() : 0;
   // Funnel head stores exact row-major INT8 weights in host RAM for CPU Stage-2 rescore.
   p.ram_funnel_head = options.funnel_head ? linear_bytes(d.dim, d.vocab, M5DenseWeights::Int8) : 0;
-  const size_t ram_fixed = options.prefix_bytes + p.ram_draft + p.ram_funnel_head;
+  const size_t ram_promote_stage = (options.dynamic_vram && d.moe_layers > 0) ? (12u * d.mxfp4_expert_bytes()) : 0;
+  const size_t ram_fixed = options.prefix_bytes + p.ram_draft + p.ram_funnel_head + ram_promote_stage;
   if (ram_fixed > host_ram_budget) return p;
   p.ram_budget = host_ram_budget - ram_fixed;
 
@@ -250,9 +270,11 @@ Mistral5Plan plan_mistral5(const Mistral5Desc& d, uint32_t max_len, size_t vram_
                               size_t(d.gdp_conv_k - 1) * d.gdp_conv_dim() * 2);
   p.vram_kv_state = dsa_kv + gdp_state;
 
-  // Row buffers (at most 64 x 512 KiB), four logits rows, index scores and allocation padding.
+  // Row buffers (at most 64 x 512 KiB), four logits rows, index scores, allocation padding,
+  // and (when dynamic VRAM caching is enabled) an 8-slot async PCIe promotion staging ring.
   // Verification saves each intermediate GDP state so a rejected suffix costs no replay.
-  p.vram_scratch = (64ULL << 20) + size_t(max_len) * sizeof(float) + options.drafts * gdp_state;
+  const size_t promote_stage = (options.dynamic_vram && d.moe_layers > 0) ? (12u * d.mxfp4_expert_bytes()) : 0;
+  p.vram_scratch = (64ULL << 20) + size_t(max_len) * sizeof(float) + options.drafts * gdp_state + promote_stage;
 
   p.vram_fixed = p.vram_lm_head + p.vram_dense + p.vram_small + p.vram_kv_state + p.vram_scratch;
   if (p.vram_fixed > p.vram_budget) {
@@ -267,6 +289,16 @@ Mistral5Plan plan_mistral5(const Mistral5Desc& d, uint32_t max_len, size_t vram_
     if (p.vram_fixed + q2_bytes + min_exp <= p.vram_budget) {
       p.vram_draft_head = q2_bytes;
       p.vram_fixed += q2_bytes;
+    }
+  }
+  // Reserve dynamic VRAM hot-expert slots for the MTP draft layer when dynamic caching is active.
+  if (const uint32_t draft_slots = mistral5_draft_vram_slots(options.drafts != 0, options.dynamic_vram);
+      draft_slots > 0 && d.moe_layers > 0 && d.mxfp4_expert_bytes() > 0) {
+    const size_t draft_bytes = size_t(draft_slots) * d.mxfp4_expert_bytes();
+    const size_t min_exp = size_t(d.moe_layers) * d.mxfp4_expert_bytes();
+    if (p.vram_fixed + draft_bytes + min_exp <= p.vram_budget) {
+      p.vram_draft_experts = draft_slots;
+      p.vram_fixed += draft_bytes;
     }
   }
   p.fits = true;

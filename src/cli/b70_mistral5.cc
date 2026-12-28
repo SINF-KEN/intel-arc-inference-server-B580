@@ -163,11 +163,11 @@ int main(int argc, char** argv) {
     std::print(stderr,
                "decode: {} tok ({} steps) in {:.1f} ms ({:.2f} t/s, {:.2f} ms/tok)\n"
                "  phases/tok: stepA_gpu_sync={:.2f} ms, cpu_fetch={:.2f} ms, cpu_avx512={:.2f} ms, tail_lm_head={:.2f} ms\n"
-               "  experts:    VRAM hits {:.1f}% ({}/{}), RAM hits {}, NVMe misses {}\n",
+               "  experts:    VRAM hits {:.1f}% ({}/{}), RAM hits {}, NVMe misses {}, VRAM promos {}\n",
                generated, st.steps, gen_ms, tps, st.steps ? gen_ms / double(st.steps) : 0.0,
                st.stepA_sync_ms, st.cpu_fetch_ms, st.cpu_compute_ms, st.tail_sync_ms,
                total_exp ? 100.0 * st.vram_expert_hits / total_exp : 0.0,
-               st.vram_expert_hits, total_exp, st.ram_hits, st.nvme_misses);
+               st.vram_expert_hits, total_exp, st.ram_hits, st.nvme_misses, st.vram_promotions);
 
     if (st.drafted) std::print(stderr, "  MTP: {} accepted of {} drafted\n", st.accepted, st.drafted);
     if (!profile_out.empty()) {

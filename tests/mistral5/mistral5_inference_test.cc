@@ -39,7 +39,13 @@ int main(int argc, char** argv) {
   opt.dpas = argc > 2 && std::string(argv[2]) == "l0-int8";
   opt.int8_gate = opt.int4_head = opt.dpas;
   opt.prefix_bytes = 1ULL << 30;
+  // Static VRAM residency is required for the strict bitwise serial==chunked==MTP equivalence checks below.
+  opt.dynamic_vram = false;
   constexpr uint32_t len = 8192;
+  std::vector<uint32_t> plain;
+  constexpr uint32_t count = 24;
+  const std::vector<uint32_t> prompt_ids = ids;
+  {
   auto model = loader::load_mistral5(ctx, snap, len, model::M5DenseWeights::Int4, 0, 0, snap + "m5_profile.bin", opt);
   runtime::mistral5::Mistral5Engine eng(ctx, std::move(model), len);
   std::vector<float> logits(eng.vocab()), restored(eng.vocab());
@@ -68,10 +74,8 @@ int main(int argc, char** argv) {
   eng.save_state(state.ptr());
   eng.save_kv(0, ids.size(), kv.ptr());
   eng.save_head(head.ptr());
-  constexpr uint32_t count = 24;
   eng.reset_stats();
   start = Clock::now();
-  std::vector<uint32_t> plain;
   for (uint32_t i = 0; i < count; ++i) {
     plain.push_back(eng.pending());
     eng.step(plain.back());
@@ -129,5 +133,33 @@ int main(int argc, char** argv) {
       throw std::runtime_error("prompt logits changed at width " + std::to_string(widths[i]));
   }
   std::print(stderr, "Bitwise prompt logits match at widths 1 through 8 and 16\n");
+  }
+
+  // Also verify online dynamic VRAM caching (full-duplex VRAM<->RAM swap via copy_cl_) end-to-end.
+  {
+    model::M5Options dopt = opt;
+    dopt.dynamic_vram = true;
+    auto dmodel = loader::load_mistral5(ctx, snap, len, model::M5DenseWeights::Int4, 0, 0, snap + "m5_profile.bin", dopt);
+    runtime::mistral5::Mistral5Engine deng(ctx, std::move(dmodel), len);
+    std::vector<float> dlogits(deng.vocab());
+    deng.ingest(prompt_ids);
+    deng.reset_stats();
+    std::vector<uint32_t> dtoks;
+    while (dtoks.size() < count) {
+      auto part = deng.step_many(std::min<size_t>(3, count - dtoks.size() - 1));
+      dtoks.insert(dtoks.end(), part.begin(), part.end());
+    }
+    deng.read_logits_into(dlogits.data());
+    check(std::all_of(dlogits.begin(), dlogits.end(), [](float v) { return std::isfinite(v); }),
+          "dynamic VRAM produced non-finite logits");
+    const auto dst = deng.stats();
+    check(dst.vram_promotions > 0, "dynamic VRAM performed zero promotions");
+    // Verify reset() cleanly drains in-flight swaps without leaking pins or hanging.
+    deng.reset();
+    std::print(stderr, "PASS dynamic VRAM e2e (promos={}, VRAM hits={:.1f}%, first={} vs {})\n",
+               dst.vram_promotions,
+               100.0 * double(dst.vram_expert_hits) / double(dst.vram_expert_hits + dst.host_expert_evals),
+               dtoks.front(), plain.front());
+  }
   std::print("PASS mistral5 inference: {}\n", tokenizer.decode(plain, false));
 }

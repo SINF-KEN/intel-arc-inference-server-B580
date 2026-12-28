@@ -76,6 +76,7 @@ double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draf
       trace_copy(h_funnel_ids_usm_.ptr(), d_funnel_ids_.ptr(), kStage1Top * sizeof(uint32_t), "copy_draft_cands_d2h");
       trace_copy(h_funnel_vals_usm_.ptr(), d_funnel_vals_.ptr(), kDraftRescoreCands * sizeof(float), "copy_draft_cands_d2h");
     }
+    pump_vram_promotions(promo_copies_draft_);
     {
       common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "sync",
                                           "tail_lm_head_sync");
@@ -107,6 +108,7 @@ double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draf
     trace_copy(h_funnel_vals_usm_.ptr(), d_funnel_vals_.ptr(), size_t(rows) * kStage1Top * sizeof(float),
                "copy_funnel_vals");
     model_.host_experts.drain_promotions(*cpu_pool_);
+    pump_vram_promotions(std::min<uint32_t>(4u, promo_copies_lm_));
     {
       common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "sync",
                                           "funnel_gpu_sync");
@@ -199,8 +201,10 @@ double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draf
     trace_copy(h_stepA_usm_.ptr(), d_arg_vals_.ptr(), kArgmaxGroups * sizeof(float), "copy_draft_scores_d2h");
   if (prefetch_sample)
     trace_copy(h_logits_usm_[0].ptr(), d_logits_f32_.ptr(), size_t(vocab()) * sizeof(float), "copy_logits_d2h");
-  // Overlap deferred W2 transpose + W1 pairing with the 1.8-2.8 ms GPU lm_head tail for free.
+  // Overlap deferred W2 transpose + W1 pairing and pinned Host USM VRAM<->RAM staging copies
+  // with the 1.8 ms GPU lm_head tail for free (zero userptr, zero exposed CPU cost).
   model_.host_experts.drain_promotions(*cpu_pool_);
+  pump_vram_promotions(promo_copies_lm_);
   {
     common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "sync",
                                         "tail_lm_head_sync");

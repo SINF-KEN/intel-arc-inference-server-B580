@@ -30,7 +30,8 @@ Mistral5Engine::Mistral5Engine(l0::Context& ctx, loader::Mistral5LoadedModel mod
     : ctx_(ctx),
       model_(std::move(model)),
       max_len_(max_len),
-      imm_(l0::CmdList::immediate_async(ctx)) {
+      imm_(l0::CmdList::immediate_async(ctx)),
+      copy_cl_(l0::CmdList::immediate_copy(ctx)) {
   if (model_.desc.dim > 4096)
     throw std::invalid_argument("Mistral 5 hidden dim exceeds wide-residual kernel SLM limit (4096)");
   const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
@@ -47,12 +48,16 @@ Mistral5Engine::Mistral5Engine(l0::Context& ctx, loader::Mistral5LoadedModel mod
   }
   load_kernels();
   alloc_state();
+  init_dynamic_vram();
   reset();
 }
 
 Mistral5Engine::~Mistral5Engine() {
-  if (gpu_trace_) {
+  poll_vram_promotions(-1, false, 0, true);
+  if (dynamic_vram_ || gpu_trace_) {
     imm_.host_synchronize();
+  }
+  if (gpu_trace_) {
     gpu_trace_->drain();
   }
 }
@@ -156,6 +161,10 @@ void Mistral5Engine::load_kernels() {
   k_exp_w2_->prefer_large_cache();
   k_exp_w2_combine_ = std::make_unique<l0::Kernel>(mod_moe_->kernel("m5_mxfp4_expert_w2_combine"));
   k_exp_w2_combine_->group_size(64);
+  k_swizzle_expert_ = std::make_unique<l0::Kernel>(mod_moe_->kernel("m5_swizzle_expert_gpu"));
+  k_swizzle_expert_->group_size(64);
+  k_unswizzle_expert_ = std::make_unique<l0::Kernel>(mod_moe_->kernel("m5_unswizzle_expert_gpu"));
+  k_unswizzle_expert_->group_size(64);
 
   k_linear_ = std::make_unique<l0::Kernel>(mod_lin_->kernel("m5_linear"));
   k_linear_->group_size(64);
@@ -303,7 +312,362 @@ void Mistral5Engine::alloc_state() {
   route_counts_.assign(d.total_routed_experts(), 0);
 }
 
+void Mistral5Engine::init_dynamic_vram() {
+  const auto& d = model_.desc;
+  dynamic_vram_ = model_.plan.options.dynamic_vram && d.moe_layers > 0 && d.expert_latent == 768 &&
+                  d.expert_inter == 4096 && d.num_experts == 512;
+  if (!dynamic_vram_) return;
+
+  if (const char* env = std::getenv("B70_M5_PROMO_COLD"); env && *env) {
+    const unsigned long v = std::strtoul(env, nullptr, 10);
+    if (v >= 1 && v <= 16) promo_thresh_cold_ = uint32_t(v);
+  }
+  if (const char* env = std::getenv("B70_M5_PROMO_MARGIN"); env && *env) {
+    const unsigned long v = std::strtoul(env, nullptr, 10);
+    if (v >= 1 && v <= 32) promo_margin_ = uint32_t(v);
+  }
+  if (const char* env = std::getenv("B70_M5_PROMO_COPIES"); env && *env) {
+    const unsigned long v = std::strtoul(env, nullptr, 10);
+    if (v >= 1 && v <= 2 * kPromoteRing) promo_copies_lm_ = uint32_t(v);
+  }
+  if (const char* env = std::getenv("B70_M5_PROMO_DRAFT_COPIES"); env && *env) {
+    const unsigned long v = std::strtoul(env, nullptr, 10);
+    if (v <= 2 * kPromoteRing) promo_copies_draft_ = uint32_t(v);
+  }
+
+  evict_w1_paired_ = cpu::mxfp4_bf16(cpu_isa_);
+  const size_t exp_bytes = d.mxfp4_expert_bytes();
+  l0::Mem stage = dev_alloc(ctx_, kPromoteRing * exp_bytes);
+  d_promote_stage_.swap(stage);
+  l0::Mem evict = dev_alloc(ctx_, kPromoteRing * exp_bytes);
+  d_evict_stage_.swap(evict);
+  l0::Mem hstage(ctx_, l0::MemKind::Host, kPromoteRing * exp_bytes, 4096);
+  std::memset(hstage.ptr(), 0, kPromoteRing * exp_bytes);
+  h_promote_stage_.swap(hstage);
+  l0::Mem hevict(ctx_, l0::MemKind::Host, kPromoteRing * exp_bytes, 4096);
+  std::memset(hevict.ptr(), 0, kPromoteRing * exp_bytes);
+  h_evict_stage_.swap(hevict);
+  promote_events_ = std::make_unique<l0::SyncEventPool>(ctx_, std::vector<const l0::Context*>{&ctx_}, 3 * kPromoteRing);
+  pending_promos_.reserve(256);
+
+  vram_cache_.resize(d.moe_layers + 1);
+  auto setup_layer = [&](uint32_t layer_idx, uint32_t block_idx, bool is_draft, const loader::M5MoeWeights& moe) {
+    auto& vc = vram_cache_[layer_idx];
+    vc.block_idx = block_idx;
+    vc.is_draft = is_draft;
+    vc.capacity = moe.vram_slots;
+    vc.slot_owner.assign(vc.capacity, -1);
+    vc.slot_promo_ep.assign(vc.capacity, 0);
+    vc.heat.assign(d.num_experts, 0);
+    vc.last_ep.assign(d.num_experts, 0);
+    vc.inflight.assign(d.num_experts, 0);
+    for (uint32_t e = 0; e < d.num_experts && e < moe.host_vram_slot_map.size(); ++e) {
+      const int32_t vs = moe.host_vram_slot_map[e];
+      if (vs >= 0 && uint32_t(vs) < vc.capacity) vc.slot_owner[vs] = int32_t(e);
+    }
+  };
+  for (uint32_t bi = 0; bi < model_.blocks.size(); ++bi) {
+    if (model_.blocks[bi].spec.ffn == model::M5FfnKind::Moe) {
+      setup_layer(model_.blocks[bi].spec.moe_idx, bi, false, model_.blocks[bi].moe);
+    }
+  }
+  if (max_drafts() > 0 && model_.draft.moe.vram_slots > 0) {
+    setup_layer(d.moe_layers, 0, true, model_.draft.moe);
+  }
+  promo_miss_seen_.assign(d.num_experts, 0);
+}
+
+int32_t Mistral5Engine::pick_vram_victim(uint32_t layer_idx, uint32_t cand_exp, bool for_commit) const {
+  const auto& vc = vram_cache_[layer_idx];
+  if (vc.capacity == 0) return -1;
+  const uint32_t cand_heat = vc.heat[cand_exp];
+  // 1. Empty slot (e.g. draft layer warming up): admit on first touch.
+  for (uint32_t v = 0; v < vc.capacity; ++v) {
+    if (vc.slot_owner[v] < 0) return int32_t(v);
+  }
+  // 2. Untouched static slot (heat == 0): evict highest slot index first (coldest m5_profile.bin prior).
+  for (int32_t v = int32_t(vc.capacity) - 1; v >= 0; --v) {
+    const int32_t owner = vc.slot_owner[v];
+    if (owner >= 0 && vc.heat[owner] == 0) {
+      if (cand_heat >= promo_thresh_cold_ || (for_commit && cand_heat >= 1)) return v;
+      return -1;
+    }
+  }
+  // 3. Active slot: find coldest slot outside its 4-epoch cooldown window.
+  int32_t best_v = -1;
+  uint32_t best_h = UINT32_MAX;
+  uint32_t best_ep = UINT32_MAX;
+  for (int32_t v = int32_t(vc.capacity) - 1; v >= 0; --v) {
+    const int32_t owner = vc.slot_owner[v];
+    if (owner < 0) return v;
+    if (vc.epoch - vc.slot_promo_ep[v] < 4u) continue;
+    const uint32_t h = vc.heat[owner];
+    const uint32_t ep = vc.last_ep[owner];
+    if (h < best_h || (h == best_h && ep < best_ep)) {
+      best_h = h;
+      best_ep = ep;
+      best_v = v;
+    }
+  }
+  if (best_v < 0) return -1;
+  const uint32_t margin = for_commit ? 1u : promo_margin_;
+  if (cand_heat >= best_h + margin) return best_v;
+  return -1;
+}
+
+void Mistral5Engine::poll_vram_promotions(int32_t skip_layer, bool allow_swizzle, uint32_t max_commits,
+                                          bool force_wait) {
+  if (!dynamic_vram_) return;
+  const size_t exp_bytes = model_.desc.mxfp4_expert_bytes();
+  // Step 1: mark completed D2H copies into pinned Host USM (CPU memcpy back to slab_ runs inside pump_vram_promotions).
+  for (uint32_t s = 0; s < kPromoteRing; ++s) {
+    auto& slot = promote_ring_[s];
+    if (slot.state != PromoteSlot::State::CopyingD2H) continue;
+    const bool ready = force_wait ? promote_events_->host_wait(2 * kPromoteRing + s, 5'000'000'000ULL)
+                                  : promote_events_->signalled(2 * kPromoteRing + s);
+    if (!ready) continue;
+    slot.state = PromoteSlot::State::CopiedD2H;
+  }
+  // If force_wait (reset/shutdown), finalize CopiedD2H immediately on single thread so zero pins leak.
+  if (force_wait) {
+    for (uint32_t s = 0; s < kPromoteRing; ++s) {
+      auto& slot = promote_ring_[s];
+      if (slot.state != PromoteSlot::State::CopiedD2H) continue;
+      if (slot.ram_slot != UINT32_MAX && slot.evicted_exp >= 0) {
+        uint8_t* dst_ram = model_.host_experts.detach_pinned_slot(slot.ram_slot, slot.layer_idx, slot.exp_id);
+        if (dst_ram) {
+          std::memcpy(dst_ram, h_evict_stage_.as<uint8_t>() + size_t(s) * exp_bytes, exp_bytes);
+          model_.host_experts.attach_detached_slot(slot.ram_slot, slot.layer_idx, uint32_t(slot.evicted_exp),
+                                                   evict_w1_paired_);
+        }
+        slot.ram_slot = UINT32_MAX;
+      }
+      slot.evicted_exp = -1;
+      slot.state = PromoteSlot::State::Free;
+    }
+  }
+  // Step 2: harvest completed GPU swaps; launch zero-userptr async D2H DMA into pinned Host USM h_evict_stage_.
+  for (uint32_t s = 0; s < kPromoteRing; ++s) {
+    auto& slot = promote_ring_[s];
+    if (slot.state != PromoteSlot::State::Swizzling) continue;
+    const bool ready = force_wait ? promote_events_->host_wait(kPromoteRing + s, 5'000'000'000ULL)
+                                  : promote_events_->signalled(kPromoteRing + s);
+    if (!ready) continue;
+    if (!force_wait && !slot.is_draft && slot.evicted_exp >= 0 && slot.ram_slot != UINT32_MAX) {
+      const uint8_t* src_ev = d_evict_stage_.as<uint8_t>() + size_t(s) * exp_bytes;
+      uint8_t* dst_h = h_evict_stage_.as<uint8_t>() + size_t(s) * exp_bytes;
+      promote_events_->host_reset(2 * kPromoteRing + s);
+      copy_cl_.copy(dst_h, src_ev, exp_bytes, promote_events_->handle(2 * kPromoteRing + s));
+      slot.state = PromoteSlot::State::CopyingD2H;
+      continue;
+    }
+    if (slot.ram_slot != UINT32_MAX) {
+      auto& store = slot.is_draft ? model_.draft_experts : model_.host_experts;
+      store.unpin_slot(slot.ram_slot);
+      slot.ram_slot = UINT32_MAX;
+    }
+    slot.evicted_exp = -1;
+    slot.state = PromoteSlot::State::Free;
+  }
+  // Step 3: harvest completed H2D PCIe copies (all from pinned Host USM -> zero userptr!).
+  for (uint32_t s = 0; s < kPromoteRing; ++s) {
+    auto& slot = promote_ring_[s];
+    if (slot.state != PromoteSlot::State::CopyingH2D) continue;
+    const bool ready = force_wait ? promote_events_->host_wait(s, 5'000'000'000ULL)
+                                  : promote_events_->signalled(s);
+    if (!ready) continue;
+    if (slot.is_draft && slot.ram_slot != UINT32_MAX) {
+      model_.draft_experts.unpin_slot(slot.ram_slot);
+      slot.ram_slot = UINT32_MAX;
+    }
+    slot.state = PromoteSlot::State::CopiedH2D;
+  }
+  // Step 4: commit copied experts onto imm_ (only when allow_swizzle is true, hidden inside CPU AVX-512 windows).
+  uint32_t committed = 0;
+  for (uint32_t s = 0; s < kPromoteRing; ++s) {
+    auto& slot = promote_ring_[s];
+    if (slot.state != PromoteSlot::State::CopiedH2D) continue;
+    auto& vc = vram_cache_[slot.layer_idx];
+    auto cancel = [&] {
+      if (slot.ram_slot != UINT32_MAX) {
+        auto& store = slot.is_draft ? model_.draft_experts : model_.host_experts;
+        store.unpin_slot(slot.ram_slot);
+        slot.ram_slot = UINT32_MAX;
+      }
+      vc.inflight[slot.exp_id] = 0;
+      slot.evicted_exp = -1;
+      slot.state = PromoteSlot::State::Free;
+    };
+    if (force_wait) {
+      cancel();
+      continue;
+    }
+    if (!allow_swizzle || committed >= max_commits || int32_t(slot.layer_idx) == skip_layer) continue;
+
+    auto& bw = slot.is_draft ? model_.draft : model_.blocks[slot.block_idx];
+    if (bw.moe.host_vram_slot_map[slot.exp_id] >= 0) {
+      cancel();
+      continue;
+    }
+    const int32_t vslot = pick_vram_victim(slot.layer_idx, slot.exp_id, true);
+    if (vslot < 0) {
+      cancel();
+      continue;
+    }
+    const int32_t old_exp = vc.slot_owner[vslot];
+    const uint8_t* src_dev = d_promote_stage_.as<uint8_t>() + size_t(s) * exp_bytes;
+    uint8_t* dst_dev = bw.moe.vram_pool.as<uint8_t>() + size_t(vslot) * exp_bytes;
+    promote_events_->host_reset(kPromoteRing + s);
+
+    if (!slot.is_draft && old_exp >= 0 && slot.ram_slot != UINT32_MAX) {
+      uint8_t* ev_dev = d_evict_stage_.as<uint8_t>() + size_t(s) * exp_bytes;
+      k_unswizzle_expert_->arg_ptr(0, dst_dev);
+      k_unswizzle_expert_->arg_ptr(1, ev_dev);
+      k_unswizzle_expert_->arg(2, uint32_t(evict_w1_paired_));
+      trace_launch(*k_unswizzle_expert_, 2304u, 1, 1, "moe_vram", "m5_unswizzle_expert", 1);
+    }
+
+    k_swizzle_expert_->arg_ptr(0, src_dev);
+    k_swizzle_expert_->arg_ptr(1, dst_dev);
+    k_swizzle_expert_->arg(2, slot.layout_flags);
+    trace_launch(*k_swizzle_expert_, 3072u, 1, 1, "moe_vram", "m5_swizzle_expert", 1);
+
+    auto* dev_map = bw.moe.vram_slot_map.as<int32_t>();
+    if (old_exp >= 0) {
+      trace_fill(dev_map + old_exp, 0xFFFFFFFFu, sizeof(int32_t), "vram_map_evict");
+      bw.moe.host_vram_slot_map[old_exp] = -1;
+    }
+    imm_.fill(dev_map + slot.exp_id, uint32_t(vslot), sizeof(int32_t), promote_events_->handle(kPromoteRing + s));
+    bw.moe.host_vram_slot_map[slot.exp_id] = vslot;
+    vc.slot_owner[vslot] = int32_t(slot.exp_id);
+    vc.slot_promo_ep[vslot] = vc.epoch;
+    vc.inflight[slot.exp_id] = 0;
+    slot.evicted_exp = old_exp;
+    slot.state = PromoteSlot::State::Swizzling;
+    ++vram_promotions_;
+    ++committed;
+  }
+  if (force_wait) pending_promos_.clear();
+}
+
+void Mistral5Engine::record_vram_candidates(uint32_t layer_idx, uint32_t block_idx, bool is_draft,
+                                            std::span<const uint32_t> miss_ids) {
+  if (!dynamic_vram_ || miss_ids.empty()) return;
+  auto& vc = vram_cache_[layer_idx];
+  if (vc.capacity == 0) return;
+  const auto& bw = is_draft ? model_.draft : model_.blocks[block_idx];
+  for (uint32_t e : miss_ids) {
+    if (bw.moe.host_vram_slot_map[e] >= 0 || vc.inflight[e] || promo_miss_seen_[e]) continue;
+    promo_miss_seen_[e] = 1;
+    promo_miss_ids_.push_back(e);
+    if (pick_vram_victim(layer_idx, e, false) >= 0 && pending_promos_.size() < 256u) {
+      pending_promos_.push_back({layer_idx, block_idx, e, is_draft});
+      vc.inflight[e] = 1;
+    }
+  }
+  for (uint32_t e : promo_miss_ids_) promo_miss_seen_[e] = 0;
+  promo_miss_ids_.clear();
+}
+
+void Mistral5Engine::pump_vram_promotions(uint32_t max_copies) {
+  if (!dynamic_vram_ || max_copies == 0) return;
+  common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "cpu_moe",
+                                      "vram_promo_pump");
+  poll_vram_promotions(-1, false, 0, false);
+  const size_t exp_bytes = model_.desc.mxfp4_expert_bytes();
+  uint32_t copies_used = 0;
+
+  // Helper: 8-thread parallel memcpy between slab_ and pinned Host USM (~120 us per 3.34 MB expert).
+  auto parallel_copy = [&](uint8_t* dst, const uint8_t* src, size_t n) {
+    auto job = [&](unsigned tid, unsigned nt) {
+      const size_t chunk = (n + nt - 1) / nt;
+      const size_t off = size_t(tid) * chunk;
+      if (off < n) std::memcpy(dst + off, src + off, std::min(chunk, n - off));
+    };
+    const auto wfn = [](void* p, unsigned t, unsigned n) { (*static_cast<decltype(job)*>(p))(t, n); };
+    cpu_pool_->run(wfn, &job);
+  };
+
+  // Phase A: finalize CopiedD2H slots (memcpy pinned Host USM -> vacated Host RAM slot -> attach LRU).
+  // Cap D2H completions to half the copy budget (at least 1) when H2D candidates are waiting so
+  // both directions make steady forward progress inside the GPU lm_head window.
+  const uint32_t d2h_cap = pending_promos_.empty() ? max_copies : std::max(1u, max_copies / 2u);
+  uint32_t d2h_done = 0;
+  for (uint32_t s = 0; s < kPromoteRing && d2h_done < d2h_cap && copies_used < max_copies; ++s) {
+    auto& slot = promote_ring_[s];
+    if (slot.state != PromoteSlot::State::CopiedD2H) continue;
+    if (slot.ram_slot != UINT32_MAX && slot.evicted_exp >= 0) {
+      uint8_t* dst_ram = model_.host_experts.detach_pinned_slot(slot.ram_slot, slot.layer_idx, slot.exp_id);
+      if (dst_ram) {
+        parallel_copy(dst_ram, h_evict_stage_.as<uint8_t>() + size_t(s) * exp_bytes, exp_bytes);
+        model_.host_experts.attach_detached_slot(slot.ram_slot, slot.layer_idx, uint32_t(slot.evicted_exp),
+                                                 evict_w1_paired_);
+        ++copies_used;
+      }
+      slot.ram_slot = UINT32_MAX;
+    }
+    slot.evicted_exp = -1;
+    slot.state = PromoteSlot::State::Free;
+    ++d2h_done;
+  }
+
+  // Phase B: rank queued candidates globally across all layers by descending session heat and
+  // stage remaining copy budget into pinned Host USM -> async copy_cl_ H2D DMA (zero userptr!).
+  if (pending_promos_.empty()) return;
+  if (copies_used < max_copies) {
+    if (pending_promos_.size() > 1) {
+      std::sort(pending_promos_.begin(), pending_promos_.end(), [&](const PendingPromo& a, const PendingPromo& b) {
+        return vram_cache_[a.layer_idx].heat[a.exp_id] > vram_cache_[b.layer_idx].heat[b.exp_id];
+      });
+    }
+    size_t idx = 0;
+    for (; idx < pending_promos_.size() && copies_used < max_copies; ++idx) {
+      const auto cand = pending_promos_[idx];
+      auto& vc = vram_cache_[cand.layer_idx];
+      const auto& bw = cand.is_draft ? model_.draft : model_.blocks[cand.block_idx];
+      if (bw.moe.host_vram_slot_map[cand.exp_id] >= 0 || pick_vram_victim(cand.layer_idx, cand.exp_id, false) < 0) {
+        vc.inflight[cand.exp_id] = 0;
+        continue;
+      }
+      uint32_t free_s = kPromoteRing;
+      for (uint32_t s = 0; s < kPromoteRing; ++s) {
+        if (promote_ring_[s].state == PromoteSlot::State::Free) {
+          free_s = s;
+          break;
+        }
+      }
+      if (free_s == kPromoteRing) break;
+      auto& store = cand.is_draft ? model_.draft_experts : model_.host_experts;
+      const auto pe = store.pin_slot(cand.is_draft ? 0u : cand.layer_idx, cand.exp_id);
+      if (!pe.ptr) {
+        vc.inflight[cand.exp_id] = 0;
+        continue;
+      }
+      uint8_t* hdst = h_promote_stage_.as<uint8_t>() + size_t(free_s) * exp_bytes;
+      parallel_copy(hdst, pe.ptr, exp_bytes);
+      ++copies_used;
+      promote_events_->host_reset(free_s);
+      copy_cl_.copy(d_promote_stage_.as<uint8_t>() + size_t(free_s) * exp_bytes, hdst, exp_bytes,
+                    promote_events_->handle(free_s));
+      promote_ring_[free_s] = {PromoteSlot::State::CopyingH2D, cand.is_draft, cand.layer_idx, cand.block_idx,
+                               cand.exp_id, -1, pe.slot, pe.layout_flags};
+    }
+    for (size_t j = idx; j < pending_promos_.size(); ++j) {
+      vram_cache_[pending_promos_[j].layer_idx].inflight[pending_promos_[j].exp_id] = 0;
+    }
+  } else {
+    for (const auto& cand : pending_promos_) {
+      vram_cache_[cand.layer_idx].inflight[cand.exp_id] = 0;
+    }
+  }
+  pending_promos_.clear();
+}
+
 void Mistral5Engine::reset() {
+  poll_vram_promotions(-1, false, 0, true);
+  for (auto& vc : vram_cache_) {
+    for (auto& h : vc.heat) h >>= 2;
+  }
   for (auto& m : gdp_conv_state_) imm_.fill(m.ptr(), 0, conv_bytes_);
   for (auto& m : gdp_rec_state_) imm_.fill(m.ptr(), 0, rec_bytes_);
   if (max_drafts()) {
@@ -712,7 +1076,7 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
     auto* r_bvslot = r_nb + 64;
     auto* r_bcnt = r_bvslot + r_stride_u32;
     auto* r_brs = r_bcnt + r_stride_u32;
-    const uint32_t fuse_union = (rows == 1 && !draft) ? 1u : 0u;
+    const uint32_t fuse_union = (rows == 1 && m.vram_slots > 0) ? 1u : 0u;
     k_route_->arg_ptr(0, d_route_logits_.ptr());
     k_route_->arg_ptr(1, m.router_biases.ptr());
     k_route_->arg_ptr(2, ids);
@@ -737,7 +1101,7 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
 
     if (presubmit) {
       emit_mixer_and_shared();
-      emit_vram_experts(draft);
+      emit_vram_experts(m.vram_slots == 0);
     }
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -759,79 +1123,118 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
     }
     acc_stepA_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
+    if (dynamic_vram_ && slot < vram_cache_.size() && vram_cache_[slot].capacity > 0) {
+      auto& vc = vram_cache_[slot];
+      ++vc.epoch;
+      vc.decay_accum += rows;
+      if (vc.decay_accum >= 128u) {
+        vc.decay_accum = 0;
+        for (auto& h : vc.heat) h >>= 1;
+      }
+    }
+    uint32_t raw_miss_buf[64 * 10];
+    uint32_t raw_miss_cnt = 0;
     for (uint32_t r = 0; r < rows; ++r) {
       auto& row = cpu_rows_[r];
       row = {host_x + r * d.expert_latent, host_y + r * d.expert_latent, 0, {}, {}};
       for (uint32_t k = r * d.top_k; k < (r + 1) * d.top_k; ++k) {
         const auto id = host_ids[k];
         if (!draft) ++route_counts_[size_t(slot) * d.num_experts + id];
+        if (dynamic_vram_ && slot < vram_cache_.size() && vram_cache_[slot].capacity > 0) {
+          auto& vc = vram_cache_[slot];
+          if (vc.heat[id] < 65535u) ++vc.heat[id];
+          vc.last_ep[id] = vc.epoch;
+        }
         if (m.host_vram_slot_map[id] >= 0) ++gpu;
         else {
           row.index[row.count] = id;
           row.weight[row.count++] = host_w[k];
+          if (raw_miss_cnt < 640u) raw_miss_buf[raw_miss_cnt++] = id;
           ++cpu;
         }
       }
     }
     vram_hits_ += gpu;
     host_evals_ += cpu;
-  }
 
-  if (!presubmit) {
-    emit_mixer_and_shared();
-    if (bw.spec.ffn == model::M5FfnKind::None) return;
-    if (!moe) {
-      wide_write(ff, d_ffn_out_f32_, false, rows, "dense_wide_write");
+    // Commit finished async VRAM swaps onto imm_ right behind presubmit ONLY when CPU has enough
+    // experts (>= 3, or >= 2*rows) to provide a >= 300 us CPU window where the ~60 us GPU swap hides for free.
+    const bool hide_gpu_swap = (cpu >= std::max(3u, 2u * rows));
+    const uint32_t max_swaps = (cpu >= std::max(6u, 4u * rows)) ? 2u : 1u;
+    if (cpu > 0 && presubmit) {
+      poll_vram_promotions(int32_t(slot), hide_gpu_swap, max_swaps, false);
+    }
+    if (!presubmit) {
+      emit_mixer_and_shared();
+      if (bw.spec.ffn == model::M5FfnKind::None) return;
+      if (!moe) {
+        wide_write(ff, d_ffn_out_f32_, false, rows, "dense_wide_write");
+        return;
+      }
+      emit_vram_experts(gpu == 0);
+      if (cpu > 0) poll_vram_promotions(int32_t(slot), hide_gpu_swap, max_swaps, false);
+    }
+
+    uint64_t cpu_done_flow = 0;
+    if (cpu) {
+      if (stepA_flow) {
+        common::chrome_trace::flow_end(stepA_flow, common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain,
+                                       "handoff", "stepA_to_cpu", common::chrome_trace::now_us());
+      }
+      char eval_args[96];
+      if (common::chrome_trace::enabled()) {
+        std::snprintf(eval_args, sizeof(eval_args), "\"block\":%d,\"cpu_slots\":%u,\"gpu_slots\":%u,\"rows\":%u",
+                      trace_block_, cpu, gpu, rows);
+      }
+      common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "cpu_moe",
+                                          "host_experts_eval", common::chrome_trace::enabled() ? eval_args : "");
+      const auto t0 = std::chrono::steady_clock::now();
+      if (!cpu::mxfp4_bf16(cpu_isa_)) {
+        for (size_t j = 0; j < elements; ++j)
+          host_x[j] = common::bf16_to_f32(common::f32_to_bf16(host_x[j]));
+      }
+      auto& store = draft ? model_.draft_experts : model_.host_experts;
+      const double overlap = store.evaluate(bw.spec.moe_idx, {cpu_rows_.data(), rows}, d.clamp_scale,
+                                            h_cpu_scratch_, *cpu_pool_);
+      acc_fetch_ms_ += overlap;
+      acc_cpu_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() - overlap;
+      cpu_done_flow = common::chrome_trace::enabled() ? common::chrome_trace::next_flow_id() : 0;
+      if (cpu_done_flow) {
+        common::chrome_trace::flow_start(cpu_done_flow, common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain,
+                                         "handoff", "cpu_to_gpu", common::chrome_trace::now_us());
+      }
+      trace_copy(d_cpu_y_f32_.ptr(), host_y, elements * sizeof(float), "copy_cpu_y_h2d", cpu_done_flow, 0);
+      if (raw_miss_cnt > 0) {
+        record_vram_candidates(slot, bw.spec.block_idx, draft, {raw_miss_buf, raw_miss_cnt});
+      }
+    }
+
+    if (!dpas_) {
+      shortcut_up();
+      // Only harvest completions (zero imm_ submissions before next block's stepA!).
+      poll_vram_promotions(-1, false, 0, false);
       return;
     }
-    emit_vram_experts(gpu == 0);
-  }
-
-  uint64_t cpu_done_flow = 0;
-  if (cpu) {
-    if (stepA_flow) {
-      common::chrome_trace::flow_end(stepA_flow, common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain,
-                                     "handoff", "stepA_to_cpu", common::chrome_trace::now_us());
-    }
-    char eval_args[96];
-    if (common::chrome_trace::enabled()) {
-      std::snprintf(eval_args, sizeof(eval_args), "\"block\":%d,\"cpu_slots\":%u,\"gpu_slots\":%u,\"rows\":%u",
-                    trace_block_, cpu, gpu, rows);
-    }
-    common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "cpu_moe",
-                                        "host_experts_eval", common::chrome_trace::enabled() ? eval_args : "");
-    const auto t0 = std::chrono::steady_clock::now();
-    if (!cpu::mxfp4_bf16(cpu_isa_)) {
-      for (size_t j = 0; j < elements; ++j)
-        host_x[j] = common::bf16_to_f32(common::f32_to_bf16(host_x[j]));
-    }
-    auto& store = draft ? model_.draft_experts : model_.host_experts;
-    const double overlap = store.evaluate(bw.spec.moe_idx, {cpu_rows_.data(), rows}, d.clamp_scale,
-                                          h_cpu_scratch_, *cpu_pool_);
-    acc_fetch_ms_ += overlap;
-    acc_cpu_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() - overlap;
-    cpu_done_flow = common::chrome_trace::enabled() ? common::chrome_trace::next_flow_id() : 0;
-    if (cpu_done_flow) {
-      common::chrome_trace::flow_start(cpu_done_flow, common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain,
-                                       "handoff", "cpu_to_gpu", common::chrome_trace::now_us());
-    }
-    trace_copy(d_cpu_y_f32_.ptr(), host_y, elements * sizeof(float), "copy_cpu_y_h2d", cpu_done_flow, 0);
-  }
-
-  if (!dpas_) {
-    shortcut_up();
+    k_rmsnorm_add_->arg_ptr(0, d_gpu_y_f32_.ptr());
+    k_rmsnorm_add_->arg_ptr(1, d_cpu_y_f32_.ptr());
+    k_rmsnorm_add_->arg(2, uint32_t(cpu != 0));
+    k_rmsnorm_add_->arg_ptr(3, m.latent_norm_w.ptr());
+    k_rmsnorm_add_->arg_ptr(4, d_routed_norm_bf16_.ptr());
+    k_rmsnorm_add_->arg(5, d.expert_latent);
+    k_rmsnorm_add_->arg(6, d.norm_eps);
+    trace_launch(*k_rmsnorm_add_, 1, rows, 1, "moe", "m5_rmsnorm_f32_add", rows);
+    linear(m.up_proj, d_routed_norm_bf16_.ptr(), d_routed_out_f32_.ptr(), rows, true, "moe_up_proj");
+    wide_write(ff, d_routed_out_f32_, true, rows, "moe_wide_write");
+    poll_vram_promotions(-1, false, 0, false);
     return;
   }
-  k_rmsnorm_add_->arg_ptr(0, d_gpu_y_f32_.ptr());
-  k_rmsnorm_add_->arg_ptr(1, d_cpu_y_f32_.ptr());
-  k_rmsnorm_add_->arg(2, uint32_t(cpu != 0));
-  k_rmsnorm_add_->arg_ptr(3, m.latent_norm_w.ptr());
-  k_rmsnorm_add_->arg_ptr(4, d_routed_norm_bf16_.ptr());
-  k_rmsnorm_add_->arg(5, d.expert_latent);
-  k_rmsnorm_add_->arg(6, d.norm_eps);
-  trace_launch(*k_rmsnorm_add_, 1, rows, 1, "moe", "m5_rmsnorm_f32_add", rows);
-  linear(m.up_proj, d_routed_norm_bf16_.ptr(), d_routed_out_f32_.ptr(), rows, true, "moe_up_proj");
-  wide_write(ff, d_routed_out_f32_, true, rows, "moe_wide_write");
+
+  // Non-MoE blocks (dense FFN or mixer-only)
+  emit_mixer_and_shared();
+  if (bw.spec.ffn == model::M5FfnKind::Dense) {
+    wide_write(ff, d_ffn_out_f32_, false, rows, "dense_wide_write");
+  }
+  poll_vram_promotions(-1, false, 0, false);
 }
 
 void Mistral5Engine::project_draft(const uint16_t* embedding, const uint16_t* hidden, uint32_t rows) {
@@ -909,6 +1312,7 @@ void Mistral5Engine::forward(std::span<const uint32_t> ids, bool prompt, bool he
     logit_row_ = verifying_ ? rows - 1 : 0;
     pending_ = h_next_id_usm_.as<uint32_t>()[logit_row_];
   } else {
+    pump_vram_promotions(promo_copies_lm_);
     imm_.host_synchronize();
     trace_drain();
   }
@@ -1080,6 +1484,7 @@ M5Stats Mistral5Engine::stats() const {
   s.host_expert_evals = host_evals_;
   s.ram_hits = model_.host_experts.ram_hits();
   s.nvme_misses = model_.host_experts.nvme_misses();
+  s.vram_promotions = vram_promotions_;
   s.steps = steps_;
   s.drafted = drafted_;
   s.accepted = accepted_;
@@ -1095,7 +1500,7 @@ M5Stats Mistral5Engine::stats() const {
 }
 
 void Mistral5Engine::reset_stats() {
-  vram_hits_ = host_evals_ = steps_ = drafted_ = accepted_ = 0;
+  vram_hits_ = host_evals_ = vram_promotions_ = steps_ = drafted_ = accepted_ = 0;
   model_.host_experts.reset_stats();
   acc_stepA_ms_ = acc_fetch_ms_ = acc_cpu_ms_ = acc_tail_ms_ = 0.0;
 }

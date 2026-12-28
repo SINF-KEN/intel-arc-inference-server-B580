@@ -389,6 +389,20 @@ void test_pending_promotion() {
   store.evaluate(0, {&replay, 1}, 1.0f, scratch, pool);
   check(store.ram_used() == 40 && store.nvme_misses() == 12 && store.ram_hits() == 4,
         "an eviction displaced a pending promotion");
+
+  // Verify pin_slot prevents eviction and detach_pinned_slot + attach_detached_slot swaps cleanly.
+  const auto pin = store.pin_slot(0, 30);
+  check(pin.ptr != nullptr && pin.slot != UINT32_MAX, "pin_slot must find warm expert 30");
+  // Evict many entries while expert 30 is pinned; expert 30 must remain resident.
+  cpu::Mxfp4Row churn{x, y, 2, {40, 41}, {}};
+  for (int i = 0; i < 4; ++i) {
+    auto r = churn;
+    store.evaluate(0, {&r, 1}, 1.0f, scratch, pool);
+  }
+  uint8_t* raw = store.detach_pinned_slot(pin.slot, 0, 30);
+  check(raw != nullptr, "detach_pinned_slot must succeed while expert 30 is pinned");
+  store.attach_detached_slot(pin.slot, 0, 41, false);
+  check(store.ram_used() <= 40, "attach_detached_slot must preserve RAM capacity");
 }
 
 }  // namespace

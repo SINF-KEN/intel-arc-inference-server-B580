@@ -14,6 +14,7 @@
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
+#include "l0/sync_event.h"
 #include "loader/mistral5_loader.h"
 
 namespace runtime::mistral5 {
@@ -23,6 +24,7 @@ struct M5Stats {
   uint64_t host_expert_evals = 0;
   uint64_t ram_hits = 0;
   uint64_t nvme_misses = 0;
+  uint64_t vram_promotions = 0;
   uint64_t steps = 0;
   uint64_t drafted = 0, accepted = 0;
   double total_gen_ms = 0.0;
@@ -108,6 +110,12 @@ class Mistral5Engine {
 
   void load_kernels();
   void alloc_state();
+  void init_dynamic_vram();
+  int32_t pick_vram_victim(uint32_t layer_idx, uint32_t cand_exp, bool for_commit) const;
+  void poll_vram_promotions(int32_t skip_layer, bool allow_swizzle, uint32_t max_commits, bool force_wait);
+  void record_vram_candidates(uint32_t layer_idx, uint32_t block_idx, bool is_draft,
+                              std::span<const uint32_t> miss_ids);
+  void pump_vram_promotions(uint32_t max_copies);
   void trace_launch(l0::Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz, const char* cat, const char* name,
                     uint32_t rows = 1, uint64_t flow_in = 0, uint64_t flow_out = 0);
   void trace_copy(void* dst, const void* src, size_t bytes, const char* name, uint64_t flow_in = 0,
@@ -144,6 +152,7 @@ class Mistral5Engine {
   uint64_t drafted_ = 0, accepted_ = 0;
 
   l0::CmdList imm_;   // immediate command list for low-overhead per-block async overlap
+  l0::CmdList copy_cl_;   // dedicated copy-engine immediate list for async VRAM expert promotion
   std::unique_ptr<l0::GpuTraceRing> gpu_trace_;
   int32_t trace_block_ = -1;
 
@@ -154,7 +163,8 @@ class Mistral5Engine {
       k_rmsnorm_add_, k_clamped_relu2_, k_f32_to_bf16_;
   std::unique_ptr<l0::Kernel> k_gdp_conv_, k_gdp_step_;
   std::unique_ptr<l0::Kernel> k_dsa_ln_, k_dsa_idx_k_, k_dsa_kv_store_, k_dsa_idx_score_, k_dsa_attn_;
-  std::unique_ptr<l0::Kernel> k_route_, k_vram_union_, k_exp_w1_, k_exp_w2_, k_exp_w2_combine_;
+  std::unique_ptr<l0::Kernel> k_route_, k_vram_union_, k_exp_w1_, k_exp_w2_, k_exp_w2_combine_,
+      k_swizzle_expert_, k_unswizzle_expert_;
   std::unique_ptr<l0::Kernel> k_linear_, k_dpas_, k_mtp_input_, k_gemv_bf16_, k_argmax_s1_, k_argmax_s2_,
       k_funnel_topk_, k_rescore_i8_, k_draft_select_;
   std::unique_ptr<l0::Kernel> k_funnel_q2_[4];
@@ -225,6 +235,55 @@ class Mistral5Engine {
   std::vector<int32_t> h_topk_idx_;
   std::unique_ptr<cpu::Pool> cpu_pool_;
   cpu::Isa cpu_isa_ = cpu::Isa::Avx2;
+
+  // Online dynamic VRAM hot-expert cache (zero-userptr pinned Host USM staging + full-duplex VRAM<->RAM swap)
+  static constexpr uint32_t kPromoteRing = 6;
+  bool dynamic_vram_ = false;
+  bool evict_w1_paired_ = false;
+  uint32_t promo_thresh_cold_ = 1;
+  uint32_t promo_margin_ = 2;
+  uint32_t promo_copies_lm_ = 10;
+  uint32_t promo_copies_draft_ = 2;
+  l0::Mem d_promote_stage_;
+  l0::Mem d_evict_stage_;
+  l0::Mem h_promote_stage_;   // Pinned Host USM: [kPromoteRing][exp_bytes] (zero xe userptr / zero swap)
+  l0::Mem h_evict_stage_;     // Pinned Host USM: [kPromoteRing][exp_bytes]
+  std::unique_ptr<l0::SyncEventPool> promote_events_;
+  struct PromoteSlot {
+    enum class State : uint8_t { Free, CopyingH2D, CopiedH2D, Swizzling, CopyingD2H, CopiedD2H };
+    State state = State::Free;
+    bool is_draft = false;
+    uint32_t layer_idx = 0;
+    uint32_t block_idx = 0;
+    uint32_t exp_id = 0;
+    int32_t evicted_exp = -1;
+    uint32_t ram_slot = UINT32_MAX;
+    uint32_t layout_flags = 0;
+  };
+  PromoteSlot promote_ring_[kPromoteRing]{};
+  struct PendingPromo {
+    uint32_t layer_idx = 0;
+    uint32_t block_idx = 0;
+    uint32_t exp_id = 0;
+    bool is_draft = false;
+  };
+  std::vector<PendingPromo> pending_promos_;
+  struct VramLayerCache {
+    uint32_t block_idx = 0;
+    bool is_draft = false;
+    uint32_t capacity = 0;
+    std::vector<int32_t> slot_owner;
+    std::vector<uint32_t> slot_promo_ep;
+    std::vector<uint32_t> heat;
+    std::vector<uint32_t> last_ep;
+    std::vector<uint8_t> inflight;
+    uint32_t epoch = 0;
+    uint32_t decay_accum = 0;
+  };
+  std::vector<VramLayerCache> vram_cache_;
+  std::vector<uint32_t> promo_miss_ids_;
+  std::vector<uint8_t> promo_miss_seen_;
+  uint64_t vram_promotions_ = 0;
 
   uint64_t vram_hits_ = 0;
   uint64_t host_evals_ = 0;
