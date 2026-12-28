@@ -84,8 +84,9 @@ struct M5MoeWeights {
   // VRAM residency map for this MoE layer: int32 [512], >= 0 = slot in layer's VRAM pool, -1 = host/NVMe
   l0::Mem vram_slot_map;
   std::vector<int32_t> host_vram_slot_map;
-  // VRAM pool for hot experts of this layer: [vram_experts_per_layer][3,342,336 B]
+  // VRAM pool for hot experts of this layer: [vram_slots][3,342,336 B]
   l0::Mem vram_pool;
+  uint32_t vram_slots = 0;
 };
 
 struct M5BlockWeights {
@@ -160,6 +161,24 @@ class M5HostExpertStore {
                   cpu::Pool& pool);
   // Promote deferred warm experts (transpose W2 + pair W1) during GPU-bound windows like lm_head.
   void drain_promotions(cpu::Pool& pool);
+
+  // Pin a RAM-resident expert against LRU eviction and in-place layout mutation while the GPU
+  // copy engine asynchronously DMAs it into VRAM staging.
+  struct PinnedExpert {
+    const uint8_t* ptr = nullptr;
+    uint32_t slot = UINT32_MAX;
+    uint32_t layout_flags = 0;   // bit 0: w1_paired, bit 1: w2_transposed
+  };
+  PinnedExpert pin_slot(uint32_t moe_layer, uint32_t exp_id);
+  void unpin_slot(uint32_t slot);
+  // Detach a pinned RAM slot after its expert is promoted to VRAM, returning its 4 KiB-aligned
+  // raw buffer pointer so the evicted VRAM expert can DMA directly into it (zero RAM duplication).
+  uint8_t* detach_pinned_slot(uint32_t slot, uint32_t moe_layer, uint32_t exp_id);
+  // Publish a detached RAM slot holding a demoted VRAM expert (already in TransposedW2 or
+  // PairedW1TransposedW2 layout) into the protected LRU queue.
+  void attach_detached_slot(uint32_t slot, uint32_t moe_layer, uint32_t exp_id, bool w1_paired);
+  void release_detached_slot(uint32_t slot);
+
   void reset_stats() { ram_hits_ = nvme_misses_ = 0; }
 
   uint64_t ram_hits() const { return ram_hits_; }
@@ -188,6 +207,7 @@ class M5HostExpertStore {
   std::vector<uint32_t> free_slots_;
   enum class Layout : uint8_t { Raw, RawWarm, TransposedW2, PairedW1TransposedW2 };
   std::vector<Layout> layout_;
+  std::vector<uint8_t> pin_count_;
   std::list<std::pair<uint64_t, uint32_t>> probation_;
   std::list<std::pair<uint64_t, uint32_t>> lru_;
   std::unordered_map<uint64_t, std::list<std::pair<uint64_t, uint32_t>>::iterator> cache_map_;

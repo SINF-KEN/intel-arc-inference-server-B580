@@ -14,6 +14,7 @@
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
+#include "l0/sync_event.h"
 
 namespace {
 
@@ -545,6 +546,67 @@ void test_mxfp4_gpu(l0::Context& ctx) {
   std::print("PASS test_mxfp4_gpu_union (M1==M4 bitwise all 4 rows mixed 1/2/3/4-user sharing, max_rel={:.2e})\n",
              max_rel_u);
   check(max_rel_u < 5e-3f, "MXFP4 union GPU kernel mismatch vs CPU scalar ref");
+
+  // Verify m5_swizzle_expert_gpu over async copy_cl_ -> SyncEventPool -> imm_ matches
+  // cpu::swizzle_vram_mxfp4_expert byte-for-byte for all 3 CPU host-store layouts:
+  //   0: Raw, 2: TransposedW2, 3: PairedW1TransposedW2.
+  l0::Kernel kswiz = mod.kernel("m5_swizzle_expert_gpu");
+  kswiz.group_size(64);
+  l0::Mem d_stage(ctx, l0::MemKind::Device, EXP_B, 256);
+  l0::Mem d_swiz_out(ctx, l0::MemKind::Device, EXP_B, 256);
+  l0::CmdList copy_cl = l0::CmdList::immediate_copy(ctx);
+  l0::CmdList imm_cl = l0::CmdList::immediate_async(ctx);
+  l0::SyncEventPool evs(ctx, {&ctx}, 2);
+  std::vector<uint8_t> got_swiz(EXP_B);
+  std::vector<uint8_t> tmp_buf(W2Q + W2S);
+  for (uint32_t flags : {0u, 2u, 3u}) {
+    std::vector<uint8_t> host_exp(pool.begin(), pool.begin() + EXP_B);
+    if (flags & 2u) {
+      std::memcpy(tmp_buf.data(), host_exp.data() + W1Q + W1S, W2Q + W2S);
+      cpu::transpose_w2_mxfp4(tmp_buf.data(), tmp_buf.data() + W2Q,
+                              host_exp.data() + W1Q + W1S, host_exp.data() + W1Q + W1S + W2Q, LAT, INTER);
+    }
+    if (flags & 1u) {
+      cpu::pair_w1_mxfp4(host_exp.data(), tmp_buf.data(), LAT, INTER);
+    }
+    evs.host_reset(0);
+    evs.host_reset(1);
+    copy_cl.copy(d_stage.ptr(), host_exp.data(), EXP_B, evs.handle(0));
+    check(evs.host_wait(0, 5'000'000'000ULL), "async copy_cl_ expert transfer timed out");
+    kswiz.arg_ptr(0, d_stage.ptr());
+    kswiz.arg_ptr(1, d_swiz_out.ptr());
+    kswiz.arg(2, flags);
+    imm_cl.launch_ev(kswiz, 3072u, 1, 1, evs.handle(1));
+    check(evs.host_wait(1, 5'000'000'000ULL), "m5_swizzle_expert_gpu timed out");
+    cl.copy(got_swiz.data(), d_swiz_out.ptr(), EXP_B);
+    check(std::memcmp(got_swiz.data(), pool_swiz.data(), EXP_B) == 0,
+          "m5_swizzle_expert_gpu mismatch vs cpu::swizzle_vram_mxfp4_expert");
+  }
+  std::print("PASS test_m5_swizzle_expert_gpu (byte-exact vs CPU across Raw, TransposedW2, PairedW1TransposedW2 over async copy_cl_)\n");
+
+  // Verify m5_unswizzle_expert_gpu (VRAM -> CPU TransposedW2 & PairedW1TransposedW2) byte-for-byte
+  // and over async D2H copy_cl_ -> SyncEventPool.
+  l0::Kernel kunswiz = mod.kernel("m5_unswizzle_expert_gpu");
+  kunswiz.group_size(64);
+  for (uint32_t paired_out : {0u, 1u}) {
+    std::vector<uint8_t> ref_cpu(pool.begin(), pool.begin() + EXP_B);
+    std::memcpy(tmp_buf.data(), ref_cpu.data() + W1Q + W1S, W2Q + W2S);
+    cpu::transpose_w2_mxfp4(tmp_buf.data(), tmp_buf.data() + W2Q,
+                            ref_cpu.data() + W1Q + W1S, ref_cpu.data() + W1Q + W1S + W2Q, LAT, INTER);
+    if (paired_out) cpu::pair_w1_mxfp4(ref_cpu.data(), tmp_buf.data(), LAT, INTER);
+    evs.host_reset(0);
+    evs.host_reset(1);
+    kunswiz.arg_ptr(0, d_pool.ptr());
+    kunswiz.arg_ptr(1, d_stage.ptr());
+    kunswiz.arg(2, paired_out);
+    imm_cl.launch_ev(kunswiz, 2304u, 1, 1, evs.handle(0));
+    check(evs.host_wait(0, 5'000'000'000ULL), "m5_unswizzle_expert_gpu timed out");
+    copy_cl.copy(got_swiz.data(), d_stage.ptr(), EXP_B, evs.handle(1));
+    check(evs.host_wait(1, 5'000'000'000ULL), "async copy_cl_ D2H expert transfer timed out");
+    check(std::memcmp(got_swiz.data(), ref_cpu.data(), EXP_B) == 0,
+          "m5_unswizzle_expert_gpu mismatch vs CPU TransposedW2 / PairedW1TransposedW2");
+  }
+  std::print("PASS test_m5_unswizzle_expert_gpu (byte-exact vs CPU TransposedW2 & PairedW1TransposedW2 over async D2H)\n");
 }
 
 void test_int4(l0::Context& ctx, bool split) {

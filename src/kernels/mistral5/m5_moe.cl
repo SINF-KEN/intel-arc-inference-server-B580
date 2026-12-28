@@ -495,3 +495,169 @@ __kernel void m5_mxfp4_expert_w2_combine(__global const float* restrict y_part,
   }
   gpu_y[n] = total;
 }
+
+// Swizzles one native MXFP4 expert (3,342,336 B) on GPU from any CPU M5HostExpertStore layout
+// into the coalesced subgroup-16 VRAM pool layout (bitwise identical to cpu::swizzle_vram_mxfp4_expert):
+//   layout_flags bit 0: w1_paired (CPU pair_w1_mxfp4 4-row paired layout)
+//   layout_flags bit 1: w2_transposed (CPU transpose_w2_mxfp4 K-outer sparse layout)
+// Grid: (3072, 1, 1), WG: (64, 1, 1) -> 12,288 subgroups (6,144 W1 tiles + 6,144 W2 tiles).
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__kernel void m5_swizzle_expert_gpu(__global const uchar* restrict src,
+                                    __global uchar* restrict dst,
+                                    uint layout_flags) {
+  const uint lid = get_local_id(0);
+  const uint sgid = lid >> 4;
+  const uint lane = lid & 15u;
+  const uint sg_global = get_group_id(0) * 4u + sgid;
+  __local uchar sm[4][16][17];
+
+  if (sg_global < 6144u) {
+    const uint nt = sg_global / 24u;
+    const uint b = sg_global - nt * 24u;
+    const size_t tidx = ((size_t)(b >> 2) * 256u + nt) * 4u + (b & 3u);
+    __global const uchar* w1_q_src = src;
+    __global const uchar* w1_s_src = src + M5_W1_Q_BYTES;
+    __global uchar* w1_q_dst = dst;
+    __global uchar* w1_s_dst = dst + M5_W1_Q_BYTES;
+
+    w1_s_dst[tidx * 16u + lane] = w1_s_src[(size_t)(nt * 16u + lane) * 24u + b];
+
+    if (layout_flags & 1u) {
+      for (uint g = 0; g < 4u; ++g) {
+        __global const uchar* p = w1_q_src + (size_t)(nt * 4u + g) * 1536u + (size_t)b * 64u;
+        const uchar2 eo0 = vload2(lane, p);
+        sm[sgid][lane][g * 4u + 0u] = (uchar)((eo0.s0 & 0x0Fu) | ((eo0.s1 & 0x0Fu) << 4));
+        sm[sgid][lane][g * 4u + 1u] = (uchar)((eo0.s0 >> 4) | (eo0.s1 & 0xF0u));
+        const uchar2 eo1 = vload2(lane, p + 32u);
+        sm[sgid][lane][g * 4u + 2u] = (uchar)((eo1.s0 & 0x0Fu) | ((eo1.s1 & 0x0Fu) << 4));
+        sm[sgid][lane][g * 4u + 3u] = (uchar)((eo1.s0 >> 4) | (eo1.s1 & 0xF0u));
+      }
+    } else {
+      for (uint r = 0; r < 16u; ++r) {
+        sm[sgid][lane][r] = w1_q_src[(size_t)(nt * 16u + r) * 384u + (size_t)b * 16u + lane];
+      }
+    }
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    __global uchar* qd = w1_q_dst + tidx * 256u;
+    for (uint j = 0; j < 16u; ++j) {
+      qd[j * 16u + lane] = sm[sgid][j][lane];
+    }
+  } else {
+    const uint w2i = sg_global - 6144u;
+    const uint nt = w2i / 128u;
+    const uint b = w2i - nt * 128u;
+    const size_t tidx = (size_t)nt * 128u + b;
+    const size_t w2_q_off = (size_t)M5_W1_Q_BYTES + M5_W1_S_BYTES;
+    const size_t w2_s_off = w2_q_off + M5_W2_Q_BYTES;
+    __global const uchar* w2_q_src = src + w2_q_off;
+    __global const uchar* w2_s_src = src + w2_s_off;
+    __global uchar* w2_q_dst = dst + w2_q_off;
+    __global uchar* w2_s_dst = dst + w2_s_off;
+
+    if (layout_flags & 2u) {
+      w2_s_dst[tidx * 16u + lane] = w2_s_src[(size_t)b * 768u + nt * 16u + lane];
+      const uint jb = nt >> 1;
+      const uint is_hi = nt & 1u;
+      __global uchar* qd = w2_q_dst + tidx * 256u;
+      for (uint kb = 0; kb < 16u; ++kb) {
+        const uchar ev = w2_q_src[(size_t)(b * 32u + 2u * kb) * 384u + jb * 16u + lane];
+        const uchar od = w2_q_src[(size_t)(b * 32u + 2u * kb + 1u) * 384u + jb * 16u + lane];
+        qd[kb * 16u + lane] = is_hi ? (uchar)((ev >> 4) | (od & 0xF0u))
+                                    : (uchar)((ev & 0x0Fu) | ((od & 0x0Fu) << 4));
+      }
+    } else {
+      w2_s_dst[tidx * 16u + lane] = w2_s_src[(size_t)(nt * 16u + lane) * 128u + b];
+      for (uint r = 0; r < 16u; ++r) {
+        sm[sgid][lane][r] = w2_q_src[(size_t)(nt * 16u + r) * 2048u + (size_t)b * 16u + lane];
+      }
+      sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+      __global uchar* qd = w2_q_dst + tidx * 256u;
+      for (uint j = 0; j < 16u; ++j) {
+        qd[j * 16u + lane] = sm[sgid][j][lane];
+      }
+    }
+  }
+}
+
+// Inverse of m5_swizzle_expert_gpu: converts one GPU-swizzled VRAM expert (3,342,336 B) directly
+// into CPU M5HostExpertStore TransposedW2 (w1_paired_out=0) or PairedW1TransposedW2 (w1_paired_out=1)
+// layout so evicted VRAM experts demote cleanly back into Host RAM with zero CPU transpose/packing.
+// Grid: (2304, 1, 1), WG: (64, 1, 1) -> 9,216 subgroups (6,144 W1 tiles + 3,072 W2 tile pairs).
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__kernel void m5_unswizzle_expert_gpu(__global const uchar* restrict src,
+                                      __global uchar* restrict dst,
+                                      uint w1_paired_out) {
+  const uint lid = get_local_id(0);
+  const uint sgid = lid >> 4;
+  const uint lane = lid & 15u;
+  const uint sg_global = get_group_id(0) * 4u + sgid;
+  __local uchar sm[4][16][17];
+
+  if (sg_global < 6144u) {
+    // W1: N = 4096 (256 tiles), K = 768 (24 blocks)
+    const uint nt = sg_global / 24u;
+    const uint b = sg_global - nt * 24u;
+    const size_t tidx = ((size_t)(b >> 2) * 256u + nt) * 4u + (b & 3u);
+    __global const uchar* w1_q_src = src + tidx * 256u;
+    __global const uchar* w1_s_src = src + M5_W1_Q_BYTES;
+    __global uchar* w1_q_dst = dst;
+    __global uchar* w1_s_dst = dst + M5_W1_Q_BYTES;
+
+    w1_s_dst[(size_t)(nt * 16u + lane) * 24u + b] = w1_s_src[tidx * 16u + lane];
+
+    // Load 16x16 tile coalesced: sm[sgid][row_in_tile=lane][j] = raw W1(nt*16 + lane, b*16 + j)
+    for (uint j = 0; j < 16u; ++j) {
+      sm[sgid][lane][j] = w1_q_src[j * 16u + lane];
+    }
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (w1_paired_out) {
+      // Emit CPU pair_w1_mxfp4 layout: 4-row groups (stride 1536), 64 B per (r4, b) block
+      for (uint g = 0; g < 4u; ++g) {
+        __global uchar* p = w1_q_dst + (size_t)(nt * 4u + g) * 1536u + (size_t)b * 64u;
+        const uchar a0 = sm[sgid][g * 4u + 0u][lane];
+        const uchar c0 = sm[sgid][g * 4u + 1u][lane];
+        const uchar2 eo0 = (uchar2)((uchar)((a0 & 0x0Fu) | ((c0 & 0x0Fu) << 4)),
+                                    (uchar)((a0 >> 4) | (c0 & 0xF0u)));
+        vstore2(eo0, lane, p);
+        const uchar a1 = sm[sgid][g * 4u + 2u][lane];
+        const uchar c1 = sm[sgid][g * 4u + 3u][lane];
+        const uchar2 eo1 = (uchar2)((uchar)((a1 & 0x0Fu) | ((c1 & 0x0Fu) << 4)),
+                                    (uchar)((a1 >> 4) | (c1 & 0xF0u)));
+        vstore2(eo1, lane, p + 32u);
+      }
+    } else {
+      // Emit raw row-major W1_Q: [4096][384]
+      for (uint r = 0; r < 16u; ++r) {
+        w1_q_dst[(size_t)(nt * 16u + r) * 384u + (size_t)b * 16u + lane] = sm[sgid][r][lane];
+      }
+    }
+  } else {
+    // W2: 24 tile pairs (jb in 0..23) x 128 K-blocks (b in 0..127) = 3,072 subgroups
+    // Directly emits CPU transpose_w2_mxfp4 layout: w2_s_t [128][768], w2_q_t [4096][384].
+    const uint w2p = sg_global - 6144u;
+    const uint jb = w2p / 128u;
+    const uint b = w2p - jb * 128u;
+    const size_t tidx_lo = (size_t)(2u * jb) * 128u + b;
+    const size_t tidx_hi = (size_t)(2u * jb + 1u) * 128u + b;
+    const size_t w2_q_off = (size_t)M5_W1_Q_BYTES + M5_W1_S_BYTES;
+    const size_t w2_s_off = w2_q_off + M5_W2_Q_BYTES;
+    __global const uchar* q_lo = src + w2_q_off + tidx_lo * 256u;
+    __global const uchar* q_hi = src + w2_q_off + tidx_hi * 256u;
+    __global const uchar* s_src = src + w2_s_off;
+    __global uchar* q_dst = dst + w2_q_off;
+    __global uchar* s_dst = dst + w2_s_off;
+
+    s_dst[(size_t)b * 768u + (2u * jb) * 16u + lane] = s_src[tidx_lo * 16u + lane];
+    s_dst[(size_t)b * 768u + (2u * jb + 1u) * 16u + lane] = s_src[tidx_hi * 16u + lane];
+
+    for (uint kb = 0; kb < 16u; ++kb) {
+      const uchar a = q_lo[kb * 16u + lane];
+      const uchar c = q_hi[kb * 16u + lane];
+      q_dst[(size_t)(b * 32u + 2u * kb) * 384u + jb * 16u + lane] = (uchar)((a & 0x0Fu) | ((c & 0x0Fu) << 4));
+      q_dst[(size_t)(b * 32u + 2u * kb + 1u) * 384u + jb * 16u + lane] = (uchar)((a >> 4) | (c & 0xF0u));
+    }
+  }
+}
