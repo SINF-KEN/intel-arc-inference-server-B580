@@ -199,6 +199,13 @@ void Mistral5Engine::load_kernels() {
       k_funnel_q2_[m]->prefer_large_cache();
     }
   }
+  if (!funnel && model_.desc.vocab == 262144) {
+    mod_cand_ = std::make_unique<l0::Module>(ctx_, kernels::path("m5_candidate_262144_K64"));
+    k_cand_s1_ = std::make_unique<l0::Kernel>(mod_cand_->kernel("df_candidate_select1"));
+    k_cand_s1_->group_size(256);
+    k_cand_s2_ = std::make_unique<l0::Kernel>(mod_cand_->kernel("df_candidate_values"));
+    k_cand_s2_->group_size(256);
+  }
 }
 
 void Mistral5Engine::alloc_state() {
@@ -290,6 +297,20 @@ void Mistral5Engine::alloc_state() {
     h_funnel_ids_usm_.swap(hfi);
     l0::Mem hfv(ctx_, l0::MemKind::Host, values * sizeof(float), 64);
     h_funnel_vals_usm_.swap(hfv);
+  }
+
+  if (!funnel && d.vocab == 262144) {
+    const uint32_t chunks = d.vocab / 4096u;
+    l0::Mem cp = dev_alloc(ctx_, size_t(verify) * chunks * kTopLogits * 2u * sizeof(float));
+    cp.swap(d_cand_part_);
+    l0::Mem ci = dev_alloc(ctx_, size_t(verify) * kTopLogits * sizeof(uint32_t));
+    ci.swap(d_cand_ids_);
+    l0::Mem cv = dev_alloc(ctx_, size_t(verify) * kTopLogits * sizeof(float));
+    cv.swap(d_cand_vals_);
+    l0::Mem hci(ctx_, l0::MemKind::Host, size_t(verify) * kTopLogits * sizeof(uint32_t), 64);
+    h_cand_ids_usm_.swap(hci);
+    l0::Mem hcv(ctx_, l0::MemKind::Host, size_t(verify) * kTopLogits * sizeof(float), 64);
+    h_cand_vals_usm_.swap(hcv);
   }
 
   cpu_rows_.resize(capacity_);
@@ -691,6 +712,7 @@ void Mistral5Engine::reset() {
   funnel_scores_valid_ = false;
   prefetched_row_ = -1;
   draft_cands_valid_ = false;
+  top_logits_valid_ = false;
 }
 
 void Mistral5Engine::linear(const loader::M5Linear& lin, const void* x, void* out, uint32_t rows, bool split,
@@ -1329,8 +1351,8 @@ void Mistral5Engine::forward(std::span<const uint32_t> ids, bool prompt, bool he
   steps_ += rows;
 }
 
-uint32_t Mistral5Engine::step(uint32_t token_id) {
-  forward({&token_id, 1}, false, true);
+uint32_t Mistral5Engine::step(uint32_t token_id, bool prefetch_sample) {
+  forward({&token_id, 1}, false, true, prefetch_sample);
   return pending_;
 }
 
@@ -1412,7 +1434,7 @@ std::vector<uint32_t> Mistral5Engine::verify_burst(std::vector<uint32_t>& ids, c
   for (;; ++keep) {
     logit_row_ = keep - 1;
     if (sample) {
-      if (!model_.plan.options.funnel_head && keep < ids.size()) {
+      if (!model_.plan.options.funnel_head && !top_logits_valid_ && keep < ids.size()) {
         const uint32_t next_slot = keep & 1u;
         trace_copy(h_logits_usm_[next_slot].ptr(),
                    d_logits_f32_.as<float>() + size_t(keep) * vocab(),

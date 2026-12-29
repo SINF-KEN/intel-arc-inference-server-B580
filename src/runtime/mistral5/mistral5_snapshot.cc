@@ -62,6 +62,7 @@ void Mistral5Engine::load_state(const void* host, uint32_t pos) {
   transfer_state(const_cast<void*>(host), true);
   pos_ = pos;
   verifying_ = false;
+  top_logits_valid_ = false;
 }
 
 void Mistral5Engine::save_kv(uint32_t begin, uint32_t end, void* host) {
@@ -90,6 +91,7 @@ void Mistral5Engine::load_head(const void* host) {
   prefetched_row_ = 0;
   prefetched_slot_ = 0;
   draft_cands_valid_ = false;
+  top_logits_valid_ = false;
   funnel_scores_valid_ = false;
   std::memcpy(&pending_, static_cast<const float*>(host) + vocab(), sizeof(pending_));
 }

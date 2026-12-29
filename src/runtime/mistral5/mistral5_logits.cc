@@ -30,6 +30,7 @@ double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draf
   trace_block_ = -1;
   prefetched_row_ = -1;
   draft_cands_valid_ = false;
+  top_logits_valid_ = false;
   const bool draft_q2 = is_draft && rows == 1 && !model_.plan.options.funnel_head && model_.draft_head.q2_weight.ptr();
   common::chrome_trace::ScopedSpan log_sp(
       common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "lm_head",
@@ -199,8 +200,22 @@ double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draf
   // single row's 1 KiB of winners before the existing argmax wait.
   if (check_draft)
     trace_copy(h_stepA_usm_.ptr(), d_arg_vals_.ptr(), kArgmaxGroups * sizeof(float), "copy_draft_scores_d2h");
-  if (prefetch_sample)
+  const bool use_top_cands = prefetch_sample && k_cand_s1_ != nullptr && rows <= max_drafts() + 1;
+  if (use_top_cands) {
+    k_cand_s1_->arg_ptr(0, d_logits_f32_.ptr());
+    k_cand_s1_->arg_ptr(1, d_cand_part_.ptr());
+    trace_launch(*k_cand_s1_, vocab() / 4096u, rows, 1, "lm_head", "m5_cand_s1", rows);
+    k_cand_s2_->arg_ptr(0, d_cand_part_.ptr());
+    k_cand_s2_->arg_ptr(1, d_cand_ids_.ptr());
+    k_cand_s2_->arg_ptr(2, d_cand_vals_.ptr());
+    trace_launch(*k_cand_s2_, rows, 1, 1, "lm_head", "m5_cand_s2", rows);
+    trace_copy(h_cand_ids_usm_.ptr(), d_cand_ids_.ptr(), size_t(rows) * kTopLogits * sizeof(uint32_t),
+               "copy_cand_ids_d2h");
+    trace_copy(h_cand_vals_usm_.ptr(), d_cand_vals_.ptr(), size_t(rows) * kTopLogits * sizeof(float),
+               "copy_cand_vals_d2h");
+  } else if (prefetch_sample) {
     trace_copy(h_logits_usm_[0].ptr(), d_logits_f32_.ptr(), size_t(vocab()) * sizeof(float), "copy_logits_d2h");
+  }
   // Overlap deferred W2 transpose + W1 pairing and pinned Host USM VRAM<->RAM staging copies
   // with the 1.8 ms GPU lm_head tail, stopping before lm_head finishes so promotions never stall the GPU.
   model_.host_experts.drain_promotions(*cpu_pool_);
@@ -213,7 +228,9 @@ double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draf
     imm_.host_synchronize();
   }
   trace_drain();
-  if (prefetch_sample) {
+  if (use_top_cands) {
+    top_logits_valid_ = true;
+  } else if (prefetch_sample) {
     prefetched_row_ = 0;
     prefetched_slot_ = 0;
   }

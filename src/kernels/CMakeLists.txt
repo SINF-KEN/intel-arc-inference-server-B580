@@ -8775,6 +8775,9 @@ foreach(MM 1 2 3 4)
                    DEFINES M=${MM} K=3072 N=262144 GEMV_KMAJOR=1 GEMV_KMAJOR_B=4 GEMV_AHEAD=2)
   add_dependencies(m5_kernels kernel_m5_funnel_q2_M${MM})
 endforeach()
+add_ocloc_kernel(m5_candidate_262144_K64 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/dflash/df_candidate.cl
+                 DEFINES R=7 N=262144 USED=262144 C=64)
+add_dependencies(m5_kernels kernel_m5_candidate_262144_K64)
 # ==== Mistral 5 (NemoChonk) ========================================= (end) ====
 
 # ==== Extra kernel forms ====
