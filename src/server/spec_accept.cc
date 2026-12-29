@@ -650,6 +650,59 @@ bool top_rows_usable(const Sampling& s, uint32_t cover) {
          s.top_k <= cover;
 }
 
+bool top_rows_usable_p(const Sampling& s, uint32_t cover) {
+  if (top_rows_usable(s, cover)) return true;
+  return s.top_k == 0 && (s.top_p < 1.0f || s.min_p > 0.0f) && s.repetition_penalty >= 1.0f &&
+         s.presence_penalty >= 0.0f && s.frequency_penalty >= 0.0f;
+}
+
+std::optional<FilteredProbs> filter_top_p(const TopRows& p, uint32_t i, uint32_t vocab_used,
+                                          const Sampling& s, std::span<const uint32_t> tail) {
+  if (top_rows_usable(s, p.cover)) return filter_top_penalised(p, i, vocab_used, s, tail);
+  if (!top_rows_usable_p(s, p.cover)) return std::nullopt;
+  const uint32_t* ids = p.ids + size_t(i) * p.c;
+  const float* logits = p.logits + size_t(i) * p.c;
+  const std::optional<grammar::Row> mask = grammar_row(s, tail);
+  if (mask) {
+    if (const auto only = mask->forced_single(); only && *only < vocab_used) {
+      return FilteredProbs{{*only}, {1.0}, 1.0};
+    }
+  }
+  std::vector<float> pen;
+  const bool penalised = penalise_top(ids, logits, p.c, s, tail, pen);
+  std::vector<uint32_t> banned, only;
+  if (s.banned) banned = *s.banned;
+  if (s.header_rules && s.header_rules->row(*s.seen, tail, banned, only)) return std::nullopt;
+  const auto allows = [&](uint32_t id) {
+    return std::ranges::find(banned, id) == banned.end() && (!mask || mask->allows(id));
+  };
+  const float* values = penalised ? pen.data() : logits;
+  std::vector<float> raw;
+  raw.reserve(p.c);
+  for (uint32_t c = 0; c < p.c; ++c)
+    if (ids[c] < vocab_used) raw.push_back(logits[c]);
+  const bool every = raw.size() < p.cover;
+  float bound = -std::numeric_limits<float>::infinity();
+  if (!every) {
+    std::nth_element(raw.begin(), raw.begin() + (p.cover - 1), raw.end(), std::greater<float>());
+    bound = raw[p.cover - 1];
+  }
+  std::vector<uint32_t> above_ids;
+  std::vector<float> above;
+  above_ids.reserve(p.c);
+  above.reserve(p.c);
+  for (uint32_t c = 0; c < p.c; ++c) {
+    if (ids[c] >= vocab_used || !allows(ids[c])) continue;
+    if (every || values[c] > bound) {
+      above_ids.push_back(ids[c]);
+      above.push_back(values[c]);
+    }
+  }
+  if (every) return above_ids.empty() ? std::nullopt : std::optional<FilteredProbs>(filter_values(above_ids.data(), above.data(), static_cast<uint32_t>(above_ids.size()), vocab_used, s, true));
+  const uint32_t missing = vocab_used > above_ids.size() ? vocab_used - static_cast<uint32_t>(above_ids.size()) : 0u;
+  return certain_cut(above_ids, above, bound, missing, vocab_used, s);
+}
+
 std::optional<FilteredProbs> filter_top_penalised(const TopRows& p, uint32_t i, uint32_t vocab_used,
                                                   const Sampling& s, std::span<const uint32_t> tail) {
   if (!top_rows_usable(s, p.cover))

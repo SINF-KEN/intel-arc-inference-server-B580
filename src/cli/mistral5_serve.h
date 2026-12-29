@@ -117,7 +117,7 @@ struct Mistral5EngineAdapter : server::EngineIface {
   uint32_t step(const server::Sampling& s) override {
     settle_first(s);
     const uint32_t out = pending_;
-    eng.step(out);
+    eng.step(out, !s.greedy || s.penalised() || s.banning() || vocab_used_ != eng.vocab());
     pending_ = next_token(s, {&out, 1});
     return out;
   }
@@ -202,6 +202,13 @@ struct Mistral5EngineAdapter : server::EngineIface {
           return server::draw(server::filter_top(cids, cvals, nc, vocab_used_, ds, tail), n);
         }
       }
+    }
+    if (uint32_t row_idx = 0;
+        eng.top_logits_ready(row_idx) && server::top_rows_usable_p(s, runtime::mistral5::Mistral5Engine::kTopLogits)) {
+      const server::TopRows top{eng.top_cand_ids(), eng.top_cand_vals(),
+                                runtime::mistral5::Mistral5Engine::kTopLogits,
+                                runtime::mistral5::Mistral5Engine::kTopLogits};
+      if (auto f = server::filter_top_p(top, row_idx, vocab_used_, s, tail)) return server::draw(*f, n);
     }
     return server::draw(server::filter_probs(eng.read_logits(), vocab_used_, s, tail), n);
   }

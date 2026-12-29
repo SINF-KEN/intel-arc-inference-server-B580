@@ -1479,6 +1479,57 @@ int main() {
                ref_filter(flat.data(), uint32_t(flat.size()), sf, {}));
     ++cases;
   }
-  std::printf("spec_accept_test: %d/19 cases passed\n", cases);
-  return cases == 19 ? 0 : 1;
+
+  // 20. filter_top_p with top_k == 0 (Mistral 5 default server sampling: T=0.7, top_p=0.95, presence_penalty=0.5).
+  {
+    constexpr uint32_t V = 262144, C = 64;
+    std::mt19937 g(2026);
+    std::normal_distribution<float> bg(-6.0f, 2.0f);
+    std::vector<float> peaked(V);
+    for (float& x : peaked) x = bg(g);
+    for (uint32_t i = 0; i < 32; ++i) peaked[i * 7919u % V] = 15.0f - 0.4f * float(i);
+    std::vector<uint32_t> ord(V);
+    std::iota(ord.begin(), ord.end(), 0u);
+    std::partial_sort(ord.begin(), ord.begin() + C, ord.end(), [&](uint32_t a, uint32_t b) {
+      return peaked[a] > peaked[b] || (peaked[a] == peaked[b] && a < b);
+    });
+    std::vector<uint32_t> cids(ord.begin(), ord.begin() + C);
+    std::vector<float> cvals(C);
+    for (uint32_t i = 0; i < C; ++i) cvals[i] = peaked[cids[i]];
+    const server::TopRows top{cids.data(), cvals.data(), C, C};
+
+    server::SeenIds seen;
+    for (uint32_t i = 0; i < 8; ++i) seen.add_output(i * 7919u % V);
+    const uint32_t tail[] = {0u, 7919u};
+
+    Sampling s;
+    s.greedy = false;
+    s.temperature = 0.7f;
+    s.top_k = 0;
+    s.top_p = 0.95f;
+    s.presence_penalty = 0.5f;
+    s.seen = &seen;
+    CHECK(!server::top_rows_usable(s, C));
+    CHECK(server::top_rows_usable_p(s, C));
+    const auto got = server::filter_top_p(top, 0, V, s, tail);
+    CHECK(got.has_value());
+    const auto want = server::filter_probs(peaked.data(), V, s, tail);
+    CHECK(got->ids == want.ids);
+    for (uint64_t k = 0; k < 40; ++k) CHECK_EQ(server::draw(*got, {k + 500, 11}), server::draw(want, {k + 500, 11}));
+
+    // Flat row: certain_cut cannot rule out the tail, so filter_top_p must return nullopt for exact fallback.
+    std::vector<uint32_t> fids(C);
+    std::vector<float> fvals(C, 0.0f);
+    std::iota(fids.begin(), fids.end(), 0u);
+    const server::TopRows ftop{fids.data(), fvals.data(), C, C};
+    Sampling sf;
+    sf.greedy = false;
+    sf.temperature = 1.0f;
+    sf.top_k = 0;
+    sf.top_p = 0.95f;
+    CHECK(!server::filter_top_p(ftop, 0, V, sf, {}).has_value());
+    ++cases;
+  }
+  std::printf("spec_accept_test: %d/20 cases passed\n", cases);
+  return cases == 20 ? 0 : 1;
 }

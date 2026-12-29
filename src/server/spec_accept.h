@@ -68,6 +68,10 @@ bool top_rows_exact(const Sampling& s, uint32_t cover);
 // There a row is decided on its candidates where filter_top_penalised says so, and that row alone is read whole where
 // it does not. A penalty that can raise a logit (a negative one, repetition below 1): the whole rows.
 bool top_rows_usable(const Sampling& s, uint32_t cover);
+// Extended usability check that also accepts top_k == 0 when top_p < 1.0 or min_p > 0.0 (and penalties
+// only lower logits): filter_top_p decides the row from the candidates whenever top_p's cut is certain
+// against the worst-case tail bound, returning std::nullopt to fall back to the whole row otherwise.
+bool top_rows_usable_p(const Sampling& s, uint32_t cover);
 // filter_probs over row i of the candidate rows with the request's penalties over `tail` (filter_probs' tail), put on
 // the candidates by the same fp32 operations (filter_top with a tail): the same ids, probabilities and mass as
 // filter_probs over the penalised whole row wherever the row's top-k penalised candidates all sit above its cover-th
@@ -80,6 +84,9 @@ bool top_rows_usable(const Sampling& s, uint32_t cover);
 // where none holds: the whole row decides. top_rows_usable must hold.
 std::optional<FilteredProbs> filter_top_penalised(const TopRows& p, uint32_t i, uint32_t vocab_used,
                                                   const Sampling& s, std::span<const uint32_t> tail);
+// Like filter_top_penalised, additionally handling top_k == 0 when top_rows_usable_p holds.
+std::optional<FilteredProbs> filter_top_p(const TopRows& p, uint32_t i, uint32_t vocab_used,
+                                          const Sampling& s, std::span<const uint32_t> tail);
 // Row i of the rows the candidates stand for, whole on the host ([vocab] logits): a row filter_top_penalised cannot
 // decide.
 using WholeRow = std::function_ref<const float*(uint32_t i)>;
