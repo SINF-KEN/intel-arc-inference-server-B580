@@ -122,8 +122,9 @@ void Mistral5Engine::load_kernels() {
   k_wide_write_->group_size(256);
   k_wide_write_read_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_wide_write_read_norm"));
   k_wide_write_read_->group_size(256);
-  k_shortcut_gate_down_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_shortcut_gate_down"));
-  k_shortcut_gate_down_->group_size(256);
+  k_gate_down_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_gate_down"));
+  k_gate_down_->group_size(64);
+  k_gate_down_->prefer_large_cache();
   k_shortcut_up_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_shortcut_up"));
   k_shortcut_up_->group_size(256);
   k_rmsnorm_add_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_rmsnorm_f32_add"));
@@ -249,7 +250,7 @@ void Mistral5Engine::alloc_state() {
   {
     const size_t max_b = size_t(capacity_) * d.top_k;
     const size_t stride_u32 = (max_b + 63u) & ~size_t(63u);
-    const size_t meta_bytes = (64u + 2u * stride_u32 + 4u * stride_u32) * sizeof(uint32_t);
+    const size_t meta_bytes = (64u + 6u * stride_u32 + 64u * stride_u32) * sizeof(uint32_t);
     l0::Mem um = dev_alloc(ctx_, meta_bytes);
     um.swap(d_vram_union_meta_);
   }
@@ -922,27 +923,25 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
 
   const auto& read = draft ? bw.attn_conn.read_logit : m.shortcut_read_logit;
   auto shortcut_gate_down = [&] {
-    auto& k = *k_shortcut_gate_down_;
+    read_norm(read, m.shortcut_norm_w, d_h_shortcut_.ptr(), rows, "m5_shortcut_read_norm");
+    auto& k = *k_gate_down_;
     const bool bf16 = !model_.plan.options.int8_gate;
     const uint32_t gate_bits = bf16 ? 16u : (m.gate_i8.kind == model::M5DenseWeights::Int4 ? 4u : 8u);
     const uint32_t down_bits = m.down_proj.kind == model::M5DenseWeights::Int4 ? 4u : 8u;
-    const uint32_t gate_groups = bf16 ? d.num_experts / 16u : m.gate_i8.N / 64u;
-    const uint32_t down_groups = m.down_proj.N / 64u;
-    k.arg_ptr(0, d_streams_.ptr());
-    k.arg_ptr(1, read.ptr());
-    k.arg_ptr(2, m.shortcut_norm_w.ptr());
-    k.arg_ptr(3, (bf16 ? m.gate.weight : m.gate_i8.weight).ptr());
-    k.arg_ptr(4, bf16 ? read.ptr() : m.gate_i8.scales.ptr());
-    k.arg_ptr(5, m.down_proj.weight.ptr());
-    k.arg_ptr(6, m.down_proj.scales.ptr());
-    k.arg_ptr(7, d_route_logits_.ptr());
-    k.arg_ptr(8, latent);
-    k.arg_ptr(9, d_latent_bf16_.ptr());
-    k.arg(10, d.norm_eps);
-    k.arg(11, rows);
-    k.arg(12, gate_bits);
-    k.arg(13, down_bits);
-    trace_launch(k, gate_groups + down_groups, cdiv(rows, 4), 1, "moe", "m5_shortcut_gate_down", rows);
+    const uint32_t gate_groups = bf16 ? d.num_experts / 4u : m.gate_i8.N / 16u;
+    const uint32_t down_groups = m.down_proj.N / 16u;
+    k.arg_ptr(0, d_h_shortcut_.ptr());
+    k.arg_ptr(1, (bf16 ? m.gate.weight : m.gate_i8.weight).ptr());
+    k.arg_ptr(2, bf16 ? read.ptr() : m.gate_i8.scales.ptr());
+    k.arg_ptr(3, m.down_proj.weight.ptr());
+    k.arg_ptr(4, m.down_proj.scales.ptr());
+    k.arg_ptr(5, d_route_logits_.ptr());
+    k.arg_ptr(6, latent);
+    k.arg_ptr(7, d_latent_bf16_.ptr());
+    k.arg(8, rows);
+    k.arg(9, gate_bits);
+    k.arg(10, down_bits);
+    trace_launch(k, gate_groups + down_groups, cdiv(rows, 4), 1, "moe", "m5_gate_down", rows);
   };
   auto shortcut_up = [&] {
     auto& k = *k_shortcut_up_;
@@ -1000,7 +999,7 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
       }
 
       // Alias y_part [rows * 10 * 768 f32] inside d_qkvg_f32_ (dead after run_mixer);
-      // union metadata lives in dedicated d_vram_union_meta_ so M=1 fuses it into m5_route.
+      // union metadata + compact W1->W2 non-zero block masks live in d_vram_union_meta_.
       auto* scratch_bytes = d_qkvg_f32_.as<uint8_t>();
       const size_t max_batches = size_t(rows) * d.top_k;
       const size_t stride_u32 = (size_t(capacity_) * d.top_k + 63u) & ~size_t(63u);
@@ -1008,6 +1007,7 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
       auto* d_bvslot = d_nb + 64;
       auto* d_bcnt = d_bvslot + stride_u32;
       auto* d_brs = d_bcnt + stride_u32;
+      auto* d_bnz = reinterpret_cast<uint16_t*>(d_brs + 4 * stride_u32);
 
       if (rows > 1) {
         k_vram_union_->arg_ptr(0, ids);
@@ -1028,6 +1028,7 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
       k_exp_w1_->arg_ptr(5, m.vram_pool.ptr());
       k_exp_w1_->arg_ptr(6, d_exp_h_bf16_.ptr());
       k_exp_w1_->arg(7, d.clamp_scale);
+      k_exp_w1_->arg_ptr(8, d_bnz);
       trace_launch(*k_exp_w1_, d.expert_inter / 64, uint32_t(max_batches), 1, "moe_vram", "m5_mxfp4_expert_w1", rows);
 
       k_exp_w2_->arg_ptr(0, d_exp_h_bf16_.ptr());
@@ -1037,6 +1038,7 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
       k_exp_w2_->arg_ptr(4, d_brs);
       k_exp_w2_->arg_ptr(5, m.vram_pool.ptr());
       k_exp_w2_->arg_ptr(6, scratch_bytes);
+      k_exp_w2_->arg_ptr(7, d_bnz);
       trace_launch(*k_exp_w2_, d.expert_latent / 16, uint32_t(max_batches), 1, "moe_vram", "m5_mxfp4_expert_w2", rows);
 
       k_exp_w2_combine_->arg_ptr(0, scratch_bytes);

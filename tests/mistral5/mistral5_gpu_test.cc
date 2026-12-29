@@ -483,6 +483,7 @@ void test_mxfp4_gpu(l0::Context& ctx) {
   l0::Mem d_bv(ctx, l0::MemKind::Device, R * TOPK * 4, 256);
   l0::Mem d_bc(ctx, l0::MemKind::Device, R * TOPK * 4, 256);
   l0::Mem d_brs(ctx, l0::MemKind::Device, R * TOPK * 4 * 4, 256);
+  l0::Mem d_bnz(ctx, l0::MemKind::Device, R * TOPK * 128 * 2, 256);
 
   auto run_union = [&](uint32_t rows, const uint16_t* xp, const uint32_t* idp, const float* wp,
                        std::vector<float>& out) {
@@ -507,6 +508,7 @@ void test_mxfp4_gpu(l0::Context& ctx) {
     kw1u.arg_ptr(5, d_pool.ptr());
     kw1u.arg_ptr(6, d_h4.ptr());
     kw1u.arg(7, 16.0f);
+    kw1u.arg_ptr(8, d_bnz.ptr());
     cl.launch(kw1u, INTER / 64, rows * TOPK);
 
     kw2u.arg_ptr(0, d_h4.ptr());
@@ -516,6 +518,7 @@ void test_mxfp4_gpu(l0::Context& ctx) {
     kw2u.arg_ptr(4, d_brs.ptr());
     kw2u.arg_ptr(5, d_pool.ptr());
     kw2u.arg_ptr(6, d_yp4.ptr());
+    kw2u.arg_ptr(7, d_bnz.ptr());
     cl.launch(kw2u, LAT / 16, rows * TOPK);
 
     kw2c.arg_ptr(0, d_yp4.ptr());
@@ -757,14 +760,14 @@ void test_shortcut_fused(l0::Context& ctx) {
   kf.arg_ptr(0, d_lat_ref.ptr()); kf.arg_ptr(1, d_lat16_ref.ptr()); kf.arg(2, R * LAT);
   cl.launch(kf, (R * LAT + 255) / 256);
 
-  // Fused m5_shortcut_gate_down (4 rows/WG, WG=256)
-  auto kgd = mod_w.kernel("m5_shortcut_gate_down");
-  kgd.group_size(256);
-  kgd.arg_ptr(0, d_st.ptr()); kgd.arg_ptr(1, d_rd.ptr()); kgd.arg_ptr(2, d_nd.ptr());
-  kgd.arg_ptr(3, d_wg.ptr()); kgd.arg_ptr(4, d_rd.ptr()); kgd.arg_ptr(5, d_wd.ptr());
-  kgd.arg_ptr(6, d_sd.ptr()); kgd.arg_ptr(7, d_log.ptr()); kgd.arg_ptr(8, d_lat.ptr());
-  kgd.arg_ptr(9, d_lat16.ptr()); kgd.arg(10, 1e-5f); kgd.arg(11, R); kgd.arg(12, 16u); kgd.arg(13, 4u);
-  cl.launch(kgd, 32 + 12, (R + 3) / 4);
+  // Zero-SLM fused m5_gate_down (WG=64, 176 WGs reading d_h from L1/L2)
+  auto kgd = mod_w.kernel("m5_gate_down");
+  kgd.group_size(64);
+  kgd.arg_ptr(0, d_h.ptr()); kgd.arg_ptr(1, d_wg.ptr()); kgd.arg_ptr(2, d_rd.ptr());
+  kgd.arg_ptr(3, d_wd.ptr()); kgd.arg_ptr(4, d_sd.ptr()); kgd.arg_ptr(5, d_log.ptr());
+  kgd.arg_ptr(6, d_lat.ptr()); kgd.arg_ptr(7, d_lat16.ptr()); kgd.arg(8, R);
+  kgd.arg(9, 16u); kgd.arg(10, 4u);
+  cl.launch(kgd, 128 + 48, (R + 3) / 4);
 
   std::vector<float> ref_log(R * E), out_log(R * E), ref_lat(R * LAT), out_lat(R * LAT);
   std::vector<uint16_t> ref_lat16(R * LAT), out_lat16(R * LAT);

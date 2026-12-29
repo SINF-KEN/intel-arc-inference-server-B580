@@ -41,7 +41,7 @@ inline float e2m1_hi_h14(uchar byte) {
   return (float)as_half((ushort)(((u & 0x80u) << 8) | ((u & 0x70u) << 5)));
 }
 
-inline uint ctz16(uint m) {
+inline uint ctz32(uint m) {
   return 31u - clz(m & (0u - m));
 }
 
@@ -184,6 +184,8 @@ __kernel void m5_vram_union(__global const uint* restrict topk_ids,
 
 // Batched VRAM MXFP4 W1 + clamped_relu2: loads each active expert's W1 weights once for up to
 // 4 rows routed to that expert, preserving exact per-row FMA order across all row counts.
+// Also emits compact per-block 16-bit non-zero pair masks `batch_nz_mask[bi][128]` (zero atomics!)
+// so W2 skips empty 32-neuron blocks without touching h_buf.
 // Grid: (4096 / 64 = 64, rows * 10, 1), WG: (64, 1, 1).
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(64, 1, 1)))
@@ -194,7 +196,8 @@ __kernel void m5_mxfp4_expert_w1_union(__global const ushort* restrict x_lat,
                                        __global const uint* restrict batch_rs,
                                        __global const uchar* restrict vram_pool,
                                        __global ushort* restrict h_buf,
-                                       float clamp_scale) {
+                                       float clamp_scale,
+                                       __global ushort* restrict batch_nz_mask) {
   const uint bi = get_group_id(1);
   if (bi >= num_batches[0]) return;
 
@@ -289,29 +292,41 @@ __kernel void m5_mxfp4_expert_w1_union(__global const ushort* restrict x_lat,
 #undef M5_W1_LOAD_X
 #undef M5_W1_TIDX
 
-#define M5_STORE_ACT(SUM, RS)                                                                     \
+#define M5_STORE_ACT(SUM, RS, OUT_VAR)                                                            \
   do {                                                                                            \
     ushort out_h = (ushort)0;                                                                     \
     if ((SUM) > 0.0f) {                                                                           \
       const float c = bf16f(rne_bf16(clamp_scale * tanh((SUM) / clamp_scale)));                   \
       if (c > 0.0f) out_h = rne_bf16(c * c);                                                      \
     }                                                                                             \
+    (OUT_VAR) = out_h;                                                                            \
     const uint r = (RS) >> 4;                                                                     \
     const uint sl = (RS) & 15u;                                                                   \
     h_buf[((size_t)r * M5_TOPK + sl) * M5_INTER + n] = out_h;                                     \
   } while (0)
 
-  M5_STORE_ACT(s0, rs0);
-  if (cnt > 1u) M5_STORE_ACT(s1, rs1);
-  if (cnt > 2u) M5_STORE_ACT(s2, rs2);
-  if (cnt > 3u) M5_STORE_ACT(s3, rs3);
+  ushort oh0 = (ushort)0, oh1 = (ushort)0, oh2 = (ushort)0, oh3 = (ushort)0;
+  M5_STORE_ACT(s0, rs0, oh0);
+  if (cnt > 1u) M5_STORE_ACT(s1, rs1, oh1);
+  if (cnt > 2u) M5_STORE_ACT(s2, rs2, oh2);
+  if (cnt > 3u) M5_STORE_ACT(s3, rs3, oh3);
 #undef M5_STORE_ACT
+
+  // Pack 16-bit non-zero pair masks for the two 32-neuron W2 blocks owned by this WG (zero atomics).
+  const uint nz = ((uint)(oh0 | oh1 | oh2 | oh3) & 0x7FFFu) != 0u ? 1u : 0u;
+  const uint pair_nz = nz | intel_sub_group_shuffle_xor(nz, 1u);
+  const uint half_mask = sub_group_reduce_add(((lane & 1u) == 0u && pair_nz != 0u) ? (1u << (lane >> 1)) : 0u);
+  __local uint sm_mask[4];
+  if (lane == 0u) sm_mask[sgid] = half_mask;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (lid == 0u) batch_nz_mask[(size_t)bi * 128u + 2u * get_group_id(0)] = (ushort)(sm_mask[0] | (sm_mask[1] << 8));
+  if (lid == 1u) batch_nz_mask[(size_t)bi * 128u + 2u * get_group_id(0) + 1u] = (ushort)(sm_mask[2] | (sm_mask[3] << 8));
 }
 
-// Parallel batched VRAM MXFP4 W2: launches (48, rows * 10, 1) so every active VRAM expert runs
-// across 48 WGs in parallel (6-10x higher GPU occupancy than serial slot looping) while sharing
-// W2 weights across up to 4 rows hitting the same expert. Emits per-(row, slot) partial [768]
-// outputs into y_part for exact slot-ordered combine in m5_mxfp4_expert_w2_combine.
+// Parallel batched VRAM MXFP4 W2: consumes compact batch_nz_mask from W1 to skip all empty
+// 32-neuron blocks without touching h_buf, reading N-major W2 tiles ([nt][b]) with coalesced
+// hardware block I/O. Bitwise identical to dense scan.
+// Grid: (48, rows * 10, 1), WG: (64, 1, 1).
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(64, 1, 1)))
 __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
@@ -320,7 +335,8 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
                                        __global const uint* restrict batch_cnt,
                                        __global const uint* restrict batch_rs,
                                        __global const uchar* restrict vram_pool,
-                                       __global float* restrict y_part) {
+                                       __global float* restrict y_part,
+                                       __global const ushort* restrict batch_nz_mask) {
   const uint bi = get_group_id(1);
   if (bi >= num_batches[0]) return;
 
@@ -333,18 +349,21 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
 
   const uint lid = get_local_id(0);
   const uint sgid = lid >> 4;
-  const uint lane = lid & 15;
+  const uint lane = lid & 15u;
   const uint nt = get_group_id(0);
   const uint n = nt * 16u + lane;
 
   const uint b_start = sgid * 32u;
-  const uint b_end = b_start + 32u;
+  // Load all 32 block masks for this subgroup in one 64B coalesced read.
+  const ushort2 m2 = intel_sub_group_block_read_us2(batch_nz_mask + (size_t)bi * 128u + b_start);
+  uint act = sub_group_reduce_add((m2.s0 ? (1u << lane) : 0u) | (m2.s1 ? (1u << (16u + lane)) : 0u));
+
   const size_t w2_q_off = (size_t)M5_W1_Q_BYTES + M5_W1_S_BYTES;
   const size_t w2_s_off = w2_q_off + M5_W2_Q_BYTES;
-
+  // N-major W2 layout: tidx(nt, b) = nt * 128 + b preserves GDDR6 row-buffer locality across consecutive b.
   __global const uchar* base = vram_pool + (size_t)vslot * M5_EXP_BYTES;
-  __global const uchar* q_tile = base + w2_q_off + (size_t)nt * 128 * 256;
-  __global const uchar* s_tile = base + w2_s_off + (size_t)nt * 128 * 16;
+  __global const uchar* q_tile = base + w2_q_off + (size_t)nt * 128u * 256u;
+  __global const uchar* s_tile = base + w2_s_off + (size_t)nt * 128u * 16u;
 
   const size_t idx0 = (size_t)(rs0 >> 4) * M5_TOPK + (rs0 & 15u);
   const size_t idx1 = (size_t)(rs1 >> 4) * M5_TOPK + (rs1 & 15u);
@@ -358,7 +377,7 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
 
   float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
 
-#define M5_W2_LOAD_RAW(R) const uint hp##R = h##R##u[b * 16u + lane];
+#define M5_W2_LOAD_RAW(R, BLK) const uint hp##R = intel_sub_group_block_read(h##R##u + (BLK) * 16u);
 #define M5_W2_UNPACK_H(R)                                                               \
   const float he##R = 16384.0f * bf16f((ushort)(hp##R & 0xFFFFu));                      \
   const float ho##R = 16384.0f * bf16f((ushort)(hp##R >> 16));
@@ -372,16 +391,21 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
     BODY(J)                                                                             \
   }
 #define M5_W2_B(BY, J, BODY) if ((mask >> (J)) & 1u) M5_W2_APPLY(BY, J, BODY)
-#define M5_W2_LOOP(DECL_U, LOAD_RAW, NZ_EXPR, UNPACK_H, DECL_BLK, BODY, ACC_P)          \
+#define M5_W2_MASK_OF(REL) \
+  ((REL) < 16u ? (uint)sub_group_broadcast(m2.s0, (REL)) : (uint)sub_group_broadcast(m2.s1, (REL) - 16u))
+
+#define M5_W2_LOOP(DECL_U, LOAD_RAW, UNPACK_H, DECL_BLK, BODY, ACC_P)                   \
   {                                                                                     \
     DECL_U                                                                              \
-    for (uint b = b_start; b < b_end; ++b) {                                            \
-      LOAD_RAW                                                                          \
-      uint mask = sub_group_reduce_add(((NZ_EXPR) & 0x7FFF7FFFu) ? (1u << lane) : 0u);  \
-      if (mask == 0u) continue;                                                         \
+    while (act != 0u) {                                                                 \
+      const uint rel = ctz32(act);                                                      \
+      act &= act - 1u;                                                                  \
+      const uint b = b_start + rel;                                                     \
+      uint mask = M5_W2_MASK_OF(rel);                                                   \
+      LOAD_RAW(b)                                                                       \
       UNPACK_H                                                                          \
-      __global const uchar* qb = q_tile + (size_t)b * 256;                              \
-      const float sc = ue8m0_f32(s_tile[(size_t)b * 16u + lane]);                     \
+      __global const uchar* qb = q_tile + (size_t)b * 256u;                             \
+      const float sc = ue8m0_f32(intel_sub_group_block_read_uc(s_tile + (size_t)b * 16u)); \
       DECL_BLK                                                                          \
       if (popcount(mask) >= 4u) {                                                       \
         const uchar16 qv = intel_sub_group_block_read_uc16(qb);                         \
@@ -395,9 +419,9 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
         M5_W2_B(qv.se, 14, BODY) M5_W2_B(qv.sf, 15, BODY)                               \
       } else {                                                                          \
         while (mask) {                                                                  \
-          const uint j = ctz16(mask);                                                   \
+          const uint j = ctz32(mask);                                                   \
           mask &= mask - 1u;                                                            \
-          const uchar byte = qb[j * 16 + lane];                                         \
+          const uchar byte = intel_sub_group_block_read_uc(qb + j * 16u);               \
           M5_W2_APPLY(byte, j, BODY)                                                    \
         }                                                                               \
       }                                                                                 \
@@ -409,24 +433,27 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
 #define M5_W2_B3(J) M5_W2_B2(J) M5_W2_ACC_ROW(2, J)
 #define M5_W2_B4(J) M5_W2_B3(J) M5_W2_ACC_ROW(3, J)
 
+#define M5_W2_LR1(B) M5_W2_LOAD_RAW(0, B)
+#define M5_W2_LR2(B) M5_W2_LOAD_RAW(0, B) M5_W2_LOAD_RAW(1, B)
+#define M5_W2_LR3(B) M5_W2_LOAD_RAW(0, B) M5_W2_LOAD_RAW(1, B) M5_W2_LOAD_RAW(2, B)
+#define M5_W2_LR4(B) M5_W2_LOAD_RAW(0, B) M5_W2_LOAD_RAW(1, B) M5_W2_LOAD_RAW(2, B) M5_W2_LOAD_RAW(3, B)
+
   if (cnt == 1u) {
     M5_W2_LOOP(__global const uint* h0u = (__global const uint*)h0p;,
-               M5_W2_LOAD_RAW(0), hp0, M5_W2_UNPACK_H(0),
+               M5_W2_LR1, M5_W2_UNPACK_H(0),
                float blk0 = 0.0f;, M5_W2_B1,
                p0 = fma(blk0, sc, p0);)
   } else if (cnt == 2u) {
     M5_W2_LOOP(__global const uint* h0u = (__global const uint*)h0p;
                __global const uint* h1u = (__global const uint*)h1p;,
-               M5_W2_LOAD_RAW(0) M5_W2_LOAD_RAW(1), hp0 | hp1,
-               M5_W2_UNPACK_H(0) M5_W2_UNPACK_H(1),
+               M5_W2_LR2, M5_W2_UNPACK_H(0) M5_W2_UNPACK_H(1),
                float blk0 = 0.0f; float blk1 = 0.0f;, M5_W2_B2,
                p0 = fma(blk0, sc, p0); p1 = fma(blk1, sc, p1);)
   } else if (cnt == 3u) {
     M5_W2_LOOP(__global const uint* h0u = (__global const uint*)h0p;
                __global const uint* h1u = (__global const uint*)h1p;
                __global const uint* h2u = (__global const uint*)h2p;,
-               M5_W2_LOAD_RAW(0) M5_W2_LOAD_RAW(1) M5_W2_LOAD_RAW(2), hp0 | hp1 | hp2,
-               M5_W2_UNPACK_H(0) M5_W2_UNPACK_H(1) M5_W2_UNPACK_H(2),
+               M5_W2_LR3, M5_W2_UNPACK_H(0) M5_W2_UNPACK_H(1) M5_W2_UNPACK_H(2),
                float blk0 = 0.0f; float blk1 = 0.0f; float blk2 = 0.0f;, M5_W2_B3,
                p0 = fma(blk0, sc, p0); p1 = fma(blk1, sc, p1); p2 = fma(blk2, sc, p2);)
   } else {
@@ -434,17 +461,20 @@ __kernel void m5_mxfp4_expert_w2_union(__global const ushort* restrict h_buf,
                __global const uint* h1u = (__global const uint*)h1p;
                __global const uint* h2u = (__global const uint*)h2p;
                __global const uint* h3u = (__global const uint*)h3p;,
-               M5_W2_LOAD_RAW(0) M5_W2_LOAD_RAW(1) M5_W2_LOAD_RAW(2) M5_W2_LOAD_RAW(3),
-               hp0 | hp1 | hp2 | hp3,
-               M5_W2_UNPACK_H(0) M5_W2_UNPACK_H(1) M5_W2_UNPACK_H(2) M5_W2_UNPACK_H(3),
+               M5_W2_LR4, M5_W2_UNPACK_H(0) M5_W2_UNPACK_H(1) M5_W2_UNPACK_H(2) M5_W2_UNPACK_H(3),
                float blk0 = 0.0f; float blk1 = 0.0f; float blk2 = 0.0f; float blk3 = 0.0f;, M5_W2_B4,
                p0 = fma(blk0, sc, p0); p1 = fma(blk1, sc, p1); p2 = fma(blk2, sc, p2); p3 = fma(blk3, sc, p3);)
   }
+#undef M5_W2_LR4
+#undef M5_W2_LR3
+#undef M5_W2_LR2
+#undef M5_W2_LR1
 #undef M5_W2_B4
 #undef M5_W2_B3
 #undef M5_W2_B2
 #undef M5_W2_B1
 #undef M5_W2_LOOP
+#undef M5_W2_MASK_OF
 #undef M5_W2_B
 #undef M5_W2_APPLY
 #undef M5_W2_ACC_ROW

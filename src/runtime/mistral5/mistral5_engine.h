@@ -163,7 +163,7 @@ class Mistral5Engine {
   // Compiled GPU modules & kernels
   std::unique_ptr<l0::Module> mod_wide_, mod_gdp_, mod_dsa_, mod_moe_, mod_lin_;
   std::unique_ptr<l0::Module> mod_funnel_q2_[4];
-  std::unique_ptr<l0::Kernel> k_wide_init_, k_wide_read_, k_wide_write_, k_wide_write_read_, k_shortcut_gate_down_, k_shortcut_up_,
+  std::unique_ptr<l0::Kernel> k_wide_init_, k_wide_read_, k_wide_write_, k_wide_write_read_, k_gate_down_, k_shortcut_up_,
       k_rmsnorm_add_, k_clamped_relu2_, k_f32_to_bf16_;
   std::unique_ptr<l0::Kernel> k_gdp_conv_, k_gdp_step_;
   std::unique_ptr<l0::Kernel> k_dsa_ln_, k_dsa_idx_k_, k_dsa_kv_store_, k_dsa_idx_score_, k_dsa_attn_;
