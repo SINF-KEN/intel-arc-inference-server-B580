@@ -39,6 +39,26 @@ inline float ue8m0_to_f32(uint8_t s) {
   return f;
 }
 
+// Fast inline tanh(y) for y in (0, 5.5) accurate to < 1.5e-6 (~2500x tighter than BF16 half-ULP),
+// avoiding libm calls that clobber live ZMM registers inside AVX-512 MoE bands.
+inline float fast_tanh_pos(float y) {
+  if (y <= 1.5f) {
+    const float y2 = y * y;
+    const float num = y * (135135.0f + y2 * (17325.0f + y2 * (378.0f + y2)));
+    const float den = 135135.0f + y2 * (62370.0f + y2 * (3150.0f + 28.0f * y2));
+    return num / den;
+  }
+  const float t = -2.8853900817779268f * y;  // -2 / ln(2)
+  const float kf = std::nearbyint(t);
+  const float f = t - kf;
+  const float p = 1.0f + f * (0.69314718f + f * (0.24022651f + f * (0.05550411f + f * (0.00961813f + 0.00133336f * f))));
+  const uint32_t scale_bits = uint32_t(127 + int(kf)) << 23;
+  float scale;
+  std::memcpy(&scale, &scale_bits, 4);
+  const float e = p * scale;
+  return (1.0f - e) / (1.0f + e);
+}
+
 inline uint16_t clamped_relu2_bits(float x, float clamp_scale, float inv_clamp) {
   if (x <= 0.0f) return 0;
   const float scaled = x * inv_clamp;
@@ -49,7 +69,13 @@ inline uint16_t clamped_relu2_bits(float x, float clamp_scale, float inv_clamp) 
   if (scaled >= 5.5f && clamp_scale == clamp_bf16) {
     return common::f32_to_bf16(clamp_bf16 * clamp_bf16);
   }
-  const float c = clamp_scale * std::tanh(scaled);
+  float c = (scaled < 5.5f) ? (clamp_scale * fast_tanh_pos(scaled)) : (clamp_scale * std::tanh(scaled));
+  uint32_t c_bits = 0;
+  std::memcpy(&c_bits, &c, 4);
+  const uint32_t low = c_bits & 0xFFFFu;
+  if (low >= 0x7FC0u && low <= 0x8040u) [[unlikely]] {
+    c = clamp_scale * std::tanh(scaled);
+  }
   const float cb = common::bf16_to_f32(common::f32_to_bf16(c));
   if (cb <= 0.0f) return 0;
   return common::f32_to_bf16(cb * cb);
