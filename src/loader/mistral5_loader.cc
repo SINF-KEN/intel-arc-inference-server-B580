@@ -1153,9 +1153,21 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
       if (tot > 0.0) has_nonzero_profile = true;
     }
 
-    // Soft-minimax greedy allocation: maximizes sum_l (miss_rate_l)^p * delta_hit_rate_l (p=3)
-    // with a per-layer floor of 16 experts. Preserves exact vram_experts_total.
+    // DSA-aware soft-minimax greedy allocation: maximizes sum_l w_l * (miss_rate_l)^3 * delta_hit_rate_l
+    // with a per-layer floor of 16 experts. DSA+MoE blocks have ~3.5x shorter GPU mixer shadow than
+    // GDP+MoE blocks (~35 us vs ~125 us), so weighting them higher shifts surplus VRAM from hidden-CPU
+    // middle GDP layers to exposed-CPU DSA layers. Preserves exact vram_experts_total.
     if (has_nonzero_profile && out.plan.vram_experts_total > 0) {
+      std::vector<uint8_t> moe_is_dsa(L, 0);
+      for (const auto& blk : out.desc.blocks) {
+        if (blk.ffn == model::M5FfnKind::Moe && blk.mixer == model::M5MixerKind::Dsa)
+          moe_is_dsa[blk.moe_idx] = 1;
+      }
+      double dsa_weight = 1.5;
+      if (const char* env = std::getenv("B70_M5_DSA_WEIGHT"); env && *env) {
+        const double w = std::strtod(env, nullptr);
+        if (w >= 0.5 && w <= 16.0) dsa_weight = w;
+      }
       const uint32_t floor_k = std::min<uint32_t>(out.plan.vram_experts_per_layer, 16u);
       layer_vram_count.assign(L, floor_k);
       std::vector<double> cum_hits(L, 0.0);
@@ -1174,7 +1186,7 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
           if (layer_tot[l] > 0.0) {
             const double miss = std::max(0.0, 1.0 - cum_hits[l] / layer_tot[l]);
             const double marg = double(profile_counts[size_t(l) * E + orders[l][k]]) / layer_tot[l];
-            score = miss * miss * miss * marg;
+            score = (moe_is_dsa[l] ? dsa_weight : 1.0) * miss * miss * miss * marg;
           }
           if (score > best_score) {
             best_score = score;

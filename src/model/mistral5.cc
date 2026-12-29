@@ -38,7 +38,7 @@ const char* m5_dense_weights_name(M5DenseWeights w) {
 }
 
 size_t mistral5_vram_reserve() {
-  constexpr size_t kDefaultMiB = 384;
+  constexpr size_t kDefaultMiB = 256;
   if (const char* env = std::getenv("B70_M5_VRAM_RESERVE_MIB"); env && *env) {
     char* end = nullptr;
     const unsigned long long mib = std::strtoull(env, &end, 10);
@@ -57,7 +57,7 @@ bool mistral5_dynamic_vram_enabled(bool opt_default) {
 
 uint32_t mistral5_draft_vram_slots(bool has_drafts, bool dynamic_vram) {
   if (!has_drafts || !dynamic_vram) return 0;
-  constexpr uint32_t kDefaultDraftSlots = 32;
+  constexpr uint32_t kDefaultDraftSlots = 48;
   if (const char* env = std::getenv("B70_M5_DRAFT_VRAM_SLOTS"); env && *env) {
     char* end = nullptr;
     const unsigned long long n = std::strtoull(env, &end, 10);
@@ -270,11 +270,24 @@ Mistral5Plan plan_mistral5(const Mistral5Desc& d, uint32_t max_len, size_t vram_
                               size_t(d.gdp_conv_k - 1) * d.gdp_conv_dim() * 2);
   p.vram_kv_state = dsa_kv + gdp_state;
 
-  // Row buffers (at most 64 x 512 KiB), four logits rows, index scores, allocation padding,
-  // and (when dynamic VRAM caching is enabled) an 8-slot async PCIe promotion staging ring.
-  // Verification saves each intermediate GDP state so a rejected suffix costs no replay.
+  // Exact engine scratch budget matching Mistral5Engine::alloc_state() + 10 MiB alignment margin,
+  // plus saved intermediate GDP states for zero-replay speculative rewind and dynamic promotion staging.
+  const uint32_t verify = options.drafts + 1;
+  const uint32_t cap = std::max(verify, options.chunk);
+  const size_t per_row_bytes =
+      size_t(d.dim) * (2u + 2u * d.num_residuals + 20u + (options.drafts ? 10u : 0u)) +
+      size_t(std::max(d.gdp_qkvg_dim(), d.hidden_dim)) * 4u + size_t(d.gdp_conv_dim()) * 2u +
+      size_t(d.gdp_decay_beta_dim()) * 4u + size_t(std::max(d.gdp_out_dim(), d.dsa_q_dim())) * 2u +
+      size_t(d.idx_heads * d.idx_dim + d.idx_dim + d.idx_heads) * 4u + size_t(d.idx_topk) * 4u +
+      size_t(d.hidden_dim) * 6u + size_t(d.num_experts) * 4u +
+      size_t(d.top_k) * (8u + size_t(d.expert_inter) * 2u) + size_t(d.expert_latent) * 16u;
+  const uint32_t idx_cap =
+      std::max(1u, std::min(cap, uint32_t((16ULL << 20) / (size_t(max_len) * sizeof(float)))));
+  const size_t idx_scores_bytes = size_t(idx_cap) * max_len * sizeof(float);
+  const size_t logits_bytes = size_t(verify) * d.vocab * sizeof(float);
   const size_t promote_stage = (options.dynamic_vram && d.moe_layers > 0) ? (12u * d.mxfp4_expert_bytes()) : 0;
-  p.vram_scratch = (64ULL << 20) + size_t(max_len) * sizeof(float) + options.drafts * gdp_state + promote_stage;
+  p.vram_scratch = (10ULL << 20) + size_t(cap) * per_row_bytes + idx_scores_bytes + logits_bytes +
+                   options.drafts * gdp_state + promote_stage;
 
   p.vram_fixed = p.vram_lm_head + p.vram_dense + p.vram_small + p.vram_kv_state + p.vram_scratch;
   if (p.vram_fixed > p.vram_budget) {

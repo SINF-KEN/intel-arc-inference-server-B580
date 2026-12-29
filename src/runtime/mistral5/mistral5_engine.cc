@@ -570,10 +570,15 @@ void Mistral5Engine::record_vram_candidates(uint32_t layer_idx, uint32_t block_i
   promo_miss_ids_.clear();
 }
 
-void Mistral5Engine::pump_vram_promotions(uint32_t max_copies) {
+void Mistral5Engine::pump_vram_promotions(uint32_t max_copies, double budget_ms) {
   if (!dynamic_vram_ || max_copies == 0) return;
   common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "cpu_moe",
                                       "vram_promo_pump");
+  const auto t_start = std::chrono::steady_clock::now();
+  auto over_budget = [&] {
+    return budget_ms > 0.0 &&
+           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count() >= budget_ms;
+  };
   poll_vram_promotions(-1, false, 0, false);
   const size_t exp_bytes = model_.desc.mxfp4_expert_bytes();
   uint32_t copies_used = 0;
@@ -595,6 +600,7 @@ void Mistral5Engine::pump_vram_promotions(uint32_t max_copies) {
   const uint32_t d2h_cap = pending_promos_.empty() ? max_copies : std::max(1u, max_copies / 2u);
   uint32_t d2h_done = 0;
   for (uint32_t s = 0; s < kPromoteRing && d2h_done < d2h_cap && copies_used < max_copies; ++s) {
+    if (copies_used > 0 && over_budget()) break;
     auto& slot = promote_ring_[s];
     if (slot.state != PromoteSlot::State::CopiedD2H) continue;
     if (slot.ram_slot != UINT32_MAX && slot.evicted_exp >= 0) {
@@ -623,6 +629,7 @@ void Mistral5Engine::pump_vram_promotions(uint32_t max_copies) {
     }
     size_t idx = 0;
     for (; idx < pending_promos_.size() && copies_used < max_copies; ++idx) {
+      if (copies_used > 0 && over_budget()) break;
       const auto cand = pending_promos_[idx];
       auto& vc = vram_cache_[cand.layer_idx];
       const auto& bw = cand.is_draft ? model_.draft : model_.blocks[cand.block_idx];

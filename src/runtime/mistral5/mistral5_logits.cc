@@ -76,7 +76,7 @@ double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draf
       trace_copy(h_funnel_ids_usm_.ptr(), d_funnel_ids_.ptr(), kStage1Top * sizeof(uint32_t), "copy_draft_cands_d2h");
       trace_copy(h_funnel_vals_usm_.ptr(), d_funnel_vals_.ptr(), kDraftRescoreCands * sizeof(float), "copy_draft_cands_d2h");
     }
-    pump_vram_promotions(promo_copies_draft_);
+    pump_vram_promotions(promo_copies_draft_, 0.45);
     {
       common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "sync",
                                           "tail_lm_head_sync");
@@ -202,9 +202,11 @@ double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draf
   if (prefetch_sample)
     trace_copy(h_logits_usm_[0].ptr(), d_logits_f32_.ptr(), size_t(vocab()) * sizeof(float), "copy_logits_d2h");
   // Overlap deferred W2 transpose + W1 pairing and pinned Host USM VRAM<->RAM staging copies
-  // with the 1.8 ms GPU lm_head tail for free (zero userptr, zero exposed CPU cost).
+  // with the 1.8 ms GPU lm_head tail, stopping before lm_head finishes so promotions never stall the GPU.
   model_.host_experts.drain_promotions(*cpu_pool_);
-  pump_vram_promotions(promo_copies_lm_);
+  const double used_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  const double promo_budget_ms = std::max(0.0, 2.15 - used_ms);
+  if (promo_budget_ms > 0.15) pump_vram_promotions(promo_copies_lm_, promo_budget_ms);
   {
     common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "sync",
                                         "tail_lm_head_sync");
