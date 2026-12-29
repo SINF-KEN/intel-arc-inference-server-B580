@@ -46,14 +46,18 @@ Consolidated MXFP4 checkpoint, 8,192 context, `--prefill-backend l0-int8`, `--m5
 | **27.5 GB** (`--ram-gb 27.5`) | **49.8** (128 tok) | **46.5** (128 tok) |
 
 With confidence-guided speculative decoding (`--spec mtp --spec-max 3`), INT4 dense weights, `bf16` KV and router,
-and 8,192 positions on `4c40eea5` ([docs/benchmarks.md](docs/benchmarks.md#mistral-5-nano-on-arc-b580)):
+online dynamic VRAM hot-expert caching (2,634 target + 32 MTP draft VRAM slots on 12 GiB B580), and 8,192 positions
+on `c67c7f06` ([docs/benchmarks.md](docs/benchmarks.md#dynamic-vram-cache-mtp-vram-slots-and-prefixlookup-fixes-c67c7f06)):
 
-| Setup | Automatic / 24.85 GB (t/s) | 27.5 GB (`--ram-gb 27.5`) (t/s) |
-|---|---:|---:|
-| CLI code (`l0`, INT8 head) | 76.4 (192 steps) | **85.4** (192 steps) |
-| CLI prose (`l0-int8`, INT8 head) | 64.1 (192 steps) | **69.5** (192 steps) |
-| CLI code (`l0`, `--m5-funnel-head`) | 79.8 (192 steps) | **89.2** (192 steps) |
-| `b70-serve` HTTP (sampled, 1 GiB prefix) | 55.1 (193 tok) | **61.1** (193 tok) |
+| Setup (`--ram-gb 27.5`, exact INT8 head) | `4d306bfd` | **`c67c7f06`** | Delta |
+|---|---:|---:|---:|
+| CLI code, 193 tok (`l0`) | 84.18 t/s | **94.81 t/s** | **+12.6%** (VRAM 49.6→61.5%, 655 NVMe misses) |
+| CLI sunset prose, 193 tok (`l0-int8`) | 65.37 t/s | **79.97 t/s** | **+22.3%** (VRAM 31.5→57.3%, 879 NVMe misses) |
+| CLI steady-state story, 512 tok (`l0-int8`) | 71.99 t/s (static) | **86.56 t/s** | **+20.2%** (VRAM 70.5%, CPU 4.60 ms/t) |
+| Live `b70-serve` HTTP, matched 6×128 (visible) | 57.75 t/s | **66.26 t/s** | **+14.7%** (0 swap, 7/8 exact, 5.1× vs `xe-serve`) |
+| Live `b70-serve` cached repeat (742-tok prefix) | 4,850 ms / 81.1 t/s | **1.9 ms / 116.12 t/s** | **2,550× faster TTFT** / **+43.2%** decode |
+
+![Mistral 5 Nano hardware waterfall on Arc B580 (c67c7f06)](docs/assets/hardware_waterfall_c67c7f06.png)
 
 On a 2,037-token prompt crossing the 2,048-position sparse-attention boundary at 24.85 GB (`l0`), prompt ingestion ran
 at **170.3 t/s** and decode at **55.2 t/s** ([docs/benchmarks.md](docs/benchmarks.md#long-prompt-and-worker-scheduling)).

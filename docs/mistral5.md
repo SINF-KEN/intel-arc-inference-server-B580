@@ -12,7 +12,18 @@ The server uses INT4 dense projections on cards with up to 16 GiB of VRAM and IN
 
 The default prompt pass takes 32 rows per chunk. `--prefill-chunk` accepts 1 through 64. Each chunk walks the layers in order, advances the recurrent state in token order, shares expert reads across rows and computes vocabulary logits only at the end of the prompt. The working set of the host expert cache can limit the chunk width.
 
-The server reserves 1 GiB of host memory for prefix reuse by default. `--prefix-cache-gb 0` disables it. A snapshot holds the convolution and recurrent states, attention keys and values, indexer keys and the prediction head's history when enabled. Whole-prompt hits also restore the logits so the next request can choose a different seed or temperature.
+The server reserves 1 GiB of host memory for prefix reuse by default. `--prefix-cache-gb 0` disables it. A snapshot holds the convolution and recurrent states, attention keys and values, indexer keys and the prediction head's history when enabled. Whole-prompt hits also restore the logits so the next request can choose a different seed or temperature. Under `--ram-gb 27.5`, `PrefixCache::ease()` uses a 1.5 GiB non-swapping floor (while still evicting if swap grows) so the 1 GiB Mistral 5 prefix cache stays resident instead of auto-evicting on tight-RAM hosts.
+
+## Dynamic VRAM expert cache and MTP draft slots
+
+On a 12 GiB Arc B580 (with the default 384 MiB VRAM safety reserve, `B70_M5_VRAM_RESERVE_MIB`), the loader fits
+2,634 hot target experts plus 32 dynamic VRAM slots for the MTP draft MoE layer (`B70_M5_DRAFT_VRAM_SLOTS`).
+Online dynamic VRAM caching (`B70_M5_DYNAMIC_VRAM=1`, enabled by default) tracks per-expert hits and swaps hot
+host experts into VRAM while demoting cold VRAM experts back to host RAM over the dedicated PCIe copy engine
+(`QueueGroup 1`), running on-GPU swizzle/unswizzle kernels without `userptr` mappings.
+
+When MTP speculation is active, Prompt Lookup is also checked inside the MTP loop so repeated spans from the
+prompt or prior output can be drafted alongside or ahead of the neural MTP head.
 
 ## Reduce expert reads on new prompts
 

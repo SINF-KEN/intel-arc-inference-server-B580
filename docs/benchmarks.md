@@ -403,6 +403,38 @@ Against `bccc21f4` on interleaved 2× runs at 27.5 GB, code (`l0`) rose from `81
 `m5_gdp_step` `-15.8%`, `gdp_w_decay_beta` `-22.1%`), `nvme_wait_async` fell `36.10 → 33.02 ms` (`-8.5%`),
 and `gap_other` fell `29.99 → 25.56 ms` (`-14.8%`).
 
+### Dynamic VRAM cache, MTP VRAM slots, and prefix/lookup fixes (`c67c7f06`)
+
+Measured on the same 12 GiB Arc B580 and Ryzen 5 7600 (`--ram-gb 27.5`, exact INT8 `lm_head`, `--spec mtp --spec-max 3`,
+8,192 positions, 0 swap) after PRs #64–#66:
+
+- **PR #64 (`792a9db4`)**: Reclaimed double-counted VRAM reserve (`1,500 → 384 MiB`, adding ~350 VRAM experts),
+  512B-aligned K-major INT4 dense tiles, and 4-row `m5_shortcut_gate_down`.
+- **PR #65 (`cbb158b0`)**: Online dynamic VRAM hot-expert cache with full-duplex VRAM↔RAM swap over the
+  dedicated PCIe copy engine (`QueueGroup 1`) plus on-GPU swizzle/unswizzle kernels (`m5_swizzle_expert_gpu` /
+  `m5_unswizzle_expert_gpu`), with zero `userptr` mappings.
+- **PR #66 (`c67c7f06`)**: Default `32` dynamic VRAM slots for the MTP draft MoE layer, `PrefixCache::ease()`
+  non-swapping floor (`1.5 GiB`) so Mistral 5's 1 GiB prefix cache is not auto-evicted under `--ram-gb 27.5`,
+  and Prompt Lookup drafting wired inside MTP (`Mistral5Engine::step_verify`).
+
+| Metric | `7f6a08a7` | `4d306bfd` | **`c67c7f06`** | Delta vs `4d306bfd` |
+|---|---:|---:|---:|---:|
+| Code, 193 tok (untraced, `l0`) | 82.18 tok/s | 84.18 tok/s | **94.81 tok/s** | **+12.6%** (`VRAM 49.6→61.5%`, `NVMe 777→655`, `cpu_avx 6.41→5.37 ms/t`) |
+| Sunset, 193 tok (untraced, `l0-int8`) | 64.82 tok/s | 65.37 tok/s | **79.97 tok/s** | **+22.3%** (`VRAM 31.5→57.3%`, `NVMe 1,047→879`, `cpu_avx 8.85→6.29 ms/t`) |
+| Live server, matched 6×128 (visible) | 57.17 tok/s | 57.75 tok/s | **66.26 tok/s** | **+14.7%** (`0` swap, `7/8` exact, `5.1×` vs `xe-serve`) |
+| Traced ms/token, INT8 dense (20-burst `skip_first`) | 13.43 | 12.24 | **11.73** | **−4.2%** (`84.96 t/s`, GPU busy `70.9%`, `297` misses) |
+| Traced ms/token, INT4 dense (20-burst `skip_first`, chart) | — | 10.32 | **10.12** | **−1.9%** (`67.9%` GPU busy, `222` misses) |
+| Steady-state 512-tok story (`l0-int8`) | — | 71.99 tok/s (static) | **86.56 tok/s** | **+20.2%** (`VRAM 70.5%`, `cpu_avx 4.60 ms/t`) |
+| Cached repeat (742-tok prefix, live server) | — | 4,850 ms / 81.1 tok/s | **1.9 ms / 116.12 tok/s** | **2,550× faster TTFT** / **+43.2%** decode |
+
+In the 45-verified-token hardware trace (`B70_CHROME_TRACE`, 20 decode bursts after skipping burst 0, INT4 dense,
+29,318 hardware-timestamped events, 0 dropped), GPU busy time rose from `63.0%` (`292.4 ms`) to **`67.9%` (`309.2 ms`)**,
+while NVMe stall dropped from `15.3%` (`70.9 ms`) to **`12.9%` (`58.8 ms`)** and CPU AVX-512 stall dropped from
+`15.6%` (`72.6 ms`) to **`11.8%` (`53.5 ms`)**. All 357 host tests, `B70_CHECK_SPILL=error mistral5_gpu_test`,
+and `mistral5_inference_test` (`l0` and `l0-int8`) pass with exact greedy parity.
+
+![Hardware waterfall · main (c67c7f06)](assets/hardware_waterfall_c67c7f06.png)
+
 ### Mistral 5 routing and expert reads
 
 On the Arc B580 and Ryzen 5 7600, both builds used a 27.5 GB host budget, INT4 dense weights,
