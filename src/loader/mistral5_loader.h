@@ -158,7 +158,12 @@ class M5HostExpertStore {
   // Input rows carry checkpoint expert IDs. Resolve each distinct ID once and
   // evaluate all its rows while loading the cold part of the batch asynchronously.
   double evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows, float clamp, std::vector<float>& scratch,
-                  cpu::Pool& pool);
+                  cpu::Pool& pool, bool has_tick = false, std::function_ref<void()> on_tick = [] {});
+  // Non-blocking speculative NVMe prefetch for `next_layer`'s predicted cold experts into dedicated
+  // prefetch slots (zero LRU eviction on mispredictions, zero memcpy O(1) slot adoption on hits).
+  bool try_prefetch(uint32_t next_layer, std::span<const uint32_t> pred_ids, uint32_t rows, uint32_t top_k,
+                    std::span<const int32_t> next_vram_map);
+  void drain_prefetch() noexcept;
   // Promote deferred warm experts (transpose W2 + pair W1) during GPU-bound windows like lm_head.
   void drain_promotions(cpu::Pool& pool);
 
@@ -179,14 +184,19 @@ class M5HostExpertStore {
   void attach_detached_slot(uint32_t slot, uint32_t moe_layer, uint32_t exp_id, bool w1_paired);
   void release_detached_slot(uint32_t slot);
 
-  void reset_stats() { ram_hits_ = nvme_misses_ = 0; }
+  void reset_stats() { ram_hits_ = nvme_misses_ = pf_submitted_ = pf_hits_ = pf_ready_hits_ = 0; }
 
   uint64_t ram_hits() const { return ram_hits_; }
   uint64_t nvme_misses() const { return nvme_misses_; }
+  uint64_t pf_submitted() const { return pf_submitted_; }
+  uint64_t pf_hits() const { return pf_hits_; }
+  uint64_t pf_ready_hits() const { return pf_ready_hits_; }
+  uint32_t layer_preloaded(uint32_t ml) const { return ml < layer_preloaded_.size() ? layer_preloaded_[ml] : 0u; }
   uint32_t ram_capacity() const { return ram_slots_; }
   uint32_t ram_used() const { return uint32_t(cache_map_.size()); }
 
  private:
+  static constexpr uint32_t kPfSlots = 4;
   uint64_t key_of(uint32_t ml, uint32_t e) const { return (uint64_t(ml) << 32) | e; }
   uint8_t* slot_raw(uint32_t slot) { return slab_ + size_t(slot) * slot_stride_; }
   uint8_t* slot_ptr(uint32_t slot) { return slab_ + size_t(slot) * slot_stride_ + slot_lead_[slot]; }
@@ -202,7 +212,27 @@ class M5HostExpertStore {
   std::vector<uint16_t> slot_lead_;
   std::vector<int> fds_;
   std::unique_ptr<NvmeUringReader> uring_;
+  std::unique_ptr<NvmeUringReader> pf_uring_;
   std::vector<M5DiskExpert> disk_;   // [moe_layers * num_experts]
+
+  // Dedicated speculative cross-layer NVMe prefetch ring (outside LRU/probation).
+  struct PfEntry {
+    uint32_t exp_id = UINT32_MAX;
+    uint32_t slab_slot = UINT32_MAX;
+    uint16_t w1_left = 0;
+    uint16_t w2_left = 0;
+  };
+  uint32_t pf_slab_slots_[kPfSlots]{};
+  uint32_t pf_layer_ = UINT32_MAX;
+  bool pf_busy_in_eval_ = false;
+  std::vector<PfEntry> pf_entries_;
+  std::vector<NvmeReadReq> pf_reqs_;
+  std::vector<uint8_t> pf_req_entry_idx_;
+  std::vector<uint8_t> pf_req_stage_;
+  std::vector<uint32_t> layer_preloaded_;
+  std::vector<std::pair<uint32_t, uint32_t>> eval_pf_ready_;
+  std::vector<std::pair<uint32_t, uint32_t>> eval_pf_inflight_;
+  std::vector<std::pair<uint32_t, uint32_t>> eval_pf_adopted_;
 
   std::vector<uint32_t> free_slots_;
   enum class Layout : uint8_t { Raw, RawWarm, TransposedW2, PairedW1TransposedW2 };
@@ -219,8 +249,10 @@ class M5HostExpertStore {
   std::vector<uint32_t> eval_slots_;
   std::vector<NvmeReadReq> eval_reqs_;
   std::vector<uint32_t> eval_req_cold_idx_;
+  std::vector<uint8_t> eval_req_stage_;
   std::vector<uint32_t> eval_cold_view_idx_;
-  std::vector<uint16_t> eval_cold_chunks_left_;
+  std::vector<uint16_t> eval_cold_w1_left_;
+  std::vector<uint16_t> eval_cold_w2_left_;
   std::vector<uint32_t> eval_fallback_;
   struct PromoteItem {
     uint32_t slot = 0;
@@ -232,6 +264,9 @@ class M5HostExpertStore {
 
   uint64_t ram_hits_ = 0;
   uint64_t nvme_misses_ = 0;
+  uint64_t pf_submitted_ = 0;
+  uint64_t pf_hits_ = 0;
+  uint64_t pf_ready_hits_ = 0;
 };
 
 // Lazy embedding table reader backed by safetensors shard pread() + small LRU cache
