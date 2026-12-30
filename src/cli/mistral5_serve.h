@@ -117,7 +117,8 @@ struct Mistral5EngineAdapter : server::EngineIface {
   uint32_t step(const server::Sampling& s) override {
     settle_first(s);
     const uint32_t out = pending_;
-    eng.step(out, !s.greedy || s.penalised() || s.banning() || vocab_used_ != eng.vocab());
+    const bool prefetch = !s.greedy || s.penalised() || s.banning() || vocab_used_ != eng.vocab();
+    eng.step(out, prefetch, gpu_softmax_temp(s));
     pending_ = next_token(s, {&out, 1});
     return out;
   }
@@ -156,7 +157,7 @@ struct Mistral5EngineAdapter : server::EngineIface {
       sample = [&](std::span<const uint32_t> tail) {
         return sample_current(s, {key_, start + uint32_t(tail.size()) - 1}, tail);
       };
-    auto ids = eng.step_many(k, pending_, sample, fixed_k_);
+    auto ids = eng.step_many(k, pending_, sample, fixed_k_, gpu_softmax_temp(s));
     drafted_ = eng.drafted();
     pending_ = eng.pending();
     return ids;
@@ -174,7 +175,7 @@ struct Mistral5EngineAdapter : server::EngineIface {
       sample = [&](std::span<const uint32_t> tail) {
         return sample_current(s, {key_, start + uint32_t(tail.size()) - 1}, tail);
       };
-    auto ids = eng.step_verify(pending_, d, sample);
+    auto ids = eng.step_verify(pending_, d, sample, gpu_softmax_temp(s));
     drafted_ = eng.drafted();
     pending_ = eng.pending();
     return ids;
@@ -188,6 +189,15 @@ struct Mistral5EngineAdapter : server::EngineIface {
   uint32_t pos() override { return eng.pos(); }
 
  private:
+  float gpu_softmax_temp(const server::Sampling& s) const {
+    if (s.greedy || s.top_k != 0 || vocab_used_ != eng.vocab() || s.banning() || s.grammar ||
+        s.softcap > 0.0f || s.logit_mult != 1.0f || (s.top_p >= 1.0f && s.min_p <= 0.0f) ||
+        !server::top_rows_usable_p(s, runtime::mistral5::Mistral5Engine::kTopLogits)) {
+      return 0.0f;
+    }
+    return s.temperature > 0.0f ? s.temperature : 1.0f;
+  }
+
   uint32_t sample_current(const server::Sampling& s, server::Noise n, std::span<const uint32_t> tail = {}) {
     if (!s.grammar && !s.banning()) {
       uint32_t cids[runtime::mistral5::Mistral5Engine::kDraftRescoreCands];
@@ -208,7 +218,8 @@ struct Mistral5EngineAdapter : server::EngineIface {
       const server::TopRows top{eng.top_cand_ids(), eng.top_cand_vals(),
                                 runtime::mistral5::Mistral5Engine::kTopLogits,
                                 runtime::mistral5::Mistral5Engine::kTopLogits};
-      if (auto f = server::filter_top_p(top, row_idx, vocab_used_, s, tail)) return server::draw(*f, n);
+      const double exact_sum = eng.top_softmax_sum(row_idx, gpu_softmax_temp(s));
+      if (auto f = server::filter_top_p(top, row_idx, vocab_used_, s, tail, exact_sum)) return server::draw(*f, n);
     }
     return server::draw(server::filter_probs(eng.read_logits(), vocab_used_, s, tail), n);
   }

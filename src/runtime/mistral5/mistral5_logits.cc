@@ -26,11 +26,12 @@ double draft_share(std::span<const float> scores) {
 }  // namespace
 
 double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draft, bool is_draft,
-                              bool prefetch_sample) {
+                              bool prefetch_sample, float sample_temp) {
   trace_block_ = -1;
   prefetched_row_ = -1;
   draft_cands_valid_ = false;
   top_logits_valid_ = false;
+  top_sum_valid_ = false;
   const bool draft_q2 = is_draft && rows == 1 && !model_.plan.options.funnel_head && model_.draft_head.q2_weight.ptr();
   common::chrome_trace::ScopedSpan log_sp(
       common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "lm_head",
@@ -187,21 +188,25 @@ double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draf
   }
 
   linear(model_.lm_head, hidden, d_logits_f32_.ptr(), rows, false, "lm_head");
-  k_argmax_s1_->arg_ptr(0, d_logits_f32_.ptr());
-  k_argmax_s1_->arg_ptr(1, d_arg_ids_.ptr());
-  k_argmax_s1_->arg_ptr(2, d_arg_vals_.ptr());
-  k_argmax_s1_->arg(3, vocab());
-  trace_launch(*k_argmax_s1_, kArgmaxGroups, rows, 1, "lm_head", "m5_argmax_s1", rows);
-  k_argmax_s2_->arg_ptr(0, d_arg_ids_.ptr());
-  k_argmax_s2_->arg_ptr(1, d_arg_vals_.ptr());
-  k_argmax_s2_->arg_ptr(2, d_arg_out_.ptr());
-  trace_launch(*k_argmax_s2_, 1, rows, 1, "lm_head", "m5_argmax_s2", rows);
-  trace_copy(h_next_id_usm_.ptr(), d_arg_out_.ptr(), rows * sizeof(uint32_t), "copy_argmax_d2h");
+  const bool use_top_cands = prefetch_sample && k_cand_s1_ != nullptr && rows <= max_drafts() + 1;
+  const bool use_softmax_sum = use_top_cands && k_softmax_sum_ != nullptr && sample_temp > 0.0f;
+  const bool skip_argmax = use_top_cands && !check_draft;
+  if (!skip_argmax) {
+    k_argmax_s1_->arg_ptr(0, d_logits_f32_.ptr());
+    k_argmax_s1_->arg_ptr(1, d_arg_ids_.ptr());
+    k_argmax_s1_->arg_ptr(2, d_arg_vals_.ptr());
+    k_argmax_s1_->arg(3, vocab());
+    trace_launch(*k_argmax_s1_, kArgmaxGroups, rows, 1, "lm_head", "m5_argmax_s1", rows);
+    k_argmax_s2_->arg_ptr(0, d_arg_ids_.ptr());
+    k_argmax_s2_->arg_ptr(1, d_arg_vals_.ptr());
+    k_argmax_s2_->arg_ptr(2, d_arg_out_.ptr());
+    trace_launch(*k_argmax_s2_, 1, rows, 1, "lm_head", "m5_argmax_s2", rows);
+    trace_copy(h_next_id_usm_.ptr(), d_arg_out_.ptr(), rows * sizeof(uint32_t), "copy_argmax_d2h");
+  }
   // The draft block has consumed its host routing pack. Reuse it for the
   // single row's 1 KiB of winners before the existing argmax wait.
   if (check_draft)
     trace_copy(h_stepA_usm_.ptr(), d_arg_vals_.ptr(), kArgmaxGroups * sizeof(float), "copy_draft_scores_d2h");
-  const bool use_top_cands = prefetch_sample && k_cand_s1_ != nullptr && rows <= max_drafts() + 1;
   if (use_top_cands) {
     k_cand_s1_->arg_ptr(0, d_logits_f32_.ptr());
     k_cand_s1_->arg_ptr(1, d_cand_part_.ptr());
@@ -214,6 +219,18 @@ double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draf
                "copy_cand_ids_d2h");
     trace_copy(h_cand_vals_usm_.ptr(), d_cand_vals_.ptr(), size_t(rows) * kTopLogits * sizeof(float),
                "copy_cand_vals_d2h");
+    if (use_softmax_sum) {
+      k_softmax_sum_->arg_ptr(0, d_logits_f32_.ptr());
+      k_softmax_sum_->arg_ptr(1, d_cand_vals_.ptr());
+      k_softmax_sum_->arg_ptr(2, d_cand_sum_.ptr());
+      k_softmax_sum_->arg(3, vocab());
+      k_softmax_sum_->arg(4, vocab());
+      k_softmax_sum_->arg(5, kTopLogits);
+      k_softmax_sum_->arg(6, 1.0f / sample_temp);
+      trace_launch(*k_softmax_sum_, vocab() / 4096u, rows, 1, "lm_head", "m5_softmax_sum", rows);
+      trace_copy(h_cand_sum_usm_.ptr(), d_cand_sum_.ptr(), size_t(rows) * (vocab() / 4096u) * sizeof(float),
+                 "copy_cand_sum_d2h");
+    }
   } else if (prefetch_sample) {
     trace_copy(h_logits_usm_[0].ptr(), d_logits_f32_.ptr(), size_t(vocab()) * sizeof(float), "copy_logits_d2h");
   }
@@ -230,7 +247,19 @@ double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draf
   }
   trace_drain();
   if (use_top_cands) {
+    if (skip_argmax) {
+      const uint32_t* cids = h_cand_ids_usm_.as<uint32_t>();
+      uint32_t* next_ids = h_next_id_usm_.as<uint32_t>();
+      for (uint32_t r = 0; r < rows; ++r) {
+        const uint32_t id = cids[size_t(r) * kTopLogits];
+        next_ids[r] = id < vocab() ? id : 0u;
+      }
+    }
     top_logits_valid_ = true;
+    if (use_softmax_sum) {
+      top_sum_valid_ = true;
+      top_sum_temp_ = sample_temp;
+    }
   } else if (prefetch_sample) {
     prefetched_row_ = 0;
     prefetched_slot_ = 0;

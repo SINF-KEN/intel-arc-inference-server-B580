@@ -71,12 +71,14 @@ class Mistral5Engine {
   // same position and history on both the draft and the verification row.
   using Sample = std::function<uint32_t(std::span<const uint32_t>)>;
   std::vector<uint32_t> step_many(uint32_t k) { return step_many(k, pending_, {}); }
-  std::vector<uint32_t> step_many(uint32_t k, uint32_t anchor, const Sample& sample, bool fixed_k = false);
+  std::vector<uint32_t> step_many(uint32_t k, uint32_t anchor, const Sample& sample, bool fixed_k = false,
+                                  float sample_temp = 0.0f);
   // Verify externally proposed drafts (e.g. prompt lookup) without running MTP draft passes.
-  std::vector<uint32_t> step_verify(uint32_t anchor, std::span<const uint32_t> drafts, const Sample& sample = {});
+  std::vector<uint32_t> step_verify(uint32_t anchor, std::span<const uint32_t> drafts, const Sample& sample = {},
+                                    float sample_temp = 0.0f);
   void truncate_to(uint32_t pos);
   // Step one token id and return greedy argmax next token id.
-  uint32_t step(uint32_t token_id, bool prefetch_sample = false);
+  uint32_t step(uint32_t token_id, bool prefetch_sample = false, float sample_temp = 0.0f);
   // Generate `n` greedy tokens starting from `pending_` (set by ingest or previous step).
   std::vector<uint32_t> generate(uint32_t n, const std::function<void(uint32_t)>& on_token = {});
 
@@ -98,6 +100,13 @@ class Mistral5Engine {
   }
   const uint32_t* top_cand_ids() const { return h_cand_ids_usm_.as<uint32_t>(); }
   const float* top_cand_vals() const { return h_cand_vals_usm_.as<float>(); }
+  double top_softmax_sum(uint32_t row_idx, float temp) const {
+    if (!top_sum_valid_ || temp <= 0.0f || top_sum_temp_ != temp) return 0.0;
+    const float* p = h_cand_sum_usm_.as<float>() + size_t(row_idx) * 64u;
+    double sum = 0.0;
+    for (uint32_t c = 0; c < 64u; ++c) sum += double(p[c]);
+    return sum;
+  }
 
   uint32_t pos() const { return pos_; }
   uint32_t max_len() const { return max_len_; }
@@ -145,10 +154,11 @@ class Mistral5Engine {
   void project_draft(const uint16_t* embedding, const uint16_t* hidden, uint32_t rows);
   // For a single draft row, return the winning score's estimated share.
   double logits(const void* hidden, uint32_t rows, bool check_draft = false, bool is_draft = false,
-                bool prefetch_sample = false);
-  void forward(std::span<const uint32_t> ids, bool prompt, bool head, bool prefetch_sample = false);
+                bool prefetch_sample = false, float sample_temp = 0.0f);
+  void forward(std::span<const uint32_t> ids, bool prompt, bool head, bool prefetch_sample = false,
+               float sample_temp = 0.0f);
   std::vector<uint32_t> verify_burst(std::vector<uint32_t>& ids, const Sample& sample, double step_t0,
-                                     uint64_t nvme0, uint64_t vram0, uint64_t host0);
+                                     uint64_t nvme0, uint64_t vram0, uint64_t host0, float sample_temp = 0.0f);
   void transfer_state(void* host, bool load);
   void transfer_kv(uint32_t begin, uint32_t end, void* host, bool load);
 
@@ -178,7 +188,7 @@ class Mistral5Engine {
   std::unique_ptr<l0::Kernel> k_route_, k_vram_union_, k_exp_w1_, k_exp_w2_, k_exp_w2_combine_,
       k_swizzle_expert_, k_unswizzle_expert_;
   std::unique_ptr<l0::Kernel> k_linear_, k_dpas_, k_mtp_input_, k_gemv_bf16_, k_gemv_bf16_ksplit_, k_argmax_s1_,
-      k_argmax_s2_, k_funnel_topk_, k_rescore_i8_, k_draft_select_, k_cand_s1_, k_cand_s2_;
+      k_argmax_s2_, k_funnel_topk_, k_rescore_i8_, k_draft_select_, k_softmax_sum_, k_cand_s1_, k_cand_s2_;
   std::unique_ptr<l0::Kernel> k_funnel_q2_[4];
 
   // Persistent model state (GDP conv + recurrent state, DSA KV + indexer K cache)
@@ -226,6 +236,7 @@ class Mistral5Engine {
   l0::Mem d_cand_part_;        // fp32 [verify * 64 * 64 * 2]
   l0::Mem d_cand_ids_;         // u32 [verify * 64]
   l0::Mem d_cand_vals_;        // fp32 [verify * 64]
+  l0::Mem d_cand_sum_;         // fp32 [verify * 64] (per-chunk softmax exp sums)
 
   // Host buffers + CPU AVX-512 pool for cold experts
   l0::Mem h_embed_usm_;   // Pinned Host USM: bf16 [3072]
@@ -236,10 +247,13 @@ class Mistral5Engine {
   l0::Mem h_logits_usm_[2];    // Pinned Host USM ping-pong: fp32 [vocab] each for zero-bounce D2H
   l0::Mem h_cand_ids_usm_;     // Pinned Host USM: u32 [verify * 64]
   l0::Mem h_cand_vals_usm_;    // Pinned Host USM: fp32 [verify * 64]
+  l0::Mem h_cand_sum_usm_;     // Pinned Host USM: fp32 [verify * 64]
   int32_t prefetched_row_ = -1;
   uint32_t prefetched_slot_ = 0;
   bool draft_cands_valid_ = false;
   bool top_logits_valid_ = false;
+  bool top_sum_valid_ = false;
+  float top_sum_temp_ = 0.0f;
   l0::Mem h_funnel_x_usm_;     // Pinned Host USM: bf16 [verify * dim]
   l0::Mem h_funnel_ids_usm_;   // Pinned Host USM: u32 [verify * 1024]
   l0::Mem h_funnel_vals_usm_;  // Pinned Host USM: fp32 [verify * 1024]

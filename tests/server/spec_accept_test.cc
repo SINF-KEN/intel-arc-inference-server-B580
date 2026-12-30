@@ -1528,6 +1528,62 @@ int main() {
     sf.top_k = 0;
     sf.top_p = 0.95f;
     CHECK(!server::filter_top_p(ftop, 0, V, sf, {}).has_value());
+    CHECK(!server::filter_top_p(ftop, 0, V, sf, {}, double(V)).has_value());
+
+    // Realistic prose row where top - bound < 10.8 (certain_cut fails because worst-case assumes all 262k
+    // unseen tokens sit at bound=7.0), while the real background is -2.0 so exact_total_sum decides
+    // cleanly inside top-64 and matches filter_probs identically.
+    std::vector<float> prose(V, -2.0f);
+    for (uint32_t i = 0; i < 16; ++i) prose[i * 1000u] = 15.0f - 0.35f * float(i);
+    for (uint32_t i = 16; i < C; ++i) prose[i * 1000u] = 9.0f - 0.04f * float(i - 16);
+    std::vector<uint32_t> pids(C);
+    std::vector<float> pvals(C);
+    for (uint32_t i = 0; i < C; ++i) {
+      pids[i] = i * 1000u;
+      pvals[i] = prose[pids[i]];
+    }
+    const server::TopRows ptop{pids.data(), pvals.data(), C, C};
+    Sampling sp;
+    sp.greedy = false;
+    sp.temperature = 0.7f;
+    sp.top_k = 0;
+    sp.top_p = 0.95f;
+    CHECK(!server::filter_top_p(ptop, 0, V, sp, {}).has_value());   // worst-case bound cannot decide
+    double exact_sum = 0.0;
+    for (float v : prose) exact_sum += std::exp(double((v - pvals[0]) / sp.temperature));
+    const auto pgot = server::filter_top_p(ptop, 0, V, sp, {}, exact_sum);
+    CHECK(pgot.has_value());
+    const auto pwant = server::filter_probs(prose.data(), V, sp, {});
+    CHECK(pgot->ids == pwant.ids);
+    for (uint64_t k = 0; k < 40; ++k) CHECK_EQ(server::draw(*pgot, {k + 700, 17}), server::draw(pwant, {k + 700, 17}));
+
+    // Same prose row with default b70-serve presence_penalty = 0.50 (monotonic penalty): exact_total_sum
+    // still bounds the unseen tail tightly enough to decide inside top-64 and match filter_probs identically.
+    server::SeenIds pseen;
+    for (uint32_t i = 0; i < 6; ++i) pseen.add_output(i * 1000u);
+    pseen.add_output(12345u);   // also penalise an unseen token
+    Sampling spp = sp;
+    spp.presence_penalty = 0.5f;
+    spp.frequency_penalty = 0.1f;
+    spp.seen = &pseen;
+    const uint32_t ptail[] = {0u, 2000u};
+    CHECK(!server::filter_top_p(ptop, 0, V, spp, ptail).has_value());
+    const auto ppgot = server::filter_top_p(ptop, 0, V, spp, ptail, exact_sum);
+    CHECK(ppgot.has_value());
+    const auto ppwant = server::filter_probs(prose.data(), V, spp, ptail);
+    CHECK(ppgot->ids == ppwant.ids);
+    for (uint64_t k = 0; k < 40; ++k) CHECK_EQ(server::draw(*ppgot, {k + 800, 19}), server::draw(ppwant, {k + 800, 19}));
+
+    // Heavy-tail row where >5% of mass truly lives outside top-64: exact_total_sum must still fall back.
+    std::vector<float> heavy(V, -5.0f);
+    for (uint32_t i = 0; i < 16; ++i) heavy[i * 1000u] = 4.0f - 0.35f * float(i);
+    for (uint32_t i = 16; i < C; ++i) heavy[i * 1000u] = -2.0f - 0.05f * float(i - 16);
+    std::vector<float> hvals(C);
+    for (uint32_t i = 0; i < C; ++i) hvals[i] = heavy[pids[i]];
+    const server::TopRows htop{pids.data(), hvals.data(), C, C};
+    double heavy_sum = 0.0;
+    for (float v : heavy) heavy_sum += std::exp(double((v - hvals[0]) / sp.temperature));
+    CHECK(!server::filter_top_p(htop, 0, V, sp, {}, heavy_sum).has_value());
     ++cases;
   }
   std::printf("spec_accept_test: %d/20 cases passed\n", cases);
