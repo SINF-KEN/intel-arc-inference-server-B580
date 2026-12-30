@@ -103,9 +103,10 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
   __local float sm_k[GDP_MH][GDP_DK];
   __local float sm_q[GDP_DK];
   __local float sm_v[GDP_MH][GDP_DV];
-  __local float sm_red[2][16][GDP_DV];
+  // Pad inner stride 64 -> 65 floats to eliminate 16-way SLM bank conflicts on sm_red[rb][lane][v0+c].
+  __local float sm_red[2][16][GDP_DV + 1];
   __local float sm_norm[4][16];
-  __local float sm_y[GDP_DV];
+  __local float sm_y_ss[4];
 
   const size_t slot_elems = (size_t)GDP_H * GDP_DK * GDP_DV;
   // Load 8 x 4 state tile for head h from src_slot: state[src_slot][h][k][v]
@@ -296,24 +297,25 @@ __kernel void m5_gdp_step(__global const ushort* restrict qkv,
     // Fused RMSNormGated with norm_before_gate=False, activation="silu":
     //   y[v] = o[v] * silu(gate[h*64 + v])
     //   out[h*64 + v] = bf16(y[v] * rsqrt(mean(y^2) + eps) * o_norm_w[h*64 + v])
+    // Keep y in a register and reduce into dedicated sm_y_ss[4] so next row's sm_k/sm_q/sm_v/sm_norm
+    // writes never alias sm_y_ss, eliminating the end-of-row barrier.
+    float y_reg = 0.0f;
     if (lid < GDP_DV) {
       const uint g_off = h * GDP_DV + lid;
       const float o_val = sm_red[1][0][lid];
       const float gate_val = bf16f(rne_bf16(qkvg_in[GDP_CONV_DIM + g_off]));
-      const float y = o_val * silu_f32(gate_val);
-      sm_y[lid] = y;
-      float y_ss = sub_group_reduce_add(y * y);
-      if (lane == 0) sm_norm[0][sgid] = y_ss;
+      y_reg = o_val * silu_f32(gate_val);
+      float y_ss = sub_group_reduce_add(y_reg * y_reg);
+      if (lane == 0) sm_y_ss[sgid] = y_ss;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     if (lid < GDP_DV) {
-      const float tot_ss = sm_norm[0][0] + sm_norm[0][1] + sm_norm[0][2] + sm_norm[0][3];
+      const float tot_ss = sm_y_ss[0] + sm_y_ss[1] + sm_y_ss[2] + sm_y_ss[3];
       const float inv_rms = rsqrt(tot_ss * (1.0f / 64.0f) + eps);
       const uint g_off = h * GDP_DV + lid;
-      out[g_off] = rne_bf16(sm_y[lid] * inv_rms * ow_lid);
+      out[g_off] = rne_bf16(y_reg * inv_rms * ow_lid);
     }
-    if (r + 1 < rows) barrier(CLK_LOCAL_MEM_FENCE);
     qkv += GDP_CONV_DIM;
     qkvg_in += GDP_CONV_DIM + GDP_H * GDP_DV;
     decay_beta += GDP_H * (GDP_MH + 1);

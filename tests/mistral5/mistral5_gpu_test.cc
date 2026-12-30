@@ -579,7 +579,7 @@ void test_mxfp4_gpu(l0::Context& ctx) {
     kswiz.arg_ptr(0, d_stage.ptr());
     kswiz.arg_ptr(1, d_swiz_out.ptr());
     kswiz.arg(2, flags);
-    imm_cl.launch_ev(kswiz, 3072u, 1, 1, evs.handle(1));
+    imm_cl.launch_ev(kswiz, 2304u, 1, 1, evs.handle(1));
     check(evs.host_wait(1, 5'000'000'000ULL), "m5_swizzle_expert_gpu timed out");
     cl.copy(got_swiz.data(), d_swiz_out.ptr(), EXP_B);
     check(std::memcmp(got_swiz.data(), pool_swiz.data(), EXP_B) == 0,
