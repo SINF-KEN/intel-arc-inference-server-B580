@@ -395,6 +395,7 @@ void Mistral5Engine::init_dynamic_vram() {
     vc.block_idx = block_idx;
     vc.is_draft = is_draft;
     vc.capacity = moe.vram_slots;
+    vc.empty_slots = vc.capacity;
     vc.slot_owner.assign(vc.capacity, -1);
     vc.slot_promo_ep.assign(vc.capacity, 0);
     vc.heat.assign(d.num_experts, 0);
@@ -402,7 +403,10 @@ void Mistral5Engine::init_dynamic_vram() {
     vc.inflight.assign(d.num_experts, 0);
     for (uint32_t e = 0; e < d.num_experts && e < moe.host_vram_slot_map.size(); ++e) {
       const int32_t vs = moe.host_vram_slot_map[e];
-      if (vs >= 0 && uint32_t(vs) < vc.capacity) vc.slot_owner[vs] = int32_t(e);
+      if (vs >= 0 && uint32_t(vs) < vc.capacity) {
+        vc.slot_owner[vs] = int32_t(e);
+        if (vc.empty_slots > 0) --vc.empty_slots;
+      }
     }
   };
   for (uint32_t bi = 0; bi < model_.blocks.size(); ++bi) {
@@ -578,6 +582,7 @@ void Mistral5Engine::poll_vram_promotions(int32_t skip_layer, bool allow_swizzle
     }
     imm_.fill(dev_map + slot.exp_id, uint32_t(vslot), sizeof(int32_t), promote_events_->handle(kPromoteRing + s));
     bw.moe.host_vram_slot_map[slot.exp_id] = vslot;
+    if (old_exp < 0 && vc.empty_slots > 0) --vc.empty_slots;
     vc.slot_owner[vslot] = int32_t(slot.exp_id);
     vc.slot_promo_ep[vslot] = vc.epoch;
     vc.inflight[slot.exp_id] = 0;
@@ -608,7 +613,7 @@ void Mistral5Engine::record_vram_candidates(uint32_t layer_idx, uint32_t block_i
   promo_miss_ids_.clear();
 }
 
-void Mistral5Engine::pump_vram_promotions(uint32_t max_copies, double budget_ms) {
+void Mistral5Engine::pump_vram_promotions(uint32_t max_copies, double budget_ms, bool prioritize_empty) {
   if (!dynamic_vram_ || max_copies == 0) return;
   common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "cpu_moe",
                                       "vram_promo_pump");
@@ -662,6 +667,11 @@ void Mistral5Engine::pump_vram_promotions(uint32_t max_copies, double budget_ms)
   if (copies_used < max_copies) {
     if (pending_promos_.size() > 1) {
       std::sort(pending_promos_.begin(), pending_promos_.end(), [&](const PendingPromo& a, const PendingPromo& b) {
+        if (prioritize_empty) {
+          const bool ae = vram_cache_[a.layer_idx].empty_slots > 0;
+          const bool be = vram_cache_[b.layer_idx].empty_slots > 0;
+          if (ae != be) return ae;
+        }
         return vram_cache_[a.layer_idx].heat[a.exp_id] > vram_cache_[b.layer_idx].heat[b.exp_id];
       });
     }

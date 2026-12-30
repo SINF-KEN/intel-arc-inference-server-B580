@@ -77,7 +77,8 @@ double Mistral5Engine::logits(const void* hidden, uint32_t rows, bool check_draf
       trace_copy(h_funnel_ids_usm_.ptr(), d_funnel_ids_.ptr(), kStage1Top * sizeof(uint32_t), "copy_draft_cands_d2h");
       trace_copy(h_funnel_vals_usm_.ptr(), d_funnel_vals_.ptr(), kDraftRescoreCands * sizeof(float), "copy_draft_cands_d2h");
     }
-    pump_vram_promotions(promo_copies_draft_, 0.45);
+    const bool draft_empty = !vram_cache_.empty() && vram_cache_.back().is_draft && vram_cache_.back().empty_slots > 0;
+    pump_vram_promotions(draft_empty ? std::max(promo_copies_draft_, 3u) : promo_copies_draft_, 0.45, draft_empty);
     {
       common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "sync",
                                           "tail_lm_head_sync");

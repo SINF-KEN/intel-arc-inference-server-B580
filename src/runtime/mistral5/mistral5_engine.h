@@ -125,7 +125,7 @@ class Mistral5Engine {
   void poll_vram_promotions(int32_t skip_layer, bool allow_swizzle, uint32_t max_commits, bool force_wait);
   void record_vram_candidates(uint32_t layer_idx, uint32_t block_idx, bool is_draft,
                               std::span<const uint32_t> miss_ids);
-  void pump_vram_promotions(uint32_t max_copies, double budget_ms = 0.0);
+  void pump_vram_promotions(uint32_t max_copies, double budget_ms = 0.0, bool prioritize_empty = false);
   void trace_launch(l0::Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz, const char* cat, const char* name,
                     uint32_t rows = 1, uint64_t flow_in = 0, uint64_t flow_out = 0);
   void trace_copy(void* dst, const void* src, size_t bytes, const char* name, uint64_t flow_in = 0,
@@ -292,6 +292,7 @@ class Mistral5Engine {
     uint32_t block_idx = 0;
     bool is_draft = false;
     uint32_t capacity = 0;
+    uint32_t empty_slots = 0;
     std::vector<int32_t> slot_owner;
     std::vector<uint32_t> slot_promo_ep;
     std::vector<uint32_t> heat;

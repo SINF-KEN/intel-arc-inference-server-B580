@@ -1037,23 +1037,28 @@ void fused_w1_sparse_w2(void* p, unsigned tid, unsigned nthreads) {
 }
 
 __attribute__((target("avx512f")))
-void reduce_y_avx512(float* dst, const float* parts, uint32_t workers, uint32_t latent) {
-  uint32_t j = 0;
-  for (; j + 16 <= latent; j += 16) {
+void reduce_y_avx512_range(float* dst, const float* parts, uint32_t workers, uint32_t latent, uint32_t j0, uint32_t j1) {
+  uint32_t j = j0;
+  for (; j + 16 <= j1; j += 16) {
     __m512 acc = _mm512_loadu_ps(parts + j);
     for (uint32_t t = 1; t < workers; ++t) {
       acc = _mm512_add_ps(acc, _mm512_loadu_ps(parts + size_t(t) * latent + j));
     }
     _mm512_storeu_ps(dst + j, acc);
   }
-  for (; j < latent; ++j) {
+  for (; j < j1; ++j) {
     float v = parts[j];
     for (uint32_t t = 1; t < workers; ++t) v += parts[size_t(t) * latent + j];
     dst[j] = v;
   }
 }
 
-enum class ReduceMode : uint8_t { Serial, ParallelBarrier, InlineCountdown };
+__attribute__((target("avx512f")))
+void reduce_y_avx512(float* dst, const float* parts, uint32_t workers, uint32_t latent) {
+  reduce_y_avx512_range(dst, parts, workers, latent, 0u, latent);
+}
+
+enum class ReduceMode : uint8_t { Serial, ParallelBarrier, ParallelSingleRow, InlineCountdown };
 
 // Unified async worker scheduler shared by AVX-512 BF16 and AVX-512 FP32 / AVX2 paths:
 // overlaps optional parallel promotion and RAM-hit evaluation with in-flight NVMe DMA,
@@ -1074,7 +1079,9 @@ double run_async_pipelined(size_t n_hits, size_t n_misses, uint32_t ready, uint3
   const bool has_misses = ready < total_views;
   const uint32_t n_cold = has_misses ? (total_views - ready) : 0u;
   const bool incremental = wait_some_cb != nullptr && n_cold >= 1 && workers > 1 && n_misses > 0;
-  const bool do_par_reduce = reduce_mode == ReduceMode::ParallelBarrier && n_rows > 1 && workers > 1;
+  const bool do_par_reduce =
+      (reduce_mode == ReduceMode::ParallelBarrier && n_rows > 1 && workers > 1) ||
+      (reduce_mode == ReduceMode::ParallelSingleRow && n_rows == 1 && workers > 1);
 
   std::atomic<uint32_t> next_hit{0}, next_miss{0}, next_reduce{0};
   std::atomic<unsigned> bar_arr{0}, bar_gen{0};
@@ -1252,7 +1259,11 @@ double run_async_pipelined(size_t n_hits, size_t n_misses, uint32_t ready, uint3
     if (do_par_reduce) {
       spin_barrier(bar_arr, bar_gen, workers);
       if (failed.load(std::memory_order_acquire)) return;
-      for (uint32_t r; (r = next_reduce.fetch_add(1, std::memory_order_relaxed)) < n_rows;) reduce_row(r);
+      if (reduce_mode == ReduceMode::ParallelSingleRow) {
+        reduce_row(tid);
+      } else {
+        for (uint32_t r; (r = next_reduce.fetch_add(1, std::memory_order_relaxed)) < n_rows;) reduce_row(r);
+      }
     }
   };
   const auto worker = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(run_async)*>(p))(t); };
@@ -1470,9 +1481,24 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
     finish_row_countdown(job);
   };
 
+  const bool par_single = !use_row_countdown && rows.size() == 1 && pool.threads() > 1 && rows[0].count > 0;
+  const uint32_t n_workers = pool.threads();
+  auto reduce_dispatch = [&](uint32_t arg) {
+    if (par_single) {
+      const uint32_t vecs = latent >> 4;
+      const uint32_t vchunk = (vecs + n_workers - 1u) / n_workers;
+      const uint32_t j0 = std::min(latent, arg * vchunk * 16u);
+      const uint32_t j1 = (arg + 1u == n_workers) ? latent : std::min(latent, j0 + vchunk * 16u);
+      if (j1 > j0) reduce_y_avx512_range(rows[0].y, y_parts, rows[0].count * nbands, latent, j0, j1);
+    } else {
+      reduce_row(arg);
+    }
+  };
+
   const double fetch_ms = run_async_pipelined(
       hits.size(), misses.size(), ready, uint32_t(views.size()), uint32_t(rows.size()),
-      use_row_countdown ? ReduceMode::InlineCountdown : ReduceMode::ParallelBarrier,
+      use_row_countdown ? ReduceMode::InlineCountdown
+                        : (par_single ? ReduceMode::ParallelSingleRow : ReduceMode::ParallelBarrier),
       promote_cb, wait_some_cb, wait_io_cb, pool,
       [&](size_t i) { run_band_and_reduce(hits[i]); },
       [&](size_t i) { run_band_and_reduce(misses[i]); },
@@ -1485,7 +1511,7 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
       [&](size_t i, const std::atomic<uint8_t>* cold_ready, bool all_io) {
         return all_io || cold_ready[misses[i].view_idx - ready].load(std::memory_order_acquire) == 3u;
       },
-      reduce_row, on_tick_cb);
+      reduce_dispatch, on_tick_cb);
   if (use_row_countdown) {
     for (uint32_t r = 0; r < rows.size(); ++r)
       if (rows[r].count == 0) reduce_row(r);
