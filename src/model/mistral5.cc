@@ -279,7 +279,7 @@ Mistral5Plan plan_mistral5(const Mistral5Desc& d, uint32_t max_len, size_t vram_
       size_t(std::max(d.gdp_qkvg_dim(), d.hidden_dim)) * 4u + size_t(d.gdp_conv_dim()) * 2u +
       size_t(d.gdp_decay_beta_dim()) * 4u + size_t(std::max(d.gdp_out_dim(), d.dsa_q_dim())) * 2u +
       size_t(d.idx_heads * d.idx_dim + d.idx_dim + d.idx_heads) * 4u + size_t(d.idx_topk) * 4u +
-      size_t(d.hidden_dim) * 6u + size_t(d.num_experts) * 4u +
+      size_t(d.hidden_dim) * 2u + size_t(d.num_experts) * 4u +
       size_t(d.top_k) * (8u + size_t(d.expert_inter) * 2u) + size_t(d.expert_latent) * 16u;
   const uint32_t idx_cap =
       std::max(1u, std::min(cap, uint32_t((16ULL << 20) / (size_t(max_len) * sizeof(float)))));
