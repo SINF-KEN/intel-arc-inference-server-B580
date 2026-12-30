@@ -627,6 +627,80 @@ void fused_expert_band_bf16(const Mxfp4ExpertView& ex, uint32_t b0, uint32_t b1,
   }
 }
 
+// Stage-1 W1-only + Stage-2 raw-W2-only split helpers for W1-first NVMe CQE pipelining.
+// Produces bitwise identical outputs to fused_expert_band_bf16<MR, false> while letting CPU
+// workers compute W1 as soon as W1 DMA chunks arrive and W2 is still streaming from NVMe.
+struct ColdBlockAct {
+  uint32_t pairs[4][16];
+  uint16_t mask[4];
+  uint32_t even;
+  uint32_t odd;
+};
+
+template <uint32_t MR>
+__attribute__((target("avx512bf16,avx512bw,avx512vl")))
+void w1_band_bf16_raw(const Mxfp4ExpertView& ex, uint32_t b0, uint32_t b1,
+                      const uint16_t* const xs[MR], uint32_t latent, uint32_t inter,
+                      float clamp_scale, float inv_clamp, ColdBlockAct* out_blocks) {
+  const uint32_t w1_q_stride = latent >> 1;
+  const uint32_t w1_s_stride = latent >> 5;
+  for (uint32_t b = b0; b < b1; ++b) {
+    const uint32_t r0 = b << 5;
+    auto& block = out_blocks[b - b0];
+#pragma GCC unroll 4
+    for (uint32_t m = 0; m < MR; ++m) block.mask[m] = 0;
+    uint32_t even_mask = 0u, odd_mask = 0u;
+    for (uint32_t t = 0; t < 32; t += 4) {
+      const uint32_t next = std::min(r0 + t + 8, inter - 4);
+      float o[MR][4];
+      const auto* q = ex.w1_q + size_t(r0 + t) * w1_q_stride;
+      const auto* s = ex.w1_s + size_t(r0 + t) * w1_s_stride;
+      const auto* pf = ex.w1_q + size_t(next) * w1_q_stride;
+      _mm_prefetch(reinterpret_cast<const char*>(ex.w1_s + size_t(next) * w1_s_stride), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(ex.w1_s + size_t(next) * w1_s_stride + 64), _MM_HINT_T0);
+      dot4_bf16_multi<MR, false>(q, s, pf, xs, latent, o);
+      const uint32_t p0 = t >> 1;
+#pragma GCC unroll 4
+      for (uint32_t m = 0; m < MR; ++m) {
+        for (uint32_t dp = 0; dp < 2; ++dp) {
+          const uint16_t h0 = clamped_relu2_bits(o[m][2 * dp], clamp_scale, inv_clamp);
+          const uint16_t h1 = clamped_relu2_bits(o[m][2 * dp + 1], clamp_scale, inv_clamp);
+          const uint32_t hp = uint32_t(h0) | (uint32_t(h1) << 16);
+          const uint32_t pk = p0 + dp;
+          block.pairs[m][pk] = hp;
+          if (hp) {
+            block.mask[m] |= uint16_t(1u << pk);
+            if (h0) even_mask |= (1u << pk);
+            if (h1) odd_mask |= (1u << pk);
+          }
+        }
+      }
+    }
+    block.even = even_mask;
+    block.odd = odd_mask;
+  }
+}
+
+template <uint32_t MR>
+__attribute__((target("avx512bf16,avx512bw,avx512vl")))
+void w2_band_bf16_raw(const Mxfp4ExpertView& ex, uint32_t b0, uint32_t b1,
+                      const ColdBlockAct* blocks, const float rw[MR],
+                      float* __restrict const y_dst[MR], uint32_t latent, uint32_t inter) {
+#pragma GCC unroll 4
+  for (uint32_t m = 0; m < MR; ++m) std::memset(y_dst[m], 0, size_t(latent) * sizeof(float));
+  for (uint32_t base = b0; base < b1; base += 4) {
+    const uint32_t count = std::min(4u, b1 - base);
+    for (uint32_t j = 0; j < latent; j += 64) {
+      for (uint32_t i = 0; i < count; ++i) {
+        const auto& h = blocks[(base - b0) + i];
+        if (h.even | h.odd)
+          raw_sparse_block_avx512_bf16_multi<MR>(ex, base + i, h.pairs, h.mask, h.even | h.odd,
+                                                 h.even, h.odd, j, std::min(j + 64, latent), inter, rw, y_dst);
+      }
+    }
+  }
+}
+
 // Gather-free AVX-512 sparse block kernel for first-touch row-major w2.
 // Preserves exact m=0..nnz-1 FMA order and power-of-2 kE2m1X2 * (0.5 * route_weight)
 // scaling so first-touch results are bitwise identical to sparse_w2_block_avx512.
@@ -983,19 +1057,23 @@ enum class ReduceMode : uint8_t { Serial, ParallelBarrier, InlineCountdown };
 
 // Unified async worker scheduler shared by AVX-512 BF16 and AVX-512 FP32 / AVX2 paths:
 // overlaps optional parallel promotion and RAM-hit evaluation with in-flight NVMe DMA,
-// incrementally dispatches cold-miss work as CQEs arrive, and optionally reduces in parallel.
-template <class RunHit, class RunMiss, class MissReady, class ReduceRow>
+// incrementally dispatches cold-miss work as W1/W2 CQEs arrive, and optionally reduces in parallel.
+// wait_some_cb encodes each notification as (view_idx << 1) | stage (stage 0 = W1 ready, stage 1 = W2 ready).
+template <class RunHit, class RunMiss, class RunMissW1, class RunMissW2, class CanSplit, class MissView, class MissReady,
+          class ReduceRow>
 double run_async_pipelined(size_t n_hits, size_t n_misses, uint32_t ready, uint32_t total_views,
                            uint32_t n_rows, ReduceMode reduce_mode,
                            std::function_ref<void(unsigned, unsigned)>* promote_cb,
                            std::function_ref<uint32_t(uint32_t*, uint32_t)>* wait_some_cb,
                            std::function_ref<void()> wait_io_cb, Pool& pool,
-                           RunHit&& run_hit, RunMiss&& run_miss, MissReady&& miss_ready, ReduceRow&& reduce_row) {
+                           RunHit&& run_hit, RunMiss&& run_miss, RunMissW1&& run_miss_w1, RunMissW2&& run_miss_w2,
+                           CanSplit&& can_split, MissView&& miss_view, MissReady&& miss_ready, ReduceRow&& reduce_row,
+                           std::function_ref<void()>* on_tick_cb = nullptr) {
   using Clock = std::chrono::steady_clock;
   const unsigned workers = pool.threads();
   const bool has_misses = ready < total_views;
   const uint32_t n_cold = has_misses ? (total_views - ready) : 0u;
-  const bool incremental = wait_some_cb != nullptr && n_cold > 1 && workers > 1 && n_misses > 0;
+  const bool incremental = wait_some_cb != nullptr && n_cold >= 1 && workers > 1 && n_misses > 0;
   const bool do_par_reduce = reduce_mode == ReduceMode::ParallelBarrier && n_rows > 1 && workers > 1;
 
   std::atomic<uint32_t> next_hit{0}, next_miss{0}, next_reduce{0};
@@ -1003,6 +1081,7 @@ double run_async_pipelined(size_t n_hits, size_t n_misses, uint32_t ready, uint3
   std::atomic<bool> io_claimed{false}, io_done{!has_misses}, failed{false};
   constexpr uint32_t kStackCold = 64;
   constexpr size_t kStackMiss = 512;
+  // Bitmask per cold expert: bit 0 = W1 ready, bit 1 = W2 ready (3 = fully ready).
   std::atomic<uint8_t> cold_ready_stack[kStackCold];
   std::unique_ptr<std::atomic<uint8_t>[]> cold_ready_heap;
   std::atomic<uint8_t>* cold_ready_ptr = cold_ready_stack;
@@ -1013,6 +1092,7 @@ double run_async_pipelined(size_t n_hits, size_t n_misses, uint32_t ready, uint3
     }
     for (uint32_t i = 0; i < n_cold; ++i) cold_ready_ptr[i].store(0, std::memory_order_relaxed);
   }
+  // Per-miss-job state: 0 = unclaimed, 1 = W1 running, 2 = W1 done (awaiting W2), 3 = W2 running/done.
   std::atomic<uint8_t> miss_claimed_stack[kStackMiss];
   std::unique_ptr<std::atomic<uint8_t>[]> miss_claimed_heap;
   std::atomic<uint8_t>* miss_claimed_ptr = miss_claimed_stack;
@@ -1040,7 +1120,10 @@ double run_async_pipelined(size_t n_hits, size_t n_misses, uint32_t ready, uint3
     }
     if (n_hits > 0) {
       common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_hits_w1w2");
-      for (uint32_t i; (i = next_hit.fetch_add(1, std::memory_order_relaxed)) < n_hits;) run_hit(i);
+      for (uint32_t i; (i = next_hit.fetch_add(1, std::memory_order_relaxed)) < n_hits;) {
+        run_hit(i);
+        if (on_tick_cb) (*on_tick_cb)();
+      }
     }
     if (has_misses) {
       if (incremental) {
@@ -1049,18 +1132,20 @@ double run_async_pipelined(size_t n_hits, size_t n_misses, uint32_t ready, uint3
           {
             common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_wait_nvme");
             try {
-              uint32_t done_idx[32];
+              uint32_t done_tok[32];
               for (;;) {
-                const uint32_t got = (*wait_some_cb)(done_idx, 32);
+                const uint32_t got = (*wait_some_cb)(done_tok, 32);
                 if (got == 0) break;
                 for (uint32_t g = 0; g < got; ++g) {
-                  if (done_idx[g] >= ready && done_idx[g] < total_views) {
-                    cold_ready_ptr[done_idx[g] - ready].store(1, std::memory_order_release);
+                  const uint32_t v = done_tok[g] >> 1;
+                  const uint8_t bit = uint8_t(1u << (done_tok[g] & 1u));
+                  if (v >= ready && v < total_views) {
+                    cold_ready_ptr[v - ready].fetch_or(bit, std::memory_order_release);
                   }
                 }
               }
               wait_io_cb();
-              for (uint32_t i = 0; i < n_cold; ++i) cold_ready_ptr[i].store(1, std::memory_order_release);
+              for (uint32_t i = 0; i < n_cold; ++i) cold_ready_ptr[i].store(3u, std::memory_order_release);
             } catch (...) {
               {
                 std::lock_guard lock(error_mu);
@@ -1074,18 +1159,62 @@ double run_async_pipelined(size_t n_hits, size_t n_misses, uint32_t ready, uint3
         }
         while (miss_remaining.load(std::memory_order_acquire) > 0 && !failed.load(std::memory_order_acquire)) {
           bool did_work = false;
+          const bool all_io = io_done.load(std::memory_order_acquire);
           for (size_t i = 0; i < n_misses; ++i) {
-            if (miss_claimed_ptr[i].load(std::memory_order_relaxed)) continue;
-            if (!miss_ready(i, cold_ready_ptr, io_done.load(std::memory_order_acquire))) continue;
-            if (!miss_claimed_ptr[i].exchange(1, std::memory_order_acq_rel)) {
-              common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
-              run_miss(i);
-              miss_remaining.fetch_sub(1, std::memory_order_release);
-              did_work = true;
-              break;
+            uint8_t st = miss_claimed_ptr[i].load(std::memory_order_acquire);
+            if (st == 3u || st == 1u) continue;
+            if (st == 2u) {
+              const uint32_t v = miss_view(i);
+              if (all_io || (cold_ready_ptr[v - ready].load(std::memory_order_acquire) & 2u)) {
+                uint8_t exp = 2u;
+                if (miss_claimed_ptr[i].compare_exchange_strong(exp, 3u, std::memory_order_acq_rel)) {
+                  common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe",
+                                                      "mxfp4_miss_w2");
+                  run_miss_w2(i);
+                  miss_remaining.fetch_sub(1, std::memory_order_release);
+                  did_work = true;
+                  break;
+                }
+              }
+              continue;
+            }
+            // st == 0: check if fully ready (fused) or W1-only ready (split pipeline).
+            if (miss_ready(i, cold_ready_ptr, all_io)) {
+              uint8_t exp = 0u;
+              if (miss_claimed_ptr[i].compare_exchange_strong(exp, 3u, std::memory_order_acq_rel)) {
+                common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
+                run_miss(i);
+                miss_remaining.fetch_sub(1, std::memory_order_release);
+                did_work = true;
+                break;
+              }
+            } else if (can_split(i)) {
+              const uint32_t v = miss_view(i);
+              if (cold_ready_ptr[v - ready].load(std::memory_order_acquire) & 1u) {
+                uint8_t exp = 0u;
+                if (miss_claimed_ptr[i].compare_exchange_strong(exp, 1u, std::memory_order_acq_rel)) {
+                  {
+                    common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe",
+                                                        "mxfp4_miss_w1");
+                    run_miss_w1(i);
+                  }
+                  if (cold_ready_ptr[v - ready].load(std::memory_order_acquire) & 2u) {
+                    miss_claimed_ptr[i].store(3u, std::memory_order_release);
+                    common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe",
+                                                        "mxfp4_miss_w2");
+                    run_miss_w2(i);
+                    miss_remaining.fetch_sub(1, std::memory_order_release);
+                  } else {
+                    miss_claimed_ptr[i].store(2u, std::memory_order_release);
+                  }
+                  did_work = true;
+                  break;
+                }
+              }
             }
           }
           if (!did_work) {
+            if (on_tick_cb) (*on_tick_cb)();
             if (io_done.load(std::memory_order_acquire) && miss_remaining.load(std::memory_order_acquire) == 0) {
               break;
             }
@@ -1109,7 +1238,10 @@ double run_async_pipelined(size_t n_hits, size_t n_misses, uint32_t ready, uint3
           io_done.store(true, std::memory_order_release);
         } else {
           common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "io_wait", "mxfp4_stall_nvme");
-          while (!io_done.load(std::memory_order_acquire)) _mm_pause();
+          while (!io_done.load(std::memory_order_acquire)) {
+            if (on_tick_cb) (*on_tick_cb)();
+            _mm_pause();
+          }
         }
         if (!failed.load(std::memory_order_acquire) && n_misses > 0) {
           common::chrome_trace::ScopedSpan sp(common::chrome_trace::kPidCpu, wtid, "cpu_moe", "mxfp4_miss_w1w2");
@@ -1145,6 +1277,7 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
                             uint32_t ready, std::function_ref<void()> wait_io_cb,
                             std::function_ref<void(unsigned, unsigned)>* promote_cb,
                             std::function_ref<uint32_t(uint32_t*, uint32_t)>* wait_some_cb,
+                            std::function_ref<void()>* on_tick_cb,
                             uint32_t latent, uint32_t inter,
                             float clamp, std::vector<float>& scratch, Pool& pool) {
   const uint32_t blocks = inter >> 5;
@@ -1171,6 +1304,7 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
     std::vector<BandUser> users;
     std::vector<const uint16_t*> row_x_bf16;
     std::vector<BandJob> hits, misses;
+    std::vector<ColdBlockAct> cold_acts;
   };
   thread_local Bf16Workspace tls_ws;
   auto& slot_base = tls_ws.slot_base;
@@ -1181,6 +1315,7 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
   auto& row_x_bf16 = tls_ws.row_x_bf16;
   auto& hits = tls_ws.hits;
   auto& misses = tls_ws.misses;
+  auto& cold_acts = tls_ws.cold_acts;
 
   slot_base.resize(rows.size() + 1);
   slot_base[0] = 0;
@@ -1281,8 +1416,12 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
       row_left[r].store(rows[r].count * nbands, std::memory_order_relaxed);
     }
   }
-  auto run_band_and_reduce = [&](const BandJob& job) {
-    run_band(job);
+  if (!misses.empty() && wait_some_cb != nullptr) {
+    const size_t need_acts = misses.size() * size_t(kBf16Band);
+    if (cold_acts.size() < need_acts) cold_acts.resize(need_acts);
+  }
+
+  auto finish_row_countdown = [&](const BandJob& job) {
     if (use_row_countdown) {
       for (uint32_t u = 0; u < job.user_cnt; ++u) {
         const uint32_t r = users[job.user_off + u].row;
@@ -1292,6 +1431,44 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
       }
     }
   };
+  auto run_band_and_reduce = [&](const BandJob& job) {
+    run_band(job);
+    finish_row_countdown(job);
+  };
+  auto run_miss_w1 = [&](size_t mi) {
+    const auto& job = misses[mi];
+    const uint16_t* xs[4];
+    const Mxfp4ExpertView& ex = views[job.view_idx];
+    const uint32_t mr = job.user_cnt;
+    for (uint32_t m = 0; m < mr; ++m) xs[m] = row_x_bf16[users[job.user_off + m].row];
+    ColdBlockAct* dst = cold_acts.data() + mi * size_t(kBf16Band);
+    switch (mr) {
+      case 4: w1_band_bf16_raw<4>(ex, job.b0, job.b1, xs, latent, inter, clamp, inv_clamp, dst); break;
+      case 3: w1_band_bf16_raw<3>(ex, job.b0, job.b1, xs, latent, inter, clamp, inv_clamp, dst); break;
+      case 2: w1_band_bf16_raw<2>(ex, job.b0, job.b1, xs, latent, inter, clamp, inv_clamp, dst); break;
+      default: w1_band_bf16_raw<1>(ex, job.b0, job.b1, xs, latent, inter, clamp, inv_clamp, dst); break;
+    }
+  };
+  auto run_miss_w2 = [&](size_t mi) {
+    const auto& job = misses[mi];
+    float rw[4];
+    float* ys[4];
+    const Mxfp4ExpertView& ex = views[job.view_idx];
+    const uint32_t mr = job.user_cnt;
+    for (uint32_t m = 0; m < mr; ++m) {
+      const auto& u = users[job.user_off + m];
+      rw[m] = u.weight;
+      ys[m] = y_parts + (size_t(u.slot) * nbands + job.band) * latent;
+    }
+    const ColdBlockAct* src = cold_acts.data() + mi * size_t(kBf16Band);
+    switch (mr) {
+      case 4: w2_band_bf16_raw<4>(ex, job.b0, job.b1, src, rw, ys, latent, inter); break;
+      case 3: w2_band_bf16_raw<3>(ex, job.b0, job.b1, src, rw, ys, latent, inter); break;
+      case 2: w2_band_bf16_raw<2>(ex, job.b0, job.b1, src, rw, ys, latent, inter); break;
+      default: w2_band_bf16_raw<1>(ex, job.b0, job.b1, src, rw, ys, latent, inter); break;
+    }
+    finish_row_countdown(job);
+  };
 
   const double fetch_ms = run_async_pipelined(
       hits.size(), misses.size(), ready, uint32_t(views.size()), uint32_t(rows.size()),
@@ -1299,10 +1476,16 @@ double mxfp4_rows_bf16_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp
       promote_cb, wait_some_cb, wait_io_cb, pool,
       [&](size_t i) { run_band_and_reduce(hits[i]); },
       [&](size_t i) { run_band_and_reduce(misses[i]); },
-      [&](size_t i, const std::atomic<uint8_t>* cold_ready, bool) {
-        return cold_ready[misses[i].view_idx - ready].load(std::memory_order_acquire) != 0;
+      run_miss_w1, run_miss_w2,
+      [&](size_t i) {
+        const auto& j = misses[i];
+        return j.user_cnt <= 4u && !views[j.view_idx].w2_transposed;
       },
-      reduce_row);
+      [&](size_t i) { return misses[i].view_idx; },
+      [&](size_t i, const std::atomic<uint8_t>* cold_ready, bool all_io) {
+        return all_io || cold_ready[misses[i].view_idx - ready].load(std::memory_order_acquire) == 3u;
+      },
+      reduce_row, on_tick_cb);
   if (use_row_countdown) {
     for (uint32_t r = 0; r < rows.size(); ++r)
       if (rows[r].count == 0) reduce_row(r);
@@ -1314,10 +1497,11 @@ double mxfp4_rows_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp4Expe
                        uint32_t ready, std::function_ref<void()> wait_io_cb,
                        std::function_ref<void(unsigned, unsigned)>* promote_cb,
                        std::function_ref<uint32_t(uint32_t*, uint32_t)>* wait_some_cb,
+                       std::function_ref<void()>* on_tick_cb,
                        uint32_t latent, uint32_t inter,
                        float clamp, std::vector<float>& scratch, Pool& pool, Isa isa) {
   if (mxfp4_bf16(isa)) {
-    return mxfp4_rows_bf16_impl(rows, views, ready, wait_io_cb, promote_cb, wait_some_cb,
+    return mxfp4_rows_bf16_impl(rows, views, ready, wait_io_cb, promote_cb, wait_some_cb, on_tick_cb,
                                 latent, inter, clamp, scratch, pool);
   }
 
@@ -1402,11 +1586,13 @@ double mxfp4_rows_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp4Expe
       promote_cb, wait_some_cb, wait_io_cb, pool,
       [&](size_t i) { fused_w1_sparse_w2(&work[hits[i].row].ctx, hits[i].part, kFusedParts); },
       [&](size_t i) { fused_w1_sparse_w2(&work[misses[i].row].ctx, misses[i].part, kFusedParts); },
+      [](size_t) {}, [](size_t) {}, [](size_t) { return false; },
+      [&](size_t i) { return misses[i].cold_views[0]; },
       [&](size_t i, const std::atomic<uint8_t>* cold_ready, bool io_done) {
         const auto& j = misses[i];
         if (j.cold_cnt > 4) return io_done;
         for (uint32_t q = 0; q < j.cold_cnt; ++q)
-          if (!cold_ready[j.cold_views[q] - ready].load(std::memory_order_acquire)) return false;
+          if (cold_ready[j.cold_views[q] - ready].load(std::memory_order_acquire) != 3u) return false;
         return true;
       },
       [&](uint32_t r) {
@@ -1418,7 +1604,8 @@ double mxfp4_rows_impl(std::span<const Mxfp4Row> rows, std::span<const Mxfp4Expe
           for (uint32_t t = 1; t < kFusedParts; ++t)
             for (uint32_t j = 0; j < latent; ++j) rows[r].y[j] += parts[size_t(t) * latent + j];
         }
-      });
+      },
+      on_tick_cb);
 }
 
 }  // namespace
@@ -1564,9 +1751,11 @@ double mxfp4_rows_async_pipelined(std::span<const Mxfp4Row> rows, std::span<cons
                                   std::function_ref<void(unsigned, unsigned)> promote_slice, bool has_wait_some,
                                   std::function_ref<uint32_t(uint32_t*, uint32_t)> wait_some_io,
                                   std::function_ref<void()> wait_all_io, uint32_t latent, uint32_t inter,
-                                  float clamp, std::vector<float>& scratch, Pool& pool, Isa isa) {
+                                  float clamp, std::vector<float>& scratch, Pool& pool, Isa isa,
+                                  bool has_tick, std::function_ref<void()> on_tick) {
   return mxfp4_rows_impl(rows, views, ready, wait_all_io, has_promote ? &promote_slice : nullptr,
-                         has_wait_some ? &wait_some_io : nullptr, latent, inter, clamp, scratch, pool, isa);
+                         has_wait_some ? &wait_some_io : nullptr, has_tick ? &on_tick : nullptr,
+                         latent, inter, clamp, scratch, pool, isa);
 }
 
 void mxfp4_latent_expert_ref(const Mxfp4ExpertView& e, const float* x_f32, uint32_t latent, uint32_t inter,

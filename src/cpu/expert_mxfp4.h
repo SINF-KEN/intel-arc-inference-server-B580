@@ -92,7 +92,8 @@ double mxfp4_rows_async_pipelined(std::span<const Mxfp4Row> rows, std::span<cons
                                   std::function_ref<void(unsigned, unsigned)> promote_slice, bool has_wait_some,
                                   std::function_ref<uint32_t(uint32_t*, uint32_t)> wait_some_io,
                                   std::function_ref<void()> wait_all_io, uint32_t latent, uint32_t inter,
-                                  float clamp, std::vector<float>& scratch, Pool& pool, Isa isa);
+                                  float clamp, std::vector<float>& scratch, Pool& pool, Isa isa,
+                                  bool has_tick = false, std::function_ref<void()> on_tick = [] {});
 
 // Scalar reference for unit testing against AVX-512 / AVX2 / GPU kernels.
 void mxfp4_latent_expert_ref(const Mxfp4ExpertView& e, const float* x_f32, uint32_t latent, uint32_t inter,

@@ -46,6 +46,9 @@ Mistral5Engine::Mistral5Engine(l0::Context& ctx, loader::Mistral5LoadedModel mod
   if (common::chrome_trace::enabled()) {
     gpu_trace_ = std::make_unique<l0::GpuTraceRing>(ctx_, common::chrome_trace::kTidGpuCompute);
   }
+  if (const char* env = std::getenv("B70_M5_PREFETCH"); env && env[0] == '0' && env[1] == '\0') {
+    prefetch_enabled_ = false;
+  }
   load_kernels();
   alloc_state();
   init_dynamic_vram();
@@ -53,6 +56,13 @@ Mistral5Engine::Mistral5Engine(l0::Context& ctx, loader::Mistral5LoadedModel mod
 }
 
 Mistral5Engine::~Mistral5Engine() {
+  if (const char* env = std::getenv("B70_M5_PREFETCH_STATS"); env && env[0] == '1') {
+    std::fprintf(stderr, "mistral5 prefetch: submitted=%llu hits=%llu ready_hits=%llu\n",
+                 (unsigned long long)model_.host_experts.pf_submitted(),
+                 (unsigned long long)model_.host_experts.pf_hits(),
+                 (unsigned long long)model_.host_experts.pf_ready_hits());
+  }
+  model_.host_experts.drain_prefetch();
   poll_vram_promotions(-1, false, 0, true);
   if (dynamic_vram_ || gpu_trace_) {
     imm_.host_synchronize();
@@ -321,6 +331,11 @@ void Mistral5Engine::alloc_state() {
     h_embed_usm_.swap(he);
     l0::Mem hs(ctx_, l0::MemKind::Host, capacity_ * stepA_bytes + 64, 64);
     h_stepA_usm_.swap(hs);
+    for (int s = 0; s < 2; ++s) {
+      l0::Mem hpf(ctx_, l0::MemKind::Host, capacity_ * size_t(d.top_k) * sizeof(uint32_t) + 64, 64);
+      std::memset(hpf.ptr(), 0, capacity_ * size_t(d.top_k) * sizeof(uint32_t) + 64);
+      h_pf_usm_[s].swap(hpf);
+    }
     const size_t n_slots = (d.moe_layers + 1) * capacity_;
     l0::Mem hy(ctx_, l0::MemKind::Host, n_slots * d.expert_latent * sizeof(float), 64);
     h_cpu_y_usm_.swap(hy);
@@ -695,6 +710,7 @@ void Mistral5Engine::pump_vram_promotions(uint32_t max_copies, double budget_ms)
 }
 
 void Mistral5Engine::reset() {
+  model_.host_experts.drain_prefetch();
   poll_vram_promotions(-1, false, 0, true);
   for (auto& vc : vram_cache_) {
     for (auto& h : vc.heat) h >>= 2;
@@ -1008,6 +1024,22 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
     trace_launch(k, m.up_proj.N / 16u, cdiv(rows, 4), 1, "moe", "m5_up_wide_write", rows);
   };
 
+  const loader::M5BlockWeights* pf_next = nullptr;
+  const uint32_t my_pf_seq = ++pf_seq_;
+  auto& pf_buf = h_pf_usm_[my_pf_seq & 1u];
+  auto* pf_ids = pf_buf.as<uint32_t>();
+  auto* pf_flag = pf_buf.as<uint32_t>() + pf_buf.size() / 4 - 1;
+  std::atomic_ref<uint32_t> pf_ready_flag(*pf_flag);
+  const bool want_early_pf = [&] {
+    if (!prefetch_enabled_ || dpas_ || draft || !moe || rows < 2u ||
+        bw.spec.block_idx + 1u >= model_.blocks.size())
+      return false;
+    const auto& nb = model_.blocks[bw.spec.block_idx + 1u];
+    if (nb.spec.ffn != model::M5FfnKind::Moe) return false;
+    const uint32_t resident = nb.moe.vram_slots + model_.host_experts.layer_preloaded(nb.spec.moe_idx);
+    return resident + 32u < d.num_experts;
+  }();
+
   auto emit_mixer_and_shared = [&] {
     read_norm(bw.attn_conn.read_logit, bw.attn_norm_w, d_h_attn_.ptr(), rows, "attn_read_norm");
     run_mixer(bw, pos, rows);
@@ -1027,6 +1059,52 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
     k_wide_write_read_->arg(8, d.max_forget);
     k_wide_write_read_->arg(9, d.norm_eps);
     trace_launch(*k_wide_write_read_, 1, rows, 1, "wide_res", "attn_write_ffn_read_norm", rows);
+
+    // Speculative cross-layer NVMe prefetching (L -> L+1): launch Block L+1's lightweight router
+    // immediately after attn_write_ffn_read_norm (~170 us before emit_vram_experts ends) using the
+    // updated post-mixer d_streams_ and dead d_routed_out_f32_ scratch, so predicted NVMe-cold IDs
+    // arrive on Host USM early enough to hide 300-600 us of NVMe latency behind Block L's CPU work.
+    if (want_early_pf) {
+      pf_next = &model_.blocks[bw.spec.block_idx + 1u];
+      const auto& mn = pf_next->moe;
+      read_norm(mn.shortcut_read_logit, mn.shortcut_norm_w, d_h_shortcut_.ptr(), rows, "pf_read_norm");
+      const bool bf16_g = !model_.plan.options.int8_gate;
+      const uint32_t gate_bits = bf16_g ? 16u : (mn.gate_i8.kind == model::M5DenseWeights::Int4 ? 4u : 8u);
+      const uint32_t down_bits = mn.down_proj.kind == model::M5DenseWeights::Int4 ? 4u : 8u;
+      const uint32_t gate_groups = bf16_g ? d.num_experts / 4u : mn.gate_i8.N / 16u;
+      auto& kg = *k_gate_down_;
+      kg.arg_ptr(0, d_h_shortcut_.ptr());
+      kg.arg_ptr(1, (bf16_g ? mn.gate.weight : mn.gate_i8.weight).ptr());
+      kg.arg_ptr(2, bf16_g ? mn.shortcut_read_logit.ptr() : mn.gate_i8.scales.ptr());
+      kg.arg_ptr(3, mn.down_proj.weight.ptr());
+      kg.arg_ptr(4, mn.down_proj.scales.ptr());
+      kg.arg_ptr(5, d_route_logits_.ptr());
+      kg.arg_ptr(6, latent);
+      kg.arg_ptr(7, d_latent_bf16_.ptr());
+      kg.arg(8, rows);
+      kg.arg(9, gate_bits);
+      kg.arg(10, down_bits);
+      trace_launch(kg, gate_groups, cdiv(rows, 4), 1, "moe", "m5_pf_gate", rows);
+      auto* d_pf_ids = d_routed_out_f32_.as<uint32_t>();
+      auto* d_pf_w = d_routed_out_f32_.as<float>() + routes;
+      const size_t pf_stride_u32 = (size_t(capacity_) * d.top_k + 63u) & ~size_t(63u);
+      auto* pf_nb = d_vram_union_meta_.as<uint32_t>();
+      k_route_->arg_ptr(0, d_route_logits_.ptr());
+      k_route_->arg_ptr(1, mn.router_biases.ptr());
+      k_route_->arg_ptr(2, d_pf_ids);
+      k_route_->arg_ptr(3, d_pf_w);
+      k_route_->arg(4, d.routed_scale);
+      k_route_->arg(5, uint32_t(d.router_bias_score_space));
+      k_route_->arg_ptr(6, mn.vram_slot_map.ptr());
+      k_route_->arg_ptr(7, pf_nb);
+      k_route_->arg_ptr(8, pf_nb + 64);
+      k_route_->arg_ptr(9, pf_nb + 64 + pf_stride_u32);
+      k_route_->arg_ptr(10, pf_nb + 64 + 2 * pf_stride_u32);
+      k_route_->arg(11, 0u);
+      trace_launch(*k_route_, 1, rows, 1, "moe", "m5_pf_route", rows);
+      trace_copy(pf_ids, d_pf_ids, routes * sizeof(uint32_t), "copy_pf_ids_d2h");
+      trace_fill(pf_flag, my_pf_seq, sizeof(uint32_t), "fill_pf_flag");
+    }
 
     const auto& w1 = moe ? m.shared_w1 : bw.dense.w1;
     const auto& w2 = moe ? m.shared_w2 : bw.dense.w2;
@@ -1223,6 +1301,15 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
     }
 
     uint64_t cpu_done_flow = 0;
+    std::atomic<bool> pf_dispatched{false};
+    auto poll_pf = [&]() {
+      if (!pf_next || pf_dispatched.load(std::memory_order_relaxed)) return;
+      if (pf_ready_flag.load(std::memory_order_acquire) != my_pf_seq) return;
+      if (!pf_dispatched.exchange(true, std::memory_order_acq_rel)) {
+        model_.host_experts.try_prefetch(pf_next->spec.moe_idx, {pf_ids, routes}, rows, d.top_k,
+                                         pf_next->moe.host_vram_slot_map);
+      }
+    };
     if (cpu) {
       if (stepA_flow) {
         common::chrome_trace::flow_end(stepA_flow, common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain,
@@ -1242,7 +1329,8 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
       }
       auto& store = draft ? model_.draft_experts : model_.host_experts;
       const double overlap = store.evaluate(bw.spec.moe_idx, {cpu_rows_.data(), rows}, d.clamp_scale,
-                                            h_cpu_scratch_, *cpu_pool_);
+                                            h_cpu_scratch_, *cpu_pool_, pf_next != nullptr, poll_pf);
+      poll_pf();
       acc_fetch_ms_ += overlap;
       acc_cpu_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() - overlap;
       cpu_done_flow = common::chrome_trace::enabled() ? common::chrome_trace::next_flow_id() : 0;

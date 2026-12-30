@@ -334,6 +334,41 @@ uint32_t NvmeUringReader::wait_some_async(const NvmeReadReq* reqs, size_t count,
 #endif
 }
 
+uint32_t NvmeUringReader::poll_some_async(const NvmeReadReq* reqs, size_t count, uint32_t* out_indices,
+                                          uint32_t max_out) {
+  if (count == 0 || max_out == 0 || !uring_active_ || inflight_ == 0) return 0;
+#ifdef __linux__
+  auto* cqe_arr = static_cast<struct io_uring_cqe*>(cqes_);
+  const uint32_t cmask = *cq_mask_;
+  uint32_t head = std::atomic_ref<uint32_t>(*cq_head_).load(std::memory_order_relaxed);
+  const uint32_t ctail = std::atomic_ref<uint32_t>(*cq_tail_).load(std::memory_order_acquire);
+  if (head == ctail) return 0;
+  uint32_t reaped = 0;
+  std::exception_ptr first_err;
+  while (head != ctail && reaped < max_out && inflight_ > 0) {
+    const struct io_uring_cqe& cqe = cqe_arr[head & cmask];
+    const uint32_t idx = uint32_t(cqe.user_data);
+    bool ok = false;
+    try {
+      finish_cqe(reqs[idx], cqe.res);
+      ok = true;
+    } catch (...) {
+      if (!first_err) first_err = std::current_exception();
+    }
+    if (ok) out_indices[reaped++] = idx;
+    ++head;
+    --inflight_;
+  }
+  std::atomic_ref<uint32_t>(*cq_head_).store(head, std::memory_order_release);
+  if (first_err) std::rethrow_exception(first_err);
+  return reaped;
+#else
+  (void)reqs;
+  (void)out_indices;
+  return 0;
+#endif
+}
+
 void NvmeUringReader::drain_inflight(const NvmeReadReq* reqs, size_t count) noexcept {
   (void)reqs;
   (void)count;

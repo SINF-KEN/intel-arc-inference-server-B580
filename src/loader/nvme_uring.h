@@ -50,6 +50,8 @@ class NvmeUringReader {
   // successfully completed request indices in `reqs`, and returns `n` (0 when none remain).
   // Call `wait_async` afterward to finish any additional waves or fallback reads.
   uint32_t wait_some_async(const NvmeReadReq* reqs, size_t count, uint32_t* out_indices, uint32_t max_out);
+  // Non-blocking userspace CQE poll: reaps already-completed CQEs without calling io_uring_enter.
+  uint32_t poll_some_async(const NvmeReadReq* reqs, size_t count, uint32_t* out_indices, uint32_t max_out);
   // Drain only remaining in-flight CQEs (without submitting further waves or rethrowing),
   // safe to call during error unwind before recycling destination buffers.
   void drain_inflight(const NvmeReadReq* reqs, size_t count) noexcept;

@@ -230,6 +230,7 @@ class Mistral5Engine {
   // Host buffers + CPU AVX-512 pool for cold experts
   l0::Mem h_embed_usm_;   // Pinned Host USM: bf16 [3072]
   l0::Mem h_stepA_usm_;   // Pinned Host USM: [top_k u32 | top_k f32 | expert_latent f32]
+  l0::Mem h_pf_usm_[2];   // Ping-pong Pinned Host USM: [top_k u32] + seq stamp for speculative L->L+1 prefetch
   l0::Mem h_cpu_y_usm_;   // Pinned Host USM: fp32 [moe_layers][768] (zero-race per-layer handoff)
   l0::Mem h_next_id_usm_; // Pinned Host USM: u32 [1]
   l0::Mem h_logits_usm_[2];    // Pinned Host USM ping-pong: fp32 [vocab] each for zero-bounce D2H
@@ -255,6 +256,8 @@ class Mistral5Engine {
 
   // Online dynamic VRAM hot-expert cache (zero-userptr pinned Host USM staging + full-duplex VRAM<->RAM swap)
   static constexpr uint32_t kPromoteRing = 6;
+  bool prefetch_enabled_ = true;
+  uint32_t pf_seq_ = 0;
   bool dynamic_vram_ = false;
   bool evict_w1_paired_ = false;
   uint32_t promo_thresh_cold_ = 1;
