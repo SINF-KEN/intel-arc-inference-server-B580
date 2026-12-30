@@ -515,7 +515,7 @@ __kernel void m5_mxfp4_expert_w2_combine(__global const float* restrict y_part,
 // into the coalesced subgroup-16 VRAM pool layout (bitwise identical to cpu::swizzle_vram_mxfp4_expert):
 //   layout_flags bit 0: w1_paired (CPU pair_w1_mxfp4 4-row paired layout)
 //   layout_flags bit 1: w2_transposed (CPU transpose_w2_mxfp4 K-outer sparse layout)
-// Grid: (3072, 1, 1), WG: (64, 1, 1) -> 12,288 subgroups (6,144 W1 tiles + 6,144 W2 tiles).
+// Grid: (2304, 1, 1), WG: (64, 1, 1) -> 9,216 subgroups (6,144 W1 tiles + 3,072 W2 tile pairs).
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(64, 1, 1)))
 __kernel void m5_swizzle_expert_gpu(__global const uchar* restrict src,
@@ -554,15 +554,22 @@ __kernel void m5_swizzle_expert_gpu(__global const uchar* restrict src,
       }
     }
     sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-    __global uchar* qd = w1_q_dst + tidx * 256u;
-    for (uint j = 0; j < 16u; ++j) {
-      qd[j * 16u + lane] = sm[sgid][j][lane];
-    }
+    const uchar16 qout = (uchar16)(
+        sm[sgid][0][lane],  sm[sgid][1][lane],  sm[sgid][2][lane],  sm[sgid][3][lane],
+        sm[sgid][4][lane],  sm[sgid][5][lane],  sm[sgid][6][lane],  sm[sgid][7][lane],
+        sm[sgid][8][lane],  sm[sgid][9][lane],  sm[sgid][10][lane], sm[sgid][11][lane],
+        sm[sgid][12][lane], sm[sgid][13][lane], sm[sgid][14][lane], sm[sgid][15][lane]);
+    intel_sub_group_block_write_uc16(w1_q_dst + tidx * 256u, qout);
   } else {
-    const uint w2i = sg_global - 6144u;
-    const uint nt = w2i / 128u;
-    const uint b = w2i - nt * 128u;
-    const size_t tidx = (size_t)nt * 128u + b;
+    // 24 tile pairs (jb in 0..23) x 128 K-blocks (b in 0..127) = 3,072 subgroups.
+    // Reading each transposed W2 byte once for both (2*jb, 2*jb+1) halves W2 read traffic.
+    const uint w2p = sg_global - 6144u;
+    const uint jb = w2p / 128u;
+    const uint b = w2p - jb * 128u;
+    const uint nt_lo = 2u * jb;
+    const uint nt_hi = nt_lo + 1u;
+    const size_t tidx_lo = (size_t)nt_lo * 128u + b;
+    const size_t tidx_hi = (size_t)nt_hi * 128u + b;
     const size_t w2_q_off = (size_t)M5_W1_Q_BYTES + M5_W1_S_BYTES;
     const size_t w2_s_off = w2_q_off + M5_W2_Q_BYTES;
     __global const uchar* w2_q_src = src + w2_q_off;
@@ -571,25 +578,40 @@ __kernel void m5_swizzle_expert_gpu(__global const uchar* restrict src,
     __global uchar* w2_s_dst = dst + w2_s_off;
 
     if (layout_flags & 2u) {
-      w2_s_dst[tidx * 16u + lane] = w2_s_src[(size_t)b * 768u + nt * 16u + lane];
-      const uint jb = nt >> 1;
-      const uint is_hi = nt & 1u;
-      __global uchar* qd = w2_q_dst + tidx * 256u;
-      for (uint kb = 0; kb < 16u; ++kb) {
-        const uchar ev = w2_q_src[(size_t)(b * 32u + 2u * kb) * 384u + jb * 16u + lane];
-        const uchar od = w2_q_src[(size_t)(b * 32u + 2u * kb + 1u) * 384u + jb * 16u + lane];
-        qd[kb * 16u + lane] = is_hi ? (uchar)((ev >> 4) | (od & 0xF0u))
-                                    : (uchar)((ev & 0x0Fu) | ((od & 0x0Fu) << 4));
+      w2_s_dst[tidx_lo * 16u + lane] = w2_s_src[(size_t)b * 768u + nt_lo * 16u + lane];
+      w2_s_dst[tidx_hi * 16u + lane] = w2_s_src[(size_t)b * 768u + nt_hi * 16u + lane];
+      uchar16 qlo, qhi;
+      __global const uchar* sp = w2_q_src + (size_t)(b * 32u) * 384u + jb * 16u;
+#define M5_SWIZ_W2_PAIR(KB, S)                                                                    \
+      {                                                                                           \
+        const uchar ev = intel_sub_group_block_read_uc(sp + (size_t)(2u * (KB)) * 384u);          \
+        const uchar od = intel_sub_group_block_read_uc(sp + (size_t)(2u * (KB) + 1u) * 384u);     \
+        qlo.S = (uchar)((ev & 0x0Fu) | ((od & 0x0Fu) << 4));                                      \
+        qhi.S = (uchar)((ev >> 4) | (od & 0xF0u));                                                \
       }
+      M5_SWIZ_W2_PAIR(0, s0)  M5_SWIZ_W2_PAIR(1, s1)  M5_SWIZ_W2_PAIR(2, s2)  M5_SWIZ_W2_PAIR(3, s3)
+      M5_SWIZ_W2_PAIR(4, s4)  M5_SWIZ_W2_PAIR(5, s5)  M5_SWIZ_W2_PAIR(6, s6)  M5_SWIZ_W2_PAIR(7, s7)
+      M5_SWIZ_W2_PAIR(8, s8)  M5_SWIZ_W2_PAIR(9, s9)  M5_SWIZ_W2_PAIR(10, sa) M5_SWIZ_W2_PAIR(11, sb)
+      M5_SWIZ_W2_PAIR(12, sc) M5_SWIZ_W2_PAIR(13, sd) M5_SWIZ_W2_PAIR(14, se) M5_SWIZ_W2_PAIR(15, sf)
+#undef M5_SWIZ_W2_PAIR
+      intel_sub_group_block_write_uc16(w2_q_dst + tidx_lo * 256u, qlo);
+      intel_sub_group_block_write_uc16(w2_q_dst + tidx_hi * 256u, qhi);
     } else {
-      w2_s_dst[tidx * 16u + lane] = w2_s_src[(size_t)(nt * 16u + lane) * 128u + b];
-      for (uint r = 0; r < 16u; ++r) {
-        sm[sgid][lane][r] = w2_q_src[(size_t)(nt * 16u + r) * 2048u + (size_t)b * 16u + lane];
-      }
-      sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-      __global uchar* qd = w2_q_dst + tidx * 256u;
-      for (uint j = 0; j < 16u; ++j) {
-        qd[j * 16u + lane] = sm[sgid][j][lane];
+      for (uint hi = 0; hi < 2u; ++hi) {
+        const uint nt = nt_lo + hi;
+        const size_t tidx = (size_t)nt * 128u + b;
+        w2_s_dst[tidx * 16u + lane] = w2_s_src[(size_t)(nt * 16u + lane) * 128u + b];
+        for (uint r = 0; r < 16u; ++r) {
+          sm[sgid][lane][r] = w2_q_src[(size_t)(nt * 16u + r) * 2048u + (size_t)b * 16u + lane];
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        const uchar16 qout = (uchar16)(
+            sm[sgid][0][lane],  sm[sgid][1][lane],  sm[sgid][2][lane],  sm[sgid][3][lane],
+            sm[sgid][4][lane],  sm[sgid][5][lane],  sm[sgid][6][lane],  sm[sgid][7][lane],
+            sm[sgid][8][lane],  sm[sgid][9][lane],  sm[sgid][10][lane], sm[sgid][11][lane],
+            sm[sgid][12][lane], sm[sgid][13][lane], sm[sgid][14][lane], sm[sgid][15][lane]);
+        intel_sub_group_block_write_uc16(w2_q_dst + tidx * 256u, qout);
+        if (hi == 0u) sub_group_barrier(CLK_LOCAL_MEM_FENCE);
       }
     }
   }
@@ -622,10 +644,12 @@ __kernel void m5_unswizzle_expert_gpu(__global const uchar* restrict src,
 
     w1_s_dst[(size_t)(nt * 16u + lane) * 24u + b] = w1_s_src[tidx * 16u + lane];
 
-    // Load 16x16 tile coalesced: sm[sgid][row_in_tile=lane][j] = raw W1(nt*16 + lane, b*16 + j)
-    for (uint j = 0; j < 16u; ++j) {
-      sm[sgid][lane][j] = w1_q_src[j * 16u + lane];
-    }
+    // Load 16x16 tile via single 256B coalesced hardware block read: sm[sgid][lane][j] = raw W1(nt*16+lane, b*16+j)
+    const uchar16 qv = intel_sub_group_block_read_uc16(w1_q_src);
+    sm[sgid][lane][0]  = qv.s0; sm[sgid][lane][1]  = qv.s1; sm[sgid][lane][2]  = qv.s2; sm[sgid][lane][3]  = qv.s3;
+    sm[sgid][lane][4]  = qv.s4; sm[sgid][lane][5]  = qv.s5; sm[sgid][lane][6]  = qv.s6; sm[sgid][lane][7]  = qv.s7;
+    sm[sgid][lane][8]  = qv.s8; sm[sgid][lane][9]  = qv.s9; sm[sgid][lane][10] = qv.sa; sm[sgid][lane][11] = qv.sb;
+    sm[sgid][lane][12] = qv.sc; sm[sgid][lane][13] = qv.sd; sm[sgid][lane][14] = qv.se; sm[sgid][lane][15] = qv.sf;
     sub_group_barrier(CLK_LOCAL_MEM_FENCE);
 
     if (w1_paired_out) {
@@ -668,11 +692,22 @@ __kernel void m5_unswizzle_expert_gpu(__global const uchar* restrict src,
     s_dst[(size_t)b * 768u + (2u * jb) * 16u + lane] = s_src[tidx_lo * 16u + lane];
     s_dst[(size_t)b * 768u + (2u * jb + 1u) * 16u + lane] = s_src[tidx_hi * 16u + lane];
 
-    for (uint kb = 0; kb < 16u; ++kb) {
-      const uchar a = q_lo[kb * 16u + lane];
-      const uchar c = q_hi[kb * 16u + lane];
-      q_dst[(size_t)(b * 32u + 2u * kb) * 384u + jb * 16u + lane] = (uchar)((a & 0x0Fu) | ((c & 0x0Fu) << 4));
-      q_dst[(size_t)(b * 32u + 2u * kb + 1u) * 384u + jb * 16u + lane] = (uchar)((a >> 4) | (c & 0xF0u));
+    const uchar16 qv_lo = intel_sub_group_block_read_uc16(q_lo);
+    const uchar16 qv_hi = intel_sub_group_block_read_uc16(q_hi);
+    __global uchar* dp = q_dst + (size_t)(b * 32u) * 384u + jb * 16u;
+#define M5_UNSWIZ_W2_PAIR(KB, S)                                                                  \
+    {                                                                                             \
+      const uchar a = qv_lo.S;                                                                    \
+      const uchar c = qv_hi.S;                                                                    \
+      intel_sub_group_block_write_uc(dp + (size_t)(2u * (KB)) * 384u,                             \
+                                     (uchar)((a & 0x0Fu) | ((c & 0x0Fu) << 4)));                  \
+      intel_sub_group_block_write_uc(dp + (size_t)(2u * (KB) + 1u) * 384u,                        \
+                                     (uchar)((a >> 4) | (c & 0xF0u)));                            \
     }
+    M5_UNSWIZ_W2_PAIR(0, s0)  M5_UNSWIZ_W2_PAIR(1, s1)  M5_UNSWIZ_W2_PAIR(2, s2)  M5_UNSWIZ_W2_PAIR(3, s3)
+    M5_UNSWIZ_W2_PAIR(4, s4)  M5_UNSWIZ_W2_PAIR(5, s5)  M5_UNSWIZ_W2_PAIR(6, s6)  M5_UNSWIZ_W2_PAIR(7, s7)
+    M5_UNSWIZ_W2_PAIR(8, s8)  M5_UNSWIZ_W2_PAIR(9, s9)  M5_UNSWIZ_W2_PAIR(10, sa) M5_UNSWIZ_W2_PAIR(11, sb)
+    M5_UNSWIZ_W2_PAIR(12, sc) M5_UNSWIZ_W2_PAIR(13, sd) M5_UNSWIZ_W2_PAIR(14, se) M5_UNSWIZ_W2_PAIR(15, sf)
+#undef M5_UNSWIZ_W2_PAIR
   }
 }

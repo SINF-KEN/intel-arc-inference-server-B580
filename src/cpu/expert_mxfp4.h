@@ -40,6 +40,7 @@ inline bool mxfp4_bf16(Isa isa) {
 
 // In-place, using 2 * latent bytes of scratch. The scales stay row-major.
 void pair_w1_mxfp4(uint8_t* q, uint8_t* tmp, uint32_t latent, uint32_t inter);
+void pair_w1_mxfp4_slice(uint8_t* q, uint32_t latent, uint32_t inter, uint32_t r0, uint32_t r1);
 
 // Repacks row-major w2_q [latent][inter/2] and w2_s [latent][inter/32] into the K-outer
 // sparse-friendly layout (exact same byte sizes). Requires latent % 32 == 0, inter % 32 == 0.

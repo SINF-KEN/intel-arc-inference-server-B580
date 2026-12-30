@@ -1006,35 +1006,60 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
     }
     emit_pf_already_ready(out_views, max_out, ready_out);
   };
+  uint32_t main_pending_views[64];
+  uint32_t main_pending_head = 0, main_pending_tail = 0;
+  auto emit_main_view = [&](uint32_t* out_views, uint32_t max_out, uint32_t& ready_out, uint32_t token) {
+    if (ready_out < max_out) out_views[ready_out++] = token;
+    else if (main_pending_tail < 64u) main_pending_views[main_pending_tail++] = token;
+  };
+  auto poll_main_some = [&](uint32_t* out_views, uint32_t max_out, uint32_t& ready_out, bool blocking) {
+    if (!submitted || !uring_ || uring_->inflight() == 0 || ready_out >= max_out) return;
+    uint32_t req_ids[32];
+    const uint32_t n = blocking ? uring_->wait_some_async(eval_reqs_.data(), eval_reqs_.size(), req_ids, 32u)
+                                : uring_->poll_some_async(eval_reqs_.data(), eval_reqs_.size(), req_ids, 32u);
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint32_t ridx = req_ids[i];
+      const uint32_t cs = eval_req_cold_idx_[ridx];
+      const uint8_t st = eval_req_stage_[ridx];
+      const uint32_t v = eval_cold_view_idx_[cs];
+      if (st == 0) {
+        if (eval_cold_w1_left_[cs] > 0 && --eval_cold_w1_left_[cs] == 0)
+          emit_main_view(out_views, max_out, ready_out, (v << 1) | 0u);
+      } else if (st == 1) {
+        if (eval_cold_w2_left_[cs] > 0 && --eval_cold_w2_left_[cs] == 0)
+          emit_main_view(out_views, max_out, ready_out, (v << 1) | 1u);
+      } else {
+        if (eval_cold_w1_left_[cs] > 0 && --eval_cold_w1_left_[cs] == 0)
+          emit_main_view(out_views, max_out, ready_out, (v << 1) | 0u);
+        if (eval_cold_w2_left_[cs] > 0 && --eval_cold_w2_left_[cs] == 0)
+          emit_main_view(out_views, max_out, ready_out, (v << 1) | 1u);
+      }
+    }
+  };
   auto wait_some_io = [&](uint32_t* out_views, uint32_t max_out) -> uint32_t {
     uint32_t ready_out = 0;
-    uint32_t req_ids[32];
+    while (main_pending_head < main_pending_tail && ready_out < max_out) {
+      out_views[ready_out++] = main_pending_views[main_pending_head++];
+    }
+    if (main_pending_head == main_pending_tail) main_pending_head = main_pending_tail = 0;
     while (ready_out == 0) {
       poll_pf_some(out_views, max_out, ready_out, false);
       if (ready_out > 0) break;
+      poll_main_some(out_views, max_out, ready_out, false);
+      if (ready_out > 0) break;
       const bool main_live = submitted && uring_ && uring_->inflight() > 0;
-      const bool pf_live = has_pf_wait && pr.uring && pr.uring->inflight() > 0;
-      if (!main_live && !pf_live) break;
-      if (main_live) {
-        const uint32_t n = uring_->wait_some_async(eval_reqs_.data(), eval_reqs_.size(), req_ids, 32u);
-        for (uint32_t i = 0; i < n; ++i) {
-          const uint32_t ridx = req_ids[i];
-          const uint32_t cs = eval_req_cold_idx_[ridx];
-          const uint8_t st = eval_req_stage_[ridx];
-          const uint32_t v = eval_cold_view_idx_[cs];
-          if (st == 0) {
-            if (eval_cold_w1_left_[cs] > 0 && --eval_cold_w1_left_[cs] == 0 && ready_out < max_out)
-              out_views[ready_out++] = (v << 1) | 0u;
-          } else if (st == 1) {
-            if (eval_cold_w2_left_[cs] > 0 && --eval_cold_w2_left_[cs] == 0 && ready_out < max_out)
-              out_views[ready_out++] = (v << 1) | 1u;
-          } else {
-            if (eval_cold_w1_left_[cs] > 0 && --eval_cold_w1_left_[cs] == 0 && ready_out < max_out)
-              out_views[ready_out++] = (v << 1) | 0u;
-            if (eval_cold_w2_left_[cs] > 0 && --eval_cold_w2_left_[cs] == 0 && ready_out < max_out)
-              out_views[ready_out++] = (v << 1) | 1u;
+      bool pf_wanted_live = false;
+      if (has_pf_wait && pr.uring && pr.uring->inflight() > 0) {
+        for (uint32_t ei = 0; ei < pr.entries.size(); ++ei) {
+          if (pf_inflight_view[ei] != UINT32_MAX && (pr.entries[ei].w1_left > 0 || pr.entries[ei].w2_left > 0)) {
+            pf_wanted_live = true;
+            break;
           }
         }
+      }
+      if (!main_live && !pf_wanted_live) break;
+      if (main_live) {
+        poll_main_some(out_views, max_out, ready_out, true);
       } else {
         poll_pf_some(out_views, max_out, ready_out, true);
       }
@@ -1193,6 +1218,10 @@ void M5HostExpertStore::drain_promotions(cpu::Pool& pool) {
       const uint32_t b_chunk = (nblocks + nt - 1) / nt;
       const uint32_t b0 = std::min(nblocks, tid * b_chunk);
       const uint32_t b1 = std::min(nblocks, b0 + b_chunk);
+      const uint32_t ng4 = inter_ >> 2;
+      const uint32_t g4_chunk = (ng4 + nt - 1) / nt;
+      const uint32_t r0 = std::min(ng4, tid * g4_chunk) * 4u;
+      const uint32_t r1 = std::min(ng4, (tid + 1) * g4_chunk) * 4u;
       for (size_t i = 0; i < cnt; ++i) {
         const uint8_t* src = slot_ptr(todo[base + i].slot) + w1_off;
         uint8_t* tmp = promote_tmp_.data() + i * w2_bytes;
@@ -1203,12 +1232,8 @@ void M5HostExpertStore::drain_promotions(cpu::Pool& pool) {
         const uint8_t* tmp = promote_tmp_.data() + i * w2_bytes;
         uint8_t* dst = slot_ptr(todo[base + i].slot) + w1_off;
         cpu::transpose_w2_mxfp4_slice(tmp, tmp + w2_q_bytes_, dst, dst + w2_q_bytes_, latent_, inter_, b0, b1);
-      }
-      sync_bar(nt);
-      if (pair) {
-        for (size_t i = tid; i < cnt; i += nt) {
-          uint8_t* tmp = promote_tmp_.data() + i * w2_bytes;
-          cpu::pair_w1_mxfp4(slot_ptr(todo[base + i].slot), tmp, latent_, inter_);
+        if (pair && r1 > r0) {
+          cpu::pair_w1_mxfp4_slice(slot_ptr(todo[base + i].slot), latent_, inter_, r0, r1);
         }
       }
     };

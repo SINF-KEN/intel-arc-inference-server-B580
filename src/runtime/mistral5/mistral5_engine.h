@@ -269,23 +269,28 @@ class Mistral5Engine {
   std::unique_ptr<cpu::Pool> cpu_pool_;
   cpu::Isa cpu_isa_ = cpu::Isa::Avx2;
 
-  // Online dynamic VRAM hot-expert cache (zero-userptr pinned Host USM staging + full-duplex VRAM<->RAM swap)
+  // Online dynamic VRAM hot-expert cache: decoupled pinned Host USM H2D/D2H queues
+  // (8 H2D + 4 D2H = 12 staging slots, zero extra host RAM vs coupled 6+6 ring) feeding a
+  // 6-slot VRAM staging ring so copy_cl_ streams promotions continuously across all 28 MoE blocks.
   static constexpr uint32_t kPromoteRing = 6;
+  static constexpr uint32_t kHostProm = 8;
+  static constexpr uint32_t kHostEvict = 4;
   bool prefetch_enabled_ = true;
+  bool block2_shadow_enabled_ = true;
   uint32_t pf_seq_ = 0;
   bool dynamic_vram_ = false;
   bool evict_w1_paired_ = false;
   uint32_t promo_thresh_cold_ = 1;
   uint32_t promo_margin_ = 2;
-  uint32_t promo_copies_lm_ = 10;
+  uint32_t promo_copies_lm_ = 8;
   uint32_t promo_copies_draft_ = 2;
   l0::Mem d_promote_stage_;
   l0::Mem d_evict_stage_;
-  l0::Mem h_promote_stage_;   // Pinned Host USM: [kPromoteRing][exp_bytes] (zero xe userptr / zero swap)
-  l0::Mem h_evict_stage_;     // Pinned Host USM: [kPromoteRing][exp_bytes]
+  l0::Mem h_promote_stage_;   // Pinned Host USM: [kHostProm][exp_bytes]
+  l0::Mem h_evict_stage_;     // Pinned Host USM: [kHostEvict][exp_bytes]
   std::unique_ptr<l0::SyncEventPool> promote_events_;
   struct PromoteSlot {
-    enum class State : uint8_t { Free, CopyingH2D, CopiedH2D, Swizzling, CopyingD2H, CopiedD2H };
+    enum class State : uint8_t { Free, CopyingH2D, CopiedH2D, Swizzling, CopyingD2H };
     State state = State::Free;
     bool is_draft = false;
     uint32_t layer_idx = 0;
@@ -294,8 +299,29 @@ class Mistral5Engine {
     int32_t evicted_exp = -1;
     uint32_t ram_slot = UINT32_MAX;
     uint32_t layout_flags = 0;
+    int32_t host_idx = -1;
+  };
+  struct HostPromoteSlot {
+    enum class State : uint8_t { Free, Staged, InFlightH2D };
+    State state = State::Free;
+    bool is_draft = false;
+    uint32_t layer_idx = 0;
+    uint32_t block_idx = 0;
+    uint32_t exp_id = 0;
+    uint32_t ram_slot = UINT32_MAX;
+    uint32_t layout_flags = 0;
+  };
+  struct HostEvictSlot {
+    enum class State : uint8_t { Free, InFlightD2H, ReadyForRam };
+    State state = State::Free;
+    uint32_t layer_idx = 0;
+    uint32_t exp_id = 0;
+    int32_t evicted_exp = -1;
+    uint32_t ram_slot = UINT32_MAX;
   };
   PromoteSlot promote_ring_[kPromoteRing]{};
+  HostPromoteSlot host_prom_q_[kHostProm]{};
+  HostEvictSlot host_evict_q_[kHostEvict]{};
   struct PendingPromo {
     uint32_t layer_idx = 0;
     uint32_t block_idx = 0;

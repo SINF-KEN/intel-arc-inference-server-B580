@@ -236,36 +236,95 @@ void dot4_bf16_multi(const uint8_t* __restrict q, const uint8_t* __restrict s, c
 
   const uint32_t kb = K >> 5;
   const uint32_t qs = K >> 1;
-  for (uint32_t b = 0; b < kb; ++b) {
-    // Four rows consume 4 x 16 bytes per block. Stream the next four rows
-    // one cache line at a time, with no per-row prefetch branches.
-    _mm_prefetch(reinterpret_cast<const char*>(next_q + size_t(b) * 64), _MM_HINT_T0);
-    __m512bh av[MR];
-#pragma GCC unroll 4
-    for (uint32_t m = 0; m < MR; ++m)
-      av[m] = (__m512bh)_mm512_loadu_si512(xs[m] + (b << 5));
-    __m512i pair;
-#pragma GCC unroll 4
-    for (uint32_t r = 0; r < 4; ++r) {
-      __m512i indices;
-      if constexpr (Paired) {
-        if (!(r & 1)) {
-          const auto* p = reinterpret_cast<const __m256i*>(q + size_t(b) * 64 + r * 16);
-          pair = _mm512_cvtepu8_epi16(_mm256_loadu_si256(p));
-        }
-        indices = (r & 1) ? _mm512_srli_epi16(pair, 4) : pair;
-      } else {
-        const uint8_t* qp = q + size_t(r) * qs + (b << 4);
-        const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qp));
-        const auto lo = _mm256_cvtepu8_epi16(bytes);
-        indices = _mm512_cvtepu8_epi16(_mm256_or_si256(lo, _mm256_slli_epi16(lo, 4)));
+
+  // Check once per 4-row group whether all UE8M0 scales lie in [1, 251] (normal BF16 range after
+  // exponent-shifting E2M1x2 weights in {0..12}). When true (~100% of real weights), shift the
+  // 16-entry BF16 lookup table once per row (masking out zero entries 0,8,16,24 via 0xFEFEFEFE)
+  // and accumulate directly with vdpbf16ps — eliminating per-row zero-init vmovaps + vfmadd231ps.
+  bool all_normal = true;
+  if (kb == 24u) {
+    const __m512i ones64 = _mm512_set1_epi8(1);
+    const __m512i lim64 = _mm512_set1_epi8(char(250));
+    const __m512i s0 = _mm512_sub_epi8(_mm512_loadu_si512(s), ones64);
+    const __m256i s1 = _mm256_sub_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 64)),
+                                       _mm256_set1_epi8(1));
+    const uint64_t bad0 = uint64_t(_mm512_cmpgt_epu8_mask(s0, lim64));
+    const uint32_t bad1 = uint32_t(_mm256_cmpgt_epu8_mask(s1, _mm256_set1_epi8(char(250))));
+    all_normal = (bad0 | bad1) == 0u;
+  } else {
+    for (uint32_t i = 0; i < 4u * kb; ++i) {
+      if (uint32_t(s[i] - 1u) > 250u) {
+        all_normal = false;
+        break;
       }
-      const auto w = (__m512bh)_mm512_permutexvar_epi16(indices, table);
-      const __m512 vsc = _mm512_castsi512_ps(_mm512_set1_epi32(int(uint32_t(s[size_t(r) * kb + b]) << 23)));
+    }
+  }
+
+  if (all_normal) [[likely]] {
+    const __mmask32 nz_tbl = 0xFEFEFEFEu;
+    for (uint32_t b = 0; b < kb; ++b) {
+      // Four rows consume 4 x 16 bytes per block. Stream the next four rows
+      // one cache line at a time, with no per-row prefetch branches.
+      _mm_prefetch(reinterpret_cast<const char*>(next_q + size_t(b) * 64), _MM_HINT_T0);
+      __m512bh av[MR];
 #pragma GCC unroll 4
-      for (uint32_t m = 0; m < MR; ++m) {
-        const auto prod = _mm512_dpbf16_ps(_mm512_setzero_ps(), av[m], w);
-        acc[m][r] = _mm512_fmadd_ps(prod, vsc, acc[m][r]);
+      for (uint32_t m = 0; m < MR; ++m)
+        av[m] = (__m512bh)_mm512_loadu_si512(xs[m] + (b << 5));
+      __m512i pair;
+#pragma GCC unroll 4
+      for (uint32_t r = 0; r < 4; ++r) {
+        __m512i indices;
+        if constexpr (Paired) {
+          if (!(r & 1)) {
+            const auto* p = reinterpret_cast<const __m256i*>(q + size_t(b) * 64 + r * 16);
+            pair = _mm512_cvtepu8_epi16(_mm256_loadu_si256(p));
+          }
+          indices = (r & 1) ? _mm512_srli_epi16(pair, 4) : pair;
+        } else {
+          const uint8_t* qp = q + size_t(r) * qs + (b << 4);
+          const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qp));
+          const auto lo = _mm256_cvtepu8_epi16(bytes);
+          indices = _mm512_cvtepu8_epi16(_mm256_or_si256(lo, _mm256_slli_epi16(lo, 4)));
+        }
+        const __m512i ed = _mm512_set1_epi16(int16_t((int(s[size_t(r) * kb + b]) - 127) << 7));
+        const __m512i stbl = _mm512_mask_add_epi16(table, nz_tbl, table, ed);
+        const auto ws = (__m512bh)_mm512_permutexvar_epi16(indices, stbl);
+#pragma GCC unroll 4
+        for (uint32_t m = 0; m < MR; ++m) {
+          acc[m][r] = _mm512_dpbf16_ps(acc[m][r], av[m], ws);
+        }
+      }
+    }
+  } else {
+    for (uint32_t b = 0; b < kb; ++b) {
+      _mm_prefetch(reinterpret_cast<const char*>(next_q + size_t(b) * 64), _MM_HINT_T0);
+      __m512bh av[MR];
+#pragma GCC unroll 4
+      for (uint32_t m = 0; m < MR; ++m)
+        av[m] = (__m512bh)_mm512_loadu_si512(xs[m] + (b << 5));
+      __m512i pair;
+#pragma GCC unroll 4
+      for (uint32_t r = 0; r < 4; ++r) {
+        __m512i indices;
+        if constexpr (Paired) {
+          if (!(r & 1)) {
+            const auto* p = reinterpret_cast<const __m256i*>(q + size_t(b) * 64 + r * 16);
+            pair = _mm512_cvtepu8_epi16(_mm256_loadu_si256(p));
+          }
+          indices = (r & 1) ? _mm512_srli_epi16(pair, 4) : pair;
+        } else {
+          const uint8_t* qp = q + size_t(r) * qs + (b << 4);
+          const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qp));
+          const auto lo = _mm256_cvtepu8_epi16(bytes);
+          indices = _mm512_cvtepu8_epi16(_mm256_or_si256(lo, _mm256_slli_epi16(lo, 4)));
+        }
+        const auto w = (__m512bh)_mm512_permutexvar_epi16(indices, table);
+        const __m512 vsc = _mm512_castsi512_ps(_mm512_set1_epi32(int(uint32_t(s[size_t(r) * kb + b]) << 23)));
+#pragma GCC unroll 4
+        for (uint32_t m = 0; m < MR; ++m) {
+          const auto prod = _mm512_dpbf16_ps(_mm512_setzero_ps(), av[m], w);
+          acc[m][r] = _mm512_fmadd_ps(prod, vsc, acc[m][r]);
+        }
       }
     }
   }
@@ -400,11 +459,9 @@ void sparse_w2_block_avx512_bf16_multi(const uint8_t* __restrict w2_q_t, const u
   const uint32_t i_base = b << 5;
   const uint8_t* s_row = w2_s_t + size_t(b) * latent;
 
-  __m512 vrw[MR];
-#pragma GCC unroll 4
-  for (uint32_t m = 0; m < MR; ++m) vrw[m] = _mm512_set1_ps(rw[m] * 0.5f);
-
-  constexpr uint32_t kJbStep = (MR == 1) ? 8u : (MR <= 3 ? 4u : 2u);
+  // Keep total live ZMM accumulators <= 16 so MR=1..4 stay completely register-spill-free on Zen 4
+  // (32 ZMMs: <=16 acc + 1 table + <=4 vhp + 4 decode temps = <=25 ZMMs; vrw computed only in epilogue).
+  constexpr uint32_t kJbStep = (MR == 1) ? 8u : (MR == 2 ? 4u : 2u);
   constexpr uint32_t kPairs = kJbStep >> 1;
 
   for (uint32_t jb0 = 0; jb0 < jblocks; jb0 += kJbStep) {
@@ -452,6 +509,10 @@ void sparse_w2_block_avx512_bf16_multi(const uint8_t* __restrict w2_q_t, const u
         }
       }
 
+      __m512 vrw[MR];
+#pragma GCC unroll 4
+      for (uint32_t m = 0; m < MR; ++m) vrw[m] = _mm512_set1_ps(rw[m] * 0.5f);
+
 #pragma GCC unroll 4
       for (uint32_t p = 0; p < kPairs; ++p) {
         const uint32_t ja = (jb0 + 2 * p) << 5;
@@ -483,6 +544,9 @@ void sparse_w2_block_avx512_bf16_multi(const uint8_t* __restrict w2_q_t, const u
         }
       }
     } else {
+      __m512 vrw[MR];
+#pragma GCC unroll 4
+      for (uint32_t m = 0; m < MR; ++m) vrw[m] = _mm512_set1_ps(rw[m] * 0.5f);
       __m512 acc[MR][2 * kJbStep];
       for (uint32_t m = 0; m < MR; ++m)
         for (uint32_t u = 0; u < nb * 2; ++u) acc[m][u] = _mm512_setzero_ps();
@@ -1702,10 +1766,20 @@ void transpose_w2_mxfp4_slice(const uint8_t* w2_q, const uint8_t* w2_s, uint8_t*
   }
 }
 
-void pair_w1_mxfp4(uint8_t* q, uint8_t* tmp, uint32_t latent, uint32_t inter) {
+void pair_w1_mxfp4_slice(uint8_t* q, uint32_t latent, uint32_t inter, uint32_t r0, uint32_t r1) {
   const uint32_t stride = latent / 2;
+  const uint32_t gbytes = 4 * stride;
+  uint8_t stack_buf[4096];
+  std::vector<uint8_t> heap_buf;
+  uint8_t* tmp = stack_buf;
+  if (gbytes > sizeof(stack_buf)) {
+    heap_buf.resize(gbytes);
+    tmp = heap_buf.data();
+  }
+  const uint32_t end = std::min(r1, inter);
   const __m128i low = _mm_set1_epi8(15);
-  for (uint32_t r = 0; r < inter; r += 4, q += 4 * stride) {
+  q += size_t(r0) * stride;
+  for (uint32_t r = r0; r < end; r += 4, q += gbytes) {
     for (uint32_t b = 0; b < stride; b += 16) {
       for (uint32_t i = 0; i < 4; i += 2) {
         const auto* src = q + i * stride + b;
@@ -1718,8 +1792,12 @@ void pair_w1_mxfp4(uint8_t* q, uint8_t* tmp, uint32_t latent, uint32_t inter) {
         _mm_storeu_si128(dst + 1, _mm_unpackhi_epi8(even, odd));
       }
     }
-    std::memcpy(q, tmp, 4 * stride);
+    std::memcpy(q, tmp, gbytes);
   }
+}
+
+void pair_w1_mxfp4(uint8_t* q, uint8_t* /*tmp*/, uint32_t latent, uint32_t inter) {
+  pair_w1_mxfp4_slice(q, latent, inter, 0, inter);
 }
 
 void transpose_w2_mxfp4(const uint8_t* w2_q, const uint8_t* w2_s, uint8_t* w2_q_t, uint8_t* w2_s_t,
