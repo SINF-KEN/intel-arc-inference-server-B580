@@ -1006,6 +1006,12 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
     }
     emit_pf_already_ready(out_views, max_out, ready_out);
   };
+  uint32_t main_pending_views[64];
+  uint32_t main_pending_head = 0, main_pending_tail = 0;
+  auto emit_main_view = [&](uint32_t* out_views, uint32_t max_out, uint32_t& ready_out, uint32_t token) {
+    if (ready_out < max_out) out_views[ready_out++] = token;
+    else if (main_pending_tail < 64u) main_pending_views[main_pending_tail++] = token;
+  };
   auto poll_main_some = [&](uint32_t* out_views, uint32_t max_out, uint32_t& ready_out, bool blocking) {
     if (!submitted || !uring_ || uring_->inflight() == 0 || ready_out >= max_out) return;
     uint32_t req_ids[32];
@@ -1017,23 +1023,28 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
       const uint8_t st = eval_req_stage_[ridx];
       const uint32_t v = eval_cold_view_idx_[cs];
       if (st == 0) {
-        if (eval_cold_w1_left_[cs] > 0 && --eval_cold_w1_left_[cs] == 0 && ready_out < max_out)
-          out_views[ready_out++] = (v << 1) | 0u;
+        if (eval_cold_w1_left_[cs] > 0 && --eval_cold_w1_left_[cs] == 0)
+          emit_main_view(out_views, max_out, ready_out, (v << 1) | 0u);
       } else if (st == 1) {
-        if (eval_cold_w2_left_[cs] > 0 && --eval_cold_w2_left_[cs] == 0 && ready_out < max_out)
-          out_views[ready_out++] = (v << 1) | 1u;
+        if (eval_cold_w2_left_[cs] > 0 && --eval_cold_w2_left_[cs] == 0)
+          emit_main_view(out_views, max_out, ready_out, (v << 1) | 1u);
       } else {
-        if (eval_cold_w1_left_[cs] > 0 && --eval_cold_w1_left_[cs] == 0 && ready_out < max_out)
-          out_views[ready_out++] = (v << 1) | 0u;
-        if (eval_cold_w2_left_[cs] > 0 && --eval_cold_w2_left_[cs] == 0 && ready_out < max_out)
-          out_views[ready_out++] = (v << 1) | 1u;
+        if (eval_cold_w1_left_[cs] > 0 && --eval_cold_w1_left_[cs] == 0)
+          emit_main_view(out_views, max_out, ready_out, (v << 1) | 0u);
+        if (eval_cold_w2_left_[cs] > 0 && --eval_cold_w2_left_[cs] == 0)
+          emit_main_view(out_views, max_out, ready_out, (v << 1) | 1u);
       }
     }
   };
   auto wait_some_io = [&](uint32_t* out_views, uint32_t max_out) -> uint32_t {
     uint32_t ready_out = 0;
+    while (main_pending_head < main_pending_tail && ready_out < max_out) {
+      out_views[ready_out++] = main_pending_views[main_pending_head++];
+    }
+    if (main_pending_head == main_pending_tail) main_pending_head = main_pending_tail = 0;
     while (ready_out == 0) {
       poll_pf_some(out_views, max_out, ready_out, false);
+      if (ready_out > 0) break;
       poll_main_some(out_views, max_out, ready_out, false);
       if (ready_out > 0) break;
       const bool main_live = submitted && uring_ && uring_->inflight() > 0;
