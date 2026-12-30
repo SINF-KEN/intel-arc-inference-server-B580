@@ -798,20 +798,19 @@ void test_shortcut_fused(l0::Context& ctx) {
   kw.arg(3, 1u); kw.arg_ptr(4, d_wr.ptr()); kw.arg_ptr(5, d_rt.ptr()); kw.arg(6, D); kw.arg(7, 0.5f);
   cl.launch(kw, D / 256, R);
 
-  // Fused m5_shortcut_up (4 rows/WG)
-  auto kup = mod_w.kernel("m5_shortcut_up");
-  kup.group_size(256);
-  kup.arg_ptr(0, d_st.ptr()); kup.arg_ptr(1, d_nl.ptr()); kup.arg_ptr(2, d_wu.ptr());
-  kup.arg_ptr(3, d_su.ptr()); kup.arg_ptr(4, d_gy.ptr()); kup.arg_ptr(5, d_cy.ptr());
-  kup.arg_ptr(6, d_sh.ptr()); kup.arg_ptr(7, d_wr.ptr()); kup.arg_ptr(8, d_rt.ptr());
-  kup.arg(9, 1e-5f); kup.arg(10, 0.5f); kup.arg(11, R); kup.arg(12, 1u); kup.arg(13, 4u);
-  cl.launch(kup, 48, (R + 3) / 4);
+  // Zero-SLM m5_up_wide_write (WG=64, 192 WGs reading d_hn from L1/L2)
+  auto kup = mod_w.kernel("m5_up_wide_write");
+  kup.group_size(64);
+  kup.arg_ptr(0, d_st.ptr()); kup.arg_ptr(1, d_hn.ptr()); kup.arg_ptr(2, d_wu.ptr());
+  kup.arg_ptr(3, d_su.ptr()); kup.arg_ptr(4, d_sh.ptr()); kup.arg_ptr(5, d_wr.ptr());
+  kup.arg_ptr(6, d_rt.ptr()); kup.arg(7, 0.5f); kup.arg(8, R); kup.arg(9, 4u);
+  cl.launch(kup, D / 16, (R + 3) / 4);
 
   std::vector<uint16_t> ref_st(R * 3 * D), out_st(R * 3 * D);
   cl.copy(ref_st.data(), d_st_ref.ptr(), ref_st.size() * 2);
   cl.copy(out_st.data(), d_st.ptr(), out_st.size() * 2);
-  check(std::memcmp(out_st.data(), ref_st.data(), out_st.size() * 2) == 0, "m5_shortcut_up streams mismatch vs ref");
-  std::print("PASS test_shortcut_fused (gate+down+bf16 and up bitwise vs separate reference, R={})\n", R);
+  check(std::memcmp(out_st.data(), ref_st.data(), out_st.size() * 2) == 0, "m5_up_wide_write streams mismatch vs ref");
+  std::print("PASS test_shortcut_fused (gate+down+bf16 and up_wide_write bitwise vs separate reference, R={})\n", R);
 }
 
 }  // namespace

@@ -125,8 +125,9 @@ void Mistral5Engine::load_kernels() {
   k_gate_down_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_gate_down"));
   k_gate_down_->group_size(64);
   k_gate_down_->prefer_large_cache();
-  k_shortcut_up_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_shortcut_up"));
-  k_shortcut_up_->group_size(256);
+  k_up_wide_write_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_up_wide_write"));
+  k_up_wide_write_->group_size(64);
+  k_up_wide_write_->prefer_large_cache();
   k_rmsnorm_add_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_rmsnorm_f32_add"));
   k_rmsnorm_add_->group_size(256);
   k_clamped_relu2_ = std::make_unique<l0::Kernel>(mod_wide_->kernel("m5_clamped_relu2"));
@@ -177,6 +178,8 @@ void Mistral5Engine::load_kernels() {
   k_mtp_input_->group_size(256);
   k_gemv_bf16_ = std::make_unique<l0::Kernel>(mod_lin_->kernel("m5_gemv_bf16"));
   k_gemv_bf16_->group_size(64);
+  k_gemv_bf16_ksplit_ = std::make_unique<l0::Kernel>(mod_lin_->kernel("m5_gemv_bf16_ksplit"));
+  k_gemv_bf16_ksplit_->group_size(64);
   k_argmax_s1_ = std::make_unique<l0::Kernel>(mod_lin_->kernel("m5_argmax_s1"));
   k_argmax_s1_->group_size(256);
   k_argmax_s2_ = std::make_unique<l0::Kernel>(mod_lin_->kernel("m5_argmax_s2"));
@@ -247,7 +250,6 @@ void Mistral5Engine::alloc_state() {
   l0::Mem scores = dev_alloc(ctx_, size_t(idx_batch_cap_) * max_len_ * sizeof(float));
   scores.swap(d_idx_scores_f32_);
   mk(d_topk_idx_, size_t(d.idx_topk) * sizeof(int32_t));
-  mk(d_ffn_h_f32_, size_t(d.hidden_dim) * sizeof(float));
   mk(d_ffn_h_bf16_, size_t(d.hidden_dim) * 2);
   mk(d_ffn_out_f32_, size_t(d.dim) * sizeof(float));
   mk(d_route_logits_, size_t(d.num_experts) * sizeof(float));
@@ -741,6 +743,16 @@ void Mistral5Engine::linear(const loader::M5Linear& lin, const void* x, void* ou
 
 void Mistral5Engine::bf16_linear(const loader::M5Bf16Linear& lin, const void* x, void* out, uint32_t rows,
                                  const char* label) {
+  if (lin.N <= 128u && (lin.K % 512u) == 0u) {
+    k_gemv_bf16_ksplit_->arg_ptr(0, lin.weight.ptr());
+    k_gemv_bf16_ksplit_->arg_ptr(1, x);
+    k_gemv_bf16_ksplit_->arg_ptr(2, out);
+    k_gemv_bf16_ksplit_->arg(3, lin.K);
+    k_gemv_bf16_ksplit_->arg(4, lin.N);
+    k_gemv_bf16_ksplit_->arg(5, rows);
+    trace_launch(*k_gemv_bf16_ksplit_, lin.N, cdiv(rows, 4), 1, "linear", label, rows);
+    return;
+  }
   k_gemv_bf16_->arg_ptr(0, lin.weight.ptr());
   k_gemv_bf16_->arg_ptr(1, x);
   k_gemv_bf16_->arg_ptr(2, out);
@@ -973,23 +985,27 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
     trace_launch(k, gate_groups + down_groups, cdiv(rows, 4), 1, "moe", "m5_gate_down", rows);
   };
   auto shortcut_up = [&] {
-    auto& k = *k_shortcut_up_;
+    k_rmsnorm_add_->arg_ptr(0, d_gpu_y_f32_.ptr());
+    k_rmsnorm_add_->arg_ptr(1, d_cpu_y_f32_.ptr());
+    k_rmsnorm_add_->arg(2, uint32_t(cpu != 0));
+    k_rmsnorm_add_->arg_ptr(3, m.latent_norm_w.ptr());
+    k_rmsnorm_add_->arg_ptr(4, d_routed_norm_bf16_.ptr());
+    k_rmsnorm_add_->arg(5, d.expert_latent);
+    k_rmsnorm_add_->arg(6, d.norm_eps);
+    trace_launch(*k_rmsnorm_add_, 1, rows, 1, "moe", "m5_rmsnorm_f32_add", rows);
+    auto& k = *k_up_wide_write_;
     const uint32_t bits = m.up_proj.kind == model::M5DenseWeights::Int4 ? 4u : 8u;
     k.arg_ptr(0, d_streams_.ptr());
-    k.arg_ptr(1, m.latent_norm_w.ptr());
+    k.arg_ptr(1, d_routed_norm_bf16_.ptr());
     k.arg_ptr(2, m.up_proj.weight.ptr());
     k.arg_ptr(3, m.up_proj.scales.ptr());
-    k.arg_ptr(4, d_gpu_y_f32_.ptr());
-    k.arg_ptr(5, d_cpu_y_f32_.ptr());
-    k.arg_ptr(6, d_ffn_out_f32_.ptr());
-    k.arg_ptr(7, ff.write_logit.ptr());
-    k.arg_ptr(8, ff.ret_logit.ptr());
-    k.arg(9, d.norm_eps);
-    k.arg(10, d.max_forget);
-    k.arg(11, rows);
-    k.arg(12, uint32_t(cpu != 0));
-    k.arg(13, bits);
-    trace_launch(k, m.up_proj.N / 64u, cdiv(rows, 4), 1, "moe", "m5_shortcut_up", rows);
+    k.arg_ptr(4, d_ffn_out_f32_.ptr());
+    k.arg_ptr(5, ff.write_logit.ptr());
+    k.arg_ptr(6, ff.ret_logit.ptr());
+    k.arg(7, d.max_forget);
+    k.arg(8, rows);
+    k.arg(9, bits);
+    trace_launch(k, m.up_proj.N / 16u, cdiv(rows, 4), 1, "moe", "m5_up_wide_write", rows);
   };
 
   auto emit_mixer_and_shared = [&] {

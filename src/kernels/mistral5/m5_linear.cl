@@ -317,6 +317,118 @@ __kernel void m5_gemv_bf16(__global const ushort* restrict w,
   if (lane == 0) out[n] = acc;
 }
 
+// 4-way K-split multi-row BF16 GEMV for narrow projections (N <= 128, e.g. gdp_w_decay_beta N=96,
+// dsa_idx_wk N=128): 1 output row per WG -> 96/128 WGs saturating all 20 Xe2 cores while sharing
+// BF16 weights across up to 4 rows with identical fixed K-quarter reduction order across M=1..32.
+// Grid: (N, ceil(rows / 4), 1), WG: (64, 1, 1).
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__kernel void m5_gemv_bf16_ksplit(__global const ushort* restrict w,
+                                  __global const ushort* restrict x,
+                                  __global float* restrict out,
+                                  uint K,
+                                  uint N,
+                                  uint rows) {
+  const uint sgid = get_local_id(0) >> 4;
+  const uint lane = get_local_id(0) & 15u;
+  const uint n = get_group_id(0);
+  const uint r0 = get_group_id(1) * 4u;
+  const uint rc = min(4u, rows - r0);
+  const uint qk = K >> 2;
+  const uint k_beg = sgid * qk;
+  const uint k_end = k_beg + qk;
+
+  __global const ushort* row = w + (size_t)n * K;
+  __global const ushort* xr = x + (size_t)r0 * K;
+  float4 y = (float4)0.0f;
+
+  if (rc == 1u) {
+    float4 a0 = (float4)0.0f;
+    for (uint k = k_beg; k < k_end; k += 128u) {
+      const ushort8 w8 = intel_sub_group_block_read_us8(row + k);
+      const ushort8 x0 = intel_sub_group_block_read_us8(xr + k);
+      a0.s0 = fma(bf16f(w8.s0), bf16f(x0.s0), a0.s0);
+      a0.s1 = fma(bf16f(w8.s1), bf16f(x0.s1), a0.s1);
+      a0.s2 = fma(bf16f(w8.s2), bf16f(x0.s2), a0.s2);
+      a0.s3 = fma(bf16f(w8.s3), bf16f(x0.s3), a0.s3);
+      a0.s0 = fma(bf16f(w8.s4), bf16f(x0.s4), a0.s0);
+      a0.s1 = fma(bf16f(w8.s5), bf16f(x0.s5), a0.s1);
+      a0.s2 = fma(bf16f(w8.s6), bf16f(x0.s6), a0.s2);
+      a0.s3 = fma(bf16f(w8.s7), bf16f(x0.s7), a0.s3);
+    }
+    y.s0 = sub_group_reduce_add((a0.s0 + a0.s1) + (a0.s2 + a0.s3));
+  } else if (rc == 2u) {
+    float4 a0 = (float4)0.0f, a1 = (float4)0.0f;
+    for (uint k = k_beg; k < k_end; k += 128u) {
+      const ushort8 w8 = intel_sub_group_block_read_us8(row + k);
+      const ushort8 x0 = intel_sub_group_block_read_us8(xr + k);
+      const ushort8 x1 = intel_sub_group_block_read_us8(xr + K + k);
+      const float w0 = bf16f(w8.s0), w1 = bf16f(w8.s1), w2 = bf16f(w8.s2), w3 = bf16f(w8.s3);
+      const float w4 = bf16f(w8.s4), w5 = bf16f(w8.s5), w6 = bf16f(w8.s6), w7 = bf16f(w8.s7);
+      a0.s0 = fma(w0, bf16f(x0.s0), a0.s0); a1.s0 = fma(w0, bf16f(x1.s0), a1.s0);
+      a0.s1 = fma(w1, bf16f(x0.s1), a0.s1); a1.s1 = fma(w1, bf16f(x1.s1), a1.s1);
+      a0.s2 = fma(w2, bf16f(x0.s2), a0.s2); a1.s2 = fma(w2, bf16f(x1.s2), a1.s2);
+      a0.s3 = fma(w3, bf16f(x0.s3), a0.s3); a1.s3 = fma(w3, bf16f(x1.s3), a1.s3);
+      a0.s0 = fma(w4, bf16f(x0.s4), a0.s0); a1.s0 = fma(w4, bf16f(x1.s4), a1.s0);
+      a0.s1 = fma(w5, bf16f(x0.s5), a0.s1); a1.s1 = fma(w5, bf16f(x1.s5), a1.s1);
+      a0.s2 = fma(w6, bf16f(x0.s6), a0.s2); a1.s2 = fma(w6, bf16f(x1.s6), a1.s2);
+      a0.s3 = fma(w7, bf16f(x0.s7), a0.s3); a1.s3 = fma(w7, bf16f(x1.s7), a1.s3);
+    }
+    y.s0 = sub_group_reduce_add((a0.s0 + a0.s1) + (a0.s2 + a0.s3));
+    y.s1 = sub_group_reduce_add((a1.s0 + a1.s1) + (a1.s2 + a1.s3));
+  } else if (rc == 3u) {
+    float4 a0 = (float4)0.0f, a1 = (float4)0.0f, a2 = (float4)0.0f;
+    for (uint k = k_beg; k < k_end; k += 128u) {
+      const ushort8 w8 = intel_sub_group_block_read_us8(row + k);
+      const ushort8 x0 = intel_sub_group_block_read_us8(xr + k);
+      const ushort8 x1 = intel_sub_group_block_read_us8(xr + K + k);
+      const ushort8 x2 = intel_sub_group_block_read_us8(xr + 2u * K + k);
+      const float w0 = bf16f(w8.s0), w1 = bf16f(w8.s1), w2 = bf16f(w8.s2), w3 = bf16f(w8.s3);
+      const float w4 = bf16f(w8.s4), w5 = bf16f(w8.s5), w6 = bf16f(w8.s6), w7 = bf16f(w8.s7);
+      a0.s0 = fma(w0, bf16f(x0.s0), a0.s0); a1.s0 = fma(w0, bf16f(x1.s0), a1.s0); a2.s0 = fma(w0, bf16f(x2.s0), a2.s0);
+      a0.s1 = fma(w1, bf16f(x0.s1), a0.s1); a1.s1 = fma(w1, bf16f(x1.s1), a1.s1); a2.s1 = fma(w1, bf16f(x2.s1), a2.s1);
+      a0.s2 = fma(w2, bf16f(x0.s2), a0.s2); a1.s2 = fma(w2, bf16f(x1.s2), a1.s2); a2.s2 = fma(w2, bf16f(x2.s2), a2.s2);
+      a0.s3 = fma(w3, bf16f(x0.s3), a0.s3); a1.s3 = fma(w3, bf16f(x1.s3), a1.s3); a2.s3 = fma(w3, bf16f(x2.s3), a2.s3);
+      a0.s0 = fma(w4, bf16f(x0.s4), a0.s0); a1.s0 = fma(w4, bf16f(x1.s4), a1.s0); a2.s0 = fma(w4, bf16f(x2.s4), a2.s0);
+      a0.s1 = fma(w5, bf16f(x0.s5), a0.s1); a1.s1 = fma(w5, bf16f(x1.s5), a1.s1); a2.s1 = fma(w5, bf16f(x2.s5), a2.s1);
+      a0.s2 = fma(w6, bf16f(x0.s6), a0.s2); a1.s2 = fma(w6, bf16f(x1.s6), a1.s2); a2.s2 = fma(w6, bf16f(x2.s6), a2.s2);
+      a0.s3 = fma(w7, bf16f(x0.s7), a0.s3); a1.s3 = fma(w7, bf16f(x1.s7), a1.s3); a2.s3 = fma(w7, bf16f(x2.s7), a2.s3);
+    }
+    y.s0 = sub_group_reduce_add((a0.s0 + a0.s1) + (a0.s2 + a0.s3));
+    y.s1 = sub_group_reduce_add((a1.s0 + a1.s1) + (a1.s2 + a1.s3));
+    y.s2 = sub_group_reduce_add((a2.s0 + a2.s1) + (a2.s2 + a2.s3));
+  } else {
+    float4 a0 = (float4)0.0f, a1 = (float4)0.0f, a2 = (float4)0.0f, a3 = (float4)0.0f;
+    for (uint k = k_beg; k < k_end; k += 128u) {
+      const ushort8 w8 = intel_sub_group_block_read_us8(row + k);
+      const ushort8 x0 = intel_sub_group_block_read_us8(xr + k);
+      const ushort8 x1 = intel_sub_group_block_read_us8(xr + K + k);
+      const ushort8 x2 = intel_sub_group_block_read_us8(xr + 2u * K + k);
+      const ushort8 x3 = intel_sub_group_block_read_us8(xr + 3u * K + k);
+      const float w0 = bf16f(w8.s0), w1 = bf16f(w8.s1), w2 = bf16f(w8.s2), w3 = bf16f(w8.s3);
+      const float w4 = bf16f(w8.s4), w5 = bf16f(w8.s5), w6 = bf16f(w8.s6), w7 = bf16f(w8.s7);
+#define M5_BK_STEP(W, C, S)                                                                    \
+      a0.C = fma((W), bf16f(x0.S), a0.C); a1.C = fma((W), bf16f(x1.S), a1.C);                  \
+      a2.C = fma((W), bf16f(x2.S), a2.C); a3.C = fma((W), bf16f(x3.S), a3.C);
+      M5_BK_STEP(w0, s0, s0) M5_BK_STEP(w1, s1, s1) M5_BK_STEP(w2, s2, s2) M5_BK_STEP(w3, s3, s3)
+      M5_BK_STEP(w4, s0, s4) M5_BK_STEP(w5, s1, s5) M5_BK_STEP(w6, s2, s6) M5_BK_STEP(w7, s3, s7)
+#undef M5_BK_STEP
+    }
+    y.s0 = sub_group_reduce_add((a0.s0 + a0.s1) + (a0.s2 + a0.s3));
+    y.s1 = sub_group_reduce_add((a1.s0 + a1.s1) + (a1.s2 + a1.s3));
+    y.s2 = sub_group_reduce_add((a2.s0 + a2.s1) + (a2.s2 + a2.s3));
+    y.s3 = sub_group_reduce_add((a3.s0 + a3.s1) + (a3.s2 + a3.s3));
+  }
+
+  __local float4 sm[4];
+  if (lane == 0u) sm[sgid] = y;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (get_local_id(0) == 0u) {
+    const float4 tot = (sm[0] + sm[1]) + (sm[2] + sm[3]);
+    for (uint r = 0u; r < rc; ++r) out[(size_t)(r0 + r) * N + n] = tot[r];
+  }
+}
+
 // 2-stage deterministic argmax over V floats (ties to smaller index).
 // Stage 1: Grid = (256, 1, 1), WG = (256, 1, 1).
 __attribute__((intel_reqd_sub_group_size(SG)))

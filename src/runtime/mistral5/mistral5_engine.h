@@ -171,14 +171,14 @@ class Mistral5Engine {
   // Compiled GPU modules & kernels
   std::unique_ptr<l0::Module> mod_wide_, mod_gdp_, mod_dsa_, mod_moe_, mod_lin_, mod_cand_;
   std::unique_ptr<l0::Module> mod_funnel_q2_[4];
-  std::unique_ptr<l0::Kernel> k_wide_init_, k_wide_read_, k_wide_write_, k_wide_write_read_, k_gate_down_, k_shortcut_up_,
-      k_rmsnorm_add_, k_clamped_relu2_, k_f32_to_bf16_;
+  std::unique_ptr<l0::Kernel> k_wide_init_, k_wide_read_, k_wide_write_, k_wide_write_read_, k_gate_down_,
+      k_up_wide_write_, k_rmsnorm_add_, k_clamped_relu2_, k_f32_to_bf16_;
   std::unique_ptr<l0::Kernel> k_gdp_conv_, k_gdp_step_;
   std::unique_ptr<l0::Kernel> k_dsa_ln_, k_dsa_idx_k_, k_dsa_kv_store_, k_dsa_idx_score_, k_dsa_attn_;
   std::unique_ptr<l0::Kernel> k_route_, k_vram_union_, k_exp_w1_, k_exp_w2_, k_exp_w2_combine_,
       k_swizzle_expert_, k_unswizzle_expert_;
-  std::unique_ptr<l0::Kernel> k_linear_, k_dpas_, k_mtp_input_, k_gemv_bf16_, k_argmax_s1_, k_argmax_s2_,
-      k_funnel_topk_, k_rescore_i8_, k_draft_select_, k_cand_s1_, k_cand_s2_;
+  std::unique_ptr<l0::Kernel> k_linear_, k_dpas_, k_mtp_input_, k_gemv_bf16_, k_gemv_bf16_ksplit_, k_argmax_s1_,
+      k_argmax_s2_, k_funnel_topk_, k_rescore_i8_, k_draft_select_, k_cand_s1_, k_cand_s2_;
   std::unique_ptr<l0::Kernel> k_funnel_q2_[4];
 
   // Persistent model state (GDP conv + recurrent state, DSA KV + indexer K cache)
@@ -206,7 +206,6 @@ class Mistral5Engine {
   l0::Mem d_idx_w_f32_;        // fp32 [4]
   l0::Mem d_idx_scores_f32_;   // fp32 [max_len]
   l0::Mem d_topk_idx_;         // int32 [2048]
-  l0::Mem d_ffn_h_f32_;        // fp32 [12288]
   l0::Mem d_ffn_h_bf16_;       // bf16 [12288]
   l0::Mem d_ffn_out_f32_;      // fp32 [3072]
   l0::Mem d_route_logits_;     // fp32 [512]
