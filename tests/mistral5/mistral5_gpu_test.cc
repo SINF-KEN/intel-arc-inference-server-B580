@@ -813,6 +813,69 @@ void test_shortcut_fused(l0::Context& ctx) {
   std::print("PASS test_shortcut_fused (gate+down+bf16 and up_wide_write bitwise vs separate reference, R={})\n", R);
 }
 
+void test_df_candidate_select2_values(l0::Context& ctx) {
+  constexpr uint32_t N = 262144, C = 64, CHUNKS = N / 4096, R = 4;
+  std::mt19937 rng(777);
+  std::uniform_real_distribution<float> dist(-10.0f, 25.0f);
+  std::vector<float> logits(size_t(R) * N);
+  // Row 0: random realistic logits
+  for (uint32_t i = 0; i < N; ++i) logits[i] = dist(rng);
+  // Row 1: heavy value ties (quantized to 0.5 steps) to stress tie-breaking by lower token id
+  for (uint32_t i = 0; i < N; ++i) logits[size_t(1) * N + i] = std::floor(dist(rng) * 2.0f) * 0.5f;
+  // Row 2: all-equal logits (triggers S > SCAP exact fallback)
+  std::fill(logits.begin() + size_t(2) * N, logits.begin() + size_t(3) * N, 3.25f);
+  // Row 3: sparse valid entries (< C live, rest NaN; triggers T == 0 fallback)
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+  std::fill(logits.begin() + size_t(3) * N, logits.begin() + size_t(4) * N, qnan);
+  for (uint32_t i = 0; i < 19; ++i) logits[size_t(3) * N + i * 10007u] = float(i) - 5.0f;
+
+  l0::Module mod(ctx, kernels::path("m5_candidate_262144_K64"));
+  auto k_s1 = mod.kernel("df_candidate_select1");
+  auto k_ref = mod.kernel("df_candidate_values");
+  auto k_fast = mod.kernel("df_candidate_select2_values");
+  k_s1.group_size(256);
+  k_ref.group_size(256);
+  k_fast.group_size(256);
+
+  auto cl = l0::CmdList::immediate(ctx);
+  l0::Mem d_log(ctx, l0::MemKind::Device, logits.size() * 4);
+  l0::Mem d_part(ctx, l0::MemKind::Device, size_t(R) * CHUNKS * C * 2 * 4);
+  l0::Mem d_ids_ref(ctx, l0::MemKind::Device, size_t(R) * C * 4);
+  l0::Mem d_vals_ref(ctx, l0::MemKind::Device, size_t(R) * C * 4);
+  l0::Mem d_ids_fast(ctx, l0::MemKind::Device, size_t(R) * C * 4);
+  l0::Mem d_vals_fast(ctx, l0::MemKind::Device, size_t(R) * C * 4);
+  cl.copy(d_log.ptr(), logits.data(), logits.size() * 4);
+  // Pre-fill d_part with +INF so chunks with <C valid entries in Row 3 have fi >= USED (no stale VRAM garbage).
+  cl.fill(d_part.ptr(), 0x7F800000u, size_t(R) * CHUNKS * C * 2 * 4);
+
+  k_s1.arg_ptr(0, d_log.ptr());
+  k_s1.arg_ptr(1, d_part.ptr());
+  cl.launch(k_s1, CHUNKS, R);
+
+  k_ref.arg_ptr(0, d_part.ptr());
+  k_ref.arg_ptr(1, d_ids_ref.ptr());
+  k_ref.arg_ptr(2, d_vals_ref.ptr());
+  cl.launch(k_ref, R, 1);
+
+  k_fast.arg_ptr(0, d_part.ptr());
+  k_fast.arg_ptr(1, d_ids_fast.ptr());
+  k_fast.arg_ptr(2, d_vals_fast.ptr());
+  cl.launch(k_fast, R, 1);
+
+  std::vector<uint32_t> ref_ids(R * C), fast_ids(R * C);
+  std::vector<float> ref_vals(R * C), fast_vals(R * C);
+  cl.copy(ref_ids.data(), d_ids_ref.ptr(), ref_ids.size() * 4);
+  cl.copy(ref_vals.data(), d_vals_ref.ptr(), ref_vals.size() * 4);
+  cl.copy(fast_ids.data(), d_ids_fast.ptr(), fast_ids.size() * 4);
+  cl.copy(fast_vals.data(), d_vals_fast.ptr(), fast_vals.size() * 4);
+
+  check(std::memcmp(ref_ids.data(), fast_ids.data(), ref_ids.size() * 4) == 0,
+        "df_candidate_select2_values ids mismatch vs df_candidate_values");
+  check(std::memcmp(ref_vals.data(), fast_vals.data(), ref_vals.size() * 4) == 0,
+        "df_candidate_select2_values vals mismatch vs df_candidate_values");
+  std::print("PASS test_df_candidate_select2_values (bitwise match across random, ties, all-equal, and <C NaN rows)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -826,5 +889,6 @@ int main() {
   test_int4(ctx, false);
   test_int4(ctx, true);
   test_shortcut_fused(ctx);
+  test_df_candidate_select2_values(ctx);
   return 0;
 }

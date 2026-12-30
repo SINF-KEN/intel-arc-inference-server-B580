@@ -216,7 +216,7 @@ void Mistral5Engine::load_kernels() {
     mod_cand_ = std::make_unique<l0::Module>(ctx_, kernels::path("m5_candidate_262144_K64"));
     k_cand_s1_ = std::make_unique<l0::Kernel>(mod_cand_->kernel("df_candidate_select1"));
     k_cand_s1_->group_size(256);
-    k_cand_s2_ = std::make_unique<l0::Kernel>(mod_cand_->kernel("df_candidate_values"));
+    k_cand_s2_ = std::make_unique<l0::Kernel>(mod_cand_->kernel("df_candidate_select2_values"));
     k_cand_s2_->group_size(256);
     k_softmax_sum_ = std::make_unique<l0::Kernel>(mod_lin_->kernel("m5_softmax_sum"));
     k_softmax_sum_->group_size(256);
@@ -400,6 +400,7 @@ void Mistral5Engine::init_dynamic_vram() {
     auto& vc = vram_cache_[layer_idx];
     vc.block_idx = block_idx;
     vc.is_draft = is_draft;
+    vc.is_dsa = !is_draft && model_.blocks[block_idx].spec.mixer == model::M5MixerKind::Dsa;
     vc.capacity = moe.vram_slots;
     vc.empty_slots = vc.capacity;
     vc.slot_owner.assign(vc.capacity, -1);
@@ -465,7 +466,7 @@ int32_t Mistral5Engine::pick_vram_victim(uint32_t layer_idx, uint32_t cand_exp, 
 }
 
 void Mistral5Engine::poll_vram_promotions(int32_t skip_layer, bool allow_swizzle, uint32_t max_commits,
-                                          bool force_wait) {
+                                          bool force_wait, bool only_draft) {
   if (!dynamic_vram_) return;
   const size_t exp_bytes = model_.desc.mxfp4_expert_bytes();
   // Step 1: mark completed D2H copies into pinned Host USM (CPU memcpy back to slab_ runs inside pump_vram_promotions).
@@ -551,7 +552,9 @@ void Mistral5Engine::poll_vram_promotions(int32_t skip_layer, bool allow_swizzle
       cancel();
       continue;
     }
-    if (!allow_swizzle || committed >= max_commits || int32_t(slot.layer_idx) == skip_layer) continue;
+    if (!allow_swizzle || committed >= max_commits || int32_t(slot.layer_idx) == skip_layer ||
+        (only_draft && !slot.is_draft))
+      continue;
 
     auto& bw = slot.is_draft ? model_.draft : model_.blocks[slot.block_idx];
     if (bw.moe.host_vram_slot_map[slot.exp_id] >= 0) {
@@ -673,12 +676,18 @@ void Mistral5Engine::pump_vram_promotions(uint32_t max_copies, double budget_ms,
   if (copies_used < max_copies) {
     if (pending_promos_.size() > 1) {
       std::sort(pending_promos_.begin(), pending_promos_.end(), [&](const PendingPromo& a, const PendingPromo& b) {
+        const auto& va = vram_cache_[a.layer_idx];
+        const auto& vb = vram_cache_[b.layer_idx];
         if (prioritize_empty) {
-          const bool ae = vram_cache_[a.layer_idx].empty_slots > 0;
-          const bool be = vram_cache_[b.layer_idx].empty_slots > 0;
+          const bool ae = va.empty_slots > 0;
+          const bool be = vb.empty_slots > 0;
           if (ae != be) return ae;
         }
-        return vram_cache_[a.layer_idx].heat[a.exp_id] > vram_cache_[b.layer_idx].heat[b.exp_id];
+        // Weight DSA+MoE layers 1.5x higher than GDP+MoE layers (matching loader DSA_WEIGHT)
+        // because DSA blocks have much shorter GPU windows to hide CPU/NVMe MoE stalls.
+        const uint64_t sa = (va.is_dsa ? 3ULL : 2ULL) * uint64_t(va.heat[a.exp_id]);
+        const uint64_t sb = (vb.is_dsa ? 3ULL : 2ULL) * uint64_t(vb.heat[b.exp_id]);
+        return sa > sb;
       });
     }
     size_t idx = 0;
@@ -1053,7 +1062,7 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
       return false;
     const auto& nb = model_.blocks[bw.spec.block_idx + 1u];
     if (nb.spec.ffn != model::M5FfnKind::Moe) return false;
-    const uint32_t resident = nb.moe.vram_slots + model_.host_experts.layer_preloaded(nb.spec.moe_idx);
+    const uint32_t resident = nb.moe.vram_slots + model_.host_experts.layer_ram_count(nb.spec.moe_idx);
     return resident + 32u < d.num_experts;
   }();
 
@@ -1363,8 +1372,11 @@ void Mistral5Engine::run_block(const loader::M5BlockWeights& bw, uint32_t pos, u
 
     if (!dpas_) {
       shortcut_up();
-      // Only harvest completions (zero imm_ submissions before next block's stepA!).
-      poll_vram_promotions(-1, false, 0, false);
+      // While draft_block still has empty VRAM slots, commit up to 2 ready H2D draft experts
+      // immediately (~18 us each, no unswizzle) so the next draft step hits VRAM and frees ring slots.
+      const bool warmup_draft = draft && dynamic_vram_ && !vram_cache_.empty() && vram_cache_.back().is_draft &&
+                                vram_cache_.back().empty_slots > 0;
+      poll_vram_promotions(-1, warmup_draft, warmup_draft ? 2u : 0u, false, true);
       return;
     }
     k_rmsnorm_add_->arg_ptr(0, d_gpu_y_f32_.ptr());

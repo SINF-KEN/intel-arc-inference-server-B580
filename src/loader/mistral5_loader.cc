@@ -294,15 +294,9 @@ M5HostExpertStore::M5HostExpertStore(M5HostExpertStore&& o) noexcept
       slot_lead_(std::move(o.slot_lead_)),
       fds_(std::move(o.fds_)),
       uring_(std::move(o.uring_)),
-      pf_uring_(std::move(o.pf_uring_)),
       disk_(std::move(o.disk_)),
-      pf_layer_(o.pf_layer_),
-      pf_busy_in_eval_(o.pf_busy_in_eval_),
-      pf_entries_(std::move(o.pf_entries_)),
-      pf_reqs_(std::move(o.pf_reqs_)),
-      pf_req_entry_idx_(std::move(o.pf_req_entry_idx_)),
-      pf_req_stage_(std::move(o.pf_req_stage_)),
       layer_preloaded_(std::move(o.layer_preloaded_)),
+      layer_ram_count_(std::move(o.layer_ram_count_)),
       eval_pf_ready_(std::move(o.eval_pf_ready_)),
       eval_pf_inflight_(std::move(o.eval_pf_inflight_)),
       eval_pf_adopted_(std::move(o.eval_pf_adopted_)),
@@ -331,7 +325,7 @@ M5HostExpertStore::M5HostExpertStore(M5HostExpertStore&& o) noexcept
       pf_submitted_(o.pf_submitted_),
       pf_hits_(o.pf_hits_),
       pf_ready_hits_(o.pf_ready_hits_) {
-  for (uint32_t i = 0; i < kPfSlots; ++i) pf_slab_slots_[i] = o.pf_slab_slots_[i];
+  for (uint32_t r = 0; r < kPfRings; ++r) pf_rings_[r] = std::move(o.pf_rings_[r]);
   o.slab_ = nullptr;
 }
 
@@ -377,10 +371,13 @@ void M5HostExpertStore::init(uint32_t moe_layers, uint32_t num_experts, uint32_t
 
   free_slots_.resize(ram_slots_);
   for (uint32_t i = 0; i < ram_slots_; ++i) free_slots_[i] = ram_slots_ - 1 - i;
-  for (uint32_t i = 0; i < extra_pf; ++i) pf_slab_slots_[i] = ram_slots_ + i;
+  for (uint32_t i = 0; i < extra_pf; ++i) {
+    pf_rings_[i / kPfSlotsPerRing].slab_slots[i % kPfSlotsPerRing] = ram_slots_ + i;
+  }
 
   disk_.resize(size_t(moe_layers) * num_experts);
   layer_preloaded_.assign(moe_layers, 0);
+  layer_ram_count_.assign(moe_layers, 0);
   fds_.reserve(shard_paths.size());
   for (const auto& sp : shard_paths) {
     int fd = ::open(sp.c_str(), O_RDONLY);
@@ -390,7 +387,9 @@ void M5HostExpertStore::init(uint32_t moe_layers, uint32_t num_experts, uint32_t
   }
   if (!shard_paths.empty()) {
     uring_ = std::make_unique<NvmeUringReader>(shard_paths, 128, true);
-    pf_uring_ = std::make_unique<NvmeUringReader>(shard_paths, 32, true);
+    for (uint32_t r = 0; r < kPfRings; ++r) {
+      pf_rings_[r].uring = std::make_unique<NvmeUringReader>(shard_paths, 32, true);
+    }
   }
 }
 
@@ -423,6 +422,7 @@ void M5HostExpertStore::preload_ram(uint32_t moe_layer, uint32_t exp_id, const u
   lru_.emplace_front(k, slot);
   cache_map_[k] = lru_.begin();
   if (moe_layer < layer_preloaded_.size()) ++layer_preloaded_[moe_layer];
+  if (moe_layer < layer_ram_count_.size()) ++layer_ram_count_[moe_layer];
 }
 
 void M5HostExpertStore::preload_ram_batch(uint32_t moe_layer, const std::vector<PreloadEntry>& entries,
@@ -491,6 +491,7 @@ void M5HostExpertStore::preload_ram_batch(uint32_t moe_layer, const std::vector<
     cache_map_[k] = lru_.begin();
   }
   if (moe_layer < layer_preloaded_.size()) layer_preloaded_[moe_layer] += uint32_t(n);
+  if (moe_layer < layer_ram_count_.size()) layer_ram_count_[moe_layer] += uint32_t(n);
 }
 
 // Preloads arrive in layer order. Evict the least frequent untouched experts first,
@@ -526,41 +527,46 @@ void M5HostExpertStore::read_from_disk_fallback(const M5DiskExpert& d, uint8_t* 
 }
 
 void M5HostExpertStore::drain_prefetch() noexcept {
-  if (pf_uring_ && pf_uring_->uring_active() && pf_uring_->inflight() > 0) {
-    pf_uring_->drain_inflight(pf_reqs_.data(), pf_reqs_.size());
+  for (auto& pr : pf_rings_) {
+    if (pr.uring && pr.uring->uring_active() && pr.uring->inflight() > 0) {
+      pr.uring->drain_inflight(pr.reqs.data(), pr.reqs.size());
+    }
+    pr.entries.clear();
+    pr.reqs.clear();
+    pr.req_entry_idx.clear();
+    pr.req_stage.clear();
+    pr.layer = UINT32_MAX;
+    pr.busy_in_eval = false;
   }
-  pf_entries_.clear();
-  pf_reqs_.clear();
-  pf_req_entry_idx_.clear();
-  pf_req_stage_.clear();
-  pf_layer_ = UINT32_MAX;
 }
 
 bool M5HostExpertStore::try_prefetch(uint32_t next_layer, std::span<const uint32_t> pred_ids, uint32_t rows,
                                      uint32_t top_k, std::span<const int32_t> next_vram_map) {
-  if (!pf_uring_ || !pf_uring_->uring_active() || pf_busy_in_eval_ || next_layer >= moe_layers_) return false;
-  if (pf_uring_->inflight() > 0) {
+  if (next_layer >= moe_layers_) return false;
+  auto& pr = pf_rings_[next_layer & 1u];
+  if (!pr.uring || !pr.uring->uring_active() || pr.busy_in_eval) return false;
+  if (pr.uring->inflight() > 0) {
     uint32_t done_ids[32];
-    while (pf_uring_->inflight() > 0) {
-      const uint32_t got = pf_uring_->poll_some_async(pf_reqs_.data(), pf_reqs_.size(), done_ids, 32u);
+    while (pr.uring->inflight() > 0) {
+      const uint32_t got = pr.uring->poll_some_async(pr.reqs.data(), pr.reqs.size(), done_ids, 32u);
       if (got == 0) break;
       for (uint32_t i = 0; i < got; ++i) {
-        const uint8_t ei = pf_req_entry_idx_[done_ids[i]];
-        const uint8_t st = pf_req_stage_[done_ids[i]];
-        if (ei < pf_entries_.size()) {
-          if (st == 0 && pf_entries_[ei].w1_left > 0) --pf_entries_[ei].w1_left;
-          else if (st == 1 && pf_entries_[ei].w2_left > 0) --pf_entries_[ei].w2_left;
+        const uint8_t ei = pr.req_entry_idx[done_ids[i]];
+        const uint8_t st = pr.req_stage[done_ids[i]];
+        if (ei < pr.entries.size()) {
+          if (st == 0 && pr.entries[ei].w1_left > 0) --pr.entries[ei].w1_left;
+          else if (st == 1 && pr.entries[ei].w2_left > 0) --pr.entries[ei].w2_left;
         }
       }
     }
-    if (pf_uring_->inflight() > 0) return false;
+    if (pr.uring->inflight() > 0) return false;
   }
 
-  pf_entries_.clear();
-  pf_reqs_.clear();
-  pf_req_entry_idx_.clear();
-  pf_req_stage_.clear();
-  pf_layer_ = next_layer;
+  pr.entries.clear();
+  pr.reqs.clear();
+  pr.req_entry_idx.clear();
+  pr.req_stage.clear();
+  pr.layer = next_layer;
 
   static const uint32_t kMaxRank = [] {
     if (const char* e = std::getenv("B70_M5_PF_RANK"); e && *e) {
@@ -572,9 +578,9 @@ bool M5HostExpertStore::try_prefetch(uint32_t next_layer, std::span<const uint32
   static const uint32_t kMaxPf = [] {
     if (const char* e = std::getenv("B70_M5_PF_MAX"); e && *e) {
       unsigned long v = std::strtoul(e, nullptr, 10);
-      if (v >= 1 && v <= kPfSlots) return uint32_t(v);
+      if (v >= 1 && v <= kPfSlotsPerRing) return uint32_t(v);
     }
-    return 2u;
+    return kPfSlotsPerRing;
   }();
 
   struct Cand {
@@ -591,7 +597,7 @@ bool M5HostExpertStore::try_prefetch(uint32_t next_layer, std::span<const uint32
       if (id < next_vram_map.size() && next_vram_map[id] >= 0) continue;
       if (cache_map_.find(key_of(next_layer, id)) != cache_map_.end()) continue;
       const M5DiskExpert& d = disk_[size_t(next_layer) * num_experts_ + id];
-      if (!d.contiguous || !pf_uring_->o_direct_active(d.file_idx)) continue;
+      if (!d.contiguous || !pr.uring->o_direct_active(d.file_idx)) continue;
       uint32_t ci = 0;
       for (; ci < n_cands; ++ci) {
         if (cands[ci].id == id) {
@@ -611,7 +617,7 @@ bool M5HostExpertStore::try_prefetch(uint32_t next_layer, std::span<const uint32
     if (cands[i].hits >= 2u || cands[i].best_rank < kMaxRank) cands[keep++] = cands[i];
   }
   if (keep == 0) {
-    pf_layer_ = UINT32_MAX;
+    pr.layer = UINT32_MAX;
     return false;
   }
   std::sort(cands, cands + keep, [](const Cand& a, const Cand& b) {
@@ -620,12 +626,12 @@ bool M5HostExpertStore::try_prefetch(uint32_t next_layer, std::span<const uint32
   });
   const uint32_t n_chosen = std::min(keep, kMaxPf);
 
-  const uint32_t qcap = pf_uring_->queue_capacity();
+  const uint32_t qcap = pr.uring->queue_capacity();
   const uint32_t target_chunk = (n_chosen * 8u <= qcap) ? (512u * 1024u) : uint32_t(align_up_page(exp_bytes_ / 4u));
   const size_t w1_bytes = w1_q_bytes_ + w1_s_bytes_;
   for (uint32_t ei = 0; ei < n_chosen; ++ei) {
     const uint32_t id = cands[ei].id;
-    const uint32_t slab_slot = pf_slab_slots_[ei];
+    const uint32_t slab_slot = pr.slab_slots[ei];
     const M5DiskExpert& d = disk_[size_t(next_layer) * num_experts_ + id];
     const uint64_t off_a = d.w1_q_off & ~(uint64_t(kPage) - 1u);
     const uint16_t lead = uint16_t(d.w1_q_off - off_a);
@@ -636,30 +642,30 @@ bool M5HostExpertStore::try_prefetch(uint32_t next_layer, std::span<const uint32
     uint16_t nw1 = 0, nw2 = 0;
     for (uint32_t off = 0; off < w1_end; off += target_chunk) {
       const uint32_t len = std::min(target_chunk, w1_end - off);
-      pf_reqs_.push_back({off_a + off, len, slot_raw(slab_slot) + off, d.file_idx, std::min(len, need - off)});
-      pf_req_entry_idx_.push_back(uint8_t(ei));
-      pf_req_stage_.push_back(0u);
+      pr.reqs.push_back({off_a + off, len, slot_raw(slab_slot) + off, d.file_idx, std::min(len, need - off)});
+      pr.req_entry_idx.push_back(uint8_t(ei));
+      pr.req_stage.push_back(0u);
       ++nw1;
     }
     for (uint32_t off = w1_end; off < len_a; off += target_chunk) {
       const uint32_t len = std::min(target_chunk, len_a - off);
-      pf_reqs_.push_back({off_a + off, len, slot_raw(slab_slot) + off, d.file_idx, std::min(len, need - off)});
-      pf_req_entry_idx_.push_back(uint8_t(ei));
-      pf_req_stage_.push_back(1u);
+      pr.reqs.push_back({off_a + off, len, slot_raw(slab_slot) + off, d.file_idx, std::min(len, need - off)});
+      pr.req_entry_idx.push_back(uint8_t(ei));
+      pr.req_stage.push_back(1u);
       ++nw2;
     }
-    pf_entries_.push_back({id, slab_slot, nw1, nw2});
+    pr.entries.push_back({id, slab_slot, nw1, nw2});
   }
-  if (pf_reqs_.size() > qcap) {
-    pf_entries_.clear();
-    pf_reqs_.clear();
-    pf_req_entry_idx_.clear();
-    pf_req_stage_.clear();
-    pf_layer_ = UINT32_MAX;
+  if (pr.reqs.size() > qcap) {
+    pr.entries.clear();
+    pr.reqs.clear();
+    pr.req_entry_idx.clear();
+    pr.req_stage.clear();
+    pr.layer = UINT32_MAX;
     return false;
   }
-  pf_uring_->submit_async(pf_reqs_.data(), pf_reqs_.size());
-  pf_submitted_ += pf_entries_.size();
+  pr.uring->submit_async(pr.reqs.data(), pr.reqs.size());
+  pf_submitted_ += pr.entries.size();
   return true;
 }
 
@@ -685,40 +691,46 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
   eval_pf_adopted_.clear();
 
   // Reap any already-completed speculative prefetch CQEs for this layer (non-blocking userspace poll).
-  const bool pf_matches_layer = pf_uring_ && pf_uring_->uring_active() && pf_layer_ == layer && !pf_entries_.empty();
-  if (pf_matches_layer && pf_uring_->inflight() > 0) {
+  auto& pr = pf_rings_[layer & 1u];
+  const bool pf_matches_layer = pr.uring && pr.uring->uring_active() && pr.layer == layer && !pr.entries.empty();
+  if (pf_matches_layer && pr.uring->inflight() > 0) {
     uint32_t done_ids[32];
-    while (pf_uring_->inflight() > 0) {
-      const uint32_t got = pf_uring_->poll_some_async(pf_reqs_.data(), pf_reqs_.size(), done_ids, 32u);
+    while (pr.uring->inflight() > 0) {
+      const uint32_t got = pr.uring->poll_some_async(pr.reqs.data(), pr.reqs.size(), done_ids, 32u);
       if (got == 0) break;
       for (uint32_t i = 0; i < got; ++i) {
-        const uint8_t ei = pf_req_entry_idx_[done_ids[i]];
-        const uint8_t st = pf_req_stage_[done_ids[i]];
-        if (ei < pf_entries_.size()) {
-          if (st == 0 && pf_entries_[ei].w1_left > 0) --pf_entries_[ei].w1_left;
-          else if (st == 1 && pf_entries_[ei].w2_left > 0) --pf_entries_[ei].w2_left;
+        const uint8_t ei = pr.req_entry_idx[done_ids[i]];
+        const uint8_t st = pr.req_stage[done_ids[i]];
+        if (ei < pr.entries.size()) {
+          if (st == 0 && pr.entries[ei].w1_left > 0) --pr.entries[ei].w1_left;
+          else if (st == 1 && pr.entries[ei].w2_left > 0) --pr.entries[ei].w2_left;
         }
       }
     }
   }
 
+  uint16_t cold_users[512]{};
   for (const auto& row : rows) {
     for (uint32_t j = 0; j < row.count; ++j) {
       const auto id = row.index[j];
+      if (eval_index_[id] == -2) {
+        if (id < 512u) ++cold_users[id];
+        continue;
+      }
       if (eval_index_[id] != -1) continue;
       auto it = cache_map_.find(key_of(layer, id));
       if (it == cache_map_.end()) {
         if (pf_matches_layer) {
           int32_t hit_ei = -1;
-          for (uint32_t ei = 0; ei < pf_entries_.size(); ++ei) {
-            if (pf_entries_[ei].exp_id == id) {
+          for (uint32_t ei = 0; ei < pr.entries.size(); ++ei) {
+            if (pr.entries[ei].exp_id == id) {
               hit_ei = int32_t(ei);
               break;
             }
           }
           if (hit_ei >= 0) {
             eval_index_[id] = -3;
-            if (pf_entries_[hit_ei].w1_left == 0 && pf_entries_[hit_ei].w2_left == 0)
+            if (pr.entries[hit_ei].w1_left == 0 && pr.entries[hit_ei].w2_left == 0)
               eval_pf_ready_.emplace_back(id, uint32_t(hit_ei));
             else
               eval_pf_inflight_.emplace_back(id, uint32_t(hit_ei));
@@ -726,6 +738,7 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
           }
         }
         eval_index_[id] = -2;
+        if (id < 512u) cold_users[id] = 1u;
         eval_cold_.push_back(id);
         continue;
       }
@@ -741,6 +754,15 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
       eval_views_.push_back(make_view(slot, 1));
       ++ram_hits_;
     }
+  }
+  // LPT scheduling: fetch multi-row (heaviest CPU work) cold experts first so their longer W2
+  // overlaps with lighter 1-row cold experts' NVMe DMA, minimizing the post-CQE CPU tail.
+  if (eval_cold_.size() > 1 && rows.size() > 1) {
+    std::sort(eval_cold_.begin(), eval_cold_.end(), [&](uint32_t a, uint32_t b) {
+      const uint16_t ua = a < 512u ? cold_users[a] : 1u;
+      const uint16_t ub = b < 512u ? cold_users[b] : 1u;
+      return ua > ub;
+    });
   }
   // When NVMe misses are in flight, W2 transpose runs overlapped with DMA for free.
   // On zero-miss layers, defer Raw -> RawWarm promotions to drain_promotions() during
@@ -781,6 +803,8 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
       for (auto rit = q.rbegin(); rit != q.rend(); ++rit) {
         if (pin_count_[rit->second] == 0) {
           out_slot = rit->second;
+          const uint32_t ev_ml = uint32_t(rit->first >> 32);
+          if (ev_ml < layer_ram_count_.size() && layer_ram_count_[ev_ml] > 0) --layer_ram_count_[ev_ml];
           cache_map_.erase(rit->first);
           q.erase(std::next(rit).base());
           return true;
@@ -800,9 +824,9 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
   // Adopt already-completed speculative prefetches in O(1) (zero memcpy, instant ready views).
   for (const auto& [id, ei] : eval_pf_ready_) {
     const uint32_t vslot = alloc_victim_slot(eval_pf_adopted_.size());
-    const uint32_t slot = pf_entries_[ei].slab_slot;
-    pf_slab_slots_[ei] = vslot;
-    pf_entries_[ei].exp_id = UINT32_MAX;
+    const uint32_t slot = pr.entries[ei].slab_slot;
+    pr.slab_slots[ei] = vslot;
+    pr.entries[ei].exp_id = UINT32_MAX;
     layout_[slot] = Layout::Raw;
     eval_index_[id] = int32_t(eval_views_.size());
     eval_views_.push_back(make_view(slot, 1));
@@ -813,13 +837,13 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
   const uint32_t ready = uint32_t(eval_views_.size());
 
   // Adopt still-in-flight speculative prefetches so we only wait for their remaining DMA tail.
-  uint32_t pf_inflight_view[kPfSlots];
-  for (uint32_t i = 0; i < kPfSlots; ++i) pf_inflight_view[i] = UINT32_MAX;
+  uint32_t pf_inflight_view[kPfSlotsPerRing];
+  for (uint32_t i = 0; i < kPfSlotsPerRing; ++i) pf_inflight_view[i] = UINT32_MAX;
   for (const auto& [id, ei] : eval_pf_inflight_) {
     const uint32_t vslot = alloc_victim_slot(eval_pf_adopted_.size());
-    const uint32_t slot = pf_entries_[ei].slab_slot;
-    pf_slab_slots_[ei] = vslot;
-    pf_entries_[ei].exp_id = UINT32_MAX;
+    const uint32_t slot = pr.entries[ei].slab_slot;
+    pr.slab_slots[ei] = vslot;
+    pr.entries[ei].exp_id = UINT32_MAX;
     layout_[slot] = Layout::Raw;
     const uint32_t view_idx = uint32_t(eval_views_.size());
     eval_index_[id] = int32_t(view_idx);
@@ -943,23 +967,23 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
 
   bool submitted = false;
   const bool has_pf_wait = !eval_pf_inflight_.empty();
-  pf_busy_in_eval_ = has_pf_wait;
+  pr.busy_in_eval = has_pf_wait;
   double io_t0 = 0.0;
   size_t io_bytes = 0;
   uint64_t io_flow_in = 0;
   const bool can_wait_some = uring_ && uring_->uring_active() && eval_fallback_.empty() &&
                              eval_reqs_.size() <= uring_->queue_capacity();
-  uint8_t pf_w1_emitted[kPfSlots]{};
-  uint8_t pf_w2_emitted[kPfSlots]{};
+  uint8_t pf_w1_emitted[kPfSlotsPerRing]{};
+  uint8_t pf_w2_emitted[kPfSlotsPerRing]{};
   auto emit_pf_already_ready = [&](uint32_t* out_views, uint32_t max_out, uint32_t& ready_out) {
     if (!has_pf_wait) return;
-    for (uint32_t ei = 0; ei < pf_entries_.size() && ready_out < max_out; ++ei) {
+    for (uint32_t ei = 0; ei < pr.entries.size() && ready_out < max_out; ++ei) {
       if (pf_inflight_view[ei] == UINT32_MAX) continue;
-      if (pf_entries_[ei].w1_left == 0 && !pf_w1_emitted[ei] && ready_out < max_out) {
+      if (pr.entries[ei].w1_left == 0 && !pf_w1_emitted[ei] && ready_out < max_out) {
         pf_w1_emitted[ei] = 1;
         out_views[ready_out++] = (pf_inflight_view[ei] << 1) | 0u;
       }
-      if (pf_entries_[ei].w2_left == 0 && !pf_w2_emitted[ei] && ready_out < max_out) {
+      if (pr.entries[ei].w2_left == 0 && !pf_w2_emitted[ei] && ready_out < max_out) {
         pf_w2_emitted[ei] = 1;
         out_views[ready_out++] = (pf_inflight_view[ei] << 1) | 1u;
       }
@@ -968,16 +992,16 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
   auto poll_pf_some = [&](uint32_t* out_views, uint32_t max_out, uint32_t& ready_out, bool blocking) {
     if (!has_pf_wait) return;
     emit_pf_already_ready(out_views, max_out, ready_out);
-    if (ready_out >= max_out || !pf_uring_ || pf_uring_->inflight() == 0) return;
+    if (ready_out >= max_out || !pr.uring || pr.uring->inflight() == 0) return;
     uint32_t req_ids[32];
-    const uint32_t n = blocking ? pf_uring_->wait_some_async(pf_reqs_.data(), pf_reqs_.size(), req_ids, 32u)
-                                : pf_uring_->poll_some_async(pf_reqs_.data(), pf_reqs_.size(), req_ids, 32u);
+    const uint32_t n = blocking ? pr.uring->wait_some_async(pr.reqs.data(), pr.reqs.size(), req_ids, 32u)
+                                : pr.uring->poll_some_async(pr.reqs.data(), pr.reqs.size(), req_ids, 32u);
     for (uint32_t i = 0; i < n; ++i) {
-      const uint8_t ei = pf_req_entry_idx_[req_ids[i]];
-      const uint8_t st = pf_req_stage_[req_ids[i]];
-      if (ei < pf_entries_.size()) {
-        if (st == 0 && pf_entries_[ei].w1_left > 0) --pf_entries_[ei].w1_left;
-        else if (st == 1 && pf_entries_[ei].w2_left > 0) --pf_entries_[ei].w2_left;
+      const uint8_t ei = pr.req_entry_idx[req_ids[i]];
+      const uint8_t st = pr.req_stage[req_ids[i]];
+      if (ei < pr.entries.size()) {
+        if (st == 0 && pr.entries[ei].w1_left > 0) --pr.entries[ei].w1_left;
+        else if (st == 1 && pr.entries[ei].w2_left > 0) --pr.entries[ei].w2_left;
       }
     }
     emit_pf_already_ready(out_views, max_out, ready_out);
@@ -989,7 +1013,7 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
       poll_pf_some(out_views, max_out, ready_out, false);
       if (ready_out > 0) break;
       const bool main_live = submitted && uring_ && uring_->inflight() > 0;
-      const bool pf_live = has_pf_wait && pf_uring_ && pf_uring_->inflight() > 0;
+      const bool pf_live = has_pf_wait && pr.uring && pr.uring->inflight() > 0;
       if (!main_live && !pf_live) break;
       if (main_live) {
         const uint32_t n = uring_->wait_some_async(eval_reqs_.data(), eval_reqs_.size(), req_ids, 32u);
@@ -1018,10 +1042,10 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
     return ready_out;
   };
   auto wait_io = [&]() {
-    if (has_pf_wait && pf_uring_ && pf_uring_->inflight() > 0) {
+    if (has_pf_wait && pr.uring && pr.uring->inflight() > 0) {
       common::chrome_trace::ScopedSpan wsp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "io_wait",
                                            "nvme_wait_prefetch");
-      pf_uring_->wait_async(pf_reqs_.data(), pf_reqs_.size());
+      pr.uring->wait_async(pr.reqs.data(), pr.reqs.size());
     }
     if (submitted) {
       submitted = false;
@@ -1076,9 +1100,9 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
                                          wait_some_io, wait_io, latent_, inter_, clamp, scratch, pool, cpu::best_isa(),
                                          has_tick, on_tick);
   } catch (...) {
-    pf_busy_in_eval_ = false;
-    if (has_pf_wait && pf_uring_ && pf_uring_->uring_active() && pf_uring_->inflight() > 0) {
-      pf_uring_->drain_inflight(pf_reqs_.data(), pf_reqs_.size());
+    pr.busy_in_eval = false;
+    if (has_pf_wait && pr.uring && pr.uring->uring_active() && pr.uring->inflight() > 0) {
+      pr.uring->drain_inflight(pr.reqs.data(), pr.reqs.size());
     }
     if (uring_ && uring_->uring_active() && uring_->inflight() > 0) {
       uring_->drain_inflight(eval_reqs_.data(), eval_reqs_.size());
@@ -1088,6 +1112,8 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
         commit_promotions();
       } else if (prom_started.load(std::memory_order_acquire)) {
         for (const PromoteItem& p : eval_promote_) {
+          const uint32_t ev_ml = uint32_t(p.it->first >> 32);
+          if (ev_ml < layer_ram_count_.size() && layer_ram_count_[ev_ml] > 0) --layer_ram_count_[ev_ml];
           cache_map_.erase(p.it->first);
           probation_.erase(p.it);
           layout_[p.slot] = Layout::Raw;
@@ -1102,13 +1128,13 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
     free_slots_.insert(free_slots_.end(), eval_slots_.begin(), eval_slots_.end());
     throw;
   }
-  pf_busy_in_eval_ = false;
-  if (has_pf_wait) {
-    pf_entries_.clear();
-    pf_reqs_.clear();
-    pf_req_entry_idx_.clear();
-    pf_req_stage_.clear();
-    pf_layer_ = UINT32_MAX;
+  pr.busy_in_eval = false;
+  if (has_pf_wait || (pf_matches_layer && pr.uring->inflight() == 0)) {
+    pr.entries.clear();
+    pr.reqs.clear();
+    pr.req_entry_idx.clear();
+    pr.req_stage.clear();
+    pr.layer = UINT32_MAX;
   }
   if (!eval_promote_.empty()) commit_promotions();
   for (const auto& [id, slot] : eval_pf_adopted_) {
@@ -1121,6 +1147,7 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
     probation_.emplace_front(key, eval_slots_[i]);
     cache_map_[key] = probation_.begin();
   }
+  if (layer < layer_ram_count_.size()) layer_ram_count_[layer] += uint32_t(eval_pf_adopted_.size() + eval_cold_.size());
   nvme_misses_ += eval_cold_.size() + eval_pf_adopted_.size();
   return ms;
 }
@@ -1220,6 +1247,7 @@ uint8_t* M5HostExpertStore::detach_pinned_slot(uint32_t slot, uint32_t moe_layer
   }
   const auto list_it = it->second;
   cache_map_.erase(it);
+  if (moe_layer < layer_ram_count_.size() && layer_ram_count_[moe_layer] > 0) --layer_ram_count_[moe_layer];
   if (layout_[slot] == Layout::Raw || layout_[slot] == Layout::RawWarm) {
     probation_.erase(list_it);
   } else {
@@ -1241,6 +1269,7 @@ void M5HostExpertStore::attach_detached_slot(uint32_t slot, uint32_t moe_layer, 
   layout_[slot] = w1_paired ? Layout::PairedW1TransposedW2 : Layout::TransposedW2;
   lru_.emplace_front(k, slot);
   cache_map_[k] = lru_.begin();
+  if (moe_layer < layer_ram_count_.size()) ++layer_ram_count_[moe_layer];
 }
 
 void M5HostExpertStore::release_detached_slot(uint32_t slot) {

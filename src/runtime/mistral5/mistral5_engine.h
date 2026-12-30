@@ -131,7 +131,8 @@ class Mistral5Engine {
   void alloc_state();
   void init_dynamic_vram();
   int32_t pick_vram_victim(uint32_t layer_idx, uint32_t cand_exp, bool for_commit) const;
-  void poll_vram_promotions(int32_t skip_layer, bool allow_swizzle, uint32_t max_commits, bool force_wait);
+  void poll_vram_promotions(int32_t skip_layer, bool allow_swizzle, uint32_t max_commits, bool force_wait,
+                            bool only_draft = false);
   void record_vram_candidates(uint32_t layer_idx, uint32_t block_idx, bool is_draft,
                               std::span<const uint32_t> miss_ids);
   void pump_vram_promotions(uint32_t max_copies, double budget_ms = 0.0, bool prioritize_empty = false);
@@ -305,6 +306,7 @@ class Mistral5Engine {
   struct VramLayerCache {
     uint32_t block_idx = 0;
     bool is_draft = false;
+    bool is_dsa = false;
     uint32_t capacity = 0;
     uint32_t empty_slots = 0;
     std::vector<int32_t> slot_owner;
