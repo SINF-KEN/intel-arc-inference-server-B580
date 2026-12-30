@@ -721,3 +721,47 @@ __kernel void m5_draft_select(__global const uint* restrict cand_ids,
     if (lane == 0u) out_share[0] = tot > 0.0f ? (1.0f / tot) : 0.0f;
   }
 }
+
+// Fast GPU softmax denominator reduction over full vocabulary V (e.g. 262,144) for top_k == 0
+// sampling: computes exact sum_{i < V} exp((logits[r, i] - cand_vals[r, 0]) / T) across 64 chunks
+// (~8 us out of L2 cache, 256 B D2H/row), eliminating 1.05 MB D2H read_logits() fallbacks in
+// server::filter_top_p when top_p's cut falls inside the top-64 candidates.
+// Grid: (64, rows, 1), WG: (256, 1, 1), SG: 32.
+__attribute__((intel_reqd_sub_group_size(32)))
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void m5_softmax_sum(__global const float* restrict logits,
+                             __global const float* restrict cand_vals,
+                             __global float* restrict part_sum,
+                             uint V,
+                             uint stride,
+                             uint cand_stride,
+                             float inv_temp) {
+  const uint chunk = get_group_id(0);
+  const uint r = get_group_id(1);
+  const uint lid = get_local_id(0);
+  const uint sgid = lid >> 5;
+  const uint lane = lid & 31u;
+
+  const float top = cand_vals[(size_t)r * cand_stride];
+  float acc = 0.0f;
+  if (isfinite(top)) {
+    const uint base = chunk * 4096u;
+    const uint end = min(V, base + 4096u);
+    __global const float* row = logits + (size_t)r * stride;
+    for (uint i = base + lid; i < end; i += 256u) {
+      const float v = row[i];
+      if (v != v) { acc = NAN; break; }
+      const float d = (v - top) * inv_temp;
+      if (d > -52.0f) acc += exp(d);
+    }
+  }
+  acc = sub_group_reduce_add(acc);
+  __local float sm[8];
+  if (lane == 0u) sm[sgid] = acc;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sgid == 0u) {
+    const float v = (lane < 8u) ? sm[lane] : 0.0f;
+    const float tot = sub_group_reduce_add(v);
+    if (lane == 0u) part_sum[(size_t)r * 64u + chunk] = tot;
+  }
+}

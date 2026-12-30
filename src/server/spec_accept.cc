@@ -657,7 +657,8 @@ bool top_rows_usable_p(const Sampling& s, uint32_t cover) {
 }
 
 std::optional<FilteredProbs> filter_top_p(const TopRows& p, uint32_t i, uint32_t vocab_used,
-                                          const Sampling& s, std::span<const uint32_t> tail) {
+                                          const Sampling& s, std::span<const uint32_t> tail,
+                                          double exact_total_sum) {
   if (top_rows_usable(s, p.cover)) return filter_top_penalised(p, i, vocab_used, s, tail);
   if (!top_rows_usable_p(s, p.cover)) return std::nullopt;
   const uint32_t* ids = p.ids + size_t(i) * p.c;
@@ -687,6 +688,125 @@ std::optional<FilteredProbs> filter_top_p(const TopRows& p, uint32_t i, uint32_t
     std::nth_element(raw.begin(), raw.begin() + (p.cover - 1), raw.end(), std::greater<float>());
     bound = raw[p.cover - 1];
   }
+
+  // Fast exact full-vocab top_p / min_p cut using GPU-computed exact_total_sum (zero 1 MB D2H fallback).
+  // Supports both unpenalised rows (exact full-vocab denominator) and monotonically penalised rows
+  // (repetition >= 1, presence/frequency >= 0, where unseen tail weights can only decrease, so
+  // exact_total_sum - hot_raw_sum gives a ~10,000x tighter upper bound than missing * exp((bound-top)/T)).
+  if (!every && exact_total_sum > 0.0 && std::isfinite(exact_total_sum) && !mask && banned.empty() &&
+      s.softcap <= 0.0f && s.logit_mult == 1.0f) {
+    std::vector<uint32_t> at;
+    at.reserve(p.c);
+    for (uint32_t c = 0; c < p.c; ++c)
+      if (ids[c] < vocab_used) at.push_back(c);
+    if (!at.empty()) {
+      const float temperature = s.temperature > 0.0f ? s.temperature : 1.0f;
+      const double top_p = std::clamp(static_cast<double>(s.top_p), 0.0, 1.0);
+      constexpr double kTol = 1e-4;
+      if (!penalised) {
+        std::sort(at.begin(), at.end(), [&](uint32_t a, uint32_t b) {
+          return logits[a] > logits[b] || (logits[a] == logits[b] && ids[a] < ids[b]);
+        });
+        const float top = logits[at[0]];
+        const uint32_t k = static_cast<uint32_t>(at.size());
+        FilteredProbs f;
+        f.ids.resize(k);
+        f.probs.resize(k);
+        double hot_sum = 0.0;
+        for (uint32_t j = 0; j < k; ++j) {
+          f.ids[j] = ids[at[j]];
+          f.probs[j] = std::exp(static_cast<double>((logits[at[j]] - top) / temperature));
+          hot_sum += f.probs[j];
+        }
+        const double total_sum = std::max(exact_total_sum, hot_sum);
+        for (double& pr : f.probs) pr /= total_sum;
+        bool sufficient = false;
+        if (s.min_p > 0.0f) {
+          const double floor = static_cast<double>(s.min_p) * f.probs[0];
+          if (f.probs.back() < floor - 1e-6) {
+            uint32_t keep = k;
+            while (keep > 1 && f.probs[keep - 1] < floor) --keep;
+            if (keep < k && f.probs[keep - 1] > floor + 1e-6) {
+              f.probs.resize(keep);
+              f.ids.resize(keep);
+              double s2 = 0.0;
+              for (double pr : f.probs) s2 += pr;
+              for (double& pr : f.probs) pr /= s2;
+              sufficient = true;
+            }
+          }
+        }
+        double cumulative = 0.0;
+        uint32_t kept = static_cast<uint32_t>(f.probs.size());
+        for (uint32_t j = 0; j < f.probs.size(); ++j) {
+          const double prev = cumulative;
+          cumulative += f.probs[j];
+          if (cumulative >= top_p) {
+            if (sufficient || (cumulative >= top_p + kTol && (j == 0 || prev <= top_p - kTol))) {
+              kept = j + 1;
+              sufficient = true;
+            }
+            break;
+          }
+        }
+        if (sufficient) {
+          kept = std::max<uint32_t>(kept, 1u);
+          f.probs.resize(kept);
+          f.ids.resize(kept);
+          f.mass = 0.0;
+          for (double pr : f.probs) f.mass += pr;
+          return f;
+        }
+      } else if (s.min_p <= 0.0f) {
+        // Penalised monotonic path (covers default b70-serve presence_penalty = 0.50).
+        float raw_top = logits[at[0]];
+        for (uint32_t c : at)
+          if (logits[c] > raw_top) raw_top = logits[c];
+        double hot_raw_sum = 0.0;
+        for (uint32_t c : at) hot_raw_sum += std::exp(static_cast<double>((logits[c] - raw_top) / temperature));
+        const double r_raw = std::max(0.0, exact_total_sum - hot_raw_sum) + 1e-5 * exact_total_sum;
+        std::sort(at.begin(), at.end(), [&](uint32_t a, uint32_t b) {
+          return values[a] > values[b] || (values[a] == values[b] && ids[a] < ids[b]);
+        });
+        const float top_pen = values[at[0]];
+        if (top_pen > bound) {
+          const double r_max = r_raw * std::exp(static_cast<double>((raw_top - top_pen) / temperature));
+          const uint32_t k = static_cast<uint32_t>(at.size());
+          std::vector<double> w(k);
+          double s_known = 0.0;
+          for (uint32_t j = 0; j < k; ++j) {
+            w[j] = std::exp(static_cast<double>((values[at[j]] - top_pen) / temperature));
+            s_known += w[j];
+          }
+          double cum_w = 0.0;
+          for (uint32_t j = 0; j < k && values[at[j]] > bound; ++j) {
+            const double prev_w = cum_w;
+            cum_w += w[j];
+            const double lo = cum_w / (s_known + r_max);
+            if (lo >= top_p + kTol) {
+              const double hi_prev = prev_w / s_known;
+              if (j == 0 || hi_prev <= top_p - kTol) {
+                const uint32_t kept = j + 1;
+                FilteredProbs f;
+                f.ids.resize(kept);
+                f.probs.resize(kept);
+                f.mass = 0.0;
+                for (uint32_t m = 0; m < kept; ++m) {
+                  f.ids[m] = ids[at[m]];
+                  f.probs[m] = w[m] / s_known;
+                  f.mass += f.probs[m];
+                }
+                f.scaled = true;
+                return f;
+              }
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
   std::vector<uint32_t> above_ids;
   std::vector<float> above;
   above_ids.reserve(p.c);

@@ -218,6 +218,8 @@ void Mistral5Engine::load_kernels() {
     k_cand_s1_->group_size(256);
     k_cand_s2_ = std::make_unique<l0::Kernel>(mod_cand_->kernel("df_candidate_values"));
     k_cand_s2_->group_size(256);
+    k_softmax_sum_ = std::make_unique<l0::Kernel>(mod_lin_->kernel("m5_softmax_sum"));
+    k_softmax_sum_->group_size(256);
   }
 }
 
@@ -323,6 +325,10 @@ void Mistral5Engine::alloc_state() {
     h_cand_ids_usm_.swap(hci);
     l0::Mem hcv(ctx_, l0::MemKind::Host, size_t(verify) * kTopLogits * sizeof(float), 64);
     h_cand_vals_usm_.swap(hcv);
+    l0::Mem cs = dev_alloc(ctx_, size_t(verify) * chunks * sizeof(float));
+    cs.swap(d_cand_sum_);
+    l0::Mem hcs(ctx_, l0::MemKind::Host, size_t(verify) * chunks * sizeof(float), 64);
+    h_cand_sum_usm_.swap(hcs);
   }
 
   cpu_rows_.resize(capacity_);
@@ -741,6 +747,7 @@ void Mistral5Engine::reset() {
   prefetched_row_ = -1;
   draft_cands_valid_ = false;
   top_logits_valid_ = false;
+  top_sum_valid_ = false;
 }
 
 void Mistral5Engine::linear(const loader::M5Linear& lin, const void* x, void* out, uint32_t rows, bool split,
@@ -1403,7 +1410,8 @@ void Mistral5Engine::project_draft(const uint16_t* embedding, const uint16_t* hi
   trace_launch(*k_wide_init_, cdiv(d.dim, 256), rows, 1, "wide_res", "m5_wide_init", rows);
 }
 
-void Mistral5Engine::forward(std::span<const uint32_t> ids, bool prompt, bool head, bool prefetch_sample) {
+void Mistral5Engine::forward(std::span<const uint32_t> ids, bool prompt, bool head, bool prefetch_sample,
+                             float sample_temp) {
   if (ids.size() > max_len_ - pos_) throw std::runtime_error("Mistral5Engine: sequence exceeded max_len");
   const auto& d = model_.desc;
   const uint32_t rows = ids.size();
@@ -1453,7 +1461,7 @@ void Mistral5Engine::forward(std::span<const uint32_t> ids, bool prompt, bool he
     trace_copy(h, h + rows * d.dim, d.dim * 2, "copy_last_hidden");
   }
   if (head) {
-    logits(h + (verifying_ ? 1 : rows) * d.dim, verifying_ ? rows : 1, false, false, prefetch_sample);
+    logits(h + (verifying_ ? 1 : rows) * d.dim, verifying_ ? rows : 1, false, false, prefetch_sample, sample_temp);
     logit_row_ = verifying_ ? rows - 1 : 0;
     pending_ = h_next_id_usm_.as<uint32_t>()[logit_row_];
   } else {
@@ -1465,8 +1473,8 @@ void Mistral5Engine::forward(std::span<const uint32_t> ids, bool prompt, bool he
   steps_ += rows;
 }
 
-uint32_t Mistral5Engine::step(uint32_t token_id, bool prefetch_sample) {
-  forward({&token_id, 1}, false, true, prefetch_sample);
+uint32_t Mistral5Engine::step(uint32_t token_id, bool prefetch_sample, float sample_temp) {
+  forward({&token_id, 1}, false, true, prefetch_sample, sample_temp);
   return pending_;
 }
 
@@ -1487,7 +1495,8 @@ uint32_t Mistral5Engine::ingest(const std::vector<uint32_t>& ids, const BlockHoo
   return pending_;
 }
 
-std::vector<uint32_t> Mistral5Engine::step_many(uint32_t k, uint32_t anchor, const Sample& sample, bool fixed_k) {
+std::vector<uint32_t> Mistral5Engine::step_many(uint32_t k, uint32_t anchor, const Sample& sample, bool fixed_k,
+                                                float sample_temp) {
   if (pos_ == max_len_) throw std::runtime_error("Mistral5Engine: sequence exceeded max_len");
   common::chrome_trace::ScopedSpan sm_sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "step",
                                          "m5_step_many");
@@ -1516,11 +1525,11 @@ std::vector<uint32_t> Mistral5Engine::step_many(uint32_t k, uint32_t anchor, con
     // Below 0.8 only 19 of 146 subsequent drafts survived.
     if (!fixed_k && share < 0.8) break;
   }
-  return verify_burst(ids, sample, step_t0, nvme0, vram0, host0);
+  return verify_burst(ids, sample, step_t0, nvme0, vram0, host0, sample_temp);
 }
 
 std::vector<uint32_t> Mistral5Engine::step_verify(uint32_t anchor, std::span<const uint32_t> drafts,
-                                                  const Sample& sample) {
+                                                  const Sample& sample, float sample_temp) {
   if (pos_ == max_len_) throw std::runtime_error("Mistral5Engine: sequence exceeded max_len");
   common::chrome_trace::ScopedSpan sv_sp(common::chrome_trace::kPidCpu, common::chrome_trace::kTidMain, "step",
                                          "m5_step_verify");
@@ -1532,16 +1541,17 @@ std::vector<uint32_t> Mistral5Engine::step_verify(uint32_t anchor, std::span<con
   ids.reserve(1 + limit);
   ids.push_back(anchor);
   ids.insert(ids.end(), drafts.begin(), drafts.begin() + limit);
-  return verify_burst(ids, sample, step_t0, nvme0, vram0, host0);
+  return verify_burst(ids, sample, step_t0, nvme0, vram0, host0, sample_temp);
 }
 
 std::vector<uint32_t> Mistral5Engine::verify_burst(std::vector<uint32_t>& ids, const Sample& sample, double step_t0,
-                                                   uint64_t nvme0, uint64_t vram0, uint64_t host0) {
+                                                   uint64_t nvme0, uint64_t vram0, uint64_t host0,
+                                                   float sample_temp) {
   const auto& d = model_.desc;
   const auto& draft = model_.draft;
   last_drafts_ = uint32_t(ids.size()) - 1;
   verify_start_ = pos_;
-  forward(ids, false, true, bool(sample));
+  forward(ids, false, true, bool(sample), sample_temp);
   uint32_t keep = 1;
   auto* predictions = h_next_id_usm_.as<uint32_t>();
   bool inflight_next = false;

@@ -85,8 +85,12 @@ bool top_rows_usable_p(const Sampling& s, uint32_t cover);
 std::optional<FilteredProbs> filter_top_penalised(const TopRows& p, uint32_t i, uint32_t vocab_used,
                                                   const Sampling& s, std::span<const uint32_t> tail);
 // Like filter_top_penalised, additionally handling top_k == 0 when top_rows_usable_p holds.
+// When `exact_total_sum > 0` provides the full-vocab sum_{i<vocab_used} exp((z_i - top)/T)
+// (unpenalised, unshaped, unbanned), uses the exact softmax denominator instead of the worst-case
+// missing * exp((bound - top)/T) tail bound so top_p cuts inside the top-C never fall back to full D2H.
 std::optional<FilteredProbs> filter_top_p(const TopRows& p, uint32_t i, uint32_t vocab_used,
-                                          const Sampling& s, std::span<const uint32_t> tail);
+                                          const Sampling& s, std::span<const uint32_t> tail,
+                                          double exact_total_sum = 0.0);
 // Row i of the rows the candidates stand for, whole on the host ([vocab] logits): a row filter_top_penalised cannot
 // decide.
 using WholeRow = std::function_ref<const float*(uint32_t i)>;
