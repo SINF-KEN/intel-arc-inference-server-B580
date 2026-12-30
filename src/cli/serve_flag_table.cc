@@ -52,6 +52,7 @@ const std::array kTable{
               return f.host_experts.value != "auto" ? Given(f.host_experts.value) : std::nullopt;
             },
             N, "it keeps every weight on the cards"},
+    FlagRow{"--ram-gb", [](const Flags& f) { return arg(f.ram_gb); }, N, "it has no host RAM budget option"},
     FlagRow{"--n-gram-location",
             [](const Flags& f) { return f.n_gram_location.value != cli::NGramLocation::Auto ? arg(f.n_gram_location) : std::nullopt; }, N,
             "it has no n-gram table"},

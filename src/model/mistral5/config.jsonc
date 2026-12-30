@@ -4,9 +4,8 @@
   "name": "Mistral 5 Nano Preview",
   "chat_format": "mistral",
 
-  // The numbers of cards a copy of the model is split over: it does not fit one card. Four cards do not become two pairs:
-  // no pair is timed.
-  "splits": { "2": {} },
+  // One card holds whole experts, two cards each hold half of every expert.
+  "splits": { "1": {}, "2": {} },
 
   // The requests at once a card.
   "requests_a_card": 8,
@@ -21,7 +20,8 @@
 
   "memory": {
     // The weights' card memory with the driver's compression (true) or without. Quantised weights do not shrink.
-    "compression": { "2": { "on": false, "source": { "basis": "estimate" } } }
+    "compression": { "1": { "on": false, "source": { "basis": "estimate" } },
+                     "2": { "on": false, "source": { "basis": "estimate" } } }
   },
 
   "prompt": {
@@ -49,6 +49,13 @@
     // width: the prompt scratch a start plans first, 2,048 rows, which leaves the experts the most memory.
     // wider: the scratch past `width` a start may plan, out of the memory that holds experts.
     "cut": {
+      "1": { "width": [{ "rows": 2048 }],
+             "rows": [{ "from": 0, "rows": 2048 }, { "from": 8193, "rows": 4096 }],
+             "wider": [{ "rows": 4096, "over": 2048 }],
+             "joined": false, "runs": 8, "block": 2048, "grid": 64,
+             "l0": { "multiple": 64, "tail": 1, "margin": 1 },
+             "l0_int8": { "multiple": 64, "tail": 1, "margin": 1 },
+             "source": { "basis": "estimate" } },
       "2": { "width": [{ "rows": 2048 }],
              "rows": [{ "from": 0, "rows": 2048 }, { "from": 8193, "rows": 4096 }],
              "wider": [{ "rows": 4096, "over": 2048 }],
@@ -61,12 +68,14 @@
 
   "choices": {
     // The numbers of requests at which the next round's draft is submitted behind a step's verify; null: at none.
-    "draft_behind_verify": { "2": { "requests": null, "source": { "basis": "estimate" } } },
+    "draft_behind_verify": { "1": { "requests": null, "source": { "basis": "estimate" } },
+                             "2": { "requests": null, "source": { "basis": "estimate" } } },
     // The share of its plain speed below which no request falls, averaged over its last rounds. The plain speed is what it
     // would write without drafts beside the same requests. 1: nobody pays for the drafts of the others; lower: more text in
     // total, and a request whose drafts are seldom kept writes that much slower; 0: nothing is held.
     "plain_share": {
       // No pair timed on this model: the value Qwen4-35B-A3B and Muse Glimmer 1.5 are timed with on two cards.
+      "1": { "share": 0.65, "source": { "basis": "estimate" } },
       "2": { "share": 0.65, "source": { "basis": "estimate" } }
     },
     // Whether a request's drafts may branch. Every further row reads more experts: the prices say in which round one pays.
@@ -78,7 +87,21 @@
   // Flash-Next have, whatever the requests (1.4 plain steps at 4 rows, 1.77 at 8, 2.6, 3.7 and 6.5 at 16, 32 and 64); a step of the drafting layer
   // at 60 % of its floor; a prompt call at 9,200 ids a second behind 54 ms. The int8 pass does not exist: its calls are the lossless
   // pass's.
+  // One card starts with the same estimates until the server times its own rounds.
   "prices": {
+    "1": {
+      "depths": [4096],
+      "steps": [
+        { "rows": 1, "ms": [11.4] }, { "rows": 4, "ms": [16] }, { "rows": 8, "ms": [20.2] },
+        { "rows": 16, "ms": [29.6] }, { "rows": 32, "ms": [42.2] }, { "rows": 64, "ms": [74.1] }
+      ],
+      "passes": [{ "kind": "mtp", "rows": 1, "ms": [1.25] }, { "kind": "mtp", "rows": 16, "ms": [2] }],
+      "calls_l0": [{ "rows": 64, "ms": 60 }, { "rows": 256, "ms": 78 }, { "rows": 512, "ms": 102 }, { "rows": 1024, "ms": 150 },
+                   { "rows": 2048, "ms": 245 }, { "rows": 4096, "ms": 445 }],
+      "calls_l0_int8": [{ "rows": 64, "ms": 60 }, { "rows": 256, "ms": 78 }, { "rows": 512, "ms": 102 }, { "rows": 1024, "ms": 150 },
+                   { "rows": 2048, "ms": 245 }, { "rows": 4096, "ms": 445 }],
+      "source": { "basis": "estimate" }
+    },
     "2": {
       "depths": [4096],
       "steps": [

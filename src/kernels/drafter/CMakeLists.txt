@@ -734,6 +734,8 @@ if(DFLASH_Q4M_BUILT)
   add_ocloc_kernel(drafter_tap_mean_H2048_HC1 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/drafter/tap_mean.cl DEFINES H=2048 HC=1)
 endif()
 
-# Half of 262,144 ids
-add_ocloc_kernel(drafter_candidate_R7_N131072_U131072_K64 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/drafter/candidate.cl
-                 DEFINES R=7 N=131072 USED=131072)
+# Half or all of 262,144 ids
+foreach(width 131072 262144)
+  add_ocloc_kernel(drafter_candidate_R7_N${width}_U${width}_K64 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/drafter/candidate.cl
+                   DEFINES R=7 N=${width} USED=${width})
+endforeach()

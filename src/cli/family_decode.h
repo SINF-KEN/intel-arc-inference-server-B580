@@ -18,6 +18,8 @@
 #include <vector>
 
 #include "cli/family_taps.h"
+#include "common/chrome_trace.h"
+#include "l0/error.h"
 #include "model/model_family.h"
 #include "mqb/engine/launch_times.h"
 #include "mqb/serve/family_copy.h"
@@ -208,6 +210,23 @@ int run_family_decode(const model::ModelFamily& family, const Checkpoint& checkp
   }
   if (a.profile_steps) {
     using mqb::engine::LaunchTimes;
+    namespace trace = common::chrome_trace;
+    // Sample the card clock between two host readings. The events of this list precede that sample.
+    const auto trace_list = [&](uint32_t r, const l0::Launches& list, std::string_view phase) {
+      if (!trace::enabled() || !list.size()) return;
+      const l0::TimerCalib timer = l0::TimerCalib::query(*ctx[r]);
+      uint64_t host = 0, ticks = 0;
+      const double before = trace::now_us();
+      ZE_CHECK(zeDeviceGetGlobalTimestamps(ctx[r]->device(), &host, &ticks));
+      const double now = (before + trace::now_us()) / 2;
+      const double device = double(ticks & timer.mask()) / timer.cycles_per_us;
+      for (size_t i = 0; i < list.size(); ++i) {
+        const auto span = list.span(i);
+        double age = device - span.start;
+        if (age < 0) age += (double(timer.mask()) + 1) / timer.cycles_per_us;
+        trace::complete(trace::kPidGpu, trace::gpu_compute_tid(r), phase, list.labels()[i], now - age, span.end - span.start);
+      }
+    };
     // `rows`: of the list whose launches are told apart; `wall`: us, 0: of several lists at once.
     const auto print = [&](const std::string& what, const std::vector<LaunchTimes>& times, uint32_t rows, double n, double wall) {
       for (uint32_t r = 0; r < a.cards; ++r) {
@@ -244,6 +263,7 @@ int run_family_decode(const model::ModelFamily& family, const Checkpoint& checkp
     writers[0]->read(a.bench_ids, most, {}, [&] {
       for (uint32_t r = 0; r < a.cards; ++r) {
         const l0::Launches& ran = copy.prompt_copy().launches(r);
+        trace_list(r, ran, "prefill");
         prompt[r].add(ran);
         std::vector<l0::Event::Span> spans;
         for (size_t i = 0; i < ran.size(); ++i) spans.push_back(ran.span(i));
@@ -295,6 +315,7 @@ int run_family_decode(const model::ModelFamily& family, const Checkpoint& checkp
         for (const auto& ran : copy.conductor().card(r).ran()) {
           Sums& of = lists[ran.key.list];
           of.cards.resize(a.cards);
+          trace_list(r, *ran.launches, "decode");
           of.cards[r].add({&ran, 1});
           if (r == 0) ++of.runs;
         }

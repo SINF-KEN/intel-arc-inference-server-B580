@@ -20,7 +20,7 @@ namespace {
 using namespace std::string_view_literals;
 
 constexpr std::array kPasses{PromptPass::L0};
-constexpr std::array kOptions{"host-experts"sv};
+constexpr std::array kOptions{"host-experts"sv, "ram-gb"sv};
 
 constexpr Check kFits = fits(kMistral5, "src/model/mistral5/config.jsonc", kLimits);
 static_assert(kFits.ok, kFits.error);
@@ -111,7 +111,7 @@ std::vector<std::unique_ptr<Card>> shares(std::span<l0::Context* const> ctx, Mod
   std::vector<size_t> spare;
   for (const CardSeat& s : seats) spare.push_back(s.spare_bytes);
   auto common = std::make_shared<Common>();
-  common->settled = settle(m, room_of(m, spare), mqb::experts::host_available());
+  common->settled = settle(m, room_of(m, spare), load ? mqb::experts::host_available() : 0);
   common->model = std::move(m);
   const Model& of = common->model;
 
@@ -132,9 +132,9 @@ std::vector<std::unique_ptr<Card>> shares(std::span<l0::Context* const> ctx, Mod
 
   using mqb::experts::HostMode;
   const mqb::blocks::ExpertWidths w = of.dims.experts();
-  if (load && of.host_experts != HostMode::Gpu && w.hidden == kLatent && w.inter == kExpertInner &&
+  if (load && of.host_experts != HostMode::Gpu && w.hidden == kLatent && (w.inter == kExpertInner || w.inter == 2 * kExpertInner) &&
       std::ranges::any_of(parts, &mqb::experts::Part::in_host)) {
-    common->host = std::make_unique<mqb::experts::Host>(std::vector<l0::Context*>(ctx.begin(), ctx.end()), parts, cpu_expert(), of.host_experts);
+    common->host = std::make_unique<mqb::experts::Host>(std::vector<l0::Context*>(ctx.begin(), ctx.end()), parts, cpu_expert(w.inter), of.host_experts);
     for (const auto& c : made) c->with_host();
   }
   return made;

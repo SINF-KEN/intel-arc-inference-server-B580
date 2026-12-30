@@ -122,7 +122,7 @@ consteval bool first_widths(const Settings& s, uint32_t one_card, uint32_t two, 
 }
 static_assert(first_widths(model::kQwen38, 4096, 4096, 2048) && first_widths(model::kMuse15, 4096, 4096, 4096) &&
               first_widths(model::kInkling2, 4096, 4096, 4096) && first_widths(model::kQwen4, 2048, 2048, 2048) &&
-              first_widths(model::kFlashNext, 2048, 2048, 2048) && first_widths(model::kMistral5, 0, 2048, 2048) &&
+              first_widths(model::kFlashNext, 2048, 2048, 2048) && first_widths(model::kMistral5, 2048, 2048, 2048) &&
               first_widths(model::kD1, 65536, 0, 0));
 consteval bool widths_read(std::initializer_list<model::CutStart> width) {
   model::Cut c = model::kQwen38.prompt.cut.at(2);
@@ -222,10 +222,10 @@ int main(int argc, char** argv) {
   // five models: three values on two splits and the exchange on two cards, and the row split of each prompt pass
   // that has one (Muse Glimmer 1.5 and Qwen3.8-27B one, the others both), the prices of the splits that have them and
   // their prompt calls' (nine);
-  // and d1 on its one card and Mistral 5 Nano on its two: compression, exchange, cut, the choice of the drafts and prices; and the prompt pass's
+  // and d1 on its one card and Mistral 5 Nano on one and two: compression, exchange, cut, the choice of the drafts and prices; and the prompt pass's
   // numbers: six for each model of the Qwen4 family, two for Muse Glimmer 1.5, four for Qwen3.8-27B; and the share of the
-  // plain speed on each number of cards a model runs on (eleven)
-  CHECK_EQ(values, 100u);
+  // plain speed on each number of cards a model runs on (twelve)
+  CHECK_EQ(values, 105u);
   CHECK(measured > 0 && measured < values);
   // at run time a split without a value throws with the split in the text
   bool threw = false;

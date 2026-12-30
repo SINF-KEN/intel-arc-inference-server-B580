@@ -121,6 +121,8 @@ struct Flags {
               "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
               "computes them on the CPU.")]]
   Arg<std::string> host_experts{"auto"};
+  [[=Help("GB", "Mistral 5: cap the embedding and experts in pinned host memory, in decimal GB (0: no cap).")]]
+  Arg<std::string> ram_gb{"0"};
   [[=Help("off|on|P", "image input: the model's vision tower, on the card with the most memory left\n"
                       "(its memory is taken from the context). off: image parts are refused. on: the checkpoint's\n"
                       "own tower; P: another checkpoint's tower and image processor, a directory\n"

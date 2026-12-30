@@ -69,7 +69,7 @@ void usage() {
       "  from the checkpoint's config.json\n"
       "  ({}).\n"
       "  The device memory the plan leaves free is the engine's,\n"
-      "  as b70-serve. Cards: Intel Arc Pro B70, B65 or B60; the Intel D270 (Crescent Island) has\n"
+      "  as b70-serve. Cards: Intel Arc Pro B70, B65 or B60; Arc B580 and Intel D270 have\n"
       "  experimental support. Two cards must be the same model with peer access. ZE_AFFINITY_MASK\n"
       "  picks which the driver shows.\n"
       "\n"
@@ -199,7 +199,8 @@ int run_family(const std::string& path, const Flags& f) {
   a.ask.deterministic = false;
   a.ask.chunk_rows = mqb::serve::chunk_rows(info, a.ask.pass, f.prefill_chunk);
   a.ask.weights_cache = f.weights_cache;
-  const std::array<model::CopyAsk::Option, 2> given{{
+  const std::array<model::CopyAsk::Option, 3> given{{
+      {"ram-gb", f.ram_gb.given ? std::string_view(f.ram_gb.value) : ""},
       {"host-experts", f.host_experts.value != "auto" ? std::string_view(f.host_experts.value) : ""},
       {"n-gram-location", common::enum_name(f.n_gram_location.value)}}};
   for (const model::CopyAsk::Option& o : given)

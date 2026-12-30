@@ -1,7 +1,7 @@
 #pragma once
-// The CLIs run on 1, 2 or 4 Intel Arc Pro B70/B65/B60 or D270 cards (with 3 visible, the best P2P pair is used).
+// The CLIs run on 1, 2 or 4 Intel Arc Pro B70/B65/B60, Arc B580 or D270 cards (with 3 visible, the best P2P pair is used).
 // Multi-card modes require same card model and bidirectional peer access per pair. All cards use the B70's
-// kernels and grid shapes (the B60's compiled for its own die, bmg-g21, the D270's for cri).
+// kernels and grid shapes (bmg-g21 for the B60 and B580, cri for the D270).
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -27,6 +27,7 @@ inline constexpr CardModel kCardModels[] = {
     {0xE223, "Intel Arc Pro B70", CardSupport::Full},
     {0xE222, "Intel Arc Pro B65", CardSupport::Full},
     {0xE211, "Intel Arc Pro B60", CardSupport::Full},
+    {0xE20B, "Intel Arc B580", CardSupport::Experimental},
     // Crescent Island
     {0x674C, "Intel D270", CardSupport::Experimental},
     {0x674D, "Intel D270", CardSupport::Experimental},
@@ -80,19 +81,19 @@ inline std::string card_line(const l0::GpuInfo& gpu, uint32_t index) {
 inline void validate_visible_gpus(const std::vector<l0::GpuInfo>& gpus) {
   if (gpus.empty())
     throw std::runtime_error("no GPU: Level Zero shows none (is ZE_AFFINITY_MASK hiding the cards?) - b70 supports "
-                             "the Intel Arc Pro B70, B65 and B60 and the D270");
+                             "the Intel Arc Pro B70, B65 and B60, Arc B580 and the D270");
   if (gpus.size() > 4)
     throw std::runtime_error(std::to_string(gpus.size()) + " GPUs visible: b70 supports 1, 2 or 4 Intel Arc Pro B70, "
-                             "B65, B60 or D270 cards - pick them with ZE_AFFINITY_MASK (e.g. ZE_AFFINITY_MASK=0,1,2,3)");
+                             "B65, B60, Arc B580 or D270 cards - pick them with ZE_AFFINITY_MASK (e.g. ZE_AFFINITY_MASK=0,1,2,3)");
   for (size_t i = 0; i < gpus.size(); ++i) {
     const l0::GpuInfo& g = gpus[i];
     const std::string which = "GPU " + std::to_string(i) + " (" + g.name + ", device id " + hex4(g.device_id) + ")";
     if (g.vendor_id != kIntelVendor)
       throw std::runtime_error(which + " is not an Intel GPU (vendor " + hex4(g.vendor_id) +
-                               "): b70 supports the Intel Arc Pro B70, B65 and B60 and the D270");
+                               "): b70 supports the Intel Arc Pro B70, B65 and B60, Arc B580 and the D270");
     const CardModel* m = card_model(g.device_id);
     if (m == nullptr)
-      throw std::runtime_error(which + " is not a supported card: b70 supports the Intel Arc Pro B70, B65 and B60 "
+      throw std::runtime_error(which + " is not a supported card: b70 supports the Intel Arc Pro B70, B65 and B60, Arc B580 "
                                "and the D270");
     if (i != 0 && g.device_id != gpus[0].device_id)
       throw std::runtime_error(std::string("cannot use an ") + card_model(gpus[0].device_id)->name + " with an " +

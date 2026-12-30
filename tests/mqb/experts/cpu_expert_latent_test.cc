@@ -33,12 +33,25 @@ int main(int argc, char** argv) {
     for (uint16_t& v : r) v = common::f32_to_bf16(of(rng));
     common::fp8_round_act(r.data(), kH);
   }
-  const Expert& expert = model::mistral5::cpu_expert();
+  const Expert& expert = model::mistral5::cpu_expert(kI);
   const ExpertFpMatrix up = latent_ref::matrix(kH, kI, rng), down = latent_ref::matrix(kI, kH, rng);
   std::vector<std::vector<float>> want;
   for (const auto& r : x) want.push_back(latent_ref::expert(up, down, r.data()));
   std::vector<Isa> isas{Isa::Avx2};
   if (cpu_has_avx512()) isas.push_back(Isa::Avx512);
+  const auto whole_up = latent_ref::matrix(kH, 2 * kI, rng), whole_down = latent_ref::matrix(2 * kI, kH, rng);
+  const auto whole = latent_ref::expert(whole_up, whole_down, x.front().data());
+  for (const Isa isa : isas) {
+    std::vector<float> got(kH);
+    Job job;
+    job.up = whole_up.words.data();
+    job.down = whole_down.words.data();
+    job.n = 1;
+    job.x[0] = x.front().data();
+    job.out[0] = got.data();
+    model::mistral5::cpu_expert(2 * kI).run(&job, 1, nullptr, isa);
+    CHECK(!std::memcmp(got.data(), whole.data(), kH * sizeof(float)));
+  }
   for (const Isa isa : isas)
     for (const unsigned threads : {1u, 4u, 22u}) {
       Pool pool(threads);

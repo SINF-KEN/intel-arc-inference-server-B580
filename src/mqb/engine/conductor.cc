@@ -1,5 +1,6 @@
 #include "mqb/engine/conductor.h"
 #include "common/card_fault.h"
+#include "common/chrome_trace.h"
 #include "l0/written_once.h"
 #include "mqb/draft_tree/rows.h"
 #include "mqb/speculation/speculation_engine.h"
@@ -285,6 +286,8 @@ void Conductor::join(std::span<Candidates> h, std::vector<uint32_t>& ids, const 
 }
 
 std::span<const uint32_t> Conductor::step(uint32_t list, std::span<const Run> runs, bool best) {
+  namespace trace = common::chrome_trace;
+  trace::ScopedSpan span(trace::kPidCpu, trace::current_main_tid(), "engine", "decode_step");
   std::vector<uint32_t> requests;
   for (const Run& r : runs) requests.push_back(r.request);
   begin_call(requests);

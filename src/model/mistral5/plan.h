@@ -23,6 +23,7 @@ struct Model {
   Dims dims;                 // card 0's
   uint32_t cards = 1, pool_pages = 0;
   mqb::experts::HostMode host_experts = mqb::experts::HostMode::Auto;
+  size_t ram_bytes = 0;   // optional cap on the embedding and the experts in host memory
   std::string weights_cache;
   Dims of(uint32_t rank) const {
     Dims s = dims;

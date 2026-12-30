@@ -133,9 +133,15 @@ void check_hardware_rule() {
   CHECK_EQ(cli::check_hardware({g, g}, true).cards, 2u);
   CHECK(says([&] { cli::check_hardware({b70(), g}, true); },
              "Intel Arc Pro B70 with an Intel Arc Pro B60: use one visible card"));
+  g.device_id = 0xE20B;
+  g.memory_bytes = size_t(12) << 30;
+  hw = cli::check_hardware({g}, false);
+  CHECK(hw.cards == 1 && hw.card_bytes == g.memory_bytes && hw.experimental);
+  CHECK(cli::card_line(g, 0).starts_with("card 0: Intel Arc B580 (0xE20B)"));
+  CHECK(says([&] { cli::check_hardware({b70(), g}, true); }, "Intel Arc Pro B70 with an Intel Arc B580"));
   g.device_id = 0x56A0;
   CHECK(says([&] { cli::check_hardware({g}, false); },
-             "device id 0x56A0) is not a supported card: b70 supports the Intel Arc Pro B70, B65 and B60 and the D270"));
+             "device id 0x56A0) is not a supported card: b70 supports the Intel Arc Pro B70, B65 and B60, Arc B580 and the D270"));
   for (const uint32_t id : {0x674Cu, 0x6751u, 0x6756u}) {
     g.device_id = id;
     CHECK(cli::check_hardware({g}, false).experimental);
@@ -145,7 +151,7 @@ void check_hardware_rule() {
   g.xe_cores = 20;
   CHECK_EQ(cli::check_hardware({g}, false).cards, 1u);
   CHECK_EQ(cli::check_hardware({b70(), g}, true).cards, 2u);
-  std::printf("hardware gate: B70, B65 and B60 pass with matching cards, mixed pairs are refused, the D270 is experimental\n");
+  std::printf("hardware gate: B70, B65 and B60 pass with matching cards, mixed pairs are refused, B580 and D270 are experimental\n");
 }
 }  // namespace
 

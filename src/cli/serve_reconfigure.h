@@ -35,7 +35,7 @@ inline std::string restart_reason(const std::string& key) {
   if (key == "prefill-backend")
     return "needs a restart: the prompt pass's buffers (and with l0-int8 the KV cache's form) are planned at startup";
   if (key == "prefill-chunk") return "needs a restart: the prompt pass's buffers are planned at startup";
-  if (key == "draft-model" || key == "host-experts") return "needs a restart: it changes what is loaded";
+  if (key == "draft-model" || key == "host-experts" || key == "ram-gb") return "needs a restart: it changes what is loaded";
   return "needs a restart: it is read at startup only";
 }
 

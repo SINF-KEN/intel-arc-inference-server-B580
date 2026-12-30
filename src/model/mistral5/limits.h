@@ -13,7 +13,6 @@ inline constexpr uint32_t kPromptRowsMost = 8192;
 inline constexpr std::array kDrafters{mqb::speculation::kMtp};
 
 inline constexpr Limits kLimits = limits_of({
-    .least_cards = 2,
     .rows = kPromptRowsMost,
     .joined = true,
     .trees = true,

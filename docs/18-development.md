@@ -28,6 +28,7 @@ The binary is in the release tarball and the Docker image, and at `build/src/cli
 | `--parallel auto\|1\|tp` | `auto` | `tp`, tensor parallel over two cards, where two are there; `1`: one card ([17-running-models.md](17-running-models.md#two-cards)) |
 | `--kv-cache bf16\|int8` | `bf16` | the format of the KV cache |
 | `--prefill-backend l0\|l0-int8` | `l0` | the format of the prompt pass ([16-int8-prefill.md](16-int8-prefill.md)) |
+| `--ram-gb G` | `0` | Mistral 5 only. Limit the embedding and experts pinned in host RAM to G decimal GB per copy. Zero leaves the cap unset. The available-memory check and host margin still apply |
 | `--host-experts auto\|gpu\|cpu` | `auto` | how experts held in host memory are computed |
 | `--n-gram-location ssd\|ram\|auto` | `auto` | where the n-gram table is read from; `auto`: host memory on two cards where it holds the table, the experts there and a 16 GiB margin, else the drive |
 | `--weights-cache DIR` | off | every chat model: keep the converted weights in DIR and read them at the next start |

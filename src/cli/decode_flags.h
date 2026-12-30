@@ -34,6 +34,8 @@ struct Flags {
               "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
               "computes them on the CPU.")]]
   Arg<std::string> host_experts{"auto"};
+  [[=Help("GB", "Mistral 5: cap the embedding and experts in pinned host memory, in decimal GB (0: no cap).")]]
+  Arg<std::string> ram_gb{"0"};
   [[=Help("", "where a model's n-gram table is kept (the table below names the models): ssd reads its\n"
               "rows from the model's ple-int8/ folder on its drive as each step needs them (wants a\n"
               "fast NVMe), ram pins it in host memory (the same output), auto: ram on more than one\n"

@@ -712,5 +712,7 @@ if(B70_TP)
 endif()
 
 # Any number of rows in one binary
-add_ocloc_kernel(delta_product_H12_KD128_VD64_U3 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/delta/product.cl
-                 DEFINES H=12 KD=128 VD=64 UPS=3 DEPENDS ${_any_rows_h} OPTIONS -cl-intel-256-GRF-per-thread)
+foreach(width 12 24)
+  add_ocloc_kernel(delta_product_H${width}_KD128_VD64_U3 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/delta/product.cl
+                   DEFINES H=${width} KD=128 VD=64 UPS=3 DEPENDS ${_any_rows_h} OPTIONS -cl-intel-256-GRF-per-thread)
+endforeach()

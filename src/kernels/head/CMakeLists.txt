@@ -124,5 +124,7 @@ b70_variant(head SET inkling NAME head_candidates_K2304_C64_NC512 SOURCE ${CMAKE
             DEFINES K=2304 C=64 NC=512 N=200064 GROUPS=196 ${_ink_hc_km})
 
 # Any number of rows in one binary
-add_ocloc_kernel(head_rows_best_V131072 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/head/rows_best.cl DEFINES VOCAB=131072
-                 DEPENDS ${_any_rows_h})
+foreach(width 131072 262144)
+  add_ocloc_kernel(head_rows_best_V${width} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/head/rows_best.cl DEFINES VOCAB=${width}
+                   DEPENDS ${_any_rows_h})
+endforeach()

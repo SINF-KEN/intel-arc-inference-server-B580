@@ -1,4 +1,5 @@
 #include "mqb/experts/host.h"
+#include "common/chrome_trace.h"
 
 #include <immintrin.h>
 
@@ -403,6 +404,8 @@ void Host::loop() {
       }
     }
     if (!batch.empty()) {
+      namespace trace = common::chrome_trace;
+      trace::ScopedSpan span(trace::kPidCpu, trace::kTidCpuExperts, "cpu_moe", "host_experts");
       jobs.clear();
       for (uint32_t i : batch) {
         const Card& c = cards_[i];

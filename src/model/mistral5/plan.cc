@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <format>
 #include <map>
 #include <mutex>
@@ -79,7 +80,10 @@ struct Filling {
     for (uint32_t r = 0; r < m.cards; ++r) n += tier(b, r).host_bytes([&](uint32_t) { return expert_bytes(m); });
     return n;
   }
-  bool holds(const mqb::experts::Budget& b) const { return mqb::experts::host_fits(embedding() + in_host(b), host_free); }
+  bool holds(const mqb::experts::Budget& b) const {
+    const size_t pinned = embedding() + in_host(b);
+    return (!m.ram_bytes || pinned <= m.ram_bytes) && mqb::experts::host_fits(pinned, host_free);
+  }
 };
 
 }  // namespace
@@ -100,6 +104,14 @@ Model model_of(std::shared_ptr<const mqb::loader::Checkpoint> checkpoint, const 
   m.weights_cache = ask.weights_cache;
   m.host_experts = kMistral5.experts->host;
   for (const CopyAsk::Option& x : ask.options) {
+    if (x.name == "ram-gb") {
+      double gb = 0;
+      const auto [end, ec] = std::from_chars(x.value.data(), x.value.data() + x.value.size(), gb);
+      const double bytes = gb * 1e9;
+      if (ec != std::errc{} || end != x.value.data() + x.value.size() || !(gb == 0 || (bytes >= 1 && bytes < double(SIZE_MAX))))
+        throw std::invalid_argument("--ram-gb expects a non-negative number of decimal GB");
+      m.ram_bytes = size_t(bytes);
+    }
     if (x.name != "host-experts") continue;
     const auto v = common::enum_parse<mqb::experts::HostMode>(x.value);
     if (!v) throw std::invalid_argument(std::format("host-experts: '{}' is none of auto, gpu, cpu", x.value));
@@ -155,8 +167,11 @@ Settled settle(const Model& m, std::span<const size_t> bytes, size_t host_free) 
       throw std::runtime_error(std::format("{}: card {} has {:.2f} GB for its share, less than the plan's least", kMistral5.name, r, bytes[r] / 1e9));
     s.tier.push_back(f.tier(b, r));
   }
+  const size_t host = f.in_host(b);
+  if (m.ram_bytes && f.embedding() + host > m.ram_bytes)
+    throw std::runtime_error(std::format("Mistral 5 needs {} bytes of pinned host memory, above --ram-gb {}", f.embedding() + host, m.ram_bytes / 1e9));
   mqb::experts::check_host_fits(std::array{mqb::experts::Pinned{"the embedding", f.embedding()},
-                                           mqb::experts::Pinned{"the experts that do not fit the cards", f.in_host(b)}}, host_free);
+                                           mqb::experts::Pinned{"the experts that do not fit the cards", host}}, host_free);
   return s;
 }
 

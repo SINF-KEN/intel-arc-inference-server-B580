@@ -168,6 +168,10 @@ The image runs on the Arc Pro B70 and B65. The Arc Pro B60 is another die and ta
 `urakozz/intel-arc-inference-server:<version>-bmg-g21` or the tarball
 `intel-inference-server-<version>-bmg-g21-linux-x86_64.tar.gz` ([the B60](docs/01-hardware.md#arc-pro-b60))
 
+**Intel Arc B580 (experimental).** Build this fork from source for `bmg-g21`. The B580 has 12 GiB of device
+memory. Qwen4 and Mistral 5 can place experts in host RAM. Check the
+[B580 build instructions and memory requirements](docs/qwen4-b580.md) before starting either model.
+
 **Intel D270 (Crescent Island): experimental support.** Intel's data center GPU takes its own build: the image
 `urakozz/intel-arc-inference-server:<version>-cri` or the tarball `intel-inference-server-<version>-cri-linux-x86_64.tar.gz`
 ([the D270](docs/01-hardware.md#intel-d270))

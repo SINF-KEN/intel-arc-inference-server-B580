@@ -1,4 +1,5 @@
 #include "model/mistral5/share.h"
+#include "mqb/blocks/top_logits.h"
 
 #include <stdexcept>
 
@@ -63,7 +64,7 @@ StepSizes StepSizes::of(const Dims& s, uint32_t rows) {
   z.route = R * mqb::blocks::ExpertStep::kRouteWords * kU32;
   z.plan = LatentExperts::kPlanBytes;
   z.expert_inner = R * T * inter * kBf16;
-  z.expert_parts = R * T * L * kF32;
+  z.expert_parts = std::max(R * T * L * kF32, mqb::blocks::TopLogits::scratch_bytes(s.vocab(), rows));
   z.logits = R * s.vocab() * kF32;
   z.best_parts = R * (s.vocab() / 1024) * 16;
   return z;

@@ -29,6 +29,14 @@ int main() {
   const ModelFlags blind{.model = "Blind", .pictures = false};
   const ModelFlags routes{.model = "Routes", .writes = false, .chat = false, .pictures = false};
 
+  {
+    Flags f;
+    f.ram_gb.given = true;
+    f.ram_gb.value = "26.5";
+    CHECK_EQ(check_flags(f, dense).size(), size_t(1));
+    CHECK(check_flags(f, {.model = "Mistral 5", .takes = {"--ram-gb"}}).empty());
+  }
+
   // nothing given: nothing said, by any model
   for (const ModelFlags* m : {&dense, &experts, &blind, &routes}) CHECK(check_flags(Flags{}, *m).empty());
 
@@ -56,7 +64,7 @@ int main() {
     f = {};
     f.vision_min_pixels = {4096, true};
     CHECK_EQ(refusal(f, blind), std::string("--vision-min-pixels: Blind reads no images: it takes no image parts; drop the flag"));
-    f = {};
+    f.vision_min_pixels.given = false;
     f.vision_sidecar = "on";
     CHECK_EQ(refusal(f, blind), std::string("--vision-sidecar: Blind reads no images: it takes no image parts; drop the flag"));
     CHECK(check_flags(f, dense).empty());

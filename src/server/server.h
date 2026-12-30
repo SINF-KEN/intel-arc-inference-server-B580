@@ -388,6 +388,7 @@ class Server {
   std::unique_ptr<grammar::Constraint> make_constraint(const Request& r, const std::string& prompt);
   // The ids of the call the request's ToolOpener writes now (it is due); its markers from the answer start on banned.
   std::vector<uint32_t> tool_open_ids(TextRouter& text);
+  void remember_turn(const Request& r, const Outcome& outcome);
   // --session-record: the request's record on its own thread, after the response (beside log_request).
   void record_session(const Outcome& outcome);
   bool stopping() const;   // stop() has begun: part of every request's cancel signal

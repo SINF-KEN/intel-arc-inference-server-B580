@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "common/card_fault.h"
+#include "common/chrome_trace.h"
 #include "kernels/kernels.h"
 #include "l0/written_once.h"
 #include "mqb/fiber/ubers_meer_fiber.h"
@@ -81,6 +82,8 @@ Copy::Copy(std::span<l0::Context* const> ctx, const model::ModelFamily& family,
 }
 
 mqb::prefill::Read Copy::read(const mqb::prefill::Call& call) {
+  namespace trace = common::chrome_trace;
+  trace::ScopedSpan span(trace::kPidCpu, trace::current_main_tid(), "engine", "prefill");
   std::string said;
   if (l0::written_once::on()) {
     size_t rows = 0;

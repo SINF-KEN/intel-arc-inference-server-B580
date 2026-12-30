@@ -1125,9 +1125,8 @@ foreach(inter 2048 4096)   # a card's half of an expert, and a whole one
   set(_name experts_latent_E512_T10_L768_I${inter})
   add_ocloc_kernel(${_name} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/experts/latent.cl DEFINES ${_latent}
                    DEPENDS ${_any_rows_h} OPTIONS -cl-intel-256-GRF-per-thread)
+  add_ocloc_kernel(${_name}_CPU SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/experts/latent.cl
+                   DEFINES ${_latent} CPU=1 DEPENDS ${_any_rows_h} OPTIONS -cl-intel-256-GRF-per-thread)
+  add_ocloc_kernel(experts_latent_prompt_E512_T10_L768_I${inter} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/experts/latent_prompt.cl
+                   DEFINES ${_latent} DEPENDS ${_any_rows_h} OPTIONS -cl-intel-256-GRF-per-thread)
 endforeach()
-set(_latent EXPERTS=512 TOP=10 LATENT=768 INTER=2048 ROUTE_SCALE=3.16f)
-add_ocloc_kernel(experts_latent_E512_T10_L768_I2048_CPU SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/experts/latent.cl
-                 DEFINES ${_latent} CPU=1 DEPENDS ${_any_rows_h} OPTIONS -cl-intel-256-GRF-per-thread)
-add_ocloc_kernel(experts_latent_prompt_E512_T10_L768_I2048 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/experts/latent_prompt.cl
-                 DEFINES ${_latent} DEPENDS ${_any_rows_h} OPTIONS -cl-intel-256-GRF-per-thread)

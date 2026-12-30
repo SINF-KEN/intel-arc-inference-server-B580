@@ -57,7 +57,7 @@ void usage() {
              "  memory the plan leaves free, the int8 lm_head, the drafter's form, the speculative cost tables,\n"
              "  the tokenizer, the chat template and the generation defaults (the snapshot's) - the engine\n"
              "  decides; what does not fit is refused at startup, naming why. Cards: Intel Arc Pro B70, B65 or\n"
-             "  B60; the Intel D270 (Crescent Island) has experimental support. Two cards must be the same model\n"
+             "  B60; Arc B580 and Intel D270 have experimental support. Two cards must be the same model\n"
              "  with peer access. ZE_AFFINITY_MASK picks which the driver shows.\n"
              "\n"
              "{}{}",

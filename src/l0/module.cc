@@ -24,11 +24,10 @@ std::string build_target(const std::string& bin_path) {
 std::string wrong_build(const Context& ctx, const std::string& target) {
   const uint32_t ip = ctx.ip_version();
   const uint32_t id = ctx.props().deviceId;
-  // The released builds: the default one for the B70 and B65 (bmg-g31), the -bmg-g21 image and tarball for the B60, the
-  // -cri ones for the D270.
   const std::string fix =
-      id == 0xE211 ? "an Arc Pro B60 runs the bmg-g21 build: the -bmg-g21 image or tarball, or rebuild with "
-                     "-DB70_OCLOC_DEVICE=bmg-g21"
+      id == 0xE20B ? "an Arc B580 runs the bmg-g21 build: rebuild with -DB70_OCLOC_DEVICE=bmg-g21"
+      : id == 0xE211 ? "an Arc Pro B60 runs the bmg-g21 build: the -bmg-g21 image or tarball, or rebuild with "
+                       "-DB70_OCLOC_DEVICE=bmg-g21"
       : id == 0xE223 || id == 0xE222
           ? "an Arc Pro B70 or B65 runs the default build (bmg-g31): the image or tarball without -bmg-g21, or "
             "rebuild with -DB70_OCLOC_DEVICE=bmg-g31"

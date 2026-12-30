@@ -55,7 +55,7 @@ namespace {
 cli::serve::ModelFlags flags_of(const model::FamilyInfo& info) {
   // image parts come with chat requests
   cli::serve::ModelFlags m{.model = info.name, .writes = info.writes, .chat = info.chat, .pictures = info.chat && info.media};
-  static const std::array<const char*, 2> kOptions{"--host-experts", "--n-gram-location"};
+  static const std::array<const char*, 3> kOptions{"--host-experts", "--ram-gb", "--n-gram-location"};
   for (const char* const flag : kOptions)
     if (std::ranges::contains(info.options, std::string_view(flag + 2))) m.takes.push_back(flag);
   return m;
@@ -224,7 +224,8 @@ int serve(Start& s) {
   ask.deterministic = f.deterministic;
   ask.chunk_rows = chunk_rows(info, ask.pass, f.prefill_chunk);
   ask.weights_cache = f.weights_cache;
-  const std::array<model::CopyAsk::Option, 2> given{{
+  const std::array<model::CopyAsk::Option, 3> given{{
+      {"ram-gb", f.ram_gb.given ? std::string_view(f.ram_gb.value) : ""},
       {"host-experts", f.host_experts.value != "auto" ? std::string_view(f.host_experts.value) : ""},
       {"n-gram-location", common::enum_name(f.n_gram_location.value)}}};
   std::vector<model::CopyAsk::Option> own_options = model_options(info, given);

@@ -339,9 +339,7 @@ void streams(Dev& dv) {
 
 // ---- 3. the gated delta --------------------------------------------------------------------------------------------
 namespace delta {
-constexpr uint32_t H = 12, KD = 128, VD = 64, U = 3, CH = H * (KD + U * (KD + VD)), YN = CH + H * VD, GN = H * (1 + U),
-                   RN = KD + U * (KD + VD);
-constexpr const char* kName = "delta_product_H12_KD128_VD64_U3";
+constexpr uint32_t KD = 128, VD = 64, U = 3, RN = KD + U * (KD + VD);
 float dot(const float* s, const float* k) {
   float lane[16];
   for (uint32_t l = 0; l < 16; ++l) {
@@ -378,8 +376,11 @@ struct Run {
 };
 }  // namespace delta
 
+template <uint32_t H>
 void deltas(Dev& dv) {
   using namespace delta;
+  constexpr uint32_t CH = H * RN, YN = CH + H * VD, GN = H * (1 + U);
+  const std::string kName = "delta_product_H" + std::to_string(H) + "_KD128_VD64_U3";
   Setup su;
   su.small = normal(size_t(CH) * 4, 0.5f);
   for (uint32_t h = 0; h < H; ++h) su.small.push_back(-std::exp(0.5f + 0.1f * float(h)));
@@ -749,13 +750,15 @@ void token_attention(Dev& dv) {
 }
 
 // ---- the best ids ---------------------------------------------------------------------------------------------------
+template <uint32_t V>
 void best_ids(Dev& dv) {
-  constexpr uint32_t V = 131072, M = 5;
+  constexpr uint32_t M = 5;
+  const std::string binary = "head_rows_best_V" + std::to_string(V);
   std::vector<float> logits = normal(size_t(M) * V, 3.0f);
   logits[size_t(2) * V + 70000] = logits[size_t(2) * V + 999] = 40.0f;   // the lower of two
   const l0::Mem l = dv.up(logits), parts = dv.zeros(size_t(M) * V / 1024 * 16), out = dv.zeros(M * 16);
-  dv.go("head_rows_best_V131072", "head_rows_best_parts", V / 1024, M, {p(l), p(parts), arg_val(1u)});
-  dv.go("head_rows_best_V131072", "head_rows_best_rows", 1, M, {p(parts), p(out), arg_val(V)});
+  dv.go(binary, "head_rows_best_parts", V / 1024, M, {p(l), p(parts), arg_val(1u)});
+  dv.go(binary, "head_rows_best_rows", 1, M, {p(parts), p(out), arg_val(V)});
   const std::vector<uint32_t> got = dv.rd<uint32_t>(out, M * 4);
   for (uint32_t m = 0; m < M; ++m) {
     const auto row = logits.begin() + size_t(m) * V;
@@ -770,8 +773,9 @@ void best_ids(Dev& dv) {
 }
 
 // ---- 5. and 6. the experts -----------------------------------------------------------------------------------------
+template <uint32_t I>
 void experts(Dev& dv) {
-  constexpr uint32_t E = 512, T = 10, L = latent_ref::kHidden, I = latent_ref::kInter, IN = E + L, RW = 32, SETS = 16, PAIRS = SETS + 4 * 640;
+  constexpr uint32_t E = 512, T = 10, L = latent_ref::kHidden, IN = E + L, RW = 32, SETS = 16, PAIRS = SETS + 4 * 640;
   constexpr uint32_t kMats = 24;   // different ones; an expert e reads the pair e % kMats
   std::vector<ExpertFpMatrix> up, down;
   std::vector<l0::Mem> mem;
@@ -799,7 +803,7 @@ void experts(Dev& dv) {
     std::vector<float> parts;
   };
   const auto run = [&](uint32_t rows) {
-    const std::string k = "experts_latent_E512_T10_L768_I2048";
+    const std::string k = "experts_latent_E512_T10_L768_I" + std::to_string(I);
     const l0::Mem x = dv.zeros(size_t(rows) * L * 2), route = dv.zeros(rows * RW * 4), plan = dv.zeros((PAIRS + 640) * 4),
                   inner = dv.zeros(size_t(rows) * T * I * 2), parts = dv.zeros(size_t(rows) * T * L * 4), state = dv.zeros(4096),
                   sum = dv.zeros(size_t(rows) * L * 2);
@@ -858,7 +862,7 @@ void experts(Dev& dv) {
       j.n = 1;
       j.x[0] = in;
       j.out[0] = parts.data() + size_t(pair) * L;
-      model::mistral5::cpu_expert().run(&j, 1, nullptr, mqb::experts::cpu::Isa::Avx2);
+      model::mistral5::cpu_expert(I).run(&j, 1, nullptr, mqb::experts::cpu::Isa::Avx2);
     }
   same("the experts' sums", got.parts, parts);
   std::vector<uint16_t> want(size_t(M) * L);
@@ -890,7 +894,7 @@ void experts(Dev& dv) {
 
   // the CPU takes the first three distinct experts that lie in host memory; here: all of the first eight matrices
   {
-    const std::string k = "experts_latent_E512_T10_L768_I2048_CPU";
+    const std::string k = "experts_latent_E512_T10_L768_I" + std::to_string(I) + "_CPU";
     constexpr uint32_t R = 4;
     std::vector<uint64_t> at = table;
     const uint64_t host = 1ull << 40;
@@ -929,7 +933,7 @@ void experts(Dev& dv) {
 
   // 6. the same rows as a prompt's
   {
-    const std::string k = "experts_latent_prompt_E512_T10_L768_I2048", sort = "experts_prompt_sort_E512_T10";
+    const std::string k = "experts_latent_prompt_E512_T10_L768_I" + std::to_string(I), sort = "experts_prompt_sort_E512_T10";
     const uint32_t blocks = (M + 63) / 64, tmax = (M * T + E * 31) / 32 + (M + 31) / 32, items = (M * T + E * 63) / 64 + (M + 63) / 64;
     const l0::Mem route = dv.up(got.route), xm = dv.up(got.x), cnt = dv.zeros(size_t(blocks) * E * 4), hdr = dv.zeros((8 + E) * 4),
                   tiles = dv.zeros(size_t(tmax) * 8), row_tok = dv.zeros(size_t(tmax) * 32 * 4), it = dv.zeros(size_t(items) * 16),
@@ -979,9 +983,12 @@ int main(int argc, char** argv) {
   };
   part("linears", linears);
   part("streams", streams);
-  part("deltas", deltas);
+  part("deltas", deltas<12>);
+  part("deltas", deltas<24>);
   part("tokens", token_attention);
-  part("best", best_ids);
-  part("experts", experts);
+  part("best", best_ids<131072>);
+  part("best", best_ids<262144>);
+  part("experts", experts<2048>);
+  part("experts", experts<4096>);
   std::puts("any_rows_test: OK");
 }

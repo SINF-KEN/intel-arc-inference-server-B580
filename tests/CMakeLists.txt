@@ -1370,6 +1370,15 @@ add_executable(json_test common/json_test.cc)
 target_include_directories(json_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 add_test(NAME json_test COMMAND json_test)
 
+add_executable(reasoning_memory_test server/reasoning_memory_test.cc ${CMAKE_SOURCE_DIR}/src/server/reasoning_memory.cc)
+target_include_directories(reasoning_memory_test PRIVATE ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(reasoning_memory_test PRIVATE b70_qwen4_chat)
+add_test(NAME reasoning_memory_test COMMAND reasoning_memory_test)
+
+add_executable(chrome_trace_test common/chrome_trace_test.cc)
+target_include_directories(chrome_trace_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME chrome_trace_test COMMAND chrome_trace_test)
+
 # A settings text read into a struct at compile time (common/jsonc_reflect.h): every check is a static_assert. Host only.
 add_executable(jsonc_reflect_test common/jsonc_reflect_test.cc)
 target_include_directories(jsonc_reflect_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -1531,11 +1540,7 @@ target_include_directories(any_rows_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE
 target_compile_options(any_rows_test PRIVATE -ffp-contract=off)
 target_link_libraries(any_rows_test PRIVATE b70_prefill_host b70_mistral5_cpu_expert b70_l0)
 b70_target_kernel_dir(any_rows_test)
-add_dependencies(any_rows_test kernel_linear_rows_tiles_bf16 kernel_linear_rows_tiles_fp8 kernel_linear_rows_tiles_int8
-                 kernel_residual_streams_D3072 kernel_delta_product_H12_KD128_VD64_U3 kernel_sparse_attention_tokens_fp8
-                 kernel_sparse_attention_tokens_bf16 kernel_experts_latent_E512_T10_L768_I2048
-                 kernel_experts_latent_E512_T10_L768_I4096 kernel_experts_latent_E512_T10_L768_I2048_CPU
-                 kernel_experts_latent_prompt_E512_T10_L768_I2048 kernel_head_rows_best_V131072 kernel_experts_prompt_sort_E512_T10)
+add_dependencies(any_rows_test kernel_experts_latent_E512_T10_L768_I2048_CPU kernel_experts_latent_E512_T10_L768_I4096_CPU)
 add_test(NAME any_rows_test COMMAND any_rows_test)
 set_tests_properties(any_rows_test PROPERTIES TIMEOUT 1800)
 
@@ -4309,6 +4314,16 @@ set_tests_properties(muse15_card_test PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(mistral5_card_test model/mistral5/mistral5_card_test.cc)
 target_include_directories(mistral5_card_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(mistral5_card_test PRIVATE ze_null b70_family_mistral5 b70_mqb_engine_sides b70_mqb_speculation_kinds)
+set(_mistral5_kernels kernel_linear_rows_tiles_bf16 kernel_linear_rows_tiles_fp8 kernel_linear_rows_tiles_int8
+                 kernel_residual_streams_D3072 kernel_delta_product_H12_KD128_VD64_U3 kernel_delta_product_H24_KD128_VD64_U3
+                 kernel_sparse_attention_tokens_fp8 kernel_sparse_attention_tokens_bf16 kernel_experts_prompt_sort_E512_T10
+                 kernel_experts_latent_E512_T10_L768_I2048 kernel_experts_latent_E512_T10_L768_I4096
+                 kernel_experts_latent_prompt_E512_T10_L768_I2048 kernel_experts_latent_prompt_E512_T10_L768_I4096
+                 kernel_head_rows_best_V131072 kernel_head_rows_best_V262144
+                 kernel_drafter_candidate_R7_N131072_U131072_K64 kernel_drafter_candidate_R7_N262144_U262144_K64)
+add_dependencies(any_rows_test ${_mistral5_kernels})
+add_dependencies(mistral5_card_test ${_mistral5_kernels}
+                 kernel_linear_prompt_bf16_short_A2_B2_S4 kernel_linear_prompt_bf16_T0_B16 kernel_linear_prompt_bf16_T0)
 add_test(NAME mistral5_card_test COMMAND mistral5_card_test)
 set_tests_properties(mistral5_card_test PROPERTIES SKIP_RETURN_CODE 77)
 
@@ -4560,7 +4575,7 @@ set(B70_HOST_TESTS
   hardware_pair_test in_flight_test inkling2_dflash_desc_test inkling2_ops_test
   jsonc_reflect_test model_settings_test model_settings_refusal_test
   inkling2_variant_names_test
-  inkling_server_test int4_test json_test
+  inkling_server_test int4_test json_test chrome_trace_test reasoning_memory_test
   kernel_dir_test kv8_sim_test kv8_test kv_elastic_test
   requests_as_data_lint
   list_tables_test
@@ -5029,7 +5044,6 @@ set(_answer_qwen4 "${_q}/tuned35b/q4exp_4k.ids" "${_q}/tuned35b-f32-hc8/q4exp_4k
 set(_picture_qwen4 "${_q}/image" wide long --judge fp32hc8headint8)
 set(_n "${B70_ORACLE}/nemochonk")
 set(_family_mistral5 mistralai/NemoChonk-Nano-95B-A7B-Preview "${_n}/prompts/code.ids" "${_n}/prompts/4k.ids")
-set(_cards_mistral5 2)
 set(_passes_mistral5 l0)
 foreach(_t code cjk 4k agentic)
   list(APPEND _judge_mistral5 "${_n}/prompts/${_t}.ids"
@@ -5200,15 +5214,12 @@ endforeach()
 # cache with a drafting head that lies in the checkpoint beside other drafters.
 # What a build's options leave out it does not offer: two cards without the tensor-parallel binaries, a K/V form, a
 # drafter or a model without theirs.
-set(_kernels_models qwen38 muse15 inkling2)
+set(_kernels_models qwen38 muse15 inkling2 mistral5)
 if(B70_Q4EXP)
   list(APPEND _kernels_models qwen4)
   if(B70_TP)
     list(APPEND _kernels_models flash_next)   # it starts on two cards only
   endif()
-endif()
-if(B70_TP)
-  list(APPEND _kernels_models mistral5)   # it starts on two cards only
 endif()
 if(B70_LFM3)
   list(APPEND _kernels_models d1_2b d1_omni)

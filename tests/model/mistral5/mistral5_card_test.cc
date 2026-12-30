@@ -1,4 +1,4 @@
-// Mistral 5's plug-in under the components that drive it, on two cards that are not there (l0/ze_null.h): the card engine
+// Mistral 5's plug-in under the components that drive it, on one or two cards that are not there (l0/ze_null.h): the card engine
 // and its conductor run its lists, XMXCaesar its prompt units and SpeculationEngine its drafting layer, over the model's
 // real widths and no weights. Held here:
 //   1. a share's memory is what the plan names before anything is loaded, and fits what the start gives it;
@@ -11,6 +11,7 @@
 //   mistral5_card_test [folder]: what the cards were asked is left there, a file a step and card.
 // Skips (77) where the build holds none of the model's kernels.
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -33,7 +34,7 @@
 
 namespace {
 using namespace model;
-constexpr uint32_t kCards = 2, kLen = 32768;
+constexpr uint32_t kLen = 16384;
 constexpr uint32_t kBlocks = 40, kFeeds = 32, kDelta = 32, kSparse = 4, kExperts = 28;   // of a card: its half of the sparse ones
 std::string out_dir;
 
@@ -73,17 +74,24 @@ size_t total(const FamilyCard::Memory& m) { return m.weights + m.kv + m.state + 
 
 struct Copy {
   // `room`: a card's memory for its share.
-  Copy(const CopyAsk& a, size_t room) : ask(settled(mistral5::family().info(), a, kCards)) {
+  Copy(const CopyAsk& a, size_t room, uint32_t cards) : cards(cards), ask(settled(mistral5::family().info(), a, cards)) {
     ctx.push_back(std::make_unique<l0::Context>(0u));
-    ctx.push_back(std::make_unique<l0::Context>(*ctx[0], 1u));
-    const std::vector<l0::Context*> at{ctx[0].get(), ctx[1].get()};
+    std::vector<l0::Context*> at{ctx[0].get()};
+    if (cards == 2) {
+      ctx.push_back(std::make_unique<l0::Context>(*ctx[0], 1u));
+      at.push_back(ctx[1].get());
+    }
     std::vector<size_t> spare;
-    for (uint32_t r = 0; r < kCards; ++r) spare.push_back(room - total(family.plan({}, ask, r, kCards)));
-    copy = std::make_unique<mqb::engine::Copy>(at, family, CheckpointFacts{}, ask, mqb::engine::Copy::prompt_of(kMistral5, kCards, ask),
+    for (uint32_t r = 0; r < cards; ++r) {
+      const size_t planned = total(family.plan({}, ask, r, cards));
+      CHECK(planned <= room);
+      spare.push_back(room - planned);
+    }
+    copy = std::make_unique<mqb::engine::Copy>(at, family, CheckpointFacts{}, ask, mqb::engine::Copy::prompt_of(kMistral5, cards, ask),
                                                mqb::engine::BatchCards::Prices{}, spare);
-    const mistral5::Model m = mistral5::model_of(nullptr, mistral5::nano(), ask, kCards);
-    for (uint32_t r = 0; r < kCards; ++r) {
-      const FamilyCard::Memory held = copy->share(r).memory(), plan = family.plan({}, ask, r, kCards);
+    const mistral5::Model m = mistral5::model_of(nullptr, mistral5::nano(), ask, cards);
+    for (uint32_t r = 0; r < cards; ++r) {
+      const FamilyCard::Memory held = copy->share(r).memory(), plan = family.plan({}, ask, r, cards);
       CHECK_EQ(held.kv, plan.kv);
       CHECK_EQ(held.state + mistral5::landing_bytes(m), plan.state);
       CHECK_EQ(held.scratch, plan.scratch);
@@ -97,10 +105,10 @@ struct Copy {
   mqb::engine::Conductor& conductor() { return copy->conductor(); }
   std::vector<std::vector<std::string>> asked(const std::string& step) {
     std::vector<std::vector<std::string>> by_card;
-    for (uint32_t r = 0; r < kCards; ++r) {
+    for (uint32_t r = 0; r < cards; ++r) {
       by_card.push_back(launches(r));
       if (!out_dir.empty())
-        std::ofstream(out_dir + "/r" + std::to_string(ask.requests) + "." + step + ".c" + std::to_string(r)) << ze_null::stream(r);
+        std::ofstream(out_dir + "/c" + std::to_string(cards) + ".r" + std::to_string(ask.requests) + "." + step + ".c" + std::to_string(r)) << ze_null::stream(r);
     }
     ze_null::clear();
     return by_card;
@@ -112,6 +120,7 @@ struct Copy {
     return UINT32_MAX;
   }
 
+  uint32_t cards;
   CopyAsk ask;
   Unloaded family;
   std::vector<std::unique_ptr<l0::Context>> ctx;
@@ -147,7 +156,7 @@ void steps(Copy& c) {
     m.keep(keeps);
     CHECK_EQ(m.pos(0), before + (tree ? 2u : 1u));
     auto step = c.asked((tree ? "tree" : "step") + std::to_string(l.rows));
-    for (uint32_t r = 0; r < kCards; ++r) {
+    for (uint32_t r = 0; r < c.cards; ++r) {
       CHECK_EQ(count(step[r], "drafter_candidate_values"), size_t(tree ? 0 : 1));   // a tree's list is behind the one of as many rows
       if (l.at_start) step[r].insert(step[r].begin(), start[r].begin(), start[r].end());
       CHECK_EQ(count(step[r], "residual_streams_step"), size_t(kBlocks + kFeeds + 1));
@@ -156,7 +165,7 @@ void steps(Copy& c) {
     }
     m.settle(0);   // what a run of several rows keeps is brought into its state in front of the next submission
     const bool kept = std::ranges::any_of(runs, [](const mqb::engine::Run& r) { return r.ids.size() > 1; });
-    for (uint32_t r = 0; r < kCards; ++r) CHECK_EQ(ze_null::stream(r).contains("submit "), kept);
+    for (uint32_t r = 0; r < c.cards; ++r) CHECK_EQ(ze_null::stream(r).contains("submit "), kept);
     c.asked((tree ? "tree" : "step") + std::to_string(l.rows) + "-keep");
     std::vector<float> logits(mistral5::nano().vocab);
     m.read_rows(0, 1, logits.data(), logits.size());
@@ -201,7 +210,7 @@ void prompts(Copy& c) {
     CHECK(stored == snaps);
     const size_t chunks = c.copy->prompt().last_plan().chunks.size();
     const auto pass = c.asked(name);
-    for (uint32_t card = 0; card < kCards; ++card) {
+    for (uint32_t card = 0; card < c.cards; ++card) {
       CHECK_EQ(count(pass[card], "residual_streams_step"), (kBlocks + kFeeds + 1) * chunks);
       CHECK_EQ(count(pass[card], "experts_latent_prompt_norm"), kExperts * chunks);
     }
@@ -226,9 +235,12 @@ void rounds(Copy& c) {
   ze_null::clear();
   const uint32_t source = drafters.load(*kind_of(kMtp), {});
   const auto lists = c.asked("draft-lists");   // every card ranks its part of the vocabulary, of the row the last one computes
-  CHECK(count(lists[0], "head_rows_best_rows") >= 3 && count(lists[0], "head_rows_best_rows") == count(lists[1], "head_rows_best_rows"));
-  CHECK_EQ(count(lists[0], "experts_latent_plan"), size_t(0));
-  CHECK_EQ(count(lists[1], "experts_latent_plan"), count(lists[1], "head_rows_best_rows"));
+  CHECK(count(lists.front(), "head_rows_best_rows") >= 3);
+  if (c.cards == 2) {
+    CHECK_EQ(count(lists[0], "head_rows_best_rows"), count(lists[1], "head_rows_best_rows"));
+    CHECK_EQ(count(lists[0], "experts_latent_plan"), size_t(0));
+  }
+  CHECK_EQ(count(lists.back(), "experts_latent_plan"), count(lists.back(), "head_rows_best_rows"));
   CHECK_EQ(drafters.facts(source).most, 3u);
   const uint32_t n = std::min(c.ask.requests, 4u);
   const std::vector<uint32_t> ids(300, 5);
@@ -243,7 +255,7 @@ void rounds(Copy& c) {
     std::vector<Ask> asks;
     for (uint32_t q = 0; q < requests; ++q) asks.push_back({.request = q, .pos = m.pos(q), .anchor = m.pending(q), .depth = 3});
     drafters.draft(source, asks);
-    for (uint32_t r = 0; r < kCards; ++r) {
+    for (uint32_t r = 0; r < c.cards; ++r) {
       const std::string all = ze_null::stream(r);
       size_t n = 0;
       for (size_t at = 0; (at = all.find("submit ", at)) != std::string::npos; ++at) ++n;
@@ -275,7 +287,7 @@ void rounds(Copy& c) {
 // A pool that starts with a chat's first positions and borrows the others from the experts.
 void lending(Copy& c) {
   mqb::engine::Conductor& m = c.conductor();
-  const uint32_t start = c.ask.pool_pages, step = mistral5::family().pool_growth(c.ask, kCards).step;
+  const uint32_t start = c.ask.pool_pages, step = mistral5::family().pool_growth(c.ask, c.cards).step;
   CHECK(step != 0 && start % step == 0);
   uint32_t loans = 0;
   while (m.borrow_pages()) ++loans;
@@ -292,27 +304,68 @@ void lending(Copy& c) {
 
 int main(int argc, char** argv) {
   unsetenv("B70_REQUIRE_GPU_LOCK");   // no card opens: a machine's card lock is not asked for
+  for (const std::string_view value : {"-1", "nan", "inf", "2GB", "1e50"}) {
+    const std::array<CopyAsk::Option, 1> options{{{"ram-gb", value}}};
+    bool refused = false;
+    try {
+      (void)mistral5::model_of(nullptr, mistral5::nano(), {.options = options}, 1);
+    } catch (const std::invalid_argument& e) {
+      refused = std::string_view(e.what()).contains("--ram-gb");
+    }
+    CHECK(refused);
+  }
+  for (const uint32_t cards : {1u, 2u}) {
+    for (const uint32_t length : {kLen, mistral5::nano().trained_max_len}) {
+      const CopyAsk ask = settled(mistral5::family().info(), {.max_len = length, .requests = 1, .pool_pages = 64}, cards);
+      const std::vector<size_t> room(cards, size_t(cards == 1 ? 12 : 24) << 30);
+      const std::array<CopyAsk::Option, 1> cap{{{"ram-gb", "1.25"}}};
+      CopyAsk limited = ask;
+      limited.options = cap;
+      auto m = mistral5::model_of(nullptr, mistral5::nano(), limited, cards);
+      CHECK_EQ(m.ram_bytes, size_t(1250000000));
+      CHECK(!mistral5::at_width(m, room, 0).fits);
+      bool refused = false;
+      try {
+        (void)mistral5::settle(m, room, 0);
+      } catch (const std::runtime_error& e) {
+        refused = std::string_view(e.what()).contains("--ram-gb");
+      }
+      CHECK(refused);
+      m = mistral5::model_of(nullptr, mistral5::nano(), ask, cards);
+      CHECK(mistral5::at_width(m, room, 0).fits);
+      CHECK(!mistral5::at_width(m, room, size_t(1) << 30).fits);
+    }
+  }
   if (argc > 1) out_dir = argv[1];
-  for (const char* v : {"residual_streams_D3072", "experts_latent_prompt_E512_T10_L768_I2048", "head_rows_best_V131072"})
+  for (const char* v : {"residual_streams_D3072", "experts_latent_prompt_E512_T10_L768_I2048", "head_rows_best_V131072",
+                        "experts_latent_prompt_E512_T10_L768_I4096", "head_rows_best_V262144"})
     if (!std::filesystem::exists(kernels::path(v))) {
       std::printf("mistral5_card_test: SKIP, the build does not hold %s\n", v);
       return 77;
     }
-  constexpr size_t kRoom = size_t(32) << 30;
-  for (const uint32_t requests : {1u, 8u}) {
-    Copy c({.max_len = kLen, .requests = requests, .pool_pages = 64, .drafter = mqb::speculation::kMtp, .draft_trees = true}, kRoom);
+  {
+    Copy c({.max_len = kLen, .requests = 1, .pool_pages = 64}, size_t(12) << 30, 1);
     steps(c);
     chat(c);
     prompts(c);
-    rounds(c);
   }
-  if (!std::getenv("B70_EXPERTS_RESIDENT")) {   // the longest contexts; a placement a test gives lends nothing
-    CopyAsk ask{.max_len = 1048576, .requests = 16, .pool_pages = 0};
-    ask.pool_pages = 512;
-    ask.pool_pages = mistral5::family().pool_growth(ask, kCards).start;
-    Copy c(ask, kRoom);
-    lending(c);
+  constexpr size_t kRoom = size_t(32) << 30;
+  for (const uint32_t cards : {1u, 2u}) {
+    for (const uint32_t requests : {1u, 8u}) {
+      Copy c({.max_len = kLen, .requests = requests, .pool_pages = 64, .drafter = mqb::speculation::kMtp, .draft_trees = true}, kRoom, cards);
+      steps(c);
+      chat(c);
+      prompts(c);
+      rounds(c);
+    }
+    if (!std::getenv("B70_EXPERTS_RESIDENT")) {   // the longest contexts; a placement a test gives lends nothing
+      CopyAsk ask{.max_len = 1048576, .requests = 8 * cards, .pool_pages = 0};
+      ask.pool_pages = 512;
+      ask.pool_pages = mistral5::family().pool_growth(ask, cards).start;
+      Copy c(ask, kRoom, cards);
+      lending(c);
+    }
   }
-  std::printf("mistral5_card_test: steps, keeps, a chat, prompts, drafts and loans on two cards\n");
+  std::printf("mistral5_card_test: steps, keeps, a chat, prompts, drafts and loans on one and two cards\n");
   return 0;
 }

@@ -36,6 +36,7 @@
 #include "server/metrics.h"
 #include "server/export_digest.h"
 #include "mqb/scheduler/mqb_scheduler.h"
+#include "server/reasoning_memory.h"
 #include "server/sha256.h"
 #include "server/thinking_sign.h"
 #include "server/trace.h"
@@ -234,6 +235,7 @@ struct Server::MarkIds {
 
 struct Server::Impl {
   httplib::Server svr;
+  std::unique_ptr<ReasoningMemory> memory;
   std::set<uint32_t> eos;
   mutable std::mutex state_mutex;
   std::condition_variable queue_changed;
@@ -336,6 +338,9 @@ Server::Server(Deps deps, Options opts, mqb::serve::Places& places)
     : deps_(deps), opts_(std::move(opts)), impl_(std::make_unique<Impl>()) {
   if (const std::string why = otlp_refusal(opts_.metrics, opts_.otlp_traces_endpoint); !why.empty())
     throw std::invalid_argument(why);
+  const char* memory = std::getenv("B70_REASONING_MEMORY");
+  if (memory && std::string_view(memory) == "1" && opts_.chat_format && opts_.chat_format->facts.reasoning_ids && !opts_.recompute_answers)
+    impl_->memory = std::make_unique<ReasoningMemory>();
   impl_->eos.insert(opts_.eos_ids.begin(), opts_.eos_ids.end());
   impl_->places = &places;
   if (opts_.recompute_answers) opts_.parallel_desc += ", deterministic";
@@ -1941,6 +1946,17 @@ bool Server::admit(const httplib::Request& request, httplib::Response& response,
   return key != nullptr;
 }
 
+void Server::remember_turn(const Request& r, const Outcome& outcome) {
+  if (!impl_->memory || !r.chat || r.messages_api || outcome.cancelled) return;
+  if (outcome.finish_reason != "stop" && outcome.finish_reason != "tool_calls") return;
+  std::vector<uint32_t> ids;
+  if (!outcome.blocks.empty() && outcome.blocks.front().kind == Delta::Reasoning &&
+      std::ranges::count(outcome.blocks, Delta::Reasoning, &Outcome::Block::kind) == 1)
+    ids = MessagesReply::reasoning_ids(outcome, outcome.blocks.front());
+  impl_->memory->remember(r.messages, outcome.parsed.content, outcome.parsed.tool_calls, outcome.parsed.reasoning, ids,
+                          r.tools, r.key ? r.key->name() : "");
+}
+
 void Server::handle(const httplib::Request& request, httplib::Response& response, Route route) {
   const double t_start = steady_seconds();
   const bool messages = route == Route::Messages;
@@ -1954,6 +1970,8 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
     return;
   }
   if (!admit(request, response, messages, t_start, parsed.key)) return;
+  if (impl_->memory && route == Route::Chat)
+    impl_->memory->restore(parsed.messages, parsed.reasoning_ids, parsed.tools, parsed.key ? parsed.key->name() : "");
   if (impl_->tracer) parsed.traceparent = request.get_header_value("traceparent");
   {
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
@@ -2064,7 +2082,7 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
         rp->deltas.push_back(d);   // the HTTP thread is woken by on_ready
       });
   run->text->guard = make_guard(r, prompt);
-  run->text->keep_reasoning_ids = r.messages_api;
+  run->text->keep_reasoning_ids = r.messages_api || (impl_->memory && r.chat);
 
   mqb::scheduler::SchedRequest sr;
   sr.prompt = outcome.prompt_ids;
@@ -2322,6 +2340,7 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
       if (outcome.cancelled && deadline.passed() && !stopping()) outcome.finish_reason = "timeout";
       meter(parsed, t_start, outcome);
       log_request(parsed, request.body, t_start, outcome);
+      remember_turn(parsed, outcome);
       record_session(outcome);
       const std::unique_ptr<Reply> reply = make_reply(parsed);
       log_guard(reply->id, outcome);
@@ -2370,6 +2389,7 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
             (void)write(reply->end(outcome, t_start));
             log_guard(reply->id, outcome);
             log_request(parsed, body, t_start, outcome);
+            remember_turn(parsed, outcome);
             record_session(outcome);
           } catch (const std::exception& error) {
             meter_failed(parsed, t_start, stopping(), error.what());

@@ -10,6 +10,7 @@ same setting. The diagnostic and test variables are for development; leave them 
 | variable | default | what it does |
 |---|---|---|
 | `HF_HOME` | `~/.cache/huggingface` | the Hugging Face cache a repo id is looked up in: `$HF_HOME/hub/models--<org>--<name>`, at the revision `refs/main` names |
+| `B70_REASONING_MEMORY` | off | `1` lets OpenAI chat requests restore stripped reasoning and tool argument order on formats that accept reasoning token IDs. The process keeps up to 512 turns with a 16 MiB accounting limit. Requests sharing an API key name share this memory. Without authentication all clients share it. Use only with trusted clients. Disabled with `--deterministic` |
 | `B70_API_KEY` | no key | `b70-serve`'s `--api-key` when the flag is not given, so that the key stays out of the process list. The Helm chart sets it from the Secret named by `apiKeySecret`. An empty value is the same as unset |
 | `B70_API_KEYS_FILE` | no file | `b70-serve`'s `--api-keys` when the flag is not given: the file of named keys, their hashes and limits. The Helm chart mounts it from the Secret named by `apiKeysSecret`. Refused together with `B70_API_KEY` or `--api-key`. An empty value is the same as unset |
 | `ZE_AFFINITY_MASK` | every card | read by the Level Zero driver: the cards the process sees. With `ZE_AFFINITY_MASK=1` it sees only the second card, as device 0 |
@@ -38,6 +39,9 @@ Inside the reasoning the server closes the reasoning and the model goes on to an
 
 | variable | read by | default | what it does |
 |---|---|---|---|
+| `B70_CHROME_TRACE` | `b70-decode`, `b70-serve` | unset | write CPU spans to this Chrome Trace Event JSON file on clean shutdown. `b70-decode --profile` adds per-card GPU kernel timestamps. Open the file in Perfetto or Chrome DevTools |
+| `B70_CHROME_TRACE_MAX_EVENTS` | trace recorder | `300000` | cap the number of events held in memory. The output reports dropped events. Set to `0` for no cap |
+| `B70_CHROME_TRACE_DEVTOOLS` | trace recorder | `1` | set to `0` to omit mirrored Chrome custom tracks for a smaller Perfetto file |
 | `B70_PREFILL_PROFILE` | the prompt pass, and d1-Omni-2B's audio encoder in `b70-decode --bench` | off | `1` prints the time of each phase, `2` that of every launch with its kernel's name, `3` adds the launch's grid. `b70-decode --profile` times a decode step too ([18-development.md](18-development.md#profiling)) |
 | `B70_BENCH_IDS` | `b70-decode --bench` | the built-in 42 ids, repeated | a file of token ids: the bench's prompt, repeated to its length. A real text routes to more distinct experts than the repeated ids |
 | `B70_STEP_LOG` | `b70-serve` | off | `1` prints one line on stderr per round of a copy: its time, the requests that write and the prompt rows read and for how many requests, the time since the round before, the host's time, and by part of the round the host's time and, behind a `+`, its wait for the cards (rest, prompt call, open: the waiting draft let go, offer: the drafts read, cut, ask: the next draft planned, step: the verify, accept, keep, learn), the draft passes, those made again, the tree nodes scored and the lists recorded; and one line per admission with the time of its parts |

@@ -61,7 +61,7 @@ int main() {
     takes("Qwen4-35B-A3B, Qwen3.8-Flash-Next", *l, 1, Row{16384, 1, 8, 8, true, true, true, true, false, 0});
     takes("Qwen4-35B-A3B, Qwen3.8-Flash-Next", *l, 2, Row{16384, 4, 16, 16, false, true, true, true, true, 256, 11});
   }
-  takes("Mistral 5", model::mistral5::kLimits, 1, none);
+  takes("Mistral 5", model::mistral5::kLimits, 1, Row{8192, 1, 8, 8, true, true, false, false, false, 0});
   takes("Mistral 5", model::mistral5::kLimits, 2, Row{8192, 8, 16, 16, true, true, false, false, false, 0});
   takes("d1", model::d1::kLimits, 1, Row{65536, 1, 8, 8, false, false, false, false, false, 0});
   takes("d1", model::d1::kLimits, 2, none);
