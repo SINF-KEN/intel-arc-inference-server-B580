@@ -192,11 +192,14 @@ class M5HostExpertStore {
   uint64_t pf_hits() const { return pf_hits_; }
   uint64_t pf_ready_hits() const { return pf_ready_hits_; }
   uint32_t layer_preloaded(uint32_t ml) const { return ml < layer_preloaded_.size() ? layer_preloaded_[ml] : 0u; }
+  uint32_t layer_ram_count(uint32_t ml) const { return ml < layer_ram_count_.size() ? layer_ram_count_[ml] : 0u; }
   uint32_t ram_capacity() const { return ram_slots_; }
   uint32_t ram_used() const { return uint32_t(cache_map_.size()); }
 
  private:
-  static constexpr uint32_t kPfSlots = 4;
+  static constexpr uint32_t kPfRings = 2;
+  static constexpr uint32_t kPfSlotsPerRing = 2;
+  static constexpr uint32_t kPfSlots = kPfRings * kPfSlotsPerRing;
   uint64_t key_of(uint32_t ml, uint32_t e) const { return (uint64_t(ml) << 32) | e; }
   uint8_t* slot_raw(uint32_t slot) { return slab_ + size_t(slot) * slot_stride_; }
   uint8_t* slot_ptr(uint32_t slot) { return slab_ + size_t(slot) * slot_stride_ + slot_lead_[slot]; }
@@ -212,24 +215,29 @@ class M5HostExpertStore {
   std::vector<uint16_t> slot_lead_;
   std::vector<int> fds_;
   std::unique_ptr<NvmeUringReader> uring_;
-  std::unique_ptr<NvmeUringReader> pf_uring_;
   std::vector<M5DiskExpert> disk_;   // [moe_layers * num_experts]
 
-  // Dedicated speculative cross-layer NVMe prefetch ring (outside LRU/probation).
+  // Ping-pong speculative cross-layer NVMe prefetch rings (outside LRU/probation),
+  // indexed by (layer & 1) so an in-flight read or misprediction in layer L never blocks L+1.
   struct PfEntry {
     uint32_t exp_id = UINT32_MAX;
     uint32_t slab_slot = UINT32_MAX;
     uint16_t w1_left = 0;
     uint16_t w2_left = 0;
   };
-  uint32_t pf_slab_slots_[kPfSlots]{};
-  uint32_t pf_layer_ = UINT32_MAX;
-  bool pf_busy_in_eval_ = false;
-  std::vector<PfEntry> pf_entries_;
-  std::vector<NvmeReadReq> pf_reqs_;
-  std::vector<uint8_t> pf_req_entry_idx_;
-  std::vector<uint8_t> pf_req_stage_;
+  struct PfRing {
+    std::unique_ptr<NvmeUringReader> uring;
+    uint32_t slab_slots[kPfSlotsPerRing]{};
+    uint32_t layer = UINT32_MAX;
+    bool busy_in_eval = false;
+    std::vector<PfEntry> entries;
+    std::vector<NvmeReadReq> reqs;
+    std::vector<uint8_t> req_entry_idx;
+    std::vector<uint8_t> req_stage;
+  };
+  PfRing pf_rings_[kPfRings];
   std::vector<uint32_t> layer_preloaded_;
+  std::vector<uint32_t> layer_ram_count_;
   std::vector<std::pair<uint32_t, uint32_t>> eval_pf_ready_;
   std::vector<std::pair<uint32_t, uint32_t>> eval_pf_inflight_;
   std::vector<std::pair<uint32_t, uint32_t>> eval_pf_adopted_;

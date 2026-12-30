@@ -487,3 +487,109 @@ __kernel void df_candidate_select2(__global const float* restrict part, __global
   }
   if (taken) cand[(size_t)r * C + at_c] = ~slk[lid];
 }
+
+inline float unkey(uint k) {
+  return as_float((k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k);
+}
+
+// Fast rank-ordered stage 2 with values (bit-identical to df_candidate_values):
+// Uses the same threshold + subgroup-shuffle parallel ranking as df_candidate_select2
+// (5 workgroup barriers instead of 192), scattering directly to cand[r*C + rank] and val[r*C + rank].
+// Keeps only hk[PER2] in registers (0 B register spill even at K=80/128), re-reading ids from L1
+// only for the ~C*1.2 survivors and for the exact fallback when T==0, S>SCAP, or rank collides.
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(WG, 1, 1)))
+__kernel void df_candidate_select2_values(__global const float* restrict part, __global uint* restrict cand,
+                                          __global float* restrict val) {
+  const uint r = get_group_id(0), lid = get_local_id(0);
+  __local uint tot[16];
+  __local uint offs[WG / SG], offs2[WG / SG], sgq[WG / SG];
+  __local uint best[WG];
+  __local uint shk[SCAP], slk[SCAP];
+  __local float sv[WG / SG];
+  __local uint si[WG / SG];
+
+  uint hk[PER2];
+  uint mk = 0;
+  for (uint k = 0; k < PER2; ++k) {
+    const uint i = k * WG + lid;
+    hk[k] = 0u;
+    if (i < CHUNKS * C) {
+      const size_t at = ((size_t)r * CHUNKS * C + i) * 2;
+      const float fi = part[at + 1];
+      if (fi < (float)USED) hk[k] = okey(part[at]);
+    }
+    mk = max(mk, hk[k]);
+  }
+  const uint T = lane_best_kth(mk, best, sgq, tot);
+  uint mine = 0;
+  for (uint k = 0; k < PER2; ++k) mine += hk[k] != 0u && hk[k] >= T;
+  uint S;
+  uint at = wg_before(mine, offs, &S);
+  if (T != 0u && S <= SCAP) {
+    for (uint k = 0; k < PER2; ++k)
+      if (hk[k] != 0u && hk[k] >= T) {
+        const size_t pat = ((size_t)r * CHUNKS * C + (k * WG + lid)) * 2;
+        shk[at] = hk[k];
+        slk[at] = ~(uint)part[pat + 1];
+        ++at;
+      }
+    if (lid < C) best[lid] = 0u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const ulong mine64 = lid < S ? ((ulong)shk[lid] << 32) | (ulong)slk[lid] : 0ul;
+    uint rank = 0;
+    for (uint j0 = 0; get_sub_group_id() * SG < S && j0 < S; j0 += SG) {
+      const uint j = j0 + get_sub_group_local_id();
+      const ulong other = j < S ? ((ulong)shk[j] << 32) | (ulong)slk[j] : 0ul;
+      for (uint t = 0; t < SG; ++t) rank += sub_group_shuffle(other, t) > mine64;
+    }
+    const uint taken = lid < S && rank < C;
+    if (taken) atomic_inc(&best[rank]);
+    uint all;
+    (void)wg_before(taken, offs2, &all);
+    const uint bad_slot = (lid < C && best[lid] != 1u) ? 1u : 0u;
+    uint bad_total;
+    (void)wg_before(bad_slot, offs, &bad_total);
+    if (all == C && bad_total == 0u) {
+      if (taken) {
+        cand[(size_t)r * C + rank] = ~slk[lid];
+        val[(size_t)r * C + rank] = unkey(shk[lid]);
+      }
+      return;
+    }
+  }
+  // Exact fallback (only if <C live entries, >SCAP ties at threshold T, or duplicate IDs in `part`).
+  uint used_mask = 0u;
+  for (uint c = 0; c < C; ++c) {
+    float bv = -INFINITY;
+    uint bi = NO_IDX;
+    for (uint k = 0; k < PER2; ++k) {
+      if (hk[k] == 0u || ((used_mask >> k) & 1u)) continue;
+      const size_t pat = ((size_t)r * CHUNKS * C + (k * WG + lid)) * 2;
+      const float v = unkey(hk[k]);
+      const uint id = (uint)part[pat + 1];
+      if (better(v, id, bv, bi)) {
+        bv = v;
+        bi = id;
+      }
+    }
+    float value;
+    const uint win = pick(bv, bi, sv, si, &value);
+    if (lid == 0) {
+      cand[(size_t)r * C + c] = win;
+      val[(size_t)r * C + c] = value;
+    }
+    if (win != NO_IDX) {
+      const uint win_hk = okey(value);
+      for (uint k = 0; k < PER2; ++k) {
+        if (hk[k] == win_hk && !((used_mask >> k) & 1u)) {
+          const size_t pat = ((size_t)r * CHUNKS * C + (k * WG + lid)) * 2;
+          if ((uint)part[pat + 1] == win) {
+            used_mask |= (1u << k);
+            break;
+          }
+        }
+      }
+    }
+  }
+}
